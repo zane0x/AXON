@@ -1,8 +1,33 @@
 {
   "name": "axon",
   "version": "0.1.0",
-  "description": "AXON — Open-source Super Personal Agent (SPA) Task Router & Control Plane",
+  "description": "AXON — Durable AI Agent Control Plane & Cross-Device Task Router for Long-Running Engineering Work",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/zane0x/AXON#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zane0x/AXON.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zane0x/AXON/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "agent-control-plane",
+    "multi-agent",
+    "agent-orchestration",
+    "task-router",
+    "super-agent",
+    "codex",
+    "durable-execution",
+    "sqlite",
+    "websocket",
+    "typescript",
+    "nodejs",
+    "human-in-the-loop",
+    "incident-triage"
+  ],
   "exports": {
     "./protocol": {
       "types": "./dist/protocol/index.d.ts",

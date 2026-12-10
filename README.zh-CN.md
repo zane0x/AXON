@@ -1,0 +1,221 @@
+<div align="center">
+
+# AXON
+
+**面向长生命周期工程任务的持久化 AI Agent 控制面与跨设备任务路由器**
+
+[English](./README.md) | **简体中文**
+
+[![CI](https://github.com/zane0x/AXON/actions/workflows/ci.yml/badge.svg)](https://github.com/zane0x/AXON/actions/workflows/ci.yml)
+[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/zane0x/AXON/pulls)
+
+</div>
+
+**AXON** 是一个开源的 TypeScript（Node.js 22 ESM）**Super Personal Agent（SPA / 个人工作分身）任务路由与控制面**，用于协调跨设备、跨会话的长周期工程与研发任务（如线上 Panic 报警排查、需求开发跟进、CR 评论处理等）。
+
+AXON 不把 Agent 写成又一个脆弱的“单次 CLI 对话套壳”，而是把**控制面持久化与编排调度（Router）**和**自主执行（Codex、Claude Code 或远端 Agent 服务等 Worker）**彻底解耦：Router 管任务、权限、恢复与通知，Worker 在授权范围内自主使用自身工具链完成任务并交付证据。
+
+---
+
+## 为什么做 AXON？
+
+单会话对话式 Agent 一旦进入真实的研发与值班场景，通常会撞上这些工程痛点：
+
+| 真实工程故障场景 | 传统单会话 Agent | AXON 的控制面解法 |
+| :--- | :--- | :--- |
+| **笔记本休眠或网络抖动** | 会话直接中断，进度和上下文丢失 | 活跃 Attempt 转入 `NEEDS_RECONCILE`，重连后先通过 `attempt.query` 核对原执行，绝不盲目重派 |
+| **派发回执丢失后进程重启** | 重启后重复派发，开出多个重复执行会话 | 状态变更与出站意图在同一 SQLite WAL 事务原子落库；无法确认的执行进入可恢复的 `UNKNOWN` 态 |
+| **报警风暴与工单追加消息** | 每条报警新开会话，或后续补充信息找不到原任务 | 严格区分**事件去重**、**`groupKey` 归组**与 **`subscriptionKey` 订阅路由** |
+| **执行中途人工修改目标或约束** | 旧版本结果照常通过，覆盖最新要求 | 仅实质性输入递增 `inputVersion`；过期版本结果（`result.inputVersion < task.inputVersion`）保留供参考但禁止自动验收 |
+| **Worker 不支持运行时追加输入或恢复** | 静默丢弃或向用户虚报“已送达” | Worker 显式声明能力；不支持时 Router 如实持久化并报告 `unsupported` |
+| **公司内部系统接入** | 私有地址、鉴权和内部 SOP 污染开源主干 | 通过 `axon/sdk` 与跨进程 `axon/worker-sdk` 外部扩展，开源仓库零内网硬编码 |
+
+---
+
+## 架构概览
+
+AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信模式：运行在 NAT 后的个人开发机或远端环境中的 Worker 主动向 Router 发起连接，无需开放入站端口；WebSocket 承担实时双向协作，HTTP 承担重连后的消息补拉（`/sync`）与控制面操作。
+
+```text
+  监控报警 / 工单 / IM / CLI
+                 │
+                 ▼
+       SourceAdapter (axon/sdk)
+                 │  InboundEvent
+                 ▼
+┌─────────────────────────────────────────────────────────┐
+│             AXON Router 控制面核心                       │
+│                                                         │
+│  • 事件去重 ──► 订阅路由 ──► 同类归组                     │
+│  • Task / Attempt 状态机（SQLite WAL 同事务落库）         │
+│  • 能力/资源匹配调度器与断线核对引擎（Reconciler）         │
+│  • WorkPlugin（目标、只读/受限权限范围、证据验收）          │
+│  • Notifier（统一结果与待决策提醒出口）                    │
+└────────────────────────┬────────────────────────────────┘
+                         │  统一出站派发路径
+                         │  WSS（实时协作）+ HTTPS（/sync 补拉）
+                         ▼
+             WorkerClient (axon/worker-sdk)
+                         │
+                         ▼
+        WorkerAdapter (模拟 Worker / Codex / 远端 Runtime)
+```
+
+### 三个显式 ESM 子路径导出
+
+| 子路径 | 源码位置 | 职责边界 |
+| :--- | :--- | :--- |
+| `axon/protocol` | [src/protocol/index.ts](./src/protocol/index.ts) | 纯跨进程协议数据契约（Zod 校验与推导类型，含 `TaskPacket`、`WorkerCapabilities`、`AuthScope`、`EvidenceRef`、`ArtifactRef`、双向消息与 HTTP 同步结构）。不含任何 SQLite 记录或调度逻辑。 |
+| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router 进程内扩展接口：`definePlugin`、`SourceAdapter`、`WorkPlugin`、`Notifier`。`WorkerAdapter` 不在此导出。 |
+| `axon/worker-sdk` | [src/worker-sdk/index.ts](./src/worker-sdk/index.ts) | Worker 侧运行客户端（`WorkerClient`）与 `WorkerAdapter` 接口。本地和远端 Worker 统一经标准协议与 Router 协作。 |
+
+---
+
+## 核心可靠性保证（v0.1 已实现并测试验证）
+
+以下机制均已在 [`RouterService`](./src/core/router/router-service.ts) 与 [`SqliteStore`](./src/core/store/sqlite-store.ts) 中实现，并通过真实磁盘 SQLite WAL 与真实 WS/HTTP 自动化测试锁死行为：
+
+- **Task 与 Attempt 分离**：`Task` 代表长期工作目标，可跨设备、跨会话持续存在；重试或切换执行器新建 `Attempt`，不新建 `Task`。
+- **状态与出站意图同事务落库**：Task/Attempt 状态流转与出站消息（`attempt.assign`、`attempt.append_input`、`attempt.cancel`、`attempt.query`）在同一个 SQLite WAL 事务中提交。
+- **断线与重启先核对再恢复**：断线、心跳超时或 Router 重启后，活跃 Attempt 统一进入 `NEEDS_RECONCILE`，不判失败、不直接重派。
+- **可恢复的 `UNKNOWN` 兜底态**：当 Worker 不支持查询且无法核实执行状态时，Attempt 转入 `UNKNOWN`（禁止自动重派，后续拿到可信证据后可恢复）。
+- **旧连接残留防护**：同一 `workerId` 新连接接管后，旧 socket 晚到的关闭事件不会将 Worker 误判为离线或打断当前 Attempt。
+- **心跳与进展分离**：心跳只刷新 `lastHeartbeatAt`；只有实际检查点与证据增量才推进 `lastProgressAt`。
+- **取消两阶段确认与版本闸门**：严格区分 `CANCEL_REQUESTED` 与 `CANCELLED`（`cancel_confirmed`）；`inputVersion` 仅在有效实质性输入时递增。
+
+---
+
+## 60 秒本地体验
+
+环境要求：**Node.js 22+** 与 **pnpm**。
+
+### 1. 安装依赖、编译并运行验收测试
+
+```bash
+pnpm install
+pnpm typecheck && pnpm build
+pnpm test
+```
+
+### 2. 跑通跨进程 Panic 排查样例
+
+在终端 1 启动 **Router**（内置参考 `panic` 插件与标准输出通知器）：
+
+```bash
+pnpm cli router start --port 8787 --db ./.axon/axon.db --token dev-secret --allow-worker sim-worker-1
+```
+
+在终端 2 启动 **模拟 Worker**（[examples/sim-worker/run-sim-worker.ts](./examples/sim-worker/run-sim-worker.ts)，基于 `axon/worker-sdk` 运行独立进程）：
+
+```bash
+pnpm cli worker sim --url http://127.0.0.1:8787 --worker-id sim-worker-1 --token dev-secret
+```
+
+在终端 3 注入 **样例 Panic 报警**（[examples/sample-panic-event.json](./examples/sample-panic-event.json)），并查看任务与证据产物状态：
+
+```bash
+pnpm cli event send examples/sample-panic-event.json --url http://127.0.0.1:8787 --token dev-secret
+pnpm cli task list --url http://127.0.0.1:8787 --token dev-secret
+pnpm cli task show <taskId> --url http://127.0.0.1:8787 --token dev-secret
+```
+
+---
+
+## 接入自有环境与扩展开发
+
+AXON 开源主干保持零私有逻辑。接入公司内部环境或个人工作流时，通过以下两类扩展点即可轻松集成：
+
+### 1. Router 侧插件（`axon/sdk`）
+
+在外部包中定义内部事件源、业务工作插件（阶段、只读/受限 `authScope`、证据验收规则）或群消息通知器，启动时通过 `--plugin ./my-plugin.js` 挂载：
+
+```ts
+import { definePlugin } from "axon/sdk";
+
+export default definePlugin({
+  name: "corp-integrations",
+  register(ctx) {
+    ctx.registerNotifier({
+      name: "team-webhook",
+      async notify(payload) {
+        console.log(`[${payload.kind}] ${payload.taskId}: ${payload.summary}`);
+      },
+    });
+  },
+});
+```
+
+### 2. Worker 侧适配器（`axon/worker-sdk`）
+
+将本地 Coding Agent CLI 或内网远端 Agent 平台包装为 `WorkerAdapter`，运行在能访问目标环境的机器上并主动连回 Router：
+
+```ts
+import { WorkerClient, type WorkerAdapter } from "axon/worker-sdk";
+
+const adapter: WorkerAdapter = {
+  capabilities: {
+    runtime: "custom-agent",
+    resources: ["repo:payments"],
+    supportsAppendInput: false,
+    supportsQuery: true,
+    supportsCancel: true,
+    supportsResume: false,
+    inputAckGranularity: "received",
+    maxConcurrency: 2,
+  },
+  async startAttempt(packet, callbacks) {
+    // 在 packet.authScope 约束内启动底层执行器，并通过 callbacks 上报进展与结果
+    return { accepted: true, executionHandle: `exec_${packet.attemptId}` };
+  },
+};
+
+const client = new WorkerClient({
+  workerId: "worker-laptop-1",
+  routerUrl: "http://127.0.0.1:8787",
+  authToken: process.env.AXON_TOKEN!,
+  adapter,
+});
+await client.connect();
+```
+
+---
+
+## 当前进展与路线图（欢迎参与共建）
+
+### 当前已实现（`v0.1.0`）
+
+- [x] `axon/protocol` Zod 跨进程协议契约与 TS 类型推导
+- [x] `axon/sdk` Router 侧插件 SDK（`definePlugin`、`SourceAdapter`、`WorkPlugin`、`Notifier`）
+- [x] `axon/worker-sdk` 可靠 `WorkerClient`（出站队列重放、入站去重、`/sync` 断线补拉、心跳上报）
+- [x] 磁盘 SQLite WAL 持久化（`SqliteStore`）、`RouterService` 核心状态机与单端口 HTTP/WS 服务端
+- [x] 参考 `panic` 工作插件（[src/plugins/panic/index.ts](./src/plugins/panic/index.ts)）与跨进程模拟 Worker（[examples/sim-worker/simulated-worker.ts](./examples/sim-worker/simulated-worker.ts)）
+- [x] CLI 工具（Router 启停、模拟 Worker、事件注入、任务查看/追加输入/取消，见 [src/cli/index.ts](./src/cli/index.ts)）
+- [x] 覆盖单元、真实磁盘 SQLite 断线/重启恢复与真实跨进程链路的全套测试（[protocol-and-store.test.ts](./test/protocol-and-store.test.ts)、[acceptance-e2e.test.ts](./test/acceptance-e2e.test.ts)、[cross-process.test.ts](./test/cross-process.test.ts)）
+
+### 后续演进方向（Roadmap / Help Wanted）
+
+如果你对持久化 Agent 控制面、多设备协作或具体适配器感兴趣，非常欢迎认领以下方向：
+
+- [ ] **真实 Worker 适配器**：开源 **Codex CLI**、**Claude Code CLI**、**OpenCode** 等 `WorkerAdapter` 实现
+- [ ] **更多通用 `WorkPlugin`**：PR Review 辅助、需求拆解研发、CI 失败自动排查插件
+- [ ] **常用开源生态接入**：GitHub Issues/PR Webhook `SourceAdapter`、Alertmanager/Sentry `SourceAdapter`、Slack / Discord / 飞书 / 钉钉 `Notifier`
+- [ ] **产物传输扩展**：在现有 `ArtifactRef` 元数据引用基础上补充受控的文件上传/下载端点
+- [ ] **多实例存储后端**：在 `Store` 接口下补充 Postgres 实现
+- [ ] **企业级安全治理增强**：Per-Worker 独立 Token 与轮换、细粒度资源授权策略引擎
+
+---
+
+## 架构文档与参与贡献
+
+- 详细架构边界、状态机不变量与恢复语义请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+- 欢迎通过 [GitHub Issues](https://github.com/zane0x/AXON/issues) 或 [Pull Requests](https://github.com/zane0x/AXON/pulls) 参与讨论与共建。
+- **历史版本说明**：早期 Go v0.0.1-alpha CLI 原型完整保留在 git tag `v0.0.1-alpha` 中。
+
+---
+
+## 开源协议
+
+AXON 基于 [MIT](./LICENSE) 协议开源。
