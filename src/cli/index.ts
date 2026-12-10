@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +10,7 @@ import {
 } from "../core/index.js";
 import { panicPlugin } from "../plugins/panic/index.js";
 import { definePlugin } from "../sdk/index.js";
+import { runSimulatedWorkerCli } from "./sim-worker.js";
 
 function parseFlags(argv: string[]): {
   positionals: string[];
@@ -166,22 +166,7 @@ async function main(): Promise<void> {
   }
 
   if (group === "worker" && sub === "sim") {
-    const scriptPath = path.resolve(
-      import.meta.dirname,
-      "../../examples/sim-worker/run-sim-worker.ts",
-    );
-    const child = spawn(
-      process.execPath,
-      ["--import", "tsx", scriptPath, ...rest],
-      { stdio: "inherit" },
-    );
-    await new Promise<void>((resolve, reject) => {
-      child.on("error", reject);
-      child.on("exit", (code) => {
-        if (code === 0 || code === null) resolve();
-        else process.exit(code);
-      });
-    });
+    await runSimulatedWorkerCli(rest);
     return;
   }
 

@@ -14,7 +14,7 @@ AXON is organized as a single ESM package with **three explicit subpath exports*
 | :--- | :--- | :--- |
 | `axon/protocol` | [src/protocol/](../src/protocol/index.ts) | Pure cross-process wire schemas (Zod) & inferred TypeScript types (`TaskPacket`, `WorkerCapabilities`, `AuthScope`, `EvidenceRef`, `ArtifactRef`, `WorkerToRouterMessage`, `RouterToWorkerMessage`, HTTP sync/control payloads). No SQLite records or internal state-machine logic. |
 | `axon/sdk` | [src/sdk/](../src/sdk/index.ts) | Router-process plugin interfaces only: `definePlugin`, `SourceAdapter`, `WorkPlugin`, `Notifier`. `WorkerAdapter` does **not** live here. |
-| `axon/worker-sdk` | [src/worker-sdk/](../src/worker-sdk/index.ts) | Worker-side runtime client (`WorkerClient`) and `WorkerAdapter` contract. All workers connect outbound to Router over the single WS/HTTP protocol. |
+| `axon/worker-sdk` | [src/worker-sdk/](../src/worker-sdk/index.ts) | Worker-side runtime client (`WorkerClient`, `FileWorkerStateStore`) and `WorkerAdapter` contract (including `attachAttempt` for post-restart recovery). All workers connect outbound to Router over the single WS/HTTP protocol. |
 
 Internal core modules live under `src/core/`:
 - [src/core/store/sqlite-store.ts](../src/core/store/sqlite-store.ts): On-disk SQLite WAL persistence via `Store` interface (`events`, `tasks`, `attempts`, `subscriptions`, `messages`, `workers`, `artifacts`, `notifications`).

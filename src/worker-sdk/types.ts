@@ -57,6 +57,33 @@ export interface CancelAttemptResult {
   detail?: string;
 }
 
+export interface WorkerAttemptRef {
+  taskId: string;
+  attemptId: string;
+  executionHandle?: string;
+}
+
+export interface WorkerActiveAttemptState {
+  taskId: string;
+  executionHandle?: string;
+  terminal: boolean;
+}
+
+export interface WorkerPersistedState {
+  outbox: WorkerToRouterMessage[];
+  seenInbound: Record<string, WorkerToRouterMessage[]>;
+  activeAttempts: Record<string, WorkerActiveAttemptState>;
+}
+
+/**
+ * Optional persistent store for WorkerClient outbox, inbound dedup cache, and active attempts
+ * across Worker process restarts.
+ */
+export interface WorkerStateStore {
+  load(): WorkerPersistedState | null;
+  save(state: WorkerPersistedState): void;
+}
+
 /**
  * Worker-side runtime adapter contract.
  * Implementations run on the Worker side (local or remote) and talk to Router over protocol.
@@ -74,6 +101,14 @@ export interface WorkerAdapter {
     executionHandle?: string;
     reason?: string;
   }>;
+  /**
+   * Re-attaches live execution callbacks to an already-running execution recovered after a
+   * Worker adapter process restart (via attempt.query or duplicate attempt.assign).
+   */
+  attachAttempt?(
+    ref: WorkerAttemptRef,
+    callbacks: WorkerExecutionCallbacks,
+  ): void | Promise<void>;
   appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,
@@ -101,6 +136,7 @@ export interface WorkerClientOptions {
   routerUrl: string;
   authToken: string;
   adapter: WorkerAdapter;
+  stateStore?: WorkerStateStore;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   hooks?: WorkerClientTransportHooks;

@@ -10,8 +10,10 @@ import {
   type WorkerToRouterMessage,
 } from "../protocol/index.js";
 import type {
+  WorkerActiveAttemptState,
   WorkerClientOptions,
   WorkerExecutionCallbacks,
+  WorkerStateStore,
 } from "./types.js";
 
 function genMsgId(prefix = "wmsg"): string {
@@ -27,6 +29,7 @@ export class WorkerClient {
   private readonly reconnectDelayMs: number;
   private readonly hooks?: WorkerClientOptions["hooks"];
   private readonly tls?: WorkerClientOptions["tls"];
+  private readonly stateStore?: WorkerStateStore;
 
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -38,10 +41,7 @@ export class WorkerClient {
   private readonly ackWaiters = new Map<string, () => void>();
   private readonly seenInbound = new Map<string, WorkerToRouterMessage[]>();
   private readonly inFlightInbound = new Set<string>();
-  private readonly activeAttempts = new Map<
-    string,
-    { taskId: string; executionHandle?: string; terminal: boolean }
-  >();
+  private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
   private connectPromise: Promise<void> | null = null;
 
   constructor(opts: WorkerClientOptions) {
@@ -49,10 +49,33 @@ export class WorkerClient {
     this.routerUrl = opts.routerUrl.replace(/\/+$/, "");
     this.authToken = opts.authToken;
     this.adapter = opts.adapter;
+    this.stateStore = opts.stateStore;
     this.autoReconnect = opts.autoReconnect ?? true;
     this.reconnectDelayMs = opts.reconnectDelayMs ?? 300;
     this.hooks = opts.hooks;
     this.tls = opts.tls;
+
+    const saved = this.stateStore?.load();
+    if (saved) {
+      for (const m of saved.outbox) {
+        this.outbox.set(m.messageId, m);
+      }
+      for (const [k, v] of Object.entries(saved.seenInbound)) {
+        this.seenInbound.set(k, v);
+      }
+      for (const [k, v] of Object.entries(saved.activeAttempts)) {
+        this.activeAttempts.set(k, v);
+      }
+    }
+  }
+
+  private persistState(): void {
+    if (!this.stateStore) return;
+    this.stateStore.save({
+      outbox: [...this.outbox.values()],
+      seenInbound: Object.fromEntries(this.seenInbound.entries()),
+      activeAttempts: Object.fromEntries(this.activeAttempts.entries()),
+    });
   }
 
   /**
@@ -243,14 +266,15 @@ export class WorkerClient {
     if (msg.type === "worker.registered") {
       this.registered = true;
       this.startHeartbeatLoop(msg.heartbeatIntervalMs);
-      await this.performHttpSync();
       await this.flushOutbox();
+      await this.performHttpSync();
       onRegisteredResolved();
       return;
     }
 
     if (msg.type === "message.ack") {
       this.outbox.delete(msg.targetMessageId);
+      this.persistState();
       const waiter = this.ackWaiters.get(msg.targetMessageId);
       if (waiter) {
         this.ackWaiters.delete(msg.targetMessageId);
@@ -356,8 +380,54 @@ export class WorkerClient {
           executionHandle: existing.executionHandle,
         };
         this.seenInbound.set(msg.messageId, [acceptMsg]);
+        this.persistState();
         await this.enqueueReliable(acceptMsg);
         return;
+      }
+
+      // Check queryable external runtime before starting a fresh execution
+      if (this.adapter.capabilities.supportsQuery && this.adapter.queryAttempt) {
+        const existingExec = await this.adapter.queryAttempt(packet.attemptId);
+        if (existingExec.found) {
+          const handle = existingExec.executionHandle;
+          const isTerminal =
+            existingExec.state === "completed" ||
+            existingExec.state === "failed" ||
+            existingExec.state === "cancelled";
+          this.activeAttempts.set(packet.attemptId, {
+            taskId: packet.taskId,
+            executionHandle: handle,
+            terminal: isTerminal,
+          });
+          const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
+          if (!isTerminal && this.adapter.attachAttempt) {
+            await this.adapter.attachAttempt(
+              {
+                taskId: packet.taskId,
+                attemptId: packet.attemptId,
+                executionHandle: handle,
+              },
+              callbacks,
+            );
+          }
+          const acceptMsg: WorkerToRouterMessage = {
+            messageId: genMsgId("acc"),
+            timestamp: new Date().toISOString(),
+            type: "attempt.accept",
+            taskId: packet.taskId,
+            attemptId: packet.attemptId,
+            inReplyTo: msg.messageId,
+            accepted: true,
+            executionHandle: handle,
+          };
+          this.seenInbound.set(msg.messageId, [acceptMsg]);
+          this.persistState();
+          await this.enqueueReliable(acceptMsg);
+          if (existingExec.state === "completed" && existingExec.result) {
+            await callbacks.deliverResult(existingExec.result);
+          }
+          return;
+        }
       }
 
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
@@ -382,6 +452,7 @@ export class WorkerClient {
         reason: outcome.reason,
       };
       this.seenInbound.set(msg.messageId, [acceptMsg]);
+      this.persistState();
       await this.enqueueReliable(acceptMsg);
       return;
     }
@@ -402,6 +473,7 @@ export class WorkerClient {
           inputVersion: msg.inputVersion,
         };
         this.seenInbound.set(msg.messageId, [ack]);
+        this.persistState();
         await this.enqueueReliable(ack);
         return;
       }
@@ -426,6 +498,7 @@ export class WorkerClient {
         inputVersion: msg.inputVersion,
       };
       this.seenInbound.set(msg.messageId, [ack]);
+      this.persistState();
       await this.enqueueReliable(ack);
       return;
     }
@@ -454,6 +527,63 @@ export class WorkerClient {
         msg.attemptId,
         msg.executionHandle,
       );
+      const outboxResult = !q.found
+        ? this.findOutboxResult(msg.attemptId)
+        : undefined;
+      if (outboxResult) {
+        const resp: WorkerToRouterMessage = {
+          messageId: genMsgId("qres"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.query_response",
+          queryId: msg.queryId,
+          inReplyTo: msg.messageId,
+          attemptId: msg.attemptId,
+          found: true,
+          querySupported: true,
+          executionHandle:
+            this.activeAttempts.get(msg.attemptId)?.executionHandle ??
+            msg.executionHandle,
+          state: "completed",
+          inputVersion: outboxResult.inputVersion,
+          result: {
+            inputVersion: outboxResult.inputVersion,
+            conclusion: outboxResult.conclusion,
+            evidence: outboxResult.evidence,
+            artifacts: outboxResult.artifacts,
+            unresolved: outboxResult.unresolved,
+            metadata: outboxResult.metadata,
+          },
+        };
+        this.seenInbound.set(msg.messageId, [resp]);
+        this.persistState();
+        await this.enqueueReliable(resp);
+        return;
+      }
+      if (q.found && q.querySupported) {
+        const handle = q.executionHandle ?? msg.executionHandle;
+        const isTerminal =
+          q.state === "completed" ||
+          q.state === "failed" ||
+          q.state === "cancelled";
+        this.activeAttempts.set(msg.attemptId, {
+          taskId: msg.taskId,
+          executionHandle: handle,
+          terminal: isTerminal,
+        });
+        if (
+          (q.state === "running" || q.state === "waiting") &&
+          this.adapter.attachAttempt
+        ) {
+          await this.adapter.attachAttempt(
+            {
+              taskId: msg.taskId,
+              attemptId: msg.attemptId,
+              executionHandle: handle,
+            },
+            this.createCallbacks(msg.taskId, msg.attemptId),
+          );
+        }
+      }
       const resp: WorkerToRouterMessage = {
         messageId: genMsgId("qres"),
         timestamp: new Date().toISOString(),
@@ -470,6 +600,7 @@ export class WorkerClient {
         result: q.result,
       };
       this.seenInbound.set(msg.messageId, [resp]);
+      this.persistState();
       await this.enqueueReliable(resp);
       return;
     }
@@ -510,6 +641,7 @@ export class WorkerClient {
         detail: res.detail,
       };
       this.seenInbound.set(msg.messageId, [cack]);
+      this.persistState();
       await this.enqueueReliable(cack);
     }
   }
@@ -601,8 +733,18 @@ export class WorkerClient {
     };
   }
 
+  private findOutboxResult(attemptId: string) {
+    for (const msg of this.outbox.values()) {
+      if (msg.type === "attempt.result" && msg.attemptId === attemptId) {
+        return msg;
+      }
+    }
+    return undefined;
+  }
+
   private async enqueueReliable(msg: WorkerToRouterMessage): Promise<void> {
     this.outbox.set(msg.messageId, msg);
+    this.persistState();
     await this.trySendOutboxMsg(msg);
   }
 

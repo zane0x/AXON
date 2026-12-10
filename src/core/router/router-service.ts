@@ -1575,6 +1575,130 @@ export class RouterService {
     );
     const mergedEvidence = [...existingEvidence, ...payload.evidence];
 
+    // 1. Re-check cancellation inside transaction (guards TOCTOU during async verifyResult)
+    if (
+      task.status === "CANCELLED" ||
+      att.status === "CANCELLED" ||
+      att.status === "CANCEL_REQUESTED"
+    ) {
+      const cancelDecision: VerificationDecision = {
+        status: "stale",
+        summary:
+          "Late result arrived after cancellation; retained for reference only.",
+        reasons: ["late_result_after_cancel"],
+      };
+      this.store.updateAttempt(attemptId, {
+        evidenceJson: JSON.stringify(mergedEvidence),
+        resultJson: JSON.stringify(payload),
+        verificationJson: JSON.stringify(cancelDecision),
+        lastProgressAt: now,
+        lastHeartbeatAt: now,
+        updatedAt: now,
+      });
+      this.insertNotificationTx(
+        {
+          idempotencyKey: `result:${attemptId}:stale_cancel:v${payload.inputVersion}`,
+          taskId,
+          attemptId,
+          kind: "stale_result",
+          summary: cancelDecision.summary,
+          details: {
+            verificationStatus: cancelDecision.status,
+            reasons: cancelDecision.reasons,
+            inputVersion: payload.inputVersion,
+            currentTaskInputVersion: task.inputVersion,
+          },
+        },
+        now,
+      );
+      return;
+    }
+
+    // 2. Re-check superseded attempt inside transaction
+    if (
+      (task.activeAttemptId !== null && task.activeAttemptId !== attemptId) ||
+      (task.status === "COMPLETED" && task.activeAttemptId !== attemptId)
+    ) {
+      const supersededDecision: VerificationDecision = {
+        status: "stale",
+        summary:
+          "Late result from superseded attempt; retained for reference without altering active attempt or task.",
+        reasons: ["superseded_attempt"],
+      };
+      this.store.updateAttempt(attemptId, {
+        status: "COMPLETED",
+        evidenceJson: JSON.stringify(mergedEvidence),
+        resultJson: JSON.stringify(payload),
+        verificationJson: JSON.stringify(supersededDecision),
+        lastProgressAt: now,
+        lastHeartbeatAt: now,
+        updatedAt: now,
+      });
+      this.insertNotificationTx(
+        {
+          idempotencyKey: `result:${attemptId}:superseded:v${payload.inputVersion}`,
+          taskId,
+          attemptId,
+          kind: "stale_result",
+          summary: supersededDecision.summary,
+          details: {
+            verificationStatus: supersededDecision.status,
+            reasons: supersededDecision.reasons,
+            activeAttemptId: task.activeAttemptId,
+            inputVersion: payload.inputVersion,
+            currentTaskInputVersion: task.inputVersion,
+          },
+        },
+        now,
+      );
+      return;
+    }
+
+    // 3. Re-check inputVersion inside transaction (guards concurrent appendUserInput during verifyResult)
+    if (payload.inputVersion < task.inputVersion) {
+      const staleDecision: VerificationDecision = {
+        status: "stale",
+        summary: `Result bound to inputVersion ${payload.inputVersion}, but current task inputVersion is ${task.inputVersion}. Retained for reference; not auto-accepted.`,
+        reasons: [
+          `stale_input_version:${payload.inputVersion}<${task.inputVersion}`,
+        ],
+      };
+      this.store.updateAttempt(attemptId, {
+        status: "COMPLETED",
+        evidenceJson: JSON.stringify(mergedEvidence),
+        resultJson: JSON.stringify(payload),
+        verificationJson: JSON.stringify(staleDecision),
+        lastProgressAt: now,
+        lastHeartbeatAt: now,
+        updatedAt: now,
+      });
+      this.store.updateTask(taskId, {
+        status: "VERIFYING",
+        activeAttemptId:
+          task.activeAttemptId === attemptId ? null : task.activeAttemptId,
+        pendingInputRequestJson: null,
+        updatedAt: now,
+      });
+      this.insertNotificationTx(
+        {
+          idempotencyKey: `result:${attemptId}:stale:v${payload.inputVersion}:cur${task.inputVersion}`,
+          taskId,
+          attemptId,
+          kind: "stale_result",
+          summary: staleDecision.summary,
+          details: {
+            verificationStatus: staleDecision.status,
+            reasons: staleDecision.reasons,
+            unresolved: payload.unresolved,
+            inputVersion: payload.inputVersion,
+            currentTaskInputVersion: task.inputVersion,
+          },
+        },
+        now,
+      );
+      return;
+    }
+
     this.store.updateAttempt(attemptId, {
       status: "COMPLETED",
       evidenceJson: JSON.stringify(mergedEvidence),
@@ -1589,7 +1713,8 @@ export class RouterService {
       decision.status === "verified" ? "COMPLETED" : "VERIFYING";
     this.store.updateTask(taskId, {
       status: nextTaskStatus,
-      activeAttemptId: task.activeAttemptId === attemptId ? null : task.activeAttemptId,
+      activeAttemptId:
+        task.activeAttemptId === attemptId ? null : task.activeAttemptId,
       pendingInputRequestJson: null,
       updatedAt: now,
     });
