@@ -8,6 +8,7 @@ import {
   CancelTaskRequestSchema,
   IngestEventRequestSchema,
   ReconcileAttemptRequestSchema,
+  ReverifyAttemptRequestSchema,
   type RouterToWorkerMessage,
   WorkerSyncRequestSchema,
   WorkerToRouterMessageSchema,
@@ -482,6 +483,23 @@ export class HttpWsServer {
           taskId,
           parsed.data,
         );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/reverify
+      const reverifyMatch = /^\/api\/v1\/tasks\/([^/]+)\/reverify$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && reverifyMatch) {
+        const taskId = decodeURIComponent(reverifyMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = ReverifyAttemptRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.reverifyAttempt(taskId, parsed.data);
         sendJson(res, 200, out);
         return;
       }

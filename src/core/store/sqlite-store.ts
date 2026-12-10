@@ -6,6 +6,7 @@ import type {
   AttemptRecord,
   AttemptStatus,
   EventRecord,
+  EventRoutingStatus,
   MessageDeliveryState,
   MessageRecord,
   NotificationRecord,
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS events (
   payload_json TEXT NOT NULL,
   raw_text TEXT,
   task_id TEXT,
+  routing_status TEXT NOT NULL DEFAULT 'PENDING',
   created_at TEXT NOT NULL
 );
 
@@ -151,6 +153,17 @@ export class SqliteStore implements Store {
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("busy_timeout = 5000");
     this.db.exec(SCHEMA_SQL);
+    const eventCols = this.db
+      .prepare("PRAGMA table_info(events)")
+      .all() as Array<{ name: string }>;
+    if (!eventCols.some((c) => c.name === "routing_status")) {
+      this.db.exec(
+        "ALTER TABLE events ADD COLUMN routing_status TEXT NOT NULL DEFAULT 'ROUTED'",
+      );
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_events_routing_status ON events(routing_status, created_at)",
+    );
   }
 
   transaction<T>(fn: () => T): T {
@@ -182,8 +195,8 @@ export class SqliteStore implements Store {
       .prepare(
         `INSERT INTO events (
           event_id, source, kind, occurred_at, dedup_key, group_key,
-          subscription_key, payload_json, raw_text, task_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          subscription_key, payload_json, raw_text, task_id, routing_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         r.eventId,
@@ -196,14 +209,36 @@ export class SqliteStore implements Store {
         r.payloadJson,
         r.rawText,
         r.taskId,
+        r.routingStatus,
         r.createdAt,
       );
   }
 
+  updateEventRouting(
+    eventId: string,
+    routingStatus: EventRoutingStatus,
+    taskId: string | null,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE events SET routing_status = ?, task_id = ? WHERE event_id = ?",
+      )
+      .run(routingStatus, taskId, eventId);
+  }
+
   updateEventTaskId(eventId: string, taskId: string): void {
     this.db
-      .prepare("UPDATE events SET task_id = ? WHERE event_id = ?")
+      .prepare("UPDATE events SET task_id = ?, routing_status = 'ROUTED' WHERE event_id = ?")
       .run(taskId, eventId);
+  }
+
+  listPendingEvents(): EventRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM events WHERE routing_status = 'PENDING' ORDER BY created_at ASC",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapEvent);
   }
 
   listEventsByTask(taskId: string): EventRecord[] {
@@ -746,6 +781,7 @@ function mapEvent(row: Record<string, unknown>): EventRecord {
     payloadJson: String(row.payload_json),
     rawText: row.raw_text == null ? null : String(row.raw_text),
     taskId: row.task_id == null ? null : String(row.task_id),
+    routingStatus: String(row.routing_status ?? "ROUTED") as EventRoutingStatus,
     createdAt: String(row.created_at),
   };
 }

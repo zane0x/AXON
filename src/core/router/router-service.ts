@@ -16,6 +16,7 @@ import {
   type EvidenceRef,
   type IngestEventRequest,
   type ReconcileAttemptRequest,
+  type ReverifyAttemptRequest,
   type RouterMessageAck,
   type RouterToWorkerMessage,
   type TaskPacket,
@@ -38,6 +39,8 @@ import type { PluginRegistry } from "../plugins/registry.js";
 import type {
   AttemptRecord,
   AttemptStatus,
+  EventRecord,
+  EventRoutingStatus,
   MessageDeliveryState,
   MessageRecord,
   PendingInputRequest,
@@ -84,10 +87,18 @@ export interface RouterServiceOptions {
 
 export interface IngestEventResult {
   duplicate: boolean;
+  routingStatus: EventRoutingStatus;
   eventId: string;
   taskId: string | null;
   coalesced: boolean;
   routedBySubscription: boolean;
+}
+
+export interface ReverifyAttemptResult {
+  task: TaskRecord;
+  attempt: AttemptRecord;
+  decision: VerificationDecision;
+  idempotent: boolean;
 }
 
 export interface AppendInputResult {
@@ -131,6 +142,8 @@ export class RouterService {
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly activeConnections = new Map<string, object>();
+  private readonly inFlightEvents = new Map<string, Promise<IngestEventResult>>();
+  private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
 
   constructor(opts: RouterServiceOptions) {
@@ -189,7 +202,7 @@ export class RouterService {
    */
   async startupRecovery(): Promise<void> {
     const now = this.nowIso();
-    this.store.transaction(() => {
+    const pendingEvents = this.store.transaction(() => {
       this.store.markAllWorkersOffline(now);
       const activeAttempts = this.store.listAttemptsByStatuses([
         "DISPATCHING",
@@ -209,7 +222,16 @@ export class RouterService {
           });
         }
       }
+      return this.store.listPendingEvents();
     });
+
+    for (const evt of pendingEvents) {
+      try {
+        await this.routeEvent(eventRecordToInbound(evt), now);
+      } catch {
+        // Leave event PENDING if a plugin transiently fails during boot
+      }
+    }
     await this.flushPendingNotifications();
   }
 
@@ -250,8 +272,45 @@ export class RouterService {
   // ── Event Ingestion (Dedup -> Subscription -> Grouping -> Task) ────────────
 
   async ingestEvent(raw: IngestEventRequest): Promise<IngestEventResult> {
+    const flightKeys: string[] = [];
+    if (raw.eventId) flightKeys.push(`id:${raw.eventId}`);
+    if (raw.dedupKey) flightKeys.push(`dedup:${raw.dedupKey}`);
+
+    for (const key of flightKeys) {
+      const existingFlight = this.inFlightEvents.get(key);
+      if (existingFlight) {
+        const res = await existingFlight;
+        return {
+          duplicate: true,
+          routingStatus: res.routingStatus,
+          eventId: res.eventId,
+          taskId: res.taskId,
+          coalesced: false,
+          routedBySubscription: false,
+        };
+      }
+    }
+
+    const promise = this.ingestEventInternal(raw);
+    for (const key of flightKeys) {
+      this.inFlightEvents.set(key, promise);
+    }
+    try {
+      return await promise;
+    } finally {
+      for (const key of flightKeys) {
+        if (this.inFlightEvents.get(key) === promise) {
+          this.inFlightEvents.delete(key);
+        }
+      }
+    }
+  }
+
+  private async ingestEventInternal(
+    raw: IngestEventRequest,
+  ): Promise<IngestEventResult> {
     const now = this.nowIso();
-    const event: InboundEvent = {
+    const candidateEvent: InboundEvent = {
       eventId: raw.eventId ?? newId("evt"),
       source: raw.source,
       kind: raw.kind,
@@ -264,63 +323,77 @@ export class RouterService {
     };
 
     const preCheck = this.store.transaction(() => {
-      const byId = this.store.getEventById(event.eventId);
-      if (byId) {
-        return {
-          duplicate: true as const,
-          taskId: byId.taskId,
-        };
-      }
-      if (event.dedupKey) {
-        const byDedup = this.store.getEventByDedupKey(event.dedupKey);
-        if (byDedup) {
+      const byId = this.store.getEventById(candidateEvent.eventId);
+      const byDedup =
+        !byId && candidateEvent.dedupKey
+          ? this.store.getEventByDedupKey(candidateEvent.dedupKey)
+          : undefined;
+      const existing = byId ?? byDedup;
+
+      if (existing) {
+        if (existing.routingStatus !== "PENDING") {
           return {
-            duplicate: true as const,
-            taskId: byDedup.taskId,
+            kind: "duplicate" as const,
+            routingStatus: existing.routingStatus,
+            eventId: existing.eventId,
+            taskId: existing.taskId,
           };
         }
+        return {
+          kind: "route" as const,
+          event: eventRecordToInbound(existing),
+        };
       }
 
       this.store.insertEvent({
-        eventId: event.eventId,
-        source: event.source,
-        kind: event.kind,
-        occurredAt: event.occurredAt,
-        dedupKey: event.dedupKey ?? null,
-        groupKey: event.groupKey ?? null,
-        subscriptionKey: event.subscriptionKey ?? null,
-        payloadJson: JSON.stringify(event.payload),
-        rawText: event.rawText ?? null,
+        eventId: candidateEvent.eventId,
+        source: candidateEvent.source,
+        kind: candidateEvent.kind,
+        occurredAt: candidateEvent.occurredAt,
+        dedupKey: candidateEvent.dedupKey ?? null,
+        groupKey: candidateEvent.groupKey ?? null,
+        subscriptionKey: candidateEvent.subscriptionKey ?? null,
+        payloadJson: JSON.stringify(candidateEvent.payload),
+        rawText: candidateEvent.rawText ?? null,
         taskId: null,
+        routingStatus: "PENDING",
         createdAt: now,
       });
 
-      const subscribedTaskId = event.subscriptionKey
-        ? this.store.findActiveTaskIdBySubscription(
-            "event_key",
-            event.subscriptionKey,
-          )
-        : undefined;
-
       return {
-        duplicate: false as const,
-        subscribedTaskId,
+        kind: "route" as const,
+        event: candidateEvent,
       };
     });
 
-    if (preCheck.duplicate) {
+    if (preCheck.kind === "duplicate") {
       return {
         duplicate: true,
-        eventId: event.eventId,
+        routingStatus: preCheck.routingStatus,
+        eventId: preCheck.eventId,
         taskId: preCheck.taskId,
         coalesced: false,
         routedBySubscription: false,
       };
     }
 
+    return this.routeEvent(preCheck.event, now);
+  }
+
+  private async routeEvent(
+    event: InboundEvent,
+    now: string,
+  ): Promise<IngestEventResult> {
     // 1. Subscription routing first (kept separate from grouping)
-    if (preCheck.subscribedTaskId) {
-      const task = this.store.getTask(preCheck.subscribedTaskId);
+    const subscribedTaskId = event.subscriptionKey
+      ? this.store.findActiveTaskIdBySubscription(
+          "event_key",
+          event.subscriptionKey,
+        )
+      : undefined;
+
+    if (subscribedTaskId) {
+      const task = this.store.getTask(subscribedTaskId);
       if (task) {
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
@@ -331,13 +404,35 @@ export class RouterService {
         let outboundToPush: RouterToWorkerMessage | null = null;
         let targetWorkerId: string | null = null;
 
-        this.store.transaction(() => {
-          const freshTask = this.store.getTask(task.taskId)!;
-          this.store.updateEventTaskId(event.eventId, freshTask.taskId);
-
-          if (proposal.action === "ignore") {
-            return;
+        const subOutcome = this.store.transaction(() => {
+          const latestEvt = this.store.getEventById(event.eventId);
+          if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+            return {
+              alreadyFinalized: true as const,
+              routingStatus: latestEvt.routingStatus,
+              taskId: latestEvt.taskId,
+            };
           }
+
+          const freshTask = this.store.getTask(task.taskId)!;
+          if (proposal.action === "ignore") {
+            this.store.updateEventRouting(
+              event.eventId,
+              "IGNORED",
+              freshTask.taskId,
+            );
+            return {
+              alreadyFinalized: false as const,
+              routingStatus: "IGNORED" as EventRoutingStatus,
+              taskId: freshTask.taskId,
+            };
+          }
+
+          this.store.updateEventRouting(
+            event.eventId,
+            "ROUTED",
+            freshTask.taskId,
+          );
 
           const contextObj = safeParseJson<Record<string, unknown>>(
             freshTask.contextJson,
@@ -385,7 +480,24 @@ export class RouterService {
               updatedAt: now,
             });
           }
+
+          return {
+            alreadyFinalized: false as const,
+            routingStatus: "ROUTED" as EventRoutingStatus,
+            taskId: freshTask.taskId,
+          };
         });
+
+        if (subOutcome.alreadyFinalized) {
+          return {
+            duplicate: true,
+            routingStatus: subOutcome.routingStatus,
+            eventId: event.eventId,
+            taskId: subOutcome.taskId,
+            coalesced: false,
+            routedBySubscription: false,
+          };
+        }
 
         if (outboundToPush && targetWorkerId) {
           this.trySendOutbound(targetWorkerId, outboundToPush);
@@ -393,8 +505,9 @@ export class RouterService {
 
         return {
           duplicate: false,
+          routingStatus: subOutcome.routingStatus,
           eventId: event.eventId,
-          taskId: task.taskId,
+          taskId: subOutcome.taskId,
           coalesced: false,
           routedBySubscription: true,
         };
@@ -404,10 +517,27 @@ export class RouterService {
     // 2. WorkPlugin match + grouping
     const plugin = this.plugins.matchWorkPlugin(event);
     if (!plugin) {
+      const outcome = this.store.transaction(() => {
+        const latestEvt = this.store.getEventById(event.eventId);
+        if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+          return {
+            duplicate: true,
+            routingStatus: latestEvt.routingStatus,
+            taskId: latestEvt.taskId,
+          };
+        }
+        this.store.updateEventRouting(event.eventId, "IGNORED", null);
+        return {
+          duplicate: false,
+          routingStatus: "IGNORED" as EventRoutingStatus,
+          taskId: null,
+        };
+      });
       return {
-        duplicate: false,
+        duplicate: outcome.duplicate,
+        routingStatus: outcome.routingStatus,
         eventId: event.eventId,
-        taskId: null,
+        taskId: outcome.taskId,
         coalesced: false,
         routedBySubscription: false,
       };
@@ -424,36 +554,50 @@ export class RouterService {
         ? await plugin.onEvent(ctx, event)
         : { action: "attach_evidence" as const };
 
-      this.store.transaction(() => {
-        const fresh = this.store.getTask(existingGroupedTask.taskId)!;
-        this.store.updateEventTaskId(event.eventId, fresh.taskId);
-        const contextObj = safeParseJson<Record<string, unknown>>(
-          fresh.contextJson,
-          {},
-        );
-        const grouped = Array.isArray(contextObj.coalescedEvents)
-          ? [...(contextObj.coalescedEvents as unknown[])]
-          : [];
-        grouped.push({
-          eventId: event.eventId,
-          occurredAt: event.occurredAt,
-          kind: event.kind,
-          summary: proposal.summary ?? event.rawText ?? event.kind,
-        });
-        const nextVersion =
-          proposal.action === "update_input" && (proposal.substantive ?? true)
-            ? fresh.inputVersion + 1
-            : fresh.inputVersion;
+      const grpOutcome = this.store.transaction(() => {
+        const latestEvt = this.store.getEventById(event.eventId);
+        if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+          return {
+            alreadyFinalized: true as const,
+            routingStatus: latestEvt.routingStatus,
+            taskId: latestEvt.taskId,
+          };
+        }
 
-        this.store.updateTask(fresh.taskId, {
-          inputVersion: nextVersion,
-          contextJson: JSON.stringify({
-            ...contextObj,
-            ...(proposal.contextPatch ?? {}),
-            coalescedEvents: grouped,
-          }),
-          updatedAt: now,
-        });
+        const fresh = this.store.getTask(existingGroupedTask.taskId)!;
+        const nextStatus: EventRoutingStatus =
+          proposal.action === "ignore" ? "IGNORED" : "ROUTED";
+        this.store.updateEventRouting(event.eventId, nextStatus, fresh.taskId);
+
+        if (proposal.action !== "ignore") {
+          const contextObj = safeParseJson<Record<string, unknown>>(
+            fresh.contextJson,
+            {},
+          );
+          const grouped = Array.isArray(contextObj.coalescedEvents)
+            ? [...(contextObj.coalescedEvents as unknown[])]
+            : [];
+          grouped.push({
+            eventId: event.eventId,
+            occurredAt: event.occurredAt,
+            kind: event.kind,
+            summary: proposal.summary ?? event.rawText ?? event.kind,
+          });
+          const nextVersion =
+            proposal.action === "update_input" && (proposal.substantive ?? true)
+              ? fresh.inputVersion + 1
+              : fresh.inputVersion;
+
+          this.store.updateTask(fresh.taskId, {
+            inputVersion: nextVersion,
+            contextJson: JSON.stringify({
+              ...contextObj,
+              ...(proposal.contextPatch ?? {}),
+              coalescedEvents: grouped,
+            }),
+            updatedAt: now,
+          });
+        }
 
         if (event.subscriptionKey) {
           this.store.insertSubscription({
@@ -465,24 +609,87 @@ export class RouterService {
             createdAt: now,
           });
         }
+
+        return {
+          alreadyFinalized: false as const,
+          routingStatus: nextStatus,
+          taskId: fresh.taskId,
+        };
       });
+
+      if (grpOutcome.alreadyFinalized) {
+        return {
+          duplicate: true,
+          routingStatus: grpOutcome.routingStatus,
+          eventId: event.eventId,
+          taskId: grpOutcome.taskId,
+          coalesced: false,
+          routedBySubscription: false,
+        };
+      }
 
       this.schedulePendingTasks();
       return {
         duplicate: false,
+        routingStatus: grpOutcome.routingStatus,
         eventId: event.eventId,
-        taskId: existingGroupedTask.taskId,
+        taskId: grpOutcome.taskId,
         coalesced: true,
         routedBySubscription: false,
       };
     }
 
-    // 3. Create brand new Task
+    // 3. Create brand new Task (if createInitialPlan throws, event stays PENDING for safe retry/recovery)
     const plan = plugin.createInitialPlan(event);
-    const taskId = newId("tsk");
-    this.store.transaction(() => {
+    const candidateTaskId = newId("tsk");
+
+    const createOutcome = this.store.transaction(() => {
+      const latestEvt = this.store.getEventById(event.eventId);
+      if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+        return {
+          kind: "duplicate" as const,
+          routingStatus: latestEvt.routingStatus,
+          taskId: latestEvt.taskId,
+        };
+      }
+
+      const concurrentTask = derivedGroupKey
+        ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
+        : undefined;
+      if (concurrentTask) {
+        const contextObj = safeParseJson<Record<string, unknown>>(
+          concurrentTask.contextJson,
+          {},
+        );
+        const grouped = Array.isArray(contextObj.coalescedEvents)
+          ? [...(contextObj.coalescedEvents as unknown[])]
+          : [];
+        grouped.push({
+          eventId: event.eventId,
+          occurredAt: event.occurredAt,
+          kind: event.kind,
+          summary: event.rawText ?? event.kind,
+        });
+        this.store.updateTask(concurrentTask.taskId, {
+          contextJson: JSON.stringify({
+            ...contextObj,
+            coalescedEvents: grouped,
+          }),
+          updatedAt: now,
+        });
+        this.store.updateEventRouting(
+          event.eventId,
+          "ROUTED",
+          concurrentTask.taskId,
+        );
+        return {
+          kind: "coalesced" as const,
+          taskId: concurrentTask.taskId,
+        };
+      }
+
       this.store.insertTask({
-        taskId,
+        taskId: candidateTaskId,
         pluginName: plugin.name,
         title: plan.title,
         goal: plan.goal,
@@ -503,35 +710,52 @@ export class RouterService {
         updatedAt: now,
       });
 
-      this.store.updateEventTaskId(event.eventId, taskId);
+      this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
       // Register task_id subscription and optional explicit event subscriptionKey
       this.store.insertSubscription({
         subscriptionId: newId("sub"),
-        taskId,
+        taskId: candidateTaskId,
         matchType: "task_id",
-        matchKey: taskId,
+        matchKey: candidateTaskId,
         active: true,
         createdAt: now,
       });
       if (event.subscriptionKey) {
         this.store.insertSubscription({
           subscriptionId: newId("sub"),
-          taskId,
+          taskId: candidateTaskId,
           matchType: "event_key",
           matchKey: event.subscriptionKey,
           active: true,
           createdAt: now,
         });
       }
+
+      return {
+        kind: "created" as const,
+        taskId: candidateTaskId,
+      };
     });
+
+    if (createOutcome.kind === "duplicate") {
+      return {
+        duplicate: true,
+        routingStatus: createOutcome.routingStatus,
+        eventId: event.eventId,
+        taskId: createOutcome.taskId,
+        coalesced: false,
+        routedBySubscription: false,
+      };
+    }
 
     this.schedulePendingTasks();
     return {
       duplicate: false,
+      routingStatus: "ROUTED",
       eventId: event.eventId,
-      taskId,
-      coalesced: false,
+      taskId: createOutcome.taskId,
+      coalesced: createOutcome.kind === "coalesced",
       routedBySubscription: false,
     };
   }
@@ -2078,6 +2302,410 @@ export class RouterService {
     return this.store.getAttempt(req.attemptId)!;
   }
 
+  /**
+   * Re-verifies a persisted attempt result for a VERIFYING task without requiring the worker
+   * to re-deliver the result or letting callers force a verification outcome.
+   */
+  async reverifyAttempt(
+    taskId: string,
+    req: ReverifyAttemptRequest,
+  ): Promise<ReverifyAttemptResult> {
+    const flightKey = `${taskId}:${req.attemptId}`;
+    const existingFlight = this.inFlightReverify.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const promise = this.reverifyAttemptInternal(taskId, req);
+    this.inFlightReverify.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightReverify.get(flightKey) === promise) {
+        this.inFlightReverify.delete(flightKey);
+      }
+    }
+  }
+
+  private async reverifyAttemptInternal(
+    taskId: string,
+    req: ReverifyAttemptRequest,
+  ): Promise<ReverifyAttemptResult> {
+    const now = this.nowIso();
+
+    const pre = this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new RouterNotFoundError(`task '${taskId}' not found`);
+      }
+      const att = this.store.getAttempt(req.attemptId);
+      if (!att || att.taskId !== taskId) {
+        throw new RouterNotFoundError(
+          `attempt '${req.attemptId}' not found for task '${taskId}'`,
+        );
+      }
+      if (!att.resultJson) {
+        throw new RouterConflictError(
+          `attempt '${req.attemptId}' has no persisted result to reverify`,
+        );
+      }
+      const persistedResult = JSON.parse(att.resultJson) as AttemptResultPayload;
+
+      if (
+        task.status === "CANCELLED" ||
+        att.status === "CANCELLED" ||
+        att.status === "CANCEL_REQUESTED"
+      ) {
+        const cancelDecision: VerificationDecision = {
+          status: "stale",
+          summary:
+            "Result cannot complete task after cancellation; retained for reference only.",
+          reasons: ["late_result_after_cancel"],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(cancelDecision),
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:stale_cancel:v${persistedResult.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: cancelDecision.summary,
+            details: {
+              verificationStatus: cancelDecision.status,
+              reasons: cancelDecision.reasons,
+              inputVersion: persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          kind: "done" as const,
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: cancelDecision,
+          idempotent: false,
+        };
+      }
+
+      if (task.activeAttemptId !== null && task.activeAttemptId !== att.attemptId) {
+        const supersededDecision: VerificationDecision = {
+          status: "stale",
+          summary:
+            "Result belongs to a superseded attempt; retained without altering active attempt or task.",
+          reasons: ["superseded_attempt"],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(supersededDecision),
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:superseded:v${persistedResult.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: supersededDecision.summary,
+            details: {
+              verificationStatus: supersededDecision.status,
+              reasons: supersededDecision.reasons,
+              activeAttemptId: task.activeAttemptId,
+              inputVersion: persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          kind: "done" as const,
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: supersededDecision,
+          idempotent: false,
+        };
+      }
+
+      if (task.status === "COMPLETED" && att.status === "COMPLETED") {
+        const existingDecision = safeParseJson<VerificationDecision | null>(
+          att.verificationJson,
+          null,
+        );
+        if (
+          existingDecision?.status === "verified" &&
+          persistedResult.inputVersion === task.inputVersion &&
+          req.expectedInputVersion === task.inputVersion
+        ) {
+          return {
+            kind: "done" as const,
+            task,
+            attempt: att,
+            decision: existingDecision,
+            idempotent: true,
+          };
+        }
+        throw new RouterConflictError(
+          `task '${taskId}' is already COMPLETED`,
+        );
+      }
+
+      if (task.status !== "VERIFYING" || att.status !== "COMPLETED") {
+        throw new RouterConflictError(
+          `task '${taskId}' (status=${task.status}) / attempt '${att.attemptId}' (status=${att.status}) cannot be reverified`,
+        );
+      }
+
+      if (
+        req.expectedInputVersion !== task.inputVersion ||
+        persistedResult.inputVersion < task.inputVersion
+      ) {
+        const staleDecision: VerificationDecision = {
+          status: "stale",
+          summary: `Result bound to inputVersion ${persistedResult.inputVersion} (expected ${req.expectedInputVersion}), but current task inputVersion is ${task.inputVersion}. Retained for reference; not auto-accepted.`,
+          reasons: [
+            `stale_input_version:${persistedResult.inputVersion}<${task.inputVersion}`,
+          ],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(staleDecision),
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:stale:v${persistedResult.inputVersion}:cur${task.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: staleDecision.summary,
+            details: {
+              verificationStatus: staleDecision.status,
+              reasons: staleDecision.reasons,
+              unresolved: persistedResult.unresolved,
+              inputVersion: persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          kind: "done" as const,
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: staleDecision,
+          idempotent: false,
+        };
+      }
+
+      return {
+        kind: "evaluate" as const,
+        task,
+        att,
+        persistedResult,
+      };
+    });
+
+    if (pre.kind === "done") {
+      await this.flushPendingNotifications();
+      return {
+        task: pre.task,
+        attempt: pre.attempt,
+        decision: pre.decision,
+        idempotent: pre.idempotent,
+      };
+    }
+
+    const decision = await this.evaluateVerification(
+      pre.task,
+      pre.persistedResult,
+    );
+
+    const committed = this.store.transaction(() => {
+      const task = this.store.getTask(taskId)!;
+      const att = this.store.getAttempt(req.attemptId)!;
+
+      if (
+        task.status === "CANCELLED" ||
+        att.status === "CANCELLED" ||
+        att.status === "CANCEL_REQUESTED"
+      ) {
+        const cancelDecision: VerificationDecision = {
+          status: "stale",
+          summary:
+            "Result cannot complete task after cancellation; retained for reference only.",
+          reasons: ["late_result_after_cancel"],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(cancelDecision),
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:stale_cancel:v${pre.persistedResult.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: cancelDecision.summary,
+            details: {
+              verificationStatus: cancelDecision.status,
+              reasons: cancelDecision.reasons,
+              inputVersion: pre.persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: cancelDecision,
+          idempotent: false,
+        };
+      }
+
+      if (task.activeAttemptId !== null && task.activeAttemptId !== att.attemptId) {
+        const supersededDecision: VerificationDecision = {
+          status: "stale",
+          summary:
+            "Result belongs to a superseded attempt; retained without altering active attempt or task.",
+          reasons: ["superseded_attempt"],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(supersededDecision),
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:superseded:v${pre.persistedResult.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: supersededDecision.summary,
+            details: {
+              verificationStatus: supersededDecision.status,
+              reasons: supersededDecision.reasons,
+              activeAttemptId: task.activeAttemptId,
+              inputVersion: pre.persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: supersededDecision,
+          idempotent: false,
+        };
+      }
+
+      if (task.status === "COMPLETED") {
+        const existingDecision = safeParseJson<VerificationDecision>(
+          att.verificationJson,
+          decision,
+        );
+        return {
+          task,
+          attempt: att,
+          decision: existingDecision,
+          idempotent: true,
+        };
+      }
+
+      if (
+        pre.persistedResult.inputVersion < task.inputVersion ||
+        req.expectedInputVersion < task.inputVersion
+      ) {
+        const staleDecision: VerificationDecision = {
+          status: "stale",
+          summary: `Result bound to inputVersion ${pre.persistedResult.inputVersion}, but current task inputVersion is ${task.inputVersion}. Retained for reference; not auto-accepted.`,
+          reasons: [
+            `stale_input_version:${pre.persistedResult.inputVersion}<${task.inputVersion}`,
+          ],
+        };
+        this.store.updateAttempt(att.attemptId, {
+          verificationJson: JSON.stringify(staleDecision),
+          updatedAt: now,
+        });
+        this.store.updateTask(taskId, {
+          status: "VERIFYING",
+          updatedAt: now,
+        });
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `result:${att.attemptId}:stale:v${pre.persistedResult.inputVersion}:cur${task.inputVersion}`,
+            taskId,
+            attemptId: att.attemptId,
+            kind: "stale_result",
+            summary: staleDecision.summary,
+            details: {
+              verificationStatus: staleDecision.status,
+              reasons: staleDecision.reasons,
+              unresolved: pre.persistedResult.unresolved,
+              inputVersion: pre.persistedResult.inputVersion,
+              currentTaskInputVersion: task.inputVersion,
+            },
+          },
+          now,
+        );
+        return {
+          task: this.store.getTask(taskId)!,
+          attempt: this.store.getAttempt(att.attemptId)!,
+          decision: staleDecision,
+          idempotent: false,
+        };
+      }
+
+      this.store.updateAttempt(att.attemptId, {
+        verificationJson: JSON.stringify(decision),
+        updatedAt: now,
+      });
+
+      const nextTaskStatus =
+        decision.status === "verified" ? "COMPLETED" : "VERIFYING";
+      this.store.updateTask(taskId, {
+        status: nextTaskStatus,
+        pendingInputRequestJson: null,
+        updatedAt: now,
+      });
+
+      const notifyKind =
+        decision.status === "stale"
+          ? "stale_result"
+          : decision.status === "rejected"
+            ? "anomaly"
+            : "result_ready";
+
+      this.insertNotificationTx(
+        {
+          idempotencyKey: `result:${att.attemptId}:${decision.status}:v${pre.persistedResult.inputVersion}`,
+          taskId,
+          attemptId: att.attemptId,
+          kind: notifyKind,
+          summary: decision.summary,
+          details: {
+            verificationStatus: decision.status,
+            reasons: decision.reasons,
+            unresolved: pre.persistedResult.unresolved,
+            inputVersion: pre.persistedResult.inputVersion,
+            currentTaskInputVersion: task.inputVersion,
+          },
+        },
+        now,
+      );
+
+      return {
+        task: this.store.getTask(taskId)!,
+        attempt: this.store.getAttempt(att.attemptId)!,
+        decision,
+        idempotent: false,
+      };
+    });
+
+    await this.flushPendingNotifications();
+    return committed;
+  }
+
   // ── Scheduler & Supervisor ─────────────────────────────────────────────────
 
   schedulePendingTasks(): AttemptRecord[] {
@@ -2518,6 +3146,20 @@ export class RouterService {
       evidence,
     };
   }
+}
+
+function eventRecordToInbound(rec: EventRecord): InboundEvent {
+  return {
+    eventId: rec.eventId,
+    source: rec.source,
+    kind: rec.kind,
+    occurredAt: rec.occurredAt,
+    dedupKey: rec.dedupKey ?? undefined,
+    groupKey: rec.groupKey ?? undefined,
+    subscriptionKey: rec.subscriptionKey ?? undefined,
+    payload: safeParseJson<Record<string, unknown>>(rec.payloadJson, {}),
+    rawText: rec.rawText ?? undefined,
+  };
 }
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {

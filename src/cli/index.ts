@@ -251,6 +251,37 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
       return;
     }
+    if (sub === "reverify") {
+      const taskId = positionals[0];
+      const attemptId =
+        typeof flags.attempt === "string" ? flags.attempt : undefined;
+      const expectedInputVersion =
+        typeof flags["input-version"] === "string"
+          ? Number(flags["input-version"])
+          : NaN;
+      if (
+        !taskId ||
+        !attemptId ||
+        !Number.isInteger(expectedInputVersion) ||
+        expectedInputVersion <= 0
+      ) {
+        throw new Error(
+          "Usage: axon task reverify <taskId> --attempt <attemptId> --input-version <n> --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/reverify`,
+        {
+          attemptId,
+          expectedInputVersion,
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
   }
 
   printHelp();
@@ -268,6 +299,7 @@ Usage:
   axon task show <taskId> --url <url> [--token <token>]
   axon task input <taskId> <text> --url <url> [--token <token>] [--non-substantive] [--reply-to <reqId>]
   axon task cancel <taskId> --url <url> [--token <token>] [--reason <text>]
+  axon task reverify <taskId> --attempt <attemptId> --input-version <n> --url <url> [--token <token>]
 `);
 }
 

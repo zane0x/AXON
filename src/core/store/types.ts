@@ -35,6 +35,8 @@ export type AttemptStatus =
   | "COMPLETED"
   | "FAILED";
 
+export type EventRoutingStatus = "PENDING" | "ROUTED" | "IGNORED";
+
 export interface EventRecord {
   eventId: string;
   source: string;
@@ -46,6 +48,7 @@ export interface EventRecord {
   payloadJson: string;
   rawText: string | null;
   taskId: string | null;
+  routingStatus: EventRoutingStatus;
   createdAt: string;
 }
 
@@ -199,7 +202,13 @@ export interface Store {
   getEventById(eventId: string): EventRecord | undefined;
   getEventByDedupKey(dedupKey: string): EventRecord | undefined;
   insertEvent(record: EventRecord): void;
+  updateEventRouting(
+    eventId: string,
+    routingStatus: EventRoutingStatus,
+    taskId: string | null,
+  ): void;
   updateEventTaskId(eventId: string, taskId: string): void;
+  listPendingEvents(): EventRecord[];
   listEventsByTask(taskId: string): EventRecord[];
 
   // Tasks

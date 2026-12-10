@@ -1,6 +1,6 @@
 {
   "name": "axon",
-  "version": "0.2.0-alpha.2",
+  "version": "0.2.0-alpha.3",
   "description": "AXON (Agent eXecution & Orchestration Network) — Durable AI Agent Control Plane & Cross-Device Task Router",
   "type": "module",
   "license": "MIT",

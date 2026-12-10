@@ -57,3 +57,11 @@ export const ReconcileAttemptRequestSchema = z.object({
 export type ReconcileAttemptRequest = z.infer<
   typeof ReconcileAttemptRequestSchema
 >;
+
+export const ReverifyAttemptRequestSchema = z.object({
+  attemptId: z.string().min(1),
+  expectedInputVersion: z.number().int().positive(),
+});
+export type ReverifyAttemptRequest = z.infer<
+  typeof ReverifyAttemptRequestSchema
+>;
