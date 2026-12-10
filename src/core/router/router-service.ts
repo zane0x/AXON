@@ -20,6 +20,7 @@ import {
   type EvidenceRef,
   type IngestEventRequest,
   type ReconcileAttemptRequest,
+  type RetryTaskRequest,
   type ReverifyAttemptRequest,
   type RevokePermissionRequest,
   type RouterMessageAck,
@@ -210,6 +211,23 @@ export interface RevokePermissionResult {
   task: TaskRecord;
   revokedActions: DecisionActionKind[];
   approvedKeys: string[];
+}
+
+export interface RetryTaskResult {
+  task: TaskRecord;
+  dispatchGeneration: number;
+  dispatchedAttemptId: string | null;
+  resumedFromAttemptId: string | null;
+}
+
+interface DispatchRejectionEntry {
+  attemptId: string;
+  workerId: string;
+  phase: string;
+  inputVersion: number;
+  dispatchGeneration: number;
+  reason: string;
+  rejectedAt: string;
 }
 
 export interface RegisterWorkerOutcome {
@@ -1114,6 +1132,34 @@ export class RouterService {
           now,
         );
 
+      // Reopen tasks blocked by other workers' rejections if this newly registered worker can run them
+      const blockedTasks = this.store
+        .listTasks()
+        .filter(
+          (t) => t.status === "WAITING_INPUT" && t.activeAttemptId === null,
+        );
+      const tempWorkerRecord = this.store.getWorker(msg.workerId)!;
+      for (const blockedTask of blockedTasks) {
+        const ctxObj = safeParseJson<Record<string, unknown>>(
+          blockedTask.contextJson,
+          {},
+        );
+        if (ctxObj.dispatchBlocked !== true) continue;
+        const excluded = this.getRejectedWorkerIdsForCurrentCycle(blockedTask);
+        if (excluded.has(msg.workerId)) continue;
+        if (this.workerMatchesTaskRequirements(tempWorkerRecord, blockedTask)) {
+          this.store.updateTask(blockedTask.taskId, {
+            status: "OPEN",
+            pendingInputRequestJson: null,
+            contextJson: JSON.stringify({
+              ...ctxObj,
+              dispatchBlocked: false,
+            }),
+            updatedAt: now,
+          });
+        }
+      }
+
       const registered: WorkerRegisteredMessage = {
         messageId: newId("msg"),
         timestamp: now,
@@ -1493,23 +1539,98 @@ export class RouterService {
         now,
       );
     } else {
+      const rejectReason = msg.reason ?? "rejected by worker";
       this.store.updateAttempt(att.attemptId, {
         status: "FAILED",
-        error: msg.reason ?? "rejected by worker",
+        error: rejectReason,
         updatedAt: now,
       });
       const task = this.store.getTask(att.taskId);
       if (task && task.activeAttemptId === att.attemptId) {
-        this.store.updateTask(att.taskId, {
-          status: "OPEN",
-          activeAttemptId: null,
-          updatedAt: now,
+        const contextObj = safeParseJson<Record<string, unknown>>(
+          task.contextJson,
+          {},
+        );
+        const dispatchGeneration =
+          typeof contextObj.dispatchGeneration === "number"
+            ? contextObj.dispatchGeneration
+            : 0;
+        const rejections = Array.isArray(contextObj.dispatchRejections)
+          ? [...(contextObj.dispatchRejections as DispatchRejectionEntry[])]
+          : [];
+        rejections.push({
+          attemptId: att.attemptId,
+          workerId: att.workerId,
+          phase: att.phase,
+          inputVersion: att.dispatchedInputVersion,
+          dispatchGeneration,
+          reason: rejectReason,
+          rejectedAt: now,
         });
+
+        const updatedContextBase: Record<string, unknown> = {
+          ...contextObj,
+          dispatchGeneration,
+          dispatchRejections: rejections,
+          lastRejectedAttemptId: att.attemptId,
+          previousRejection: {
+            attemptId: att.attemptId,
+            workerId: att.workerId,
+            reason: rejectReason,
+            rejectedAt: now,
+          },
+        };
+
+        const excluded = new Set(
+          rejections
+            .filter(
+              (r) =>
+                r.dispatchGeneration === dispatchGeneration &&
+                r.phase === task.phase &&
+                r.inputVersion === task.inputVersion,
+            )
+            .map((r) => r.workerId),
+        );
+        const onlineWorkers = this.store.listWorkers().filter((w) => w.online);
+        const altCounts = new Map<string, number>();
+        for (const w of onlineWorkers) {
+          altCounts.set(
+            w.workerId,
+            this.store.listActiveAttemptsForWorker(w.workerId).length,
+          );
+        }
+        const altWorker = this.findEligibleWorkerForTask(
+          task,
+          onlineWorkers,
+          altCounts,
+          excluded,
+        );
+
+        if (altWorker) {
+          this.store.updateTask(att.taskId, {
+            status: "OPEN",
+            activeAttemptId: null,
+            contextJson: JSON.stringify({
+              ...updatedContextBase,
+              dispatchBlocked: false,
+            }),
+            updatedAt: now,
+          });
+        } else {
+          this.markTaskDispatchBlockedTx(
+            task,
+            att.attemptId,
+            rejectReason,
+            updatedContextBase,
+            dispatchGeneration,
+            now,
+          );
+        }
       }
       this.store.updateMessageDelivery(
         msg.inReplyTo,
         "rejected",
-        msg.reason ?? "rejected",
+        rejectReason,
         now,
       );
     }
@@ -2391,15 +2512,24 @@ export class RouterService {
         pendingReq &&
         (!req.replyToRequestId || pendingReq.requestId === req.replyToRequestId);
 
+      const isBlockedReopen =
+        req.substantive &&
+        task.status === "WAITING_INPUT" &&
+        task.activeAttemptId === null &&
+        contextObj.dispatchBlocked === true;
+
       this.store.updateTask(taskId, {
         inputVersion: nextVersion,
+        status: isBlockedReopen ? "OPEN" : task.status,
         contextJson: JSON.stringify({
           ...contextObj,
+          ...(isBlockedReopen ? { dispatchBlocked: false } : {}),
           userInputs,
         }),
-        pendingInputRequestJson: shouldClearPending
-          ? null
-          : task.pendingInputRequestJson,
+        pendingInputRequestJson:
+          shouldClearPending || isBlockedReopen
+            ? null
+            : task.pendingInputRequestJson,
         updatedAt: now,
       });
 
@@ -2432,6 +2562,7 @@ export class RouterService {
       return {
         ...prepared,
         trigger,
+        shouldSchedule: isBlockedReopen && !prepared.outbound,
       };
     });
 
@@ -2449,6 +2580,8 @@ export class RouterService {
     if (txOut.trigger) {
       await this.evaluateAndApplyTrigger(txOut.trigger);
       await this.flushPendingNotifications();
+    } else if (txOut.shouldSchedule) {
+      this.schedulePendingTasks();
     }
 
     return {
@@ -3136,43 +3269,49 @@ export class RouterService {
       }
 
       for (const task of openTasks) {
-        const requiredResources = safeParseJson<string[]>(
-          task.requiredResourcesJson,
-          [],
-        );
-        const requiredCaps = safeParseJson<RequiredWorkerCapabilities>(
-          task.requiredCapabilitiesJson,
-          {},
+        const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
+        const chosen = this.findEligibleWorkerForTask(
+          task,
+          workers,
+          activeCounts,
+          excludedWorkers,
         );
 
-        const chosen = workers.find((w) => {
-          const caps = safeParseJson<WorkerCapabilities>(
-            w.capabilitiesJson,
-            {
-              runtime: w.runtime,
-              resources: [],
-              supportsAppendInput: false,
-              supportsQuery: false,
-              supportsCancel: false,
-              supportsResume: false,
-              inputAckGranularity: "received",
-              maxConcurrency: 1,
-            },
-          );
-          const count = activeCounts.get(w.workerId) ?? 0;
-          if (count >= caps.maxConcurrency) return false;
-          for (const res of requiredResources) {
-            if (!caps.resources.includes(res)) return false;
+        if (!chosen) {
+          if (
+            excludedWorkers.size > 0 &&
+            workers.some((w) => this.workerMatchesTaskRequirements(w, task)) &&
+            workers
+              .filter((w) => this.workerMatchesTaskRequirements(w, task))
+              .every((w) => excludedWorkers.has(w.workerId))
+          ) {
+            const ctxObj = safeParseJson<Record<string, unknown>>(
+              task.contextJson,
+              {},
+            );
+            const gen =
+              typeof ctxObj.dispatchGeneration === "number"
+                ? ctxObj.dispatchGeneration
+                : 0;
+            const lastAttemptId =
+              typeof ctxObj.lastRejectedAttemptId === "string"
+                ? ctxObj.lastRejectedAttemptId
+                : "none";
+            const reason =
+              typeof ctxObj.dispatchBlockedReason === "string"
+                ? ctxObj.dispatchBlockedReason
+                : "all capable online workers rejected task";
+            this.markTaskDispatchBlockedTx(
+              task,
+              lastAttemptId,
+              reason,
+              ctxObj,
+              gen,
+              now,
+            );
           }
-          if (requiredCaps.supportsAppendInput && !caps.supportsAppendInput)
-            return false;
-          if (requiredCaps.supportsQuery && !caps.supportsQuery) return false;
-          if (requiredCaps.supportsCancel && !caps.supportsCancel) return false;
-          if (requiredCaps.supportsResume && !caps.supportsResume) return false;
-          return true;
-        });
-
-        if (!chosen) continue;
+          continue;
+        }
 
         const attemptId = newId("att");
         const packet: TaskPacket = {
@@ -3806,6 +3945,196 @@ export class RouterService {
     }
 
     return { fresh: true, task: freshTask };
+  }
+
+  retryTask(taskId: string, req: RetryTaskRequest): RetryTaskResult {
+    const now = this.nowIso();
+
+    const txOut = this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new RouterNotFoundError(`task '${taskId}' not found`);
+      }
+      if (
+        task.status === "CANCELLED" ||
+        task.status === "COMPLETED" ||
+        task.status === "UNKNOWN" ||
+        task.status === "NEEDS_RECONCILE" ||
+        task.activeAttemptId !== null
+      ) {
+        throw new RouterConflictError(
+          `cannot retry task '${taskId}' in status '${task.status}' (activeAttemptId=${task.activeAttemptId ?? "null"})`,
+        );
+      }
+
+      const contextObj = safeParseJson<Record<string, unknown>>(
+        task.contextJson,
+        {},
+      );
+      const nextGeneration =
+        (typeof contextObj.dispatchGeneration === "number"
+          ? contextObj.dispatchGeneration
+          : 0) + 1;
+      const resumedFromAttemptId =
+        typeof contextObj.lastRejectedAttemptId === "string"
+          ? contextObj.lastRejectedAttemptId
+          : null;
+
+      this.store.updateTask(taskId, {
+        status: "OPEN",
+        pendingInputRequestJson: null,
+        contextJson: JSON.stringify({
+          ...contextObj,
+          dispatchGeneration: nextGeneration,
+          dispatchBlocked: false,
+          dispatchBlockedReason: null,
+          resumedFromAttemptId,
+          retryReason: req.reason,
+          retriedAt: now,
+        }),
+        updatedAt: now,
+      });
+
+      return { nextGeneration, resumedFromAttemptId };
+    });
+
+    const dispatched = this.schedulePendingTasks();
+    const dispatchedForTask = dispatched.find((a) => a.taskId === taskId);
+
+    return {
+      task: this.store.getTask(taskId)!,
+      dispatchGeneration: txOut.nextGeneration,
+      dispatchedAttemptId: dispatchedForTask?.attemptId ?? null,
+      resumedFromAttemptId: txOut.resumedFromAttemptId,
+    };
+  }
+
+  private getRejectedWorkerIdsForCurrentCycle(task: TaskRecord): Set<string> {
+    const contextObj = safeParseJson<Record<string, unknown>>(
+      task.contextJson,
+      {},
+    );
+    const currentGen =
+      typeof contextObj.dispatchGeneration === "number"
+        ? contextObj.dispatchGeneration
+        : 0;
+    const rejections = Array.isArray(contextObj.dispatchRejections)
+      ? (contextObj.dispatchRejections as DispatchRejectionEntry[])
+      : [];
+    return new Set(
+      rejections
+        .filter(
+          (r) =>
+            r.dispatchGeneration === currentGen &&
+            r.phase === task.phase &&
+            r.inputVersion === task.inputVersion,
+        )
+        .map((r) => r.workerId),
+    );
+  }
+
+  private workerMatchesTaskRequirements(
+    worker: { runtime: string; capabilitiesJson: string },
+    task: TaskRecord,
+  ): boolean {
+    const requiredResources = safeParseJson<string[]>(
+      task.requiredResourcesJson,
+      [],
+    );
+    const requiredCaps = safeParseJson<RequiredWorkerCapabilities>(
+      task.requiredCapabilitiesJson,
+      {},
+    );
+    const caps = safeParseJson<WorkerCapabilities>(worker.capabilitiesJson, {
+      runtime: worker.runtime,
+      resources: [],
+      supportsAppendInput: false,
+      supportsQuery: false,
+      supportsCancel: false,
+      supportsResume: false,
+      inputAckGranularity: "received",
+      maxConcurrency: 1,
+    });
+    for (const res of requiredResources) {
+      if (!caps.resources.includes(res)) return false;
+    }
+    if (requiredCaps.supportsAppendInput && !caps.supportsAppendInput)
+      return false;
+    if (requiredCaps.supportsQuery && !caps.supportsQuery) return false;
+    if (requiredCaps.supportsCancel && !caps.supportsCancel) return false;
+    if (requiredCaps.supportsResume && !caps.supportsResume) return false;
+    return true;
+  }
+
+  private findEligibleWorkerForTask<
+    T extends { workerId: string; runtime: string; capabilitiesJson: string },
+  >(
+    task: TaskRecord,
+    workers: T[],
+    activeCounts: Map<string, number>,
+    excludedWorkerIds: Set<string>,
+  ): T | undefined {
+    return workers.find((w) => {
+      if (excludedWorkerIds.has(w.workerId)) return false;
+      const caps = safeParseJson<WorkerCapabilities>(w.capabilitiesJson, {
+        runtime: w.runtime,
+        resources: [],
+        supportsAppendInput: false,
+        supportsQuery: false,
+        supportsCancel: false,
+        supportsResume: false,
+        inputAckGranularity: "received",
+        maxConcurrency: 1,
+      });
+      const count = activeCounts.get(w.workerId) ?? 0;
+      if (count >= caps.maxConcurrency) return false;
+      return this.workerMatchesTaskRequirements(w, task);
+    });
+  }
+
+  private markTaskDispatchBlockedTx(
+    task: TaskRecord,
+    attemptId: string,
+    reason: string,
+    contextObj: Record<string, unknown>,
+    dispatchGeneration: number,
+    now: string,
+  ): void {
+    const req: PendingInputRequest = {
+      requestId: newId("req"),
+      attemptId,
+      kind: "decision",
+      prompt: `Dispatch blocked: worker rejected attempt ${attemptId} (${reason}). Adjust worker/environment or retry task.`,
+      requestedAt: now,
+    };
+    this.store.updateTask(task.taskId, {
+      status: "WAITING_INPUT",
+      activeAttemptId: null,
+      pendingInputRequestJson: JSON.stringify(req),
+      contextJson: JSON.stringify({
+        ...contextObj,
+        dispatchBlocked: true,
+        dispatchBlockedReason: reason,
+        dispatchBlockedAt: now,
+      }),
+      updatedAt: now,
+    });
+    this.insertNotificationTx(
+      {
+        idempotencyKey: `dispatch_blocked:${task.taskId}:g${dispatchGeneration}:v${task.inputVersion}:${attemptId}`,
+        taskId: task.taskId,
+        attemptId,
+        kind: "anomaly",
+        summary: `Task ${task.taskId} dispatch blocked after worker rejection: ${reason}`,
+        details: {
+          attemptId,
+          reason,
+          dispatchGeneration,
+          inputVersion: task.inputVersion,
+        },
+      },
+      now,
+    );
   }
 
   private enqueueTriggerTx(

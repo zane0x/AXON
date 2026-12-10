@@ -82,3 +82,8 @@ export const RevokePermissionRequestSchema = z.object({
 export type RevokePermissionRequest = z.infer<
   typeof RevokePermissionRequestSchema
 >;
+
+export const RetryTaskRequestSchema = z.object({
+  reason: z.string().min(1).default("operator requested dispatch retry"),
+});
+export type RetryTaskRequest = z.infer<typeof RetryTaskRequestSchema>;

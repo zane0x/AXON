@@ -9,6 +9,7 @@ import {
   CancelTaskRequestSchema,
   IngestEventRequestSchema,
   ReconcileAttemptRequestSchema,
+  RetryTaskRequestSchema,
   ReverifyAttemptRequestSchema,
   RevokePermissionRequestSchema,
   type RouterToWorkerMessage,
@@ -537,6 +538,23 @@ export class HttpWsServer {
           return;
         }
         const out = this.router.revokePermission(taskId, parsed.data);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/retry
+      const retryMatch = /^\/api\/v1\/tasks\/([^/]+)\/retry$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && retryMatch) {
+        const taskId = decodeURIComponent(retryMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = RetryTaskRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = this.router.retryTask(taskId, parsed.data);
         sendJson(res, 200, out);
         return;
       }

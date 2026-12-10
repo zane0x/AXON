@@ -339,6 +339,28 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
       return;
     }
+    if (sub === "retry") {
+      const taskId = positionals[0];
+      if (!taskId) {
+        throw new Error(
+          "Usage: axon task retry <taskId> [--reason <text>] --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/retry`,
+        {
+          reason:
+            typeof flags.reason === "string"
+              ? flags.reason
+              : "retried via CLI",
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
   }
 
   printHelp();
@@ -359,6 +381,7 @@ Usage:
   axon task reverify <taskId> --attempt <attemptId> --input-version <n> --url <url> [--token <token>]
   axon task approve <taskId> --key <approvalKey> [--by <actor>] [--note <text>] --url <url> [--token <token>]
   axon task revoke <taskId> [--action <action> ...] [--key <approvalKey>] [--reason <text>] --url <url> [--token <token>]
+  axon task retry <taskId> [--reason <text>] --url <url> [--token <token>]
 `);
 }
 
