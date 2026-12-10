@@ -26,6 +26,11 @@ export class FileWorkerStateStore implements WorkerStateStore {
           parsed.activeAttempts && typeof parsed.activeAttempts === "object"
             ? parsed.activeAttempts
             : {},
+        abortedAttempts: Array.isArray(parsed.abortedAttempts)
+          ? parsed.abortedAttempts.filter(
+              (v): v is string => typeof v === "string",
+            )
+          : [],
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {

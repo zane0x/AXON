@@ -320,6 +320,8 @@ export class HttpWsServer {
             this.router.markOutboundSent(msg.messageId);
           }
         }
+        // Dispatch queued work only AFTER registered + reconcile messages are sent
+        this.router.schedulePendingTasks();
       } else {
         ws.send(JSON.stringify(outcome));
       }

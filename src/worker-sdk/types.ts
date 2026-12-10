@@ -73,6 +73,7 @@ export interface WorkerPersistedState {
   outbox: WorkerToRouterMessage[];
   seenInbound: Record<string, WorkerToRouterMessage[]>;
   activeAttempts: Record<string, WorkerActiveAttemptState>;
+  abortedAttempts?: string[];
 }
 
 /**

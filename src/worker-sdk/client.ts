@@ -42,6 +42,8 @@ export class WorkerClient {
   private readonly seenInbound = new Map<string, WorkerToRouterMessage[]>();
   private readonly inFlightInbound = new Set<string>();
   private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
+  private readonly abortedAttempts = new Set<string>();
+  private readonly attemptChains = new Map<string, Promise<void>>();
   private connectPromise: Promise<void> | null = null;
 
   constructor(opts: WorkerClientOptions) {
@@ -66,6 +68,9 @@ export class WorkerClient {
       for (const [k, v] of Object.entries(saved.activeAttempts)) {
         this.activeAttempts.set(k, v);
       }
+      for (const id of saved.abortedAttempts ?? []) {
+        this.abortedAttempts.add(id);
+      }
     }
   }
 
@@ -75,6 +80,7 @@ export class WorkerClient {
       outbox: [...this.outbox.values()],
       seenInbound: Object.fromEntries(this.seenInbound.entries()),
       activeAttempts: Object.fromEntries(this.activeAttempts.entries()),
+      abortedAttempts: [...this.abortedAttempts],
     });
   }
 
@@ -354,10 +360,42 @@ export class WorkerClient {
     }
     this.inFlightInbound.add(msg.messageId);
     try {
-      await this.processRouterCommand(msg);
+      const attemptId = this.extractAttemptId(msg);
+      if (attemptId) {
+        await this.withAttemptLock(attemptId, () =>
+          this.processRouterCommand(msg),
+        );
+      } else {
+        await this.processRouterCommand(msg);
+      }
     } finally {
       this.inFlightInbound.delete(msg.messageId);
     }
+  }
+
+  private extractAttemptId(msg: RouterToWorkerMessage): string | undefined {
+    if (msg.type === "attempt.assign") {
+      return msg.packet.attemptId;
+    }
+    if ("attemptId" in msg && typeof msg.attemptId === "string") {
+      return msg.attemptId;
+    }
+    return undefined;
+  }
+
+  private async withAttemptLock(
+    attemptId: string,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const prev = this.attemptChains.get(attemptId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.finally(() => {
+      if (this.attemptChains.get(attemptId) === tail) {
+        this.attemptChains.delete(attemptId);
+      }
+    });
+    this.attemptChains.set(attemptId, tail);
+    return next;
   }
 
   private async processRouterCommand(
@@ -366,6 +404,22 @@ export class WorkerClient {
 
     if (msg.type === "attempt.assign") {
       const { packet } = msg;
+      if (this.abortedAttempts.has(packet.attemptId)) {
+        const rejectMsg: WorkerToRouterMessage = {
+          messageId: genMsgId("acc"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.accept",
+          taskId: packet.taskId,
+          attemptId: packet.attemptId,
+          inReplyTo: msg.messageId,
+          accepted: false,
+          reason: "stale assignment superseded by prior query not_found",
+        };
+        this.seenInbound.set(msg.messageId, [rejectMsg]);
+        this.persistState();
+        await this.enqueueReliable(rejectMsg);
+        return;
+      }
       // Guard against duplicate assignment of the same attemptId even with a new messageId
       if (this.activeAttempts.has(packet.attemptId)) {
         const existing = this.activeAttempts.get(packet.attemptId)!;
@@ -583,6 +637,15 @@ export class WorkerClient {
             this.createCallbacks(msg.taskId, msg.attemptId),
           );
         }
+      }
+      if (
+        !q.found &&
+        q.querySupported &&
+        !this.activeAttempts.has(msg.attemptId)
+      ) {
+        // Tombstone attemptId so any delayed/stale attempt.assign for it cannot start a duplicate execution
+        this.abortedAttempts.add(msg.attemptId);
+        this.persistState();
       }
       const resp: WorkerToRouterMessage = {
         messageId: genMsgId("qres"),

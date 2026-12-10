@@ -1181,9 +1181,6 @@ export class RouterService {
     });
 
     await this.flushPendingNotifications();
-    // Schedule new tasks ONLY after reconciliation pass completed
-    this.schedulePendingTasks();
-
     return txResult;
   }
 
@@ -1227,6 +1224,7 @@ export class RouterService {
         caps,
         req.activeExecutions,
         now,
+        { onlyNeedsReconcile: this.isConnectionActive(workerId) },
       );
 
       const pendingRows = this.store.listPendingOutboundMessages(workerId);
@@ -1276,6 +1274,7 @@ export class RouterService {
     capabilities: WorkerCapabilities,
     activeExecutions: ActiveExecutionSummary[],
     now: string,
+    opts?: { onlyNeedsReconcile?: boolean },
   ): {
     reconcileAttemptIds: string[];
     outboundToPush: RouterToWorkerMessage[];
@@ -1284,10 +1283,14 @@ export class RouterService {
       activeExecutions.map((item) => [item.attemptId, item]),
     );
     const activeAttempts = this.store.listActiveAttemptsForWorker(workerId);
+    const pendingOutboundForWorker = this.store.listPendingOutboundMessages(workerId);
     const reconcileAttemptIds: string[] = [];
     const outboundToPush: RouterToWorkerMessage[] = [];
 
     for (const att of activeAttempts) {
+      if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE") {
+        continue;
+      }
       if (
         att.status !== "DISPATCHING" &&
         att.status !== "NEEDS_RECONCILE" &&
@@ -1296,6 +1299,19 @@ export class RouterService {
         att.status !== "CANCEL_REQUESTED"
       ) {
         continue;
+      }
+
+      // Skip querying DISPATCHING attempts whose outbound assignment was never even pushed yet
+      if (att.status === "DISPATCHING") {
+        const unsentAssign = pendingOutboundForWorker.find(
+          (m) =>
+            m.attemptId === att.attemptId &&
+            m.msgType === "attempt.assign" &&
+            m.deliveryState === "pending",
+        );
+        if (unsentAssign) {
+          continue;
+        }
       }
 
       const reported = activeMap.get(att.attemptId);
@@ -1524,6 +1540,13 @@ export class RouterService {
 
   private applyAttemptAcceptTx(msg: AttemptAcceptMessage, now: string): void {
     const att = this.store.getAttempt(msg.attemptId)!;
+    if (
+      att.status === "FAILED" ||
+      att.status === "CANCELLED" ||
+      att.status === "COMPLETED"
+    ) {
+      return;
+    }
     if (msg.accepted) {
       this.store.updateAttempt(att.attemptId, {
         status: "RUNNING",
@@ -1858,22 +1881,53 @@ export class RouterService {
     if (!msg.found) {
       // Worker reliably supports query and confirmed it does NOT have this execution.
       if (
-        att.status === "DISPATCHING" ||
-        att.status === "NEEDS_RECONCILE"
+        att.status !== "DISPATCHING" &&
+        att.status !== "NEEDS_RECONCILE"
       ) {
-        this.store.updateAttempt(att.attemptId, {
-          status: "FAILED",
-          error: "reconcile query confirmed execution not found on worker",
+        return;
+      }
+      if (att.status === "DISPATCHING") {
+        const pendingAssign = this.store
+          .listPendingOutboundMessages(att.workerId)
+          .find(
+            (m) =>
+              m.attemptId === att.attemptId &&
+              m.msgType === "attempt.assign" &&
+              m.deliveryState === "pending",
+          );
+        if (pendingAssign) {
+          // Assignment hasn't even been sent to worker yet; do not race-fail it
+          return;
+        }
+      }
+
+      // Supersede any pending/sent outbound attempt.assign for att so it can never launch later
+      const outboundForWorker = this.store.listPendingOutboundMessages(
+        att.workerId,
+      );
+      for (const row of outboundForWorker) {
+        if (row.attemptId === att.attemptId && row.msgType === "attempt.assign") {
+          this.store.updateMessageDelivery(
+            row.messageId,
+            "rejected",
+            "superseded_by_reconcile_not_found",
+            now,
+          );
+        }
+      }
+
+      this.store.updateAttempt(att.attemptId, {
+        status: "FAILED",
+        error: "reconcile query confirmed execution not found on worker",
+        updatedAt: now,
+      });
+      const task = this.store.getTask(att.taskId);
+      if (task && task.activeAttemptId === att.attemptId) {
+        this.store.updateTask(att.taskId, {
+          status: "OPEN",
+          activeAttemptId: null,
           updatedAt: now,
         });
-        const task = this.store.getTask(att.taskId);
-        if (task && task.activeAttemptId === att.attemptId) {
-          this.store.updateTask(att.taskId, {
-            status: "OPEN",
-            activeAttemptId: null,
-            updatedAt: now,
-          });
-        }
       }
       return;
     }
