@@ -57,6 +57,7 @@ import type {
   Store,
   TaskDecisionRecord,
   TaskRecord,
+  TaskStatus,
   TaskTriggerRecord,
 } from "../store/types.js";
 
@@ -214,6 +215,14 @@ export interface RevokePermissionResult {
 export interface RegisterWorkerOutcome {
   registered: WorkerRegisteredMessage;
   outboundToPush: RouterToWorkerMessage[];
+}
+
+interface TaskEventSnapshot {
+  taskId: string;
+  inputVersion: number;
+  updatedAt: string;
+  status: TaskStatus;
+  contextJson: string;
 }
 
 export function newId(prefix: string): string {
@@ -497,6 +506,55 @@ export class RouterService {
     if (subscribedTaskId) {
       const task = this.store.getTask(subscribedTaskId);
       if (task) {
+        if (task.status === "CANCELLED" || task.status === "COMPLETED") {
+          const termOutcome = this.store.transaction(() => {
+            const latestEvt = this.store.getEventById(event.eventId);
+            if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+              return {
+                duplicate: true,
+                routingStatus: latestEvt.routingStatus,
+                taskId: latestEvt.taskId,
+              };
+            }
+            this.store.updateEventRouting(event.eventId, "IGNORED", task.taskId);
+            this.insertNotificationTx(
+              {
+                idempotencyKey: `stale_event:${event.eventId}`,
+                taskId: task.taskId,
+                kind: "stale_result",
+                summary: `Ignored event ${event.eventId} because task ${task.taskId} is already ${task.status}`,
+                details: {
+                  eventId: event.eventId,
+                  reason: "task_terminal_before_eval",
+                  taskStatus: task.status,
+                },
+              },
+              now,
+            );
+            return {
+              duplicate: false,
+              routingStatus: "IGNORED" as EventRoutingStatus,
+              taskId: task.taskId,
+            };
+          });
+          await this.flushPendingNotifications();
+          return {
+            duplicate: termOutcome.duplicate,
+            routingStatus: termOutcome.routingStatus,
+            eventId: event.eventId,
+            taskId: termOutcome.taskId,
+            coalesced: false,
+            routedBySubscription: false,
+          };
+        }
+
+        const snapshot: TaskEventSnapshot = {
+          taskId: task.taskId,
+          inputVersion: task.inputVersion,
+          updatedAt: task.updatedAt,
+          status: task.status,
+          contextJson: task.contextJson,
+        };
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
         const proposal = plugin?.onEvent
@@ -513,10 +571,27 @@ export class RouterService {
               alreadyFinalized: true as const,
               routingStatus: latestEvt.routingStatus,
               taskId: latestEvt.taskId,
+              conflict: false,
             };
           }
 
-          const freshTask = this.store.getTask(task.taskId)!;
+          const guard = this.checkEventProposalSnapshotTx(
+            event,
+            snapshot,
+            proposal.action,
+            now,
+          );
+          if (!guard.fresh) {
+            return {
+              alreadyFinalized: false as const,
+              routingStatus: "IGNORED" as EventRoutingStatus,
+              taskId: guard.taskId,
+              trigger: null,
+              conflict: true,
+            };
+          }
+
+          const freshTask = guard.task;
           if (proposal.action === "ignore") {
             this.store.updateEventRouting(
               event.eventId,
@@ -527,6 +602,7 @@ export class RouterService {
               alreadyFinalized: false as const,
               routingStatus: "IGNORED" as EventRoutingStatus,
               taskId: freshTask.taskId,
+              conflict: false,
             };
           }
 
@@ -566,8 +642,9 @@ export class RouterService {
               contextJson: JSON.stringify(mergedContext),
               updatedAt: now,
             });
+            const updatedForOutbound = this.store.getTask(freshTask.taskId)!;
             const prepared = this.prepareOutboundInputForActiveAttempt(
-              freshTask,
+              updatedForOutbound,
               nextVersion,
               proposal.summary ?? JSON.stringify(event.payload),
               substantive,
@@ -604,6 +681,7 @@ export class RouterService {
             routingStatus: "ROUTED" as EventRoutingStatus,
             taskId: freshTask.taskId,
             trigger,
+            conflict: false,
           };
         });
 
@@ -611,6 +689,18 @@ export class RouterService {
           return {
             duplicate: true,
             routingStatus: subOutcome.routingStatus,
+            eventId: event.eventId,
+            taskId: subOutcome.taskId,
+            coalesced: false,
+            routedBySubscription: false,
+          };
+        }
+
+        if (subOutcome.conflict) {
+          await this.flushPendingNotifications();
+          return {
+            duplicate: false,
+            routingStatus: "IGNORED",
             eventId: event.eventId,
             taskId: subOutcome.taskId,
             coalesced: false,
@@ -672,10 +762,20 @@ export class RouterService {
       : undefined;
 
     if (existingGroupedTask) {
+      const snapshot: TaskEventSnapshot = {
+        taskId: existingGroupedTask.taskId,
+        inputVersion: existingGroupedTask.inputVersion,
+        updatedAt: existingGroupedTask.updatedAt,
+        status: existingGroupedTask.status,
+        contextJson: existingGroupedTask.contextJson,
+      };
       const ctx = this.buildWorkPluginContext(existingGroupedTask);
       const proposal = plugin.onEvent
         ? await plugin.onEvent(ctx, event)
         : { action: "attach_evidence" as const };
+
+      let outboundToPush: RouterToWorkerMessage | null = null;
+      let targetWorkerId: string | null = null;
 
       const grpOutcome = this.store.transaction(() => {
         const latestEvt = this.store.getEventById(event.eventId);
@@ -684,10 +784,27 @@ export class RouterService {
             alreadyFinalized: true as const,
             routingStatus: latestEvt.routingStatus,
             taskId: latestEvt.taskId,
+            conflict: false,
           };
         }
 
-        const fresh = this.store.getTask(existingGroupedTask.taskId)!;
+        const guard = this.checkEventProposalSnapshotTx(
+          event,
+          snapshot,
+          proposal.action,
+          now,
+        );
+        if (!guard.fresh) {
+          return {
+            alreadyFinalized: false as const,
+            routingStatus: "IGNORED" as EventRoutingStatus,
+            taskId: guard.taskId,
+            trigger: null,
+            conflict: true,
+          };
+        }
+
+        const fresh = guard.task;
         const nextStatus: EventRoutingStatus =
           proposal.action === "ignore" ? "IGNORED" : "ROUTED";
         this.store.updateEventRouting(event.eventId, nextStatus, fresh.taskId);
@@ -706,20 +823,39 @@ export class RouterService {
             kind: event.kind,
             summary: proposal.summary ?? event.rawText ?? event.kind,
           });
-          const nextVersion =
-            proposal.action === "update_input" && (proposal.substantive ?? true)
+          const mergedContext = {
+            ...contextObj,
+            ...(proposal.contextPatch ?? {}),
+            coalescedEvents: grouped,
+          };
+
+          if (proposal.action === "update_input") {
+            const substantive = proposal.substantive ?? true;
+            const nextVersion = substantive
               ? fresh.inputVersion + 1
               : fresh.inputVersion;
-
-          this.store.updateTask(fresh.taskId, {
-            inputVersion: nextVersion,
-            contextJson: JSON.stringify({
-              ...contextObj,
-              ...(proposal.contextPatch ?? {}),
-              coalescedEvents: grouped,
-            }),
-            updatedAt: now,
-          });
+            this.store.updateTask(fresh.taskId, {
+              inputVersion: nextVersion,
+              contextJson: JSON.stringify(mergedContext),
+              updatedAt: now,
+            });
+            const updatedForOutbound = this.store.getTask(fresh.taskId)!;
+            const prepared = this.prepareOutboundInputForActiveAttempt(
+              updatedForOutbound,
+              nextVersion,
+              proposal.summary ?? JSON.stringify(event.payload),
+              substantive,
+              undefined,
+              now,
+            );
+            outboundToPush = prepared.outbound;
+            targetWorkerId = prepared.workerId;
+          } else {
+            this.store.updateTask(fresh.taskId, {
+              contextJson: JSON.stringify(mergedContext),
+              updatedAt: now,
+            });
+          }
         }
 
         if (event.subscriptionKey) {
@@ -757,6 +893,7 @@ export class RouterService {
           routingStatus: nextStatus,
           taskId: fresh.taskId,
           trigger,
+          conflict: false,
         };
       });
 
@@ -769,6 +906,22 @@ export class RouterService {
           coalesced: false,
           routedBySubscription: false,
         };
+      }
+
+      if (grpOutcome.conflict) {
+        await this.flushPendingNotifications();
+        return {
+          duplicate: false,
+          routingStatus: "IGNORED",
+          eventId: event.eventId,
+          taskId: grpOutcome.taskId,
+          coalesced: false,
+          routedBySubscription: false,
+        };
+      }
+
+      if (outboundToPush && targetWorkerId) {
+        this.trySendOutbound(targetWorkerId, outboundToPush);
       }
 
       if (grpOutcome.trigger) {
@@ -3578,6 +3731,81 @@ export class RouterService {
         approvedKeys: filteredKeys,
       };
     });
+  }
+
+  private checkEventProposalSnapshotTx(
+    event: InboundEvent,
+    snapshot: TaskEventSnapshot,
+    proposalAction: string,
+    now: string,
+  ): { fresh: true; task: TaskRecord } | { fresh: false; taskId: string | null } {
+    const freshTask = this.store.getTask(snapshot.taskId);
+    const activeAttempt =
+      freshTask?.activeAttemptId
+        ? this.store.getAttempt(freshTask.activeAttemptId)
+        : undefined;
+    if (
+      !freshTask ||
+      freshTask.status === "CANCELLED" ||
+      freshTask.status === "COMPLETED" ||
+      activeAttempt?.status === "CANCEL_REQUESTED"
+    ) {
+      this.store.updateEventRouting(
+        event.eventId,
+        "IGNORED",
+        freshTask?.taskId ?? null,
+      );
+      if (freshTask) {
+        this.insertNotificationTx(
+          {
+            idempotencyKey: `stale_event:${event.eventId}`,
+            taskId: freshTask.taskId,
+            kind: "stale_result",
+            summary: `Discarded async onEvent proposal (${proposalAction}) because task became ${freshTask.status}`,
+            details: {
+              eventId: event.eventId,
+              proposalAction,
+              reason: "task_terminal_during_eval",
+              taskStatus: freshTask.status,
+            },
+          },
+          now,
+        );
+      }
+      return { fresh: false, taskId: freshTask?.taskId ?? null };
+    }
+
+    if (
+      freshTask.inputVersion !== snapshot.inputVersion ||
+      freshTask.updatedAt !== snapshot.updatedAt ||
+      freshTask.status !== snapshot.status ||
+      freshTask.contextJson !== snapshot.contextJson
+    ) {
+      this.store.updateEventRouting(
+        event.eventId,
+        "IGNORED",
+        freshTask.taskId,
+      );
+      this.insertNotificationTx(
+        {
+          idempotencyKey: `stale_event:${event.eventId}`,
+          taskId: freshTask.taskId,
+          kind: "stale_result",
+          summary: `Discarded stale async onEvent proposal (${proposalAction}) evaluated against v${snapshot.inputVersion}, current task is v${freshTask.inputVersion}`,
+          details: {
+            eventId: event.eventId,
+            proposalAction,
+            snapshotVersion: snapshot.inputVersion,
+            currentVersion: freshTask.inputVersion,
+            reason: "stale_snapshot_conflict",
+          },
+        },
+        now,
+      );
+      return { fresh: false, taskId: freshTask.taskId };
+    }
+
+    return { fresh: true, task: freshTask };
   }
 
   private enqueueTriggerTx(
