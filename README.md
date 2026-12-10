@@ -212,7 +212,6 @@ Contributions are very welcome on any of the next building blocks:
 
 - Read [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for module boundaries, state invariants, and recovery semantics.
 - Open an [Issue](https://github.com/zane0x/AXON/issues) or [Pull Request](https://github.com/zane0x/AXON/pulls) to discuss adapters, plugins, or protocol improvements.
-- **Legacy Note**: The earlier Go v0.0.1-alpha CLI prototype remains preserved in git history under tag `v0.0.1-alpha`.
 
 ---
 

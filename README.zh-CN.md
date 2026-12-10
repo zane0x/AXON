@@ -212,7 +212,6 @@ await client.connect();
 
 - 详细架构边界、状态机不变量与恢复语义请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 - 欢迎通过 [GitHub Issues](https://github.com/zane0x/AXON/issues) 或 [Pull Requests](https://github.com/zane0x/AXON/pulls) 参与讨论与共建。
-- **历史版本说明**：早期 Go v0.0.1-alpha CLI 原型完整保留在 git tag `v0.0.1-alpha` 中。
 
 ---
 
