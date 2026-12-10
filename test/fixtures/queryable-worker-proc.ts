@@ -12,6 +12,8 @@ interface ExternalExecutionRecord {
   taskId: string;
   attemptId: string;
   executionHandle: string;
+  externalJobId: string;
+  jobStatus: "pending" | "succeeded";
   state: "running" | "completed" | "unknown";
   inputVersion: number;
   lastCheckpointId?: string;
@@ -22,6 +24,7 @@ interface ExternalExecutionRecord {
 
 interface ExternalRuntimeLedger {
   startCount: number;
+  externalJobCreateCount: number;
   executions: Record<string, ExternalExecutionRecord>;
 }
 
@@ -44,7 +47,7 @@ function parseArgs(argv: string[]): Record<string, string | boolean> {
 
 function readLedger(filePath: string): ExternalRuntimeLedger {
   if (!fs.existsSync(filePath)) {
-    return { startCount: 0, executions: {} };
+    return { startCount: 0, externalJobCreateCount: 0, executions: {} };
   }
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as ExternalRuntimeLedger;
 }
@@ -82,11 +85,15 @@ async function main(): Promise<void> {
     async startAttempt(packet, callbacks) {
       const ledger = readLedger(runtimeFile);
       ledger.startCount++;
+      ledger.externalJobCreateCount++;
       const handle = `ext_${packet.attemptId}_${ledger.startCount}`;
+      const externalJobId = `ci_job_${packet.attemptId}_${ledger.externalJobCreateCount}`;
       ledger.executions[packet.attemptId] = {
         taskId: packet.taskId,
         attemptId: packet.attemptId,
         executionHandle: handle,
+        externalJobId,
+        jobStatus: "pending",
         state: "running",
         inputVersion: packet.inputVersion,
       };
@@ -102,6 +109,10 @@ async function main(): Promise<void> {
     async queryAttempt(attemptId): Promise<QueryAttemptResult> {
       if (queryMode === "unsupported") {
         return { found: false, querySupported: false };
+      }
+      if (queryMode === "hang") {
+        // Simulate non-responding runtime query so Router hits reconcileTimeoutMs
+        return new Promise<QueryAttemptResult>(() => {});
       }
       const ledger = readLedger(runtimeFile);
       const rec = ledger.executions[attemptId];
@@ -146,17 +157,20 @@ async function main(): Promise<void> {
   await client.connect();
   console.log(JSON.stringify({ event: "worker_ready", workerId }));
 
-  // Watch external runtime file for completion trigger
+  // Watch external runtime file for simulated CI job completion
   const poll = setInterval(async () => {
     const ledger = readLedger(runtimeFile);
     let dirty = false;
     for (const rec of Object.values(ledger.executions)) {
-      if (rec.shouldComplete && !rec.resultDelivered) {
+      if (
+        (rec.jobStatus === "succeeded" || rec.shouldComplete) &&
+        !rec.resultDelivered
+      ) {
         const cb = attachedCallbacks.get(rec.attemptId);
         if (cb) {
           const result: AttemptResultPayload = rec.result ?? {
             inputVersion: rec.inputVersion,
-            conclusion: "Recovered external execution completed cleanly",
+            conclusion: `Recovered external execution and CI job ${rec.externalJobId} completed cleanly`,
             evidence: [
               {
                 id: "ev_rec_1",
@@ -173,7 +187,12 @@ async function main(): Promise<void> {
             ],
             artifacts: [],
             unresolved: [],
+            metadata: {
+              executionHandle: rec.executionHandle,
+              externalJobId: rec.externalJobId,
+            },
           };
+          rec.jobStatus = "succeeded";
           rec.state = "completed";
           rec.result = result;
           rec.resultDelivered = true;

@@ -77,6 +77,7 @@ export interface RouterServiceOptions {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   progressStallTimeoutMs?: number;
+  reconcileTimeoutMs?: number;
   serverInstanceId?: string;
   now?: () => Date;
 }
@@ -125,6 +126,7 @@ export class RouterService {
   readonly heartbeatIntervalMs: number;
   readonly heartbeatTimeoutMs: number;
   readonly progressStallTimeoutMs: number;
+  readonly reconcileTimeoutMs: number;
 
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
@@ -138,6 +140,7 @@ export class RouterService {
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 5000;
     this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? 15000;
     this.progressStallTimeoutMs = opts.progressStallTimeoutMs ?? 60000;
+    this.reconcileTimeoutMs = opts.reconcileTimeoutMs ?? 30000;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
   }
@@ -2291,6 +2294,20 @@ export class RouterService {
               now,
             );
           }
+        }
+      }
+
+      const reconciling = this.store.listAttemptsByStatuses([
+        "NEEDS_RECONCILE",
+      ]);
+      for (const att of reconciling) {
+        const recRef = Date.parse(att.updatedAt);
+        if (nowMs - recRef > this.reconcileTimeoutMs) {
+          this.markAttemptUnknownTx(
+            att,
+            `reconcile timed out after ${this.reconcileTimeoutMs}ms without confirmation`,
+            now,
+          );
         }
       }
     });

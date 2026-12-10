@@ -12,7 +12,7 @@ function spawnQueryableWorker(opts: {
   token: string;
   runtimeFile: string;
   dropAccept?: boolean;
-  queryMode?: "normal" | "unknown" | "unsupported";
+  queryMode?: "normal" | "unknown" | "unsupported" | "hang";
 }): { child: ChildProcess; logs: () => string } {
   const script = path.resolve(
     process.cwd(),
@@ -55,11 +55,11 @@ async function killAndWait(child: ChildProcess, signal: NodeJS.Signals): Promise
   });
 }
 
-describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
-  it("2A. recovers same Attempt via attempt.query after accept-ack loss + SIGKILL + worker process restart", async () => {
+describe("P0 worker process crash recovery (SIGKILL, Router restart & external job)", () => {
+  it("2A. recovers same Attempt, executionHandle, and external CI job after accept-ack loss + SIGKILL + Router restart", async () => {
     const tmp = createTempDbPath("axon-wcrash-");
     const runtimeFile = path.join(tmp.dir, "external-runtime.json");
-    const env = await startTestRouter({
+    let env = await startTestRouter({
       dbPath: tmp.dbPath,
       authToken: "crash-tok",
       allowedWorkers: ["w-crash"],
@@ -83,24 +83,31 @@ describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
         payload: { service: "billing", panicType: "panic", topFrame: "b.go:7" },
       });
 
-      // Wait until Process #1 started execution in external runtime (with accept-ack dropped)
+      // Wait until Process #1 started execution and created simulated CI job (with accept-ack dropped)
       await waitUntil(() => {
         if (!fs.existsSync(runtimeFile)) return false;
         const ledger = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
-        return ledger.startCount === 1;
+        return ledger.startCount === 1 && ledger.externalJobCreateCount === 1;
       }, 5000);
 
       const attemptId = env.store.getTask(taskId!)!.activeAttemptId!;
       expect(env.store.getAttempt(attemptId)!.status).toBe("DISPATCHING");
+      const ledgerBeforeCrash = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+      const origHandle = ledgerBeforeCrash.executions[attemptId].executionHandle;
+      const origJobId = ledgerBeforeCrash.executions[attemptId].externalJobId;
 
-      // SIGKILL Worker Process #1 abruptly!
+      // SIGKILL Worker Process #1 AND stop Router, then restart Router on SAME SQLite DB
       await killAndWait(p1.child, "SIGKILL");
-      await waitUntil(
-        () => env.store.getAttempt(attemptId)!.status === "NEEDS_RECONCILE",
-        3000,
-      );
+      await env.close();
 
-      // Start fresh Worker Process #2 (zero shared memory, same external runtime)
+      env = await startTestRouter({
+        dbPath: tmp.dbPath,
+        authToken: "crash-tok",
+        allowedWorkers: ["w-crash"],
+      });
+      expect(env.store.getAttempt(attemptId)!.status).toBe("NEEDS_RECONCILE");
+
+      // Start fresh Worker Process #2 (zero shared memory, pointed at same external runtime)
       p2 = spawnQueryableWorker({
         url: env.addr.url,
         workerId: "w-crash",
@@ -117,12 +124,12 @@ describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
       expect(env.store.listAttemptsByTask(taskId!)).toHaveLength(1);
       const ledgerMid = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
       expect(ledgerMid.startCount).toBe(1);
-      expect(env.store.getAttempt(attemptId)!.executionHandle).toBe(
-        ledgerMid.executions[attemptId].executionHandle,
-      );
+      expect(ledgerMid.externalJobCreateCount).toBe(1);
+      expect(env.store.getAttempt(attemptId)!.executionHandle).toBe(origHandle);
+      expect(ledgerMid.executions[attemptId].externalJobId).toBe(origJobId);
 
-      // Trigger completion in external runtime -> Process #2 delivers result via attachAttempt callbacks
-      ledgerMid.executions[attemptId].shouldComplete = true;
+      // Mark simulated external CI job succeeded -> Process #2 delivers result via attachAttempt callbacks
+      ledgerMid.executions[attemptId].jobStatus = "succeeded";
       fs.writeFileSync(runtimeFile, JSON.stringify(ledgerMid, null, 2));
 
       await waitUntil(
@@ -130,6 +137,12 @@ describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
         5000,
       );
       expect(env.store.listAttemptsByTask(taskId!)).toHaveLength(1);
+      const storedResult = JSON.parse(env.store.getAttempt(attemptId)!.resultJson!);
+      expect(storedResult.metadata.externalJobId).toBe(origJobId);
+      expect(storedResult.metadata.executionHandle).toBe(origHandle);
+      expect(
+        env.store.listMessagesByTask(taskId!).filter((m) => m.msgType === "attempt.result"),
+      ).toHaveLength(1);
     } finally {
       await killAndWait(p1.child, "SIGKILL");
       if (p2) await killAndWait(p2.child, "SIGTERM");
@@ -195,6 +208,7 @@ describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
       expect(env.store.listAttemptsByTask(taskId!)).toHaveLength(1);
       const ledger = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
       expect(ledger.startCount).toBe(1);
+      expect(ledger.externalJobCreateCount).toBe(1);
       expect(
         env.notifications.some((n) => n.taskId === taskId && n.kind === "unknown_state"),
       ).toBe(true);
@@ -259,6 +273,82 @@ describe("P0 worker process crash recovery (SIGKILL & restart)", () => {
     } finally {
       if (client2) await client2.stop();
       await client1.stop();
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("2D. transitions to UNKNOWN when reconcile query times out without relaunching", async () => {
+    const tmp = createTempDbPath("axon-wtimeout-");
+    const runtimeFile = path.join(tmp.dir, "external-runtime.json");
+    let currentTime = new Date("2026-12-10T12:00:00.000Z");
+    const env = await startTestRouter({
+      dbPath: tmp.dbPath,
+      authToken: "crash-tok",
+      allowedWorkers: ["w-crash"],
+      reconcileTimeoutMs: 5000,
+      now: () => currentTime,
+    });
+
+    const p1 = spawnQueryableWorker({
+      url: env.addr.url,
+      workerId: "w-crash",
+      token: "crash-tok",
+      runtimeFile,
+      dropAccept: true,
+    });
+    let p2: ReturnType<typeof spawnQueryableWorker> | null = null;
+
+    try {
+      await waitUntil(() => p1.logs().includes("worker_ready"), 10000);
+      const { taskId } = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "to", panicType: "panic", topFrame: "t.go:1" },
+      });
+
+      await waitUntil(() => {
+        if (!fs.existsSync(runtimeFile)) return false;
+        const ledger = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+        return ledger.startCount === 1;
+      }, 5000);
+      const attemptId = env.store.getTask(taskId!)!.activeAttemptId!;
+
+      await killAndWait(p1.child, "SIGKILL");
+      await waitUntil(
+        () => env.store.getAttempt(attemptId)!.status === "NEEDS_RECONCILE",
+        3000,
+      );
+
+      // Process #2 hangs on queryAttempt -> Router never receives query_response
+      p2 = spawnQueryableWorker({
+        url: env.addr.url,
+        workerId: "w-crash",
+        token: "crash-tok",
+        runtimeFile,
+        queryMode: "hang",
+      });
+      await waitUntil(() => p2!.logs().includes("worker_ready"), 10000);
+
+      // Advance clock past reconcileTimeoutMs and run supervisor tick
+      currentTime = new Date("2026-12-10T12:00:10.000Z");
+      await env.router.tickSupervisor();
+
+      const att = env.store.getAttempt(attemptId)!;
+      const task = env.store.getTask(taskId!)!;
+      expect(att.status).toBe("UNKNOWN");
+      expect(att.error).toContain("reconcile timed out");
+      expect(task.status).toBe("UNKNOWN");
+      expect(env.store.listAttemptsByTask(taskId!)).toHaveLength(1);
+      const ledger = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+      expect(ledger.startCount).toBe(1);
+      expect(ledger.externalJobCreateCount).toBe(1);
+      expect(
+        env.notifications.some((n) => n.taskId === taskId && n.kind === "unknown_state"),
+      ).toBe(true);
+    } finally {
+      await killAndWait(p1.child, "SIGKILL");
+      if (p2) await killAndWait(p2.child, "SIGTERM");
       await env.close();
       tmp.cleanup();
     }
