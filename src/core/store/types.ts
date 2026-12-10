@@ -6,6 +6,7 @@ import type {
   WorkerCapabilities,
 } from "../../protocol/index.js";
 import type {
+  DecisionTriggerKind,
   NotificationKind,
   RequiredWorkerCapabilities,
   VerificationDecision,
@@ -68,8 +69,63 @@ export interface TaskRecord {
   deliverableSpecJson: string;
   activeAttemptId: string | null;
   pendingInputRequestJson: string | null;
+  approvalGateJson?: string | null;
+  approvedKeysJson?: string;
+  revokedActionsJson?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type TaskTriggerStatus = "PENDING" | "PROCESSED" | "FAILED";
+
+export interface TaskTriggerRecord {
+  triggerId: string;
+  taskId: string;
+  kind: DecisionTriggerKind;
+  dedupKey: string | null;
+  summary: string | null;
+  payloadJson: string;
+  status: TaskTriggerStatus;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TaskTimerStatus = "SCHEDULED" | "FIRED" | "CANCELLED";
+
+export interface TaskTimerRecord {
+  timerId: string;
+  timerKey: string;
+  taskId: string;
+  fireAt: string;
+  reason: string;
+  payloadJson: string;
+  status: TaskTimerStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TaskDecisionStatus =
+  | "applied"
+  | "rejected"
+  | "stale"
+  | "failed"
+  | "duplicate";
+
+export interface TaskDecisionRecord {
+  decisionId: string;
+  actionKey: string | null;
+  triggerId: string;
+  taskId: string;
+  policyName: string;
+  triggerKind: DecisionTriggerKind;
+  inputVersion: number;
+  proposedAction: string;
+  status: TaskDecisionStatus;
+  reason: string | null;
+  payloadJson: string;
+  error: string | null;
+  createdAt: string;
 }
 
 export interface AttemptRecord {
@@ -227,9 +283,15 @@ export interface Store {
         | "phase"
         | "status"
         | "inputVersion"
+        | "requiredResourcesJson"
+        | "authScopeJson"
         | "contextJson"
+        | "deliverableSpecJson"
         | "activeAttemptId"
         | "pendingInputRequestJson"
+        | "approvalGateJson"
+        | "approvedKeysJson"
+        | "revokedActionsJson"
         | "updatedAt"
       >
     >,
@@ -306,4 +368,28 @@ export interface Store {
   ): void;
   listPendingNotifications(): NotificationRecord[];
   listNotificationsByTask(taskId: string): NotificationRecord[];
+
+  // Decision Triggers, Timers & Audit
+  getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined;
+  insertTrigger(record: TaskTriggerRecord): void;
+  updateTriggerStatus(
+    triggerId: string,
+    status: TaskTriggerStatus,
+    error: string | null,
+    updatedAt: string,
+  ): void;
+  listPendingTriggers(): TaskTriggerRecord[];
+
+  getTimerByKey(timerKey: string): TaskTimerRecord | undefined;
+  upsertTimer(record: TaskTimerRecord): void;
+  listDueTimers(nowIso: string): TaskTimerRecord[];
+  updateTimerStatus(
+    timerId: string,
+    status: TaskTimerStatus,
+    updatedAt: string,
+  ): void;
+
+  getDecisionByActionKey(actionKey: string): TaskDecisionRecord | undefined;
+  insertDecision(record: TaskDecisionRecord): void;
+  listDecisionsByTask(taskId: string): TaskDecisionRecord[];
 }

@@ -65,3 +65,20 @@ export const ReverifyAttemptRequestSchema = z.object({
 export type ReverifyAttemptRequest = z.infer<
   typeof ReverifyAttemptRequestSchema
 >;
+
+export const ApproveTaskRequestSchema = z.object({
+  approvalKey: z.string().min(1).default("default"),
+  approvedBy: z.string().min(1).default("operator"),
+  note: z.string().optional(),
+  grantActions: z.array(z.string().min(1)).optional(),
+});
+export type ApproveTaskRequest = z.infer<typeof ApproveTaskRequestSchema>;
+
+export const RevokePermissionRequestSchema = z.object({
+  actions: z.array(z.string().min(1)).default([]),
+  approvalKeys: z.array(z.string().min(1)).optional(),
+  reason: z.string().min(1).default("permission revoked by operator"),
+});
+export type RevokePermissionRequest = z.infer<
+  typeof RevokePermissionRequestSchema
+>;

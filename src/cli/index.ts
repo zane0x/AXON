@@ -30,7 +30,12 @@ function parseFlags(argv: string[]): {
       flags[key] = true;
     } else {
       i++;
-      if (key === "allow-worker" || key === "plugin" || key === "resource") {
+      if (
+        key === "allow-worker" ||
+        key === "plugin" ||
+        key === "resource" ||
+        key === "action"
+      ) {
         const arr = Array.isArray(flags[key]) ? (flags[key] as string[]) : [];
         arr.push(next);
         flags[key] = arr;
@@ -282,6 +287,58 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
       return;
     }
+    if (sub === "approve") {
+      const taskId = positionals[0];
+      const approvalKey =
+        typeof flags.key === "string" ? flags.key : undefined;
+      if (!taskId || !approvalKey) {
+        throw new Error(
+          "Usage: axon task approve <taskId> --key <approvalKey> [--by <actor>] [--note <text>] --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/approve`,
+        {
+          approvalKey,
+          approvedBy: typeof flags.by === "string" ? flags.by : undefined,
+          note: typeof flags.note === "string" ? flags.note : undefined,
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "revoke") {
+      const taskId = positionals[0];
+      const actions = Array.isArray(flags.action)
+        ? flags.action
+        : typeof flags.action === "string"
+          ? [flags.action]
+          : undefined;
+      const approvalKeys =
+        typeof flags.key === "string" ? [flags.key] : undefined;
+      if (!taskId || (!actions && !approvalKeys)) {
+        throw new Error(
+          "Usage: axon task revoke <taskId> [--action <action> ...] [--key <approvalKey>] [--reason <text>] --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/revoke`,
+        {
+          actions,
+          approvalKeys,
+          reason:
+            typeof flags.reason === "string" ? flags.reason : "revoked via CLI",
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
   }
 
   printHelp();
@@ -300,6 +357,8 @@ Usage:
   axon task input <taskId> <text> --url <url> [--token <token>] [--non-substantive] [--reply-to <reqId>]
   axon task cancel <taskId> --url <url> [--token <token>] [--reason <text>]
   axon task reverify <taskId> --attempt <attemptId> --input-version <n> --url <url> [--token <token>]
+  axon task approve <taskId> --key <approvalKey> [--by <actor>] [--note <text>] --url <url> [--token <token>]
+  axon task revoke <taskId> [--action <action> ...] [--key <approvalKey>] [--reason <text>] --url <url> [--token <token>]
 `);
 }
 

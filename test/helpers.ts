@@ -48,6 +48,7 @@ export async function startTestRouter(opts: {
   heartbeatTimeoutMs?: number;
   progressStallTimeoutMs?: number;
   reconcileTimeoutMs?: number;
+  decisionTimeoutMs?: number;
   now?: () => Date;
 }) {
   const notifications: NotificationPayload[] = [];
@@ -76,6 +77,7 @@ export async function startTestRouter(opts: {
     heartbeatTimeoutMs: opts.heartbeatTimeoutMs ?? 5000,
     progressStallTimeoutMs: opts.progressStallTimeoutMs ?? 30000,
     reconcileTimeoutMs: opts.reconcileTimeoutMs ?? 30000,
+    decisionTimeoutMs: opts.decisionTimeoutMs,
     now: opts.now,
   });
 

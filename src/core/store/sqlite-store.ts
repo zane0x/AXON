@@ -13,7 +13,13 @@ import type {
   NotificationStatus,
   Store,
   SubscriptionRecord,
+  TaskDecisionRecord,
+  TaskDecisionStatus,
   TaskRecord,
+  TaskTimerRecord,
+  TaskTimerStatus,
+  TaskTriggerRecord,
+  TaskTriggerStatus,
   WorkerRecord,
 } from "./types.js";
 
@@ -49,6 +55,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   deliverable_spec_json TEXT NOT NULL,
   active_attempt_id TEXT,
   pending_input_request_json TEXT,
+  approval_gate_json TEXT,
+  approved_keys_json TEXT NOT NULL DEFAULT '[]',
+  revoked_actions_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -139,6 +148,53 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_triggers (
+  trigger_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  dedup_key TEXT UNIQUE,
+  summary TEXT,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_triggers_status ON task_triggers(status, created_at);
+
+CREATE TABLE IF NOT EXISTS task_timers (
+  timer_id TEXT PRIMARY KEY,
+  timer_key TEXT NOT NULL UNIQUE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  fire_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_timers_due ON task_timers(status, fire_at);
+
+CREATE TABLE IF NOT EXISTS task_decisions (
+  decision_id TEXT PRIMARY KEY,
+  action_key TEXT UNIQUE,
+  trigger_id TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  policy_name TEXT NOT NULL,
+  trigger_kind TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  proposed_action TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reason TEXT,
+  payload_json TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
 `;
 
 export class SqliteStore implements Store {
@@ -164,6 +220,22 @@ export class SqliteStore implements Store {
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_events_routing_status ON events(routing_status, created_at)",
     );
+    const taskCols = this.db
+      .prepare("PRAGMA table_info(tasks)")
+      .all() as Array<{ name: string }>;
+    if (!taskCols.some((c) => c.name === "approval_gate_json")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN approval_gate_json TEXT");
+    }
+    if (!taskCols.some((c) => c.name === "approved_keys_json")) {
+      this.db.exec(
+        "ALTER TABLE tasks ADD COLUMN approved_keys_json TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
+    if (!taskCols.some((c) => c.name === "revoked_actions_json")) {
+      this.db.exec(
+        "ALTER TABLE tasks ADD COLUMN revoked_actions_json TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
   }
 
   transaction<T>(fn: () => T): T {
@@ -294,8 +366,10 @@ export class SqliteStore implements Store {
           task_id, plugin_name, title, goal, phase, status, input_version,
           group_key, required_resources_json, required_capabilities_json,
           auth_scope_json, context_json, deliverable_spec_json,
-          active_attempt_id, pending_input_request_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          active_attempt_id, pending_input_request_json,
+          approval_gate_json, approved_keys_json, revoked_actions_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         r.taskId,
@@ -313,6 +387,9 @@ export class SqliteStore implements Store {
         r.deliverableSpecJson,
         r.activeAttemptId,
         r.pendingInputRequestJson,
+        r.approvalGateJson ?? null,
+        r.approvedKeysJson ?? "[]",
+        r.revokedActionsJson ?? "[]",
         r.createdAt,
         r.updatedAt,
       );
@@ -328,9 +405,15 @@ export class SqliteStore implements Store {
         | "phase"
         | "status"
         | "inputVersion"
+        | "requiredResourcesJson"
+        | "authScopeJson"
         | "contextJson"
+        | "deliverableSpecJson"
         | "activeAttemptId"
         | "pendingInputRequestJson"
+        | "approvalGateJson"
+        | "approvedKeysJson"
+        | "revokedActionsJson"
         | "updatedAt"
       >
     >,
@@ -343,9 +426,15 @@ export class SqliteStore implements Store {
       phase: "phase",
       status: "status",
       inputVersion: "input_version",
+      requiredResourcesJson: "required_resources_json",
+      authScopeJson: "auth_scope_json",
       contextJson: "context_json",
+      deliverableSpecJson: "deliverable_spec_json",
       activeAttemptId: "active_attempt_id",
       pendingInputRequestJson: "pending_input_request_json",
+      approvalGateJson: "approval_gate_json",
+      approvedKeysJson: "approved_keys_json",
+      revokedActionsJson: "revoked_actions_json",
       updatedAt: "updated_at",
     };
     for (const [k, col] of Object.entries(map)) {
@@ -766,6 +855,156 @@ export class SqliteStore implements Store {
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapNotification);
   }
+
+  // ── Decision Triggers, Timers & Audit ──────────────────────────────────────
+
+  getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM task_triggers WHERE dedup_key = ?")
+      .get(dedupKey) as Record<string, unknown> | undefined;
+    return row ? mapTrigger(row) : undefined;
+  }
+
+  insertTrigger(r: TaskTriggerRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_triggers (
+          trigger_id, task_id, kind, dedup_key, summary,
+          payload_json, status, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.triggerId,
+        r.taskId,
+        r.kind,
+        r.dedupKey,
+        r.summary,
+        r.payloadJson,
+        r.status,
+        r.error,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  updateTriggerStatus(
+    triggerId: string,
+    status: TaskTriggerStatus,
+    error: string | null,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE task_triggers SET status = ?, error = ?, updated_at = ? WHERE trigger_id = ?",
+      )
+      .run(status, error, updatedAt, triggerId);
+  }
+
+  listPendingTriggers(): TaskTriggerRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM task_triggers WHERE status = 'PENDING' ORDER BY created_at ASC",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapTrigger);
+  }
+
+  getTimerByKey(timerKey: string): TaskTimerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM task_timers WHERE timer_key = ?")
+      .get(timerKey) as Record<string, unknown> | undefined;
+    return row ? mapTimer(row) : undefined;
+  }
+
+  upsertTimer(r: TaskTimerRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_timers (
+          timer_id, timer_key, task_id, fire_at, reason,
+          payload_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(timer_key) DO UPDATE SET
+          fire_at = excluded.fire_at,
+          reason = excluded.reason,
+          payload_json = excluded.payload_json,
+          status = excluded.status,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        r.timerId,
+        r.timerKey,
+        r.taskId,
+        r.fireAt,
+        r.reason,
+        r.payloadJson,
+        r.status,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  listDueTimers(nowIso: string): TaskTimerRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM task_timers WHERE status = 'SCHEDULED' AND fire_at <= ? ORDER BY fire_at ASC",
+      )
+      .all(nowIso) as Record<string, unknown>[];
+    return rows.map(mapTimer);
+  }
+
+  updateTimerStatus(
+    timerId: string,
+    status: TaskTimerStatus,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE task_timers SET status = ?, updated_at = ? WHERE timer_id = ?",
+      )
+      .run(status, updatedAt, timerId);
+  }
+
+  getDecisionByActionKey(actionKey: string): TaskDecisionRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM task_decisions WHERE action_key = ?")
+      .get(actionKey) as Record<string, unknown> | undefined;
+    return row ? mapDecision(row) : undefined;
+  }
+
+  insertDecision(r: TaskDecisionRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_decisions (
+          decision_id, action_key, trigger_id, task_id, policy_name,
+          trigger_kind, input_version, proposed_action, status,
+          reason, payload_json, error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.decisionId,
+        r.actionKey,
+        r.triggerId,
+        r.taskId,
+        r.policyName,
+        r.triggerKind,
+        r.inputVersion,
+        r.proposedAction,
+        r.status,
+        r.reason,
+        r.payloadJson,
+        r.error,
+        r.createdAt,
+      );
+  }
+
+  listDecisionsByTask(taskId: string): TaskDecisionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM task_decisions WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(mapDecision);
+  }
 }
 
 function mapEvent(row: Record<string, unknown>): EventRecord {
@@ -807,6 +1046,12 @@ function mapTask(row: Record<string, unknown>): TaskRecord {
       row.pending_input_request_json == null
         ? null
         : String(row.pending_input_request_json),
+    approvalGateJson:
+      row.approval_gate_json == null ? null : String(row.approval_gate_json),
+    approvedKeysJson:
+      row.approved_keys_json == null ? "[]" : String(row.approved_keys_json),
+    revokedActionsJson:
+      row.revoked_actions_json == null ? "[]" : String(row.revoked_actions_json),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -879,5 +1124,52 @@ function mapNotification(row: Record<string, unknown>): NotificationRecord {
     status: String(row.status) as NotificationStatus,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTrigger(row: Record<string, unknown>): TaskTriggerRecord {
+  return {
+    triggerId: String(row.trigger_id),
+    taskId: String(row.task_id),
+    kind: String(row.kind) as TaskTriggerRecord["kind"],
+    dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
+    summary: row.summary == null ? null : String(row.summary),
+    payloadJson: String(row.payload_json),
+    status: String(row.status) as TaskTriggerStatus,
+    error: row.error == null ? null : String(row.error),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTimer(row: Record<string, unknown>): TaskTimerRecord {
+  return {
+    timerId: String(row.timer_id),
+    timerKey: String(row.timer_key),
+    taskId: String(row.task_id),
+    fireAt: String(row.fire_at),
+    reason: String(row.reason),
+    payloadJson: String(row.payload_json),
+    status: String(row.status) as TaskTimerStatus,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapDecision(row: Record<string, unknown>): TaskDecisionRecord {
+  return {
+    decisionId: String(row.decision_id),
+    actionKey: row.action_key == null ? null : String(row.action_key),
+    triggerId: String(row.trigger_id),
+    taskId: String(row.task_id),
+    policyName: String(row.policy_name),
+    triggerKind: String(row.trigger_kind) as TaskDecisionRecord["triggerKind"],
+    inputVersion: Number(row.input_version),
+    proposedAction: String(row.proposed_action),
+    status: String(row.status) as TaskDecisionStatus,
+    reason: row.reason == null ? null : String(row.reason),
+    payloadJson: String(row.payload_json),
+    error: row.error == null ? null : String(row.error),
+    createdAt: String(row.created_at),
   };
 }

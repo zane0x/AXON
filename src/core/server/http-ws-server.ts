@@ -5,10 +5,12 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   AppendTaskInputRequestSchema,
+  ApproveTaskRequestSchema,
   CancelTaskRequestSchema,
   IngestEventRequestSchema,
   ReconcileAttemptRequestSchema,
   ReverifyAttemptRequestSchema,
+  RevokePermissionRequestSchema,
   type RouterToWorkerMessage,
   WorkerSyncRequestSchema,
   WorkerToRouterMessageSchema,
@@ -429,6 +431,7 @@ export class HttpWsServer {
           artifacts: this.router.store.listArtifactsByTask(taskId),
           messages: this.router.store.listMessagesByTask(taskId),
           notifications: this.router.store.listNotificationsByTask(taskId),
+          decisions: this.router.store.listDecisionsByTask(taskId),
         });
         return;
       }
@@ -500,6 +503,40 @@ export class HttpWsServer {
           return;
         }
         const out = await this.router.reverifyAttempt(taskId, parsed.data);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/approve
+      const approveMatch = /^\/api\/v1\/tasks\/([^/]+)\/approve$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && approveMatch) {
+        const taskId = decodeURIComponent(approveMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = ApproveTaskRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.approveTask(taskId, parsed.data);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/revoke
+      const revokeMatch = /^\/api\/v1\/tasks\/([^/]+)\/revoke$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && revokeMatch) {
+        const taskId = decodeURIComponent(revokeMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = RevokePermissionRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = this.router.revokePermission(taskId, parsed.data);
         sendJson(res, 200, out);
         return;
       }

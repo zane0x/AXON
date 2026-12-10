@@ -40,6 +40,12 @@ export interface RequiredWorkerCapabilities {
   supportsResume?: boolean;
 }
 
+export interface TaskApprovalGate {
+  key: string;
+  requiredForActions: DecisionActionKind[];
+  prompt: string;
+}
+
 /**
  * Initial execution plan proposed by a WorkPlugin for a new Task.
  */
@@ -52,6 +58,7 @@ export interface TaskPlan {
   requiredCapabilities?: RequiredWorkerCapabilities;
   deliverableSpec: DeliverableSpec;
   context: Record<string, unknown>;
+  approvalGate?: TaskApprovalGate;
 }
 
 export interface WorkPluginAttemptView {
@@ -138,6 +145,99 @@ export interface Notifier {
   notify(payload: NotificationPayload): Promise<void>;
 }
 
+export type DecisionTriggerKind =
+  | "task_created"
+  | "user_directive"
+  | "worker_result"
+  | "external_event"
+  | "timer_expired";
+
+export type DecisionActionKind =
+  | "wait_approval"
+  | "dispatch_phase"
+  | "rework"
+  | "reverify_result"
+  | "schedule_timer"
+  | "notify"
+  | "complete_task"
+  | "noop";
+
+export interface DecisionTriggerInfo {
+  triggerId: string;
+  kind: DecisionTriggerKind;
+  occurredAt: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface DecisionPolicyLatestResult {
+  attemptId: string;
+  inputVersion: number;
+  payload: AttemptResultPayload;
+  verification?: VerificationDecision;
+}
+
+export interface DecisionPolicyContext {
+  trigger: DecisionTriggerInfo;
+  task: WorkPluginContext & {
+    authScope: AuthScope;
+    activeAttemptId: string | null;
+    approvedKeys: string[];
+    revokedActions: DecisionActionKind[];
+    pendingApproval?: TaskApprovalGate;
+  };
+  allowedActions: DecisionActionKind[];
+  latestResult?: DecisionPolicyLatestResult;
+}
+
+export interface DecisionProposal {
+  action: DecisionActionKind;
+  expectedInputVersion: number;
+  reason: string;
+  idempotencyKey?: string;
+  nextPhase?: {
+    phase: string;
+    goal: string;
+    authScope?: AuthScope;
+    requiredResources?: string[];
+    deliverableSpec?: DeliverableSpec;
+    contextPatch?: Record<string, unknown>;
+  };
+  reworkInstructions?: string;
+  reverify?: {
+    attemptId: string;
+    expectedInputVersion: number;
+  };
+  approvalPrompt?: {
+    approvalKey?: string;
+    prompt: string;
+    requiredForActions?: DecisionActionKind[];
+  };
+  timer?: {
+    timerKey?: string;
+    delayMs?: number;
+    fireAt?: string;
+    reason: string;
+    payload?: Record<string, unknown>;
+  };
+  notification?: {
+    summary: string;
+    kind?: NotificationKind;
+  };
+}
+
+/**
+ * Pluggable Router-side decision policy turning task triggers into structured, Router-verified
+ * next-step proposals. Rule-based by default (zero LLM dependency).
+ */
+export interface DecisionPolicy {
+  readonly name: string;
+  matches?(ctx: DecisionPolicyContext): boolean;
+  decide(
+    ctx: DecisionPolicyContext,
+  ): DecisionProposal | Promise<DecisionProposal>;
+}
+
 /**
  * Registration surface exposed to Router-side plugins.
  */
@@ -145,6 +245,7 @@ export interface PluginContext {
   registerSource(source: SourceAdapter): void;
   registerWorkPlugin(plugin: WorkPlugin): void;
   registerNotifier(notifier: Notifier): void;
+  registerDecisionPolicy?(policy: DecisionPolicy): void;
 }
 
 export interface AxonPlugin {

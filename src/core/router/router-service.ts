@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
+import { z } from "zod";
 import {
   type ActiveExecutionSummary,
   type AppendTaskInputRequest,
+  type ApproveTaskRequest,
   type AttemptAcceptMessage,
   type AttemptAppendInputMessage,
   type AttemptAssignMessage,
@@ -13,10 +15,13 @@ import {
   type AttemptResultMessage,
   type AttemptResultPayload,
   type AttemptStatusMessage,
+  AuthScopeSchema,
+  DeliverableSpecSchema,
   type EvidenceRef,
   type IngestEventRequest,
   type ReconcileAttemptRequest,
   type ReverifyAttemptRequest,
+  type RevokePermissionRequest,
   type RouterMessageAck,
   type RouterToWorkerMessage,
   type TaskPacket,
@@ -29,9 +34,14 @@ import {
   type WorkerToRouterMessage,
 } from "../../protocol/index.js";
 import type {
+  DecisionActionKind,
+  DecisionPolicyContext,
+  DecisionProposal,
+  DecisionTriggerKind,
   InboundEvent,
   NotificationPayload,
   RequiredWorkerCapabilities,
+  TaskApprovalGate,
   VerificationDecision,
   WorkPluginContext,
 } from "../../sdk/index.js";
@@ -45,8 +55,75 @@ import type {
   MessageRecord,
   PendingInputRequest,
   Store,
+  TaskDecisionRecord,
   TaskRecord,
+  TaskTriggerRecord,
 } from "../store/types.js";
+
+const DecisionActionKindSchema = z.enum([
+  "wait_approval",
+  "dispatch_phase",
+  "rework",
+  "reverify_result",
+  "schedule_timer",
+  "notify",
+  "complete_task",
+  "noop",
+]);
+
+const DecisionProposalSchema = z.object({
+  action: DecisionActionKindSchema,
+  expectedInputVersion: z.number().int().positive(),
+  reason: z.string().min(1),
+  idempotencyKey: z.string().min(1).optional(),
+  nextPhase: z
+    .object({
+      phase: z.string().min(1),
+      goal: z.string().min(1),
+      authScope: AuthScopeSchema.optional(),
+      requiredResources: z.array(z.string()).optional(),
+      deliverableSpec: DeliverableSpecSchema.optional(),
+      contextPatch: z.record(z.unknown()).optional(),
+    })
+    .optional(),
+  reworkInstructions: z.string().min(1).optional(),
+  reverify: z
+    .object({
+      attemptId: z.string().min(1),
+      expectedInputVersion: z.number().int().positive(),
+    })
+    .optional(),
+  approvalPrompt: z
+    .object({
+      approvalKey: z.string().min(1).optional(),
+      prompt: z.string().min(1),
+      requiredForActions: z.array(DecisionActionKindSchema).optional(),
+    })
+    .optional(),
+  timer: z
+    .object({
+      timerKey: z.string().min(1).optional(),
+      delayMs: z.number().int().positive().optional(),
+      fireAt: z.string().min(1).optional(),
+      reason: z.string().min(1),
+      payload: z.record(z.unknown()).optional(),
+    })
+    .optional(),
+  notification: z
+    .object({
+      summary: z.string().min(1),
+      kind: z
+        .enum([
+          "result_ready",
+          "needs_input",
+          "anomaly",
+          "unknown_state",
+          "stale_result",
+        ])
+        .optional(),
+    })
+    .optional(),
+});
 
 export class RouterAuthError extends Error {
   constructor(message: string) {
@@ -81,6 +158,7 @@ export interface RouterServiceOptions {
   heartbeatTimeoutMs?: number;
   progressStallTimeoutMs?: number;
   reconcileTimeoutMs?: number;
+  decisionTimeoutMs?: number;
   serverInstanceId?: string;
   now?: () => Date;
 }
@@ -121,6 +199,18 @@ export interface CancelTaskResult {
   messageId?: string;
 }
 
+export interface ApproveTaskResult {
+  task: TaskRecord;
+  approvedKeys: string[];
+  triggerId?: string;
+}
+
+export interface RevokePermissionResult {
+  task: TaskRecord;
+  revokedActions: DecisionActionKind[];
+  approvedKeys: string[];
+}
+
 export interface RegisterWorkerOutcome {
   registered: WorkerRegisteredMessage;
   outboundToPush: RouterToWorkerMessage[];
@@ -138,6 +228,7 @@ export class RouterService {
   readonly heartbeatTimeoutMs: number;
   readonly progressStallTimeoutMs: number;
   readonly reconcileTimeoutMs: number;
+  readonly decisionTimeoutMs: number;
 
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
@@ -154,6 +245,7 @@ export class RouterService {
     this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? 15000;
     this.progressStallTimeoutMs = opts.progressStallTimeoutMs ?? 60000;
     this.reconcileTimeoutMs = opts.reconcileTimeoutMs ?? 30000;
+    this.decisionTimeoutMs = opts.decisionTimeoutMs ?? 5000;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
   }
@@ -202,7 +294,7 @@ export class RouterService {
    */
   async startupRecovery(): Promise<void> {
     const now = this.nowIso();
-    const pendingEvents = this.store.transaction(() => {
+    const { pendingEvents, pendingTriggers } = this.store.transaction(() => {
       this.store.markAllWorkersOffline(now);
       const activeAttempts = this.store.listAttemptsByStatuses([
         "DISPATCHING",
@@ -222,7 +314,10 @@ export class RouterService {
           });
         }
       }
-      return this.store.listPendingEvents();
+      return {
+        pendingEvents: this.store.listPendingEvents(),
+        pendingTriggers: this.store.listPendingTriggers(),
+      };
     });
 
     for (const evt of pendingEvents) {
@@ -231,6 +326,9 @@ export class RouterService {
       } catch {
         // Leave event PENDING if a plugin transiently fails during boot
       }
+    }
+    for (const trig of pendingTriggers) {
+      await this.evaluateAndApplyTrigger(trig);
     }
     await this.flushPendingNotifications();
   }
@@ -386,10 +484,14 @@ export class RouterService {
   ): Promise<IngestEventResult> {
     // 1. Subscription routing first (kept separate from grouping)
     const subscribedTaskId = event.subscriptionKey
-      ? this.store.findActiveTaskIdBySubscription(
+      ? (this.store.findActiveTaskIdBySubscription(
           "event_key",
           event.subscriptionKey,
-        )
+        ) ??
+        this.store.findActiveTaskIdBySubscription(
+          "task_id",
+          event.subscriptionKey,
+        ))
       : undefined;
 
     if (subscribedTaskId) {
@@ -481,10 +583,27 @@ export class RouterService {
             });
           }
 
+          const trigger = this.enqueueTriggerTx(
+            freshTask.taskId,
+            "external_event",
+            `evt_trig:${event.eventId}:${freshTask.taskId}`,
+            proposal.summary ?? event.rawText ?? event.kind,
+            {
+              eventId: event.eventId,
+              kind: event.kind,
+              source: event.source,
+              action: proposal.action,
+              summary: proposal.summary,
+              payload: event.payload,
+            },
+            now,
+          );
+
           return {
             alreadyFinalized: false as const,
             routingStatus: "ROUTED" as EventRoutingStatus,
             taskId: freshTask.taskId,
+            trigger,
           };
         });
 
@@ -501,6 +620,10 @@ export class RouterService {
 
         if (outboundToPush && targetWorkerId) {
           this.trySendOutbound(targetWorkerId, outboundToPush);
+        }
+        if (subOutcome.trigger) {
+          await this.evaluateAndApplyTrigger(subOutcome.trigger);
+          await this.flushPendingNotifications();
         }
 
         return {
@@ -610,10 +733,30 @@ export class RouterService {
           });
         }
 
+        const trigger =
+          proposal.action === "ignore"
+            ? null
+            : this.enqueueTriggerTx(
+                fresh.taskId,
+                "external_event",
+                `evt_trig:${event.eventId}:${fresh.taskId}`,
+                proposal.summary ?? event.rawText ?? event.kind,
+                {
+                  eventId: event.eventId,
+                  kind: event.kind,
+                  source: event.source,
+                  action: proposal.action,
+                  summary: proposal.summary,
+                  payload: event.payload,
+                },
+                now,
+              );
+
         return {
           alreadyFinalized: false as const,
           routingStatus: nextStatus,
           taskId: fresh.taskId,
+          trigger,
         };
       });
 
@@ -626,6 +769,11 @@ export class RouterService {
           coalesced: false,
           routedBySubscription: false,
         };
+      }
+
+      if (grpOutcome.trigger) {
+        await this.evaluateAndApplyTrigger(grpOutcome.trigger);
+        await this.flushPendingNotifications();
       }
 
       this.schedulePendingTasks();
@@ -706,6 +854,11 @@ export class RouterService {
         deliverableSpecJson: JSON.stringify(plan.deliverableSpec),
         activeAttemptId: null,
         pendingInputRequestJson: null,
+        approvalGateJson: plan.approvalGate
+          ? JSON.stringify(plan.approvalGate)
+          : null,
+        approvedKeysJson: "[]",
+        revokedActionsJson: "[]",
         createdAt: now,
         updatedAt: now,
       });
@@ -732,9 +885,26 @@ export class RouterService {
         });
       }
 
+      const trigger = this.enqueueTriggerTx(
+        candidateTaskId,
+        "task_created",
+        `task_created:${candidateTaskId}`,
+        plan.title,
+        {
+          eventId: event.eventId,
+          kind: event.kind,
+          source: event.source,
+          phase: plan.phase,
+          goal: plan.goal,
+          payload: event.payload,
+        },
+        now,
+      );
+
       return {
         kind: "created" as const,
         taskId: candidateTaskId,
+        trigger,
       };
     });
 
@@ -747,6 +917,11 @@ export class RouterService {
         coalesced: false,
         routedBySubscription: false,
       };
+    }
+
+    if (createOutcome.kind === "created" && createOutcome.trigger) {
+      await this.evaluateAndApplyTrigger(createOutcome.trigger);
+      await this.flushPendingNotifications();
     }
 
     this.schedulePendingTasks();
@@ -1624,8 +1799,8 @@ export class RouterService {
 
     const decision = await this.evaluateVerification(pre.task, payload);
 
-    this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) return;
+    const resultTrigger = this.store.transaction(() => {
+      if (this.store.getMessage(msg.messageId)) return null;
       this.insertInboundMessageTx(
         workerId,
         pre.task.taskId,
@@ -1636,8 +1811,33 @@ export class RouterService {
         now,
       );
       this.applyVerifiedResultTx(pre.task.taskId, pre.att.attemptId, payload, decision, now);
+      const updatedTask = this.store.getTask(pre.task.taskId);
+      if (
+        !updatedTask ||
+        updatedTask.status === "CANCELLED" ||
+        updatedTask.status === "COMPLETED"
+      ) {
+        return null;
+      }
+      return this.enqueueTriggerTx(
+        pre.task.taskId,
+        "worker_result",
+        `result_trig:${pre.att.attemptId}:v${payload.inputVersion}`,
+        payload.conclusion,
+        {
+          attemptId: pre.att.attemptId,
+          inputVersion: payload.inputVersion,
+          phase: pre.att.phase,
+          verificationStatus: decision.status,
+          unresolvedCount: payload.unresolved.length,
+        },
+        now,
+      );
     });
 
+    if (resultTrigger) {
+      await this.evaluateAndApplyTrigger(resultTrigger);
+    }
     await this.flushPendingNotifications();
     return {
       messageId: newId("msg"),
@@ -1696,8 +1896,8 @@ export class RouterService {
 
     const decision = await this.evaluateVerification(pre.task, msg.result!);
 
-    this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) return;
+    const resultTrigger = this.store.transaction(() => {
+      if (this.store.getMessage(msg.messageId)) return null;
       this.insertInboundMessageTx(
         workerId,
         pre.task.taskId,
@@ -1721,8 +1921,33 @@ export class RouterService {
         decision,
         now,
       );
+      const updatedTask = this.store.getTask(pre.task.taskId);
+      if (
+        !updatedTask ||
+        updatedTask.status === "CANCELLED" ||
+        updatedTask.status === "COMPLETED"
+      ) {
+        return null;
+      }
+      return this.enqueueTriggerTx(
+        pre.task.taskId,
+        "worker_result",
+        `result_trig:${pre.att.attemptId}:v${msg.result!.inputVersion}`,
+        msg.result!.conclusion,
+        {
+          attemptId: pre.att.attemptId,
+          inputVersion: msg.result!.inputVersion,
+          phase: pre.att.phase,
+          verificationStatus: decision.status,
+          unresolvedCount: msg.result!.unresolved.length,
+        },
+        now,
+      );
     });
 
+    if (resultTrigger) {
+      await this.evaluateAndApplyTrigger(resultTrigger);
+    }
     await this.flushPendingNotifications();
     return {
       messageId: newId("msg"),
@@ -2026,7 +2251,7 @@ export class RouterService {
       });
 
       const updatedTask = this.store.getTask(taskId)!;
-      return this.prepareOutboundInputForActiveAttempt(
+      const prepared = this.prepareOutboundInputForActiveAttempt(
         updatedTask,
         nextVersion,
         req.content,
@@ -2034,6 +2259,27 @@ export class RouterService {
         req.replyToRequestId,
         now,
       );
+      const trigger =
+        !prepared.outbound && updatedTask.status !== "CANCELLED"
+          ? this.enqueueTriggerTx(
+              taskId,
+              "user_directive",
+              null,
+              req.content,
+              {
+                kind: "append_input",
+                content: req.content,
+                substantive: req.substantive,
+                inputVersion: nextVersion,
+                replyToRequestId: req.replyToRequestId,
+              },
+              now,
+            )
+          : null;
+      return {
+        ...prepared,
+        trigger,
+      };
     });
 
     if (txOut.outbound && txOut.workerId) {
@@ -2045,6 +2291,11 @@ export class RouterService {
         stage: sent ? "sent" : "pending",
         messageId: txOut.outbound.messageId,
       };
+    }
+
+    if (txOut.trigger) {
+      await this.evaluateAndApplyTrigger(txOut.trigger);
+      await this.flushPendingNotifications();
     }
 
     return {
@@ -2855,6 +3106,7 @@ export class RouterService {
     const now = nowDate.toISOString();
     const queriesToSend: Array<{ workerId: string; msg: AttemptQueryMessage }> =
       [];
+    const triggersToRun: TaskTriggerRecord[] = [];
 
     this.store.transaction(() => {
       const active = this.store.listAttemptsByStatuses([
@@ -2938,10 +3190,35 @@ export class RouterService {
           );
         }
       }
+
+      const dueTimers = this.store.listDueTimers(now);
+      for (const timer of dueTimers) {
+        this.store.updateTimerStatus(timer.timerId, "FIRED", now);
+        const trig = this.enqueueTriggerTx(
+          timer.taskId,
+          "timer_expired",
+          `timer:${timer.timerId}`,
+          timer.reason,
+          {
+            timerId: timer.timerId,
+            timerKey: timer.timerKey,
+            fireAt: timer.fireAt,
+            reason: timer.reason,
+            payload: safeParseJson<Record<string, unknown>>(timer.payloadJson, {}),
+          },
+          now,
+        );
+        if (trig) {
+          triggersToRun.push(trig);
+        }
+      }
     });
 
     for (const q of queriesToSend) {
       this.trySendOutbound(q.workerId, q.msg);
+    }
+    for (const trig of triggersToRun) {
+      await this.evaluateAndApplyTrigger(trig);
     }
     await this.flushPendingNotifications();
   }
@@ -3145,6 +3422,886 @@ export class RouterService {
       })),
       evidence,
     };
+  }
+
+  // ── Approval, Revocation & Pluggable Decision Policy ───────────────────────
+
+  async approveTask(
+    taskId: string,
+    req: ApproveTaskRequest,
+  ): Promise<ApproveTaskResult> {
+    const now = this.nowIso();
+
+    const txOut = this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new RouterNotFoundError(`task '${taskId}' not found`);
+      }
+      if (task.status === "CANCELLED" || task.status === "COMPLETED") {
+        throw new RouterConflictError(
+          `cannot approve task '${taskId}' in status '${task.status}'`,
+        );
+      }
+
+      const approvedKeys = safeParseJson<string[]>(task.approvedKeysJson, []);
+      if (!approvedKeys.includes(req.approvalKey)) {
+        approvedKeys.push(req.approvalKey);
+      }
+
+      const gate = safeParseJson<TaskApprovalGate | null>(
+        task.approvalGateJson,
+        null,
+      );
+      const nextGateJson =
+        gate && gate.key === req.approvalKey
+          ? null
+          : (task.approvalGateJson ?? null);
+
+      const contextObj = safeParseJson<Record<string, unknown>>(
+        task.contextJson,
+        {},
+      );
+      const approvals = Array.isArray(contextObj.approvals)
+        ? [...(contextObj.approvals as unknown[])]
+        : [];
+      approvals.push({
+        approvalKey: req.approvalKey,
+        approvedBy: req.approvedBy ?? null,
+        note: req.note ?? null,
+        at: now,
+      });
+
+      const nextStatus =
+        !this.plugins.hasDecisionPolicies() && task.status === "WAITING_INPUT"
+          ? "OPEN"
+          : task.status;
+
+      this.store.updateTask(taskId, {
+        approvedKeysJson: JSON.stringify(approvedKeys),
+        approvalGateJson: nextGateJson,
+        status: nextStatus,
+        contextJson: JSON.stringify({
+          ...contextObj,
+          approvals,
+        }),
+        updatedAt: now,
+      });
+
+      const trigger = this.enqueueTriggerTx(
+        taskId,
+        "user_directive",
+        null,
+        `approval:${req.approvalKey}`,
+        {
+          kind: "approval",
+          approvalKey: req.approvalKey,
+          approvedBy: req.approvedBy,
+          note: req.note,
+        },
+        now,
+      );
+
+      return {
+        task: this.store.getTask(taskId)!,
+        approvedKeys,
+        trigger,
+      };
+    });
+
+    if (txOut.trigger) {
+      await this.evaluateAndApplyTrigger(txOut.trigger);
+      await this.flushPendingNotifications();
+    }
+
+    return {
+      task: this.store.getTask(taskId)!,
+      approvedKeys: txOut.approvedKeys,
+      triggerId: txOut.trigger?.triggerId,
+    };
+  }
+
+  revokePermission(
+    taskId: string,
+    req: RevokePermissionRequest,
+  ): RevokePermissionResult {
+    const now = this.nowIso();
+
+    return this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new RouterNotFoundError(`task '${taskId}' not found`);
+      }
+
+      const revokedActions = safeParseJson<DecisionActionKind[]>(
+        task.revokedActionsJson,
+        [],
+      );
+      for (const act of req.actions ?? []) {
+        const parsedAct = DecisionActionKindSchema.safeParse(act);
+        if (parsedAct.success && !revokedActions.includes(parsedAct.data)) {
+          revokedActions.push(parsedAct.data);
+        }
+      }
+
+      const approvedKeys = safeParseJson<string[]>(task.approvedKeysJson, []);
+      const filteredKeys = req.approvalKeys?.length
+        ? approvedKeys.filter((k) => !req.approvalKeys!.includes(k))
+        : approvedKeys;
+
+      const contextObj = safeParseJson<Record<string, unknown>>(
+        task.contextJson,
+        {},
+      );
+      const revocations = Array.isArray(contextObj.revocations)
+        ? [...(contextObj.revocations as unknown[])]
+        : [];
+      revocations.push({
+        actions: req.actions ?? [],
+        approvalKeys: req.approvalKeys ?? [],
+        reason: req.reason,
+        at: now,
+      });
+
+      this.store.updateTask(taskId, {
+        revokedActionsJson: JSON.stringify(revokedActions),
+        approvedKeysJson: JSON.stringify(filteredKeys),
+        contextJson: JSON.stringify({
+          ...contextObj,
+          revocations,
+        }),
+        updatedAt: now,
+      });
+
+      return {
+        task: this.store.getTask(taskId)!,
+        revokedActions,
+        approvedKeys: filteredKeys,
+      };
+    });
+  }
+
+  private enqueueTriggerTx(
+    taskId: string,
+    kind: DecisionTriggerKind,
+    dedupKey: string | null,
+    summary: string | null,
+    payload: Record<string, unknown>,
+    now: string,
+  ): TaskTriggerRecord | null {
+    if (!this.plugins.hasDecisionPolicies()) {
+      return null;
+    }
+    if (dedupKey) {
+      const existing = this.store.getTriggerByDedupKey(dedupKey);
+      if (existing) {
+        return null;
+      }
+    }
+    const trigger: TaskTriggerRecord = {
+      triggerId: newId("trg"),
+      taskId,
+      kind,
+      dedupKey,
+      summary,
+      payloadJson: JSON.stringify(payload),
+      status: "PENDING",
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.insertTrigger(trigger);
+    return trigger;
+  }
+
+  private computeAllowedActions(
+    task: TaskRecord,
+    latestAttempt: AttemptRecord | undefined,
+  ): DecisionActionKind[] {
+    if (task.status === "CANCELLED" || task.status === "COMPLETED") {
+      return [];
+    }
+
+    const revoked = new Set(
+      safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []),
+    );
+    const approvedKeys = new Set(
+      safeParseJson<string[]>(task.approvedKeysJson, []),
+    );
+    const gate = safeParseJson<TaskApprovalGate | null>(
+      task.approvalGateJson,
+      null,
+    );
+    const gateLockedActions = new Set<DecisionActionKind>();
+    if (gate && !approvedKeys.has(gate.key)) {
+      for (const act of gate.requiredForActions ?? ["dispatch_phase"]) {
+        gateLockedActions.add(act);
+      }
+    }
+
+    const hasLiveAttempt =
+      task.activeAttemptId !== null &&
+      (() => {
+        const active = this.store.getAttempt(task.activeAttemptId);
+        return (
+          active !== undefined &&
+          active.status !== "COMPLETED" &&
+          active.status !== "FAILED" &&
+          active.status !== "CANCELLED"
+        );
+      })();
+
+    const candidate: DecisionActionKind[] = [
+      "noop",
+      "notify",
+      "schedule_timer",
+      "wait_approval",
+    ];
+    if (!hasLiveAttempt) {
+      candidate.push("dispatch_phase", "rework");
+    }
+    if (
+      task.status === "VERIFYING" &&
+      latestAttempt &&
+      latestAttempt.status === "COMPLETED" &&
+      latestAttempt.resultJson !== null
+    ) {
+      candidate.push("reverify_result");
+    }
+    if (task.status === "OPEN" || task.status === "VERIFYING") {
+      candidate.push("complete_task");
+    }
+
+    return candidate.filter(
+      (act) => !revoked.has(act) && !gateLockedActions.has(act),
+    );
+  }
+
+  private buildDecisionPolicyContext(
+    trigger: TaskTriggerRecord,
+    task: TaskRecord,
+  ): DecisionPolicyContext {
+    const attempts = this.store.listAttemptsByTask(task.taskId);
+    const latestAttempt =
+      attempts.length > 0 ? attempts[attempts.length - 1] : undefined;
+    const latestCompletedWithResult = [...attempts]
+      .reverse()
+      .find((a) => a.resultJson !== null);
+
+    const pendingApprovalRaw = safeParseJson<TaskApprovalGate | null>(
+      task.approvalGateJson,
+      null,
+    );
+    const approvedKeys = safeParseJson<string[]>(task.approvedKeysJson, []);
+    const pendingApproval =
+      pendingApprovalRaw && !approvedKeys.includes(pendingApprovalRaw.key)
+        ? pendingApprovalRaw
+        : undefined;
+
+    return {
+      trigger: {
+        triggerId: trigger.triggerId,
+        kind: trigger.kind,
+        occurredAt: trigger.createdAt,
+        summary: trigger.summary ?? undefined,
+        payload: safeParseJson<Record<string, unknown>>(trigger.payloadJson, {}),
+      },
+      task: {
+        ...this.buildWorkPluginContext(task),
+        authScope: safeParseJson(task.authScopeJson, {
+          mode: "read_only",
+          allowedResources: [],
+          allowedActions: [],
+          forbiddenActions: [],
+        }),
+        activeAttemptId: task.activeAttemptId,
+        approvedKeys,
+        revokedActions: safeParseJson<DecisionActionKind[]>(
+          task.revokedActionsJson,
+          [],
+        ),
+        pendingApproval,
+      },
+      allowedActions: this.computeAllowedActions(task, latestAttempt),
+      latestResult: latestCompletedWithResult
+        ? {
+            attemptId: latestCompletedWithResult.attemptId,
+            inputVersion: latestCompletedWithResult.dispatchedInputVersion,
+            payload: JSON.parse(
+              latestCompletedWithResult.resultJson!,
+            ) as AttemptResultPayload,
+            verification: latestCompletedWithResult.verificationJson
+              ? (JSON.parse(
+                  latestCompletedWithResult.verificationJson,
+                ) as VerificationDecision)
+              : undefined,
+          }
+        : undefined,
+    };
+  }
+
+  private recordDecisionAuditTx(
+    entry: Omit<TaskDecisionRecord, "decisionId" | "createdAt">,
+    triggerStatus: "PROCESSED" | "FAILED",
+    triggerError: string | null,
+    now: string,
+  ): void {
+    this.store.insertDecision({
+      decisionId: newId("dec"),
+      createdAt: now,
+      ...entry,
+    });
+    this.store.updateTriggerStatus(
+      entry.triggerId,
+      triggerStatus,
+      triggerError,
+      now,
+    );
+  }
+
+  private async evaluateAndApplyTrigger(
+    trigger: TaskTriggerRecord,
+  ): Promise<void> {
+    const initialTask = this.store.getTask(trigger.taskId);
+    if (
+      !initialTask ||
+      initialTask.status === "CANCELLED" ||
+      initialTask.status === "COMPLETED"
+    ) {
+      this.store.updateTriggerStatus(
+        trigger.triggerId,
+        "PROCESSED",
+        "task_not_active",
+        this.nowIso(),
+      );
+      return;
+    }
+
+    const ctx = this.buildDecisionPolicyContext(trigger, initialTask);
+    const policy = this.plugins.matchDecisionPolicy(ctx);
+    if (!policy) {
+      this.store.updateTriggerStatus(
+        trigger.triggerId,
+        "PROCESSED",
+        null,
+        this.nowIso(),
+      );
+      return;
+    }
+
+    let rawProposal: unknown;
+    let timerHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      rawProposal = await Promise.race([
+        Promise.resolve(policy.decide(ctx)),
+        new Promise<never>((_, reject) => {
+          timerHandle = setTimeout(() => {
+            reject(
+              new Error(
+                `decision policy '${policy.name}' timed out after ${this.decisionTimeoutMs}ms`,
+              ),
+            );
+          }, this.decisionTimeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      const now = this.nowIso();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.store.transaction(() => {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: initialTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: initialTask.inputVersion,
+            proposedAction: "unknown",
+            status: "failed",
+            reason: "policy_error_or_timeout",
+            payloadJson: "{}",
+            error: errMsg,
+          },
+          "FAILED",
+          errMsg,
+          now,
+        );
+      });
+      return;
+    } finally {
+      if (timerHandle) clearTimeout(timerHandle);
+    }
+
+    const parsed = DecisionProposalSchema.safeParse(rawProposal);
+    if (!parsed.success) {
+      const now = this.nowIso();
+      const errMsg = JSON.stringify(parsed.error.flatten());
+      const attemptedAction =
+        rawProposal &&
+        typeof rawProposal === "object" &&
+        "action" in rawProposal &&
+        typeof (rawProposal as { action?: unknown }).action === "string"
+          ? (rawProposal as { action: string }).action
+          : "invalid";
+      this.store.transaction(() => {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: initialTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: initialTask.inputVersion,
+            proposedAction: attemptedAction,
+            status: "rejected",
+            reason: "invalid_proposal_schema",
+            payloadJson: JSON.stringify(rawProposal ?? null),
+            error: errMsg,
+          },
+          "FAILED",
+          "invalid_proposal_schema",
+          now,
+        );
+      });
+      return;
+    }
+
+    const proposal: DecisionProposal = parsed.data;
+    const actionKey = proposal.idempotencyKey
+      ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
+      : null;
+
+    const now = this.nowIso();
+    const txOut = this.store.transaction(() => {
+      const freshTask = this.store.getTask(trigger.taskId);
+      const latestAttempts = this.store.listAttemptsByTask(trigger.taskId);
+      const latestAttempt =
+        latestAttempts.length > 0
+          ? latestAttempts[latestAttempts.length - 1]
+          : undefined;
+
+      if (
+        !freshTask ||
+        freshTask.status === "CANCELLED" ||
+        freshTask.status === "COMPLETED"
+      ) {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: trigger.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: freshTask?.inputVersion ?? initialTask.inputVersion,
+            proposedAction: proposal.action,
+            status: "stale",
+            reason: `task_status_${freshTask?.status ?? "missing"}`,
+            payloadJson: JSON.stringify(proposal),
+            error: null,
+          },
+          "PROCESSED",
+          null,
+          now,
+        );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      if (proposal.expectedInputVersion !== freshTask.inputVersion) {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: freshTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: freshTask.inputVersion,
+            proposedAction: proposal.action,
+            status: "stale",
+            reason: `stale_input_version:expected_${proposal.expectedInputVersion}_actual_${freshTask.inputVersion}`,
+            payloadJson: JSON.stringify(proposal),
+            error: null,
+          },
+          "PROCESSED",
+          null,
+          now,
+        );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      if (actionKey && this.store.getDecisionByActionKey(actionKey)) {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: freshTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: freshTask.inputVersion,
+            proposedAction: proposal.action,
+            status: "duplicate",
+            reason: `duplicate_action_key:${actionKey}`,
+            payloadJson: JSON.stringify(proposal),
+            error: null,
+          },
+          "PROCESSED",
+          null,
+          now,
+        );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      const freshAllowed = this.computeAllowedActions(freshTask, latestAttempt);
+      if (!freshAllowed.includes(proposal.action)) {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: freshTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: freshTask.inputVersion,
+            proposedAction: proposal.action,
+            status: "rejected",
+            reason: `action_not_allowed:${proposal.action}`,
+            payloadJson: JSON.stringify(proposal),
+            error: `allowedActions=${JSON.stringify(freshAllowed)}`,
+          },
+          "PROCESSED",
+          null,
+          now,
+        );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      if (proposal.action === "reverify_result") {
+        if (!proposal.reverify) {
+          this.recordDecisionAuditTx(
+            {
+              actionKey: null,
+              triggerId: trigger.triggerId,
+              taskId: freshTask.taskId,
+              policyName: policy.name,
+              triggerKind: trigger.kind,
+              inputVersion: freshTask.inputVersion,
+              proposedAction: proposal.action,
+              status: "rejected",
+              reason: "missing_reverify_spec",
+              payloadJson: JSON.stringify(proposal),
+              error: "reverify proposal requires attemptId and expectedInputVersion",
+            },
+            "FAILED",
+            "missing_reverify_spec",
+            now,
+          );
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        return {
+          outcome: "run_reverify" as const,
+          needSchedule: false,
+          attemptId: proposal.reverify.attemptId,
+          expectedInputVersion: proposal.reverify.expectedInputVersion,
+        };
+      }
+
+      let needSchedule = false;
+      const rejectPayload = (reason: string, errMsg: string) => {
+        this.recordDecisionAuditTx(
+          {
+            actionKey: null,
+            triggerId: trigger.triggerId,
+            taskId: freshTask.taskId,
+            policyName: policy.name,
+            triggerKind: trigger.kind,
+            inputVersion: freshTask.inputVersion,
+            proposedAction: proposal.action,
+            status: "rejected",
+            reason,
+            payloadJson: JSON.stringify(proposal),
+            error: errMsg,
+          },
+          "FAILED",
+          reason,
+          now,
+        );
+      };
+
+      switch (proposal.action) {
+        case "noop":
+          break;
+
+        case "wait_approval": {
+          if (!proposal.approvalPrompt) {
+            rejectPayload(
+              "missing_approval_prompt",
+              "wait_approval requires approvalPrompt",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          const gate: TaskApprovalGate = {
+            key:
+              proposal.approvalPrompt.approvalKey ??
+              `approve_${freshTask.phase}_v${freshTask.inputVersion}`,
+            prompt: proposal.approvalPrompt.prompt,
+            requiredForActions: proposal.approvalPrompt.requiredForActions ?? [
+              "dispatch_phase",
+            ],
+          };
+          this.store.updateTask(freshTask.taskId, {
+            approvalGateJson: JSON.stringify(gate),
+            status: "WAITING_INPUT",
+            updatedAt: now,
+          });
+          this.insertNotificationTx(
+            {
+              idempotencyKey:
+                actionKey ??
+                `approval_wait:${freshTask.taskId}:${gate.key}`,
+              taskId: freshTask.taskId,
+              kind: "needs_input",
+              summary: gate.prompt,
+              details: {
+                approvalKey: gate.key,
+                requiredForActions: gate.requiredForActions,
+              },
+            },
+            now,
+          );
+          break;
+        }
+
+        case "dispatch_phase": {
+          if (!proposal.nextPhase) {
+            rejectPayload(
+              "missing_next_phase",
+              "dispatch_phase requires nextPhase",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          const ctxObj = safeParseJson<Record<string, unknown>>(
+            freshTask.contextJson,
+            {},
+          );
+          const mergedCtx = proposal.nextPhase.contextPatch
+            ? { ...ctxObj, ...proposal.nextPhase.contextPatch }
+            : ctxObj;
+
+          this.store.updateTask(freshTask.taskId, {
+            phase: proposal.nextPhase.phase,
+            goal: proposal.nextPhase.goal,
+            authScopeJson: proposal.nextPhase.authScope
+              ? JSON.stringify(proposal.nextPhase.authScope)
+              : freshTask.authScopeJson,
+            requiredResourcesJson: proposal.nextPhase.requiredResources
+              ? JSON.stringify(proposal.nextPhase.requiredResources)
+              : freshTask.requiredResourcesJson,
+            deliverableSpecJson: proposal.nextPhase.deliverableSpec
+              ? JSON.stringify(proposal.nextPhase.deliverableSpec)
+              : freshTask.deliverableSpecJson,
+            contextJson: JSON.stringify(mergedCtx),
+            approvalGateJson: null,
+            status: "OPEN",
+            updatedAt: now,
+          });
+          needSchedule = true;
+          break;
+        }
+
+        case "rework": {
+          if (!proposal.reworkInstructions) {
+            rejectPayload(
+              "missing_rework_instructions",
+              "rework requires reworkInstructions",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          const ctxObj = safeParseJson<Record<string, unknown>>(
+            freshTask.contextJson,
+            {},
+          );
+          const history = Array.isArray(ctxObj.reworkHistory)
+            ? [...(ctxObj.reworkHistory as unknown[])]
+            : [];
+          history.push({
+            instructions: proposal.reworkInstructions,
+            reason: proposal.reason,
+            at: now,
+          });
+          this.store.updateTask(freshTask.taskId, {
+            contextJson: JSON.stringify({
+              ...ctxObj,
+              reworkInstructions: proposal.reworkInstructions,
+              reworkHistory: history,
+            }),
+            status: "OPEN",
+            updatedAt: now,
+          });
+          needSchedule = true;
+          break;
+        }
+
+        case "schedule_timer": {
+          if (
+            !proposal.timer ||
+            (!proposal.timer.delayMs && !proposal.timer.fireAt)
+          ) {
+            rejectPayload(
+              "missing_timer_spec",
+              "schedule_timer requires delayMs or fireAt",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          const fireAt =
+            proposal.timer.fireAt ??
+            new Date(
+              this.nowFn().getTime() + proposal.timer.delayMs!,
+            ).toISOString();
+          const timerKey =
+            proposal.timer.timerKey ??
+            `${freshTask.taskId}:${trigger.triggerId}:timer`;
+          this.store.upsertTimer({
+            timerId: newId("tmr"),
+            timerKey,
+            taskId: freshTask.taskId,
+            fireAt,
+            reason: proposal.timer.reason,
+            payloadJson: JSON.stringify(proposal.timer.payload ?? {}),
+            status: "SCHEDULED",
+            createdAt: now,
+            updatedAt: now,
+          });
+          break;
+        }
+
+        case "notify": {
+          if (!proposal.notification) {
+            rejectPayload(
+              "missing_notification_spec",
+              "notify requires notification",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          this.insertNotificationTx(
+            {
+              idempotencyKey: actionKey ?? `dec_notify:${trigger.triggerId}`,
+              taskId: freshTask.taskId,
+              kind: proposal.notification.kind ?? "result_ready",
+              summary: proposal.notification.summary,
+              details: {
+                policyName: policy.name,
+                triggerId: trigger.triggerId,
+                reason: proposal.reason,
+              },
+            },
+            now,
+          );
+          break;
+        }
+
+        case "complete_task": {
+          this.store.updateTask(freshTask.taskId, {
+            status: "COMPLETED",
+            updatedAt: now,
+          });
+          break;
+        }
+      }
+
+      this.recordDecisionAuditTx(
+        {
+          actionKey,
+          triggerId: trigger.triggerId,
+          taskId: freshTask.taskId,
+          policyName: policy.name,
+          triggerKind: trigger.kind,
+          inputVersion: freshTask.inputVersion,
+          proposedAction: proposal.action,
+          status: "applied",
+          reason: proposal.reason,
+          payloadJson: JSON.stringify(proposal),
+          error: null,
+        },
+        "PROCESSED",
+        null,
+        now,
+      );
+
+      return { outcome: "done" as const, needSchedule };
+    });
+
+    if (txOut.outcome === "run_reverify") {
+      try {
+        const reverifyOut = await this.reverifyAttempt(trigger.taskId, {
+          attemptId: txOut.attemptId,
+          expectedInputVersion: txOut.expectedInputVersion,
+        });
+        const finishNow = this.nowIso();
+        this.store.transaction(() => {
+          const freshTask = this.store.getTask(trigger.taskId);
+          const dup = actionKey
+            ? this.store.getDecisionByActionKey(actionKey)
+            : undefined;
+          const status = dup
+            ? "duplicate"
+            : reverifyOut.decision.status === "stale"
+              ? "stale"
+              : "applied";
+          this.recordDecisionAuditTx(
+            {
+              actionKey: status === "applied" ? actionKey : null,
+              triggerId: trigger.triggerId,
+              taskId: trigger.taskId,
+              policyName: policy.name,
+              triggerKind: trigger.kind,
+              inputVersion:
+                freshTask?.inputVersion ?? initialTask.inputVersion,
+              proposedAction: proposal.action,
+              status,
+              reason:
+                status === "stale"
+                  ? reverifyOut.decision.summary
+                  : proposal.reason,
+              payloadJson: JSON.stringify({
+                ...proposal,
+                reverifyDecision: reverifyOut.decision.status,
+              }),
+              error: null,
+            },
+            "PROCESSED",
+            null,
+            finishNow,
+          );
+        });
+      } catch (err) {
+        const errNow = this.nowIso();
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.store.transaction(() => {
+          const freshTask = this.store.getTask(trigger.taskId);
+          this.recordDecisionAuditTx(
+            {
+              actionKey: null,
+              triggerId: trigger.triggerId,
+              taskId: trigger.taskId,
+              policyName: policy.name,
+              triggerKind: trigger.kind,
+              inputVersion:
+                freshTask?.inputVersion ?? initialTask.inputVersion,
+              proposedAction: proposal.action,
+              status: "failed",
+              reason: "reverify_failed",
+              payloadJson: JSON.stringify(proposal),
+              error: errMsg,
+            },
+            "FAILED",
+            errMsg,
+            errNow,
+          );
+        });
+      }
+      return;
+    }
+
+    if (txOut.needSchedule) {
+      this.schedulePendingTasks();
+    }
   }
 }
 

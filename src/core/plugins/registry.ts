@@ -2,6 +2,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
   AxonPlugin,
+  DecisionPolicy,
+  DecisionPolicyContext,
   InboundEvent,
   Notifier,
   PluginContext,
@@ -10,12 +12,14 @@ import type {
 } from "../../sdk/index.js";
 
 /**
- * Holds Router-process plugins (SourceAdapters, WorkPlugins, Notifiers).
+ * Holds Router-process plugins (SourceAdapters, WorkPlugins, DecisionPolicies, Notifiers).
  */
 export class PluginRegistry {
   private readonly sources = new Map<string, SourceAdapter>();
   private readonly workPlugins: WorkPlugin[] = [];
   private readonly workPluginNames = new Set<string>();
+  private readonly decisionPolicies: DecisionPolicy[] = [];
+  private readonly decisionPolicyNames = new Set<string>();
   private readonly notifiers = new Map<string, Notifier>();
 
   async use(plugin: AxonPlugin): Promise<void> {
@@ -30,6 +34,15 @@ export class PluginRegistry {
         } else {
           this.workPluginNames.add(wp.name);
           this.workPlugins.push(wp);
+        }
+      },
+      registerDecisionPolicy: (dp) => {
+        if (this.decisionPolicyNames.has(dp.name)) {
+          const idx = this.decisionPolicies.findIndex((p) => p.name === dp.name);
+          if (idx >= 0) this.decisionPolicies[idx] = dp;
+        } else {
+          this.decisionPolicyNames.add(dp.name);
+          this.decisionPolicies.push(dp);
         }
       },
       registerNotifier: (notifier) => {
@@ -72,6 +85,14 @@ export class PluginRegistry {
 
   matchWorkPlugin(event: InboundEvent): WorkPlugin | undefined {
     return this.workPlugins.find((p) => p.matches(event));
+  }
+
+  matchDecisionPolicy(ctx: DecisionPolicyContext): DecisionPolicy | undefined {
+    return this.decisionPolicies.find((p) => (p.matches ? p.matches(ctx) : true));
+  }
+
+  hasDecisionPolicies(): boolean {
+    return this.decisionPolicies.length > 0;
   }
 
   listNotifiers(): Notifier[] {

@@ -13,11 +13,11 @@ AXON is organized as a single ESM package with **three explicit subpath exports*
 | Export | Source | Purpose |
 | :--- | :--- | :--- |
 | `axon/protocol` | [src/protocol/](../src/protocol/index.ts) | Pure cross-process wire schemas (Zod) & inferred TypeScript types (`TaskPacket`, `WorkerCapabilities`, `AuthScope`, `EvidenceRef`, `ArtifactRef`, `WorkerToRouterMessage`, `RouterToWorkerMessage`, HTTP sync/control payloads). No SQLite records or internal state-machine logic. |
-| `axon/sdk` | [src/sdk/](../src/sdk/index.ts) | Router-process plugin interfaces only: `definePlugin`, `SourceAdapter`, `WorkPlugin`, `Notifier`. `WorkerAdapter` does **not** live here. |
+| `axon/sdk` | [src/sdk/](../src/sdk/index.ts) | Router-process plugin interfaces only: `definePlugin`, `SourceAdapter`, `WorkPlugin`, `DecisionPolicy`, `Notifier`. `WorkerAdapter` does **not** live here. |
 | `axon/worker-sdk` | [src/worker-sdk/](../src/worker-sdk/index.ts) | Worker-side runtime client (`WorkerClient`, `FileWorkerStateStore`) and `WorkerAdapter` contract (including `attachAttempt` for post-restart recovery). All workers connect outbound to Router over the single WS/HTTP protocol. |
 
 Internal core modules live under `src/core/`:
-- [src/core/store/sqlite-store.ts](../src/core/store/sqlite-store.ts): On-disk SQLite WAL persistence via `Store` interface (`events`, `tasks`, `attempts`, `subscriptions`, `messages`, `workers`, `artifacts`, `notifications`).
+- [src/core/store/sqlite-store.ts](../src/core/store/sqlite-store.ts): On-disk SQLite WAL persistence via `Store` interface (`events`, `tasks`, `attempts`, `subscriptions`, `messages`, `workers`, `artifacts`, `notifications`, `task_triggers`, `task_timers`, `task_decisions`).
 - [src/core/router/router-service.ts](../src/core/router/router-service.ts): Single authoritative state machine, event dedup/grouping/subscription router, scheduler, reconciliation engine, and supervisor.
 - [src/core/server/http-ws-server.ts](../src/core/server/http-ws-server.ts): Single-port HTTP(S) + WS(S) server sharing protocol semantics and delegating directly to `RouterService`.
 - [src/core/plugins/registry.ts](../src/core/plugins/registry.ts): Dynamic plugin loader (`use()` and `loadFromPaths()`).
@@ -73,5 +73,5 @@ Inbound Sources (Alert / IM / iCafe / CLI)
 ## 4. Extending AXON for Private / Internal Environments
 
 Keep the open-source `AXON` repository free of internal company endpoints or credentials:
-- **Router-side extensions (`axon/sdk`)**: Implement `SourceAdapter` (e.g. internal alert/ticket webhooks), `WorkPlugin` (e.g. team SOP phases & verification rules), and `Notifier` (e.g. internal IM cards) in a private package and pass `--plugin <path>` to `axon router start`.
+- **Router-side extensions (`axon/sdk`)**: Implement `SourceAdapter` (e.g. internal alert/ticket webhooks), `WorkPlugin` (e.g. team SOP phases & verification rules), `DecisionPolicy` (optional Router-verified next-step orchestration), and `Notifier` (e.g. internal IM cards) in a private package and pass `--plugin <path>` to `axon router start`.
 - **Worker-side adapters (`axon/worker-sdk`)**: Wrap internal runtimes (e.g. FlowerAI or local Codex) in a `WorkerAdapter` and run `WorkerClient` on the machine/network that has access to that runtime.
