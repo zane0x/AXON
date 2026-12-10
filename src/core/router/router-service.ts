@@ -1007,6 +1007,13 @@ export class RouterService {
         };
       }
 
+      const initialRequiresVerification =
+        plan.requiresVerification ?? plugin.requiresVerification ?? true;
+      const initialContext =
+        initialRequiresVerification === false
+          ? { ...plan.context, __requiresVerification: false }
+          : plan.context;
+
       this.store.insertTask({
         taskId: candidateTaskId,
         pluginName: plugin.name,
@@ -1021,7 +1028,7 @@ export class RouterService {
           plan.requiredCapabilities ?? {},
         ),
         authScopeJson: JSON.stringify(plan.authScope),
-        contextJson: JSON.stringify(plan.context),
+        contextJson: JSON.stringify(initialContext),
         deliverableSpecJson: JSON.stringify(plan.deliverableSpec),
         activeAttemptId: null,
         pendingInputRequestJson: null,
@@ -2342,7 +2349,7 @@ export class RouterService {
 
     // 2. Re-check superseded attempt inside transaction
     if (
-      (task.activeAttemptId !== null && task.activeAttemptId !== attemptId) ||
+      this.isAttemptSupersededTx(task, att) ||
       (task.status === "COMPLETED" && task.activeAttemptId !== attemptId)
     ) {
       const supersededDecision: VerificationDecision = {
@@ -2927,7 +2934,7 @@ export class RouterService {
         };
       }
 
-      if (task.activeAttemptId !== null && task.activeAttemptId !== att.attemptId) {
+      if (this.isAttemptSupersededTx(task, att)) {
         const supersededDecision: VerificationDecision = {
           status: "stale",
           summary:
@@ -3100,7 +3107,7 @@ export class RouterService {
         };
       }
 
-      if (task.activeAttemptId !== null && task.activeAttemptId !== att.attemptId) {
+      if (this.isAttemptSupersededTx(task, att)) {
         const supersededDecision: VerificationDecision = {
           status: "stale",
           summary:
@@ -4170,9 +4177,64 @@ export class RouterService {
     return trigger;
   }
 
+  private getCurrentVerifiableAttempt(
+    task: TaskRecord,
+    attempts: AttemptRecord[],
+  ): AttemptRecord | undefined {
+    const withResults = [...attempts]
+      .reverse()
+      .filter((a) => a.resultJson !== null);
+    for (const candidate of withResults) {
+      if (!this.isAttemptSupersededTx(task, candidate, attempts)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  private isAttemptSupersededTx(
+    task: TaskRecord,
+    att: AttemptRecord,
+    preloadedAttempts?: AttemptRecord[],
+  ): boolean {
+    if (task.activeAttemptId !== null && task.activeAttemptId !== att.attemptId) {
+      return true;
+    }
+    const attempts =
+      preloadedAttempts ?? this.store.listAttemptsByTask(task.taskId);
+    const idx = attempts.findIndex((a) => a.attemptId === att.attemptId);
+    if (idx === -1) return false;
+    for (let i = idx + 1; i < attempts.length; i++) {
+      const later = attempts[i];
+      if (
+        later.resultJson !== null ||
+        later.status === "DISPATCHING" ||
+        later.status === "RUNNING" ||
+        later.status === "WAITING_INPUT" ||
+        later.status === "NEEDS_RECONCILE" ||
+        later.status === "UNKNOWN"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private taskRequiresVerification(task: TaskRecord): boolean {
+    const ctxObj = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+    if (typeof ctxObj.__requiresVerification === "boolean") {
+      return ctxObj.__requiresVerification;
+    }
+    const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    if (plugin && typeof plugin.requiresVerification === "boolean") {
+      return plugin.requiresVerification;
+    }
+    return true;
+  }
+
   private computeAllowedActions(
     task: TaskRecord,
-    latestAttempt: AttemptRecord | undefined,
+    _latestAttempt: AttemptRecord | undefined,
   ): DecisionActionKind[] {
     if (task.status === "CANCELLED" || task.status === "COMPLETED") {
       return [];
@@ -4207,6 +4269,12 @@ export class RouterService {
         );
       })();
 
+    const attempts = this.store.listAttemptsByTask(task.taskId);
+    const currentVerifiableAttempt = this.getCurrentVerifiableAttempt(
+      task,
+      attempts,
+    );
+
     const candidate: DecisionActionKind[] = [
       "noop",
       "notify",
@@ -4218,14 +4286,29 @@ export class RouterService {
     }
     if (
       task.status === "VERIFYING" &&
-      latestAttempt &&
-      latestAttempt.status === "COMPLETED" &&
-      latestAttempt.resultJson !== null
+      currentVerifiableAttempt &&
+      currentVerifiableAttempt.status === "COMPLETED" &&
+      currentVerifiableAttempt.resultJson !== null
     ) {
       candidate.push("reverify_result");
     }
-    if (task.status === "OPEN" || task.status === "VERIFYING") {
-      candidate.push("complete_task");
+
+    const requiresVerification = this.taskRequiresVerification(task);
+    if (!requiresVerification) {
+      if (task.status === "OPEN" || task.status === "VERIFYING") {
+        candidate.push("complete_task");
+      }
+    } else if (currentVerifiableAttempt?.verificationJson) {
+      const latestVerification = safeParseJson<VerificationDecision | null>(
+        currentVerifiableAttempt.verificationJson,
+        null,
+      );
+      if (
+        latestVerification?.status === "verified" &&
+        currentVerifiableAttempt.dispatchedInputVersion === task.inputVersion
+      ) {
+        candidate.push("complete_task");
+      }
     }
 
     return candidate.filter(
@@ -4240,9 +4323,10 @@ export class RouterService {
     const attempts = this.store.listAttemptsByTask(task.taskId);
     const latestAttempt =
       attempts.length > 0 ? attempts[attempts.length - 1] : undefined;
-    const latestCompletedWithResult = [...attempts]
-      .reverse()
-      .find((a) => a.resultJson !== null);
+    const currentVerifiableAttempt = this.getCurrentVerifiableAttempt(
+      task,
+      attempts,
+    );
 
     const pendingApprovalRaw = safeParseJson<TaskApprovalGate | null>(
       task.approvalGateJson,
@@ -4279,16 +4363,16 @@ export class RouterService {
         pendingApproval,
       },
       allowedActions: this.computeAllowedActions(task, latestAttempt),
-      latestResult: latestCompletedWithResult
+      latestResult: currentVerifiableAttempt
         ? {
-            attemptId: latestCompletedWithResult.attemptId,
-            inputVersion: latestCompletedWithResult.dispatchedInputVersion,
+            attemptId: currentVerifiableAttempt.attemptId,
+            inputVersion: currentVerifiableAttempt.dispatchedInputVersion,
             payload: JSON.parse(
-              latestCompletedWithResult.resultJson!,
+              currentVerifiableAttempt.resultJson!,
             ) as AttemptResultPayload,
-            verification: latestCompletedWithResult.verificationJson
+            verification: currentVerifiableAttempt.verificationJson
               ? (JSON.parse(
-                  latestCompletedWithResult.verificationJson,
+                  currentVerifiableAttempt.verificationJson,
                 ) as VerificationDecision)
               : undefined,
           }

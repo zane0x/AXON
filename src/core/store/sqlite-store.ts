@@ -462,7 +462,7 @@ export class SqliteStore implements Store {
   listAttemptsByTask(taskId: string): AttemptRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM attempts WHERE task_id = ? ORDER BY created_at ASC",
+        "SELECT * FROM attempts WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapAttempt);

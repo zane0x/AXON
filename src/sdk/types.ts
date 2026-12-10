@@ -59,6 +59,7 @@ export interface TaskPlan {
   deliverableSpec: DeliverableSpec;
   context: Record<string, unknown>;
   approvalGate?: TaskApprovalGate;
+  requiresVerification?: boolean;
 }
 
 export interface WorkPluginAttemptView {
@@ -107,6 +108,7 @@ export interface VerificationDecision {
  */
 export interface WorkPlugin {
   readonly name: string;
+  readonly requiresVerification?: boolean;
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;
