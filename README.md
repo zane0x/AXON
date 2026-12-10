@@ -2,7 +2,9 @@
 
 # AXON
 
-**Durable AI Agent Control Plane & Cross-Device Task Router for Long-Running Engineering Work**
+**Agent eXecution & Orchestration Network**
+
+_Durable AI Agent Control Plane & Cross-Device Task Router for Long-Running Engineering Work_
 
 **English** | [简体中文](./README.zh-CN.md)
 

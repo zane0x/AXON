@@ -2,7 +2,9 @@
 
 # AXON
 
-**面向长生命周期工程任务的持久化 AI Agent 控制面与跨设备任务路由器**
+**Agent eXecution & Orchestration Network**
+
+_面向长生命周期工程任务的持久化 AI Agent 控制面与跨设备任务路由器_
 
 [English](./README.md) | **简体中文**
 

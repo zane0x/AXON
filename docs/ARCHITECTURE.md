@@ -1,4 +1,4 @@
-# AXON Architecture (SPA Task Router & Control Plane)
+# AXON Architecture (Agent eXecution & Orchestration Network)
 
 AXON is an open-source, TypeScript (Node 22 ESM) **Super Personal Agent (SPA) Task Router & Control Plane**.
 
