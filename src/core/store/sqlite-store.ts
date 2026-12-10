@@ -1,0 +1,847 @@
+import fs from "node:fs";
+import path from "node:path";
+import Database from "better-sqlite3";
+import type {
+  ArtifactRecord,
+  AttemptRecord,
+  AttemptStatus,
+  EventRecord,
+  MessageDeliveryState,
+  MessageRecord,
+  NotificationRecord,
+  NotificationStatus,
+  Store,
+  SubscriptionRecord,
+  TaskRecord,
+  WorkerRecord,
+} from "./types.js";
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS events (
+  event_id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  dedup_key TEXT UNIQUE,
+  group_key TEXT,
+  subscription_key TEXT,
+  payload_json TEXT NOT NULL,
+  raw_text TEXT,
+  task_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id TEXT PRIMARY KEY,
+  plugin_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  status TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  group_key TEXT,
+  required_resources_json TEXT NOT NULL,
+  required_capabilities_json TEXT NOT NULL,
+  auth_scope_json TEXT NOT NULL,
+  context_json TEXT NOT NULL,
+  deliverable_spec_json TEXT NOT NULL,
+  active_attempt_id TEXT,
+  pending_input_request_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_group_status ON tasks(group_key, status);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  attempt_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  worker_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  status TEXT NOT NULL,
+  execution_handle TEXT,
+  dispatched_input_version INTEGER NOT NULL,
+  accepted_input_version INTEGER NOT NULL,
+  packet_json TEXT NOT NULL,
+  last_heartbeat_at TEXT,
+  last_progress_at TEXT,
+  last_checkpoint_id TEXT,
+  evidence_json TEXT NOT NULL,
+  result_json TEXT,
+  verification_json TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_worker_status ON attempts(worker_id, status);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  subscription_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  match_type TEXT NOT NULL,
+  match_key TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscriptions_lookup ON subscriptions(match_type, match_key, active);
+
+CREATE TABLE IF NOT EXISTS messages (
+  message_id TEXT PRIMARY KEY,
+  direction TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  task_id TEXT,
+  attempt_id TEXT,
+  msg_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  delivery_state TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_outbound ON messages(direction, worker_id, delivery_state, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS workers (
+  worker_id TEXT PRIMARY KEY,
+  runtime TEXT NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  online INTEGER NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  artifact_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  uri TEXT NOT NULL,
+  summary TEXT,
+  sha256 TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  notification_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  attempt_id TEXT,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+export class SqliteStore implements Store {
+  private readonly db: Database.Database;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    this.db = new Database(dbPath);
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("foreign_keys = ON");
+    this.db.pragma("busy_timeout = 5000");
+    this.db.exec(SCHEMA_SQL);
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // ── Events ─────────────────────────────────────────────────────────────────
+
+  getEventById(eventId: string): EventRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM events WHERE event_id = ?")
+      .get(eventId) as Record<string, unknown> | undefined;
+    return row ? mapEvent(row) : undefined;
+  }
+
+  getEventByDedupKey(dedupKey: string): EventRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM events WHERE dedup_key = ?")
+      .get(dedupKey) as Record<string, unknown> | undefined;
+    return row ? mapEvent(row) : undefined;
+  }
+
+  insertEvent(r: EventRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO events (
+          event_id, source, kind, occurred_at, dedup_key, group_key,
+          subscription_key, payload_json, raw_text, task_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.eventId,
+        r.source,
+        r.kind,
+        r.occurredAt,
+        r.dedupKey,
+        r.groupKey,
+        r.subscriptionKey,
+        r.payloadJson,
+        r.rawText,
+        r.taskId,
+        r.createdAt,
+      );
+  }
+
+  updateEventTaskId(eventId: string, taskId: string): void {
+    this.db
+      .prepare("UPDATE events SET task_id = ? WHERE event_id = ?")
+      .run(taskId, eventId);
+  }
+
+  listEventsByTask(taskId: string): EventRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM events WHERE task_id = ? ORDER BY created_at ASC")
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(mapEvent);
+  }
+
+  // ── Tasks ──────────────────────────────────────────────────────────────────
+
+  getTask(taskId: string): TaskRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM tasks WHERE task_id = ?")
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? mapTask(row) : undefined;
+  }
+
+  findOpenTaskByGroupKey(groupKey: string): TaskRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE group_key = ?
+           AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(groupKey) as Record<string, unknown> | undefined;
+    return row ? mapTask(row) : undefined;
+  }
+
+  listTasks(): TaskRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tasks ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map(mapTask);
+  }
+
+  listOpenSchedulableTasks(): TaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE status = 'OPEN' AND active_attempt_id IS NULL
+         ORDER BY created_at ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapTask);
+  }
+
+  insertTask(r: TaskRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO tasks (
+          task_id, plugin_name, title, goal, phase, status, input_version,
+          group_key, required_resources_json, required_capabilities_json,
+          auth_scope_json, context_json, deliverable_spec_json,
+          active_attempt_id, pending_input_request_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.taskId,
+        r.pluginName,
+        r.title,
+        r.goal,
+        r.phase,
+        r.status,
+        r.inputVersion,
+        r.groupKey,
+        r.requiredResourcesJson,
+        r.requiredCapabilitiesJson,
+        r.authScopeJson,
+        r.contextJson,
+        r.deliverableSpecJson,
+        r.activeAttemptId,
+        r.pendingInputRequestJson,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  updateTask(
+    taskId: string,
+    patch: Partial<
+      Pick<
+        TaskRecord,
+        | "title"
+        | "goal"
+        | "phase"
+        | "status"
+        | "inputVersion"
+        | "contextJson"
+        | "activeAttemptId"
+        | "pendingInputRequestJson"
+        | "updatedAt"
+      >
+    >,
+  ): void {
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const map: Record<string, string> = {
+      title: "title",
+      goal: "goal",
+      phase: "phase",
+      status: "status",
+      inputVersion: "input_version",
+      contextJson: "context_json",
+      activeAttemptId: "active_attempt_id",
+      pendingInputRequestJson: "pending_input_request_json",
+      updatedAt: "updated_at",
+    };
+    for (const [k, col] of Object.entries(map)) {
+      if (k in patch) {
+        sets.push(`${col} = ?`);
+        values.push((patch as Record<string, unknown>)[k]);
+      }
+    }
+    if (sets.length === 0) return;
+    values.push(taskId);
+    this.db
+      .prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE task_id = ?`)
+      .run(...values);
+  }
+
+  // ── Attempts ───────────────────────────────────────────────────────────────
+
+  getAttempt(attemptId: string): AttemptRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM attempts WHERE attempt_id = ?")
+      .get(attemptId) as Record<string, unknown> | undefined;
+    return row ? mapAttempt(row) : undefined;
+  }
+
+  listAttemptsByTask(taskId: string): AttemptRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM attempts WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(mapAttempt);
+  }
+
+  listAttemptsByWorker(workerId: string): AttemptRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM attempts WHERE worker_id = ? ORDER BY created_at ASC",
+      )
+      .all(workerId) as Record<string, unknown>[];
+    return rows.map(mapAttempt);
+  }
+
+  listAttemptsByStatuses(statuses: AttemptStatus[]): AttemptRecord[] {
+    if (statuses.length === 0) return [];
+    const placeholders = statuses.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM attempts WHERE status IN (${placeholders}) ORDER BY created_at ASC`,
+      )
+      .all(...statuses) as Record<string, unknown>[];
+    return rows.map(mapAttempt);
+  }
+
+  listActiveAttemptsForWorker(workerId: string): AttemptRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM attempts
+         WHERE worker_id = ?
+           AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+         ORDER BY created_at ASC`,
+      )
+      .all(workerId) as Record<string, unknown>[];
+    return rows.map(mapAttempt);
+  }
+
+  insertAttempt(r: AttemptRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO attempts (
+          attempt_id, task_id, worker_id, phase, status, execution_handle,
+          dispatched_input_version, accepted_input_version, packet_json,
+          last_heartbeat_at, last_progress_at, last_checkpoint_id,
+          evidence_json, result_json, verification_json, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.attemptId,
+        r.taskId,
+        r.workerId,
+        r.phase,
+        r.status,
+        r.executionHandle,
+        r.dispatchedInputVersion,
+        r.acceptedInputVersion,
+        r.packetJson,
+        r.lastHeartbeatAt,
+        r.lastProgressAt,
+        r.lastCheckpointId,
+        r.evidenceJson,
+        r.resultJson,
+        r.verificationJson,
+        r.error,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  updateAttempt(
+    attemptId: string,
+    patch: Partial<
+      Pick<
+        AttemptRecord,
+        | "status"
+        | "executionHandle"
+        | "dispatchedInputVersion"
+        | "acceptedInputVersion"
+        | "lastHeartbeatAt"
+        | "lastProgressAt"
+        | "lastCheckpointId"
+        | "evidenceJson"
+        | "resultJson"
+        | "verificationJson"
+        | "error"
+        | "updatedAt"
+      >
+    >,
+  ): void {
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const map: Record<string, string> = {
+      status: "status",
+      executionHandle: "execution_handle",
+      dispatchedInputVersion: "dispatched_input_version",
+      acceptedInputVersion: "accepted_input_version",
+      lastHeartbeatAt: "last_heartbeat_at",
+      lastProgressAt: "last_progress_at",
+      lastCheckpointId: "last_checkpoint_id",
+      evidenceJson: "evidence_json",
+      resultJson: "result_json",
+      verificationJson: "verification_json",
+      error: "error",
+      updatedAt: "updated_at",
+    };
+    for (const [k, col] of Object.entries(map)) {
+      if (k in patch) {
+        sets.push(`${col} = ?`);
+        values.push((patch as Record<string, unknown>)[k]);
+      }
+    }
+    if (sets.length === 0) return;
+    values.push(attemptId);
+    this.db
+      .prepare(`UPDATE attempts SET ${sets.join(", ")} WHERE attempt_id = ?`)
+      .run(...values);
+  }
+
+  // ── Subscriptions ──────────────────────────────────────────────────────────
+
+  findActiveTaskIdBySubscription(
+    matchType: string,
+    matchKey: string,
+  ): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT s.task_id FROM subscriptions s
+         JOIN tasks t ON t.task_id = s.task_id
+         WHERE s.match_type = ? AND s.match_key = ? AND s.active = 1
+           AND t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+         ORDER BY s.created_at DESC LIMIT 1`,
+      )
+      .get(matchType, matchKey) as { task_id: string } | undefined;
+    return row?.task_id;
+  }
+
+  insertSubscription(r: SubscriptionRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO subscriptions (
+          subscription_id, task_id, match_type, match_key, active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.subscriptionId,
+        r.taskId,
+        r.matchType,
+        r.matchKey,
+        r.active ? 1 : 0,
+        r.createdAt,
+      );
+  }
+
+  listSubscriptionsByTask(taskId: string): SubscriptionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM subscriptions WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      subscriptionId: String(row.subscription_id),
+      taskId: String(row.task_id),
+      matchType: String(row.match_type),
+      matchKey: String(row.match_key),
+      active: Boolean(row.active),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // ── Messages ───────────────────────────────────────────────────────────────
+
+  getMessage(messageId: string): MessageRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM messages WHERE message_id = ?")
+      .get(messageId) as Record<string, unknown> | undefined;
+    return row ? mapMessage(row) : undefined;
+  }
+
+  insertMessage(r: MessageRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO messages (
+          message_id, direction, worker_id, task_id, attempt_id, msg_type,
+          payload_json, delivery_state, detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.messageId,
+        r.direction,
+        r.workerId,
+        r.taskId,
+        r.attemptId,
+        r.msgType,
+        r.payloadJson,
+        r.deliveryState,
+        r.detail,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  updateMessageDelivery(
+    messageId: string,
+    deliveryState: MessageDeliveryState,
+    detail: string | null,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = ?, detail = ?, updated_at = ?
+         WHERE message_id = ?`,
+      )
+      .run(deliveryState, detail, updatedAt, messageId);
+  }
+
+  listPendingOutboundMessages(workerId: string): MessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE direction = 'outbound'
+           AND worker_id = ?
+           AND delivery_state IN ('pending', 'sent')
+         ORDER BY created_at ASC`,
+      )
+      .all(workerId) as Record<string, unknown>[];
+    return rows.map(mapMessage);
+  }
+
+  listMessagesByTask(taskId: string): MessageRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(mapMessage);
+  }
+
+  // ── Workers ────────────────────────────────────────────────────────────────
+
+  getWorker(workerId: string): WorkerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM workers WHERE worker_id = ?")
+      .get(workerId) as Record<string, unknown> | undefined;
+    return row ? mapWorker(row) : undefined;
+  }
+
+  listWorkers(): WorkerRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM workers ORDER BY worker_id ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map(mapWorker);
+  }
+
+  upsertWorker(r: WorkerRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO workers (
+          worker_id, runtime, capabilities_json, online, last_seen_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(worker_id) DO UPDATE SET
+          runtime = excluded.runtime,
+          capabilities_json = excluded.capabilities_json,
+          online = excluded.online,
+          last_seen_at = excluded.last_seen_at,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        r.workerId,
+        r.runtime,
+        r.capabilitiesJson,
+        r.online ? 1 : 0,
+        r.lastSeenAt,
+        r.updatedAt,
+      );
+  }
+
+  markAllWorkersOffline(updatedAt: string): void {
+    this.db
+      .prepare("UPDATE workers SET online = 0, updated_at = ?")
+      .run(updatedAt);
+  }
+
+  setWorkerOnline(workerId: string, online: boolean, updatedAt: string): void {
+    this.db
+      .prepare(
+        "UPDATE workers SET online = ?, last_seen_at = ?, updated_at = ? WHERE worker_id = ?",
+      )
+      .run(online ? 1 : 0, updatedAt, updatedAt, workerId);
+  }
+
+  // ── Artifacts ──────────────────────────────────────────────────────────────
+
+  insertArtifact(r: ArtifactRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO artifacts (
+          artifact_id, task_id, attempt_id, kind, uri, summary, sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.artifactId,
+        r.taskId,
+        r.attemptId,
+        r.kind,
+        r.uri,
+        r.summary,
+        r.sha256,
+        r.createdAt,
+      );
+  }
+
+  listArtifactsByTask(taskId: string): ArtifactRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      artifactId: String(row.artifact_id),
+      taskId: String(row.task_id),
+      attemptId: String(row.attempt_id),
+      kind: String(row.kind),
+      uri: String(row.uri),
+      summary: row.summary == null ? null : String(row.summary),
+      sha256: row.sha256 == null ? null : String(row.sha256),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // ── Notifications ──────────────────────────────────────────────────────────
+
+  getNotificationByIdempotencyKey(
+    idempotencyKey: string,
+  ): NotificationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM notifications WHERE idempotency_key = ?")
+      .get(idempotencyKey) as Record<string, unknown> | undefined;
+    return row ? mapNotification(row) : undefined;
+  }
+
+  insertNotification(r: NotificationRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO notifications (
+          notification_id, idempotency_key, task_id, attempt_id,
+          kind, summary, payload_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.notificationId,
+        r.idempotencyKey,
+        r.taskId,
+        r.attemptId,
+        r.kind,
+        r.summary,
+        r.payloadJson,
+        r.status,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  updateNotificationStatus(
+    notificationId: string,
+    status: NotificationStatus,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE notifications SET status = ?, updated_at = ? WHERE notification_id = ?",
+      )
+      .run(status, updatedAt, notificationId);
+  }
+
+  listPendingNotifications(): NotificationRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_at ASC",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapNotification);
+  }
+
+  listNotificationsByTask(taskId: string): NotificationRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM notifications WHERE task_id = ? ORDER BY created_at ASC",
+      )
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(mapNotification);
+  }
+}
+
+function mapEvent(row: Record<string, unknown>): EventRecord {
+  return {
+    eventId: String(row.event_id),
+    source: String(row.source),
+    kind: String(row.kind),
+    occurredAt: String(row.occurred_at),
+    dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
+    groupKey: row.group_key == null ? null : String(row.group_key),
+    subscriptionKey:
+      row.subscription_key == null ? null : String(row.subscription_key),
+    payloadJson: String(row.payload_json),
+    rawText: row.raw_text == null ? null : String(row.raw_text),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapTask(row: Record<string, unknown>): TaskRecord {
+  return {
+    taskId: String(row.task_id),
+    pluginName: String(row.plugin_name),
+    title: String(row.title),
+    goal: String(row.goal),
+    phase: String(row.phase),
+    status: String(row.status) as TaskRecord["status"],
+    inputVersion: Number(row.input_version),
+    groupKey: row.group_key == null ? null : String(row.group_key),
+    requiredResourcesJson: String(row.required_resources_json),
+    requiredCapabilitiesJson: String(row.required_capabilities_json),
+    authScopeJson: String(row.auth_scope_json),
+    contextJson: String(row.context_json),
+    deliverableSpecJson: String(row.deliverable_spec_json),
+    activeAttemptId:
+      row.active_attempt_id == null ? null : String(row.active_attempt_id),
+    pendingInputRequestJson:
+      row.pending_input_request_json == null
+        ? null
+        : String(row.pending_input_request_json),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapAttempt(row: Record<string, unknown>): AttemptRecord {
+  return {
+    attemptId: String(row.attempt_id),
+    taskId: String(row.task_id),
+    workerId: String(row.worker_id),
+    phase: String(row.phase),
+    status: String(row.status) as AttemptRecord["status"],
+    executionHandle:
+      row.execution_handle == null ? null : String(row.execution_handle),
+    dispatchedInputVersion: Number(row.dispatched_input_version),
+    acceptedInputVersion: Number(row.accepted_input_version),
+    packetJson: String(row.packet_json),
+    lastHeartbeatAt:
+      row.last_heartbeat_at == null ? null : String(row.last_heartbeat_at),
+    lastProgressAt:
+      row.last_progress_at == null ? null : String(row.last_progress_at),
+    lastCheckpointId:
+      row.last_checkpoint_id == null ? null : String(row.last_checkpoint_id),
+    evidenceJson: String(row.evidence_json),
+    resultJson: row.result_json == null ? null : String(row.result_json),
+    verificationJson:
+      row.verification_json == null ? null : String(row.verification_json),
+    error: row.error == null ? null : String(row.error),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMessage(row: Record<string, unknown>): MessageRecord {
+  return {
+    messageId: String(row.message_id),
+    direction: String(row.direction) as MessageRecord["direction"],
+    workerId: String(row.worker_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    attemptId: row.attempt_id == null ? null : String(row.attempt_id),
+    msgType: String(row.msg_type),
+    payloadJson: String(row.payload_json),
+    deliveryState: String(row.delivery_state) as MessageDeliveryState,
+    detail: row.detail == null ? null : String(row.detail),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapWorker(row: Record<string, unknown>): WorkerRecord {
+  return {
+    workerId: String(row.worker_id),
+    runtime: String(row.runtime),
+    capabilitiesJson: String(row.capabilities_json),
+    online: Boolean(row.online),
+    lastSeenAt: String(row.last_seen_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapNotification(row: Record<string, unknown>): NotificationRecord {
+  return {
+    notificationId: String(row.notification_id),
+    idempotencyKey: String(row.idempotency_key),
+    taskId: String(row.task_id),
+    attemptId: row.attempt_id == null ? null : String(row.attempt_id),
+    kind: String(row.kind) as NotificationRecord["kind"],
+    summary: String(row.summary),
+    payloadJson: String(row.payload_json),
+    status: String(row.status) as NotificationStatus,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}

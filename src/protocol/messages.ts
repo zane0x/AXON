@@ -1,0 +1,240 @@
+import { z } from "zod";
+import {
+  ActiveExecutionSummarySchema,
+  AttemptResultPayloadSchema,
+  EvidenceRefSchema,
+  ExecutionStateSchema,
+  TaskPacketSchema,
+  WorkerCapabilitiesSchema,
+} from "./common.js";
+
+const EnvelopeBase = {
+  messageId: z.string().min(1),
+  timestamp: z.string().min(1),
+};
+
+// ── Worker -> Router Messages ────────────────────────────────────────────────
+
+export const WorkerRegisterMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("worker.register"),
+  workerId: z.string().min(1),
+  capabilities: WorkerCapabilitiesSchema,
+  activeExecutions: z.array(ActiveExecutionSummarySchema).default([]),
+});
+
+export const AttemptAcceptMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.accept"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inReplyTo: z.string().min(1),
+  accepted: z.boolean(),
+  executionHandle: z.string().optional(),
+  reason: z.string().optional(),
+});
+
+export const AttemptStatusKindSchema = z.enum([
+  "started",
+  "heartbeat",
+  "progress",
+  "waiting",
+  "failed",
+  "aborted",
+]);
+export type AttemptStatusKind = z.infer<typeof AttemptStatusKindSchema>;
+
+export const AttemptStatusMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.status"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  kind: AttemptStatusKindSchema,
+  summary: z.string().optional(),
+  checkpointId: z.string().optional(),
+  evidence: z.array(EvidenceRefSchema).optional(),
+  error: z.string().optional(),
+  executionHandle: z.string().optional(),
+});
+
+export const AttemptRequestInputMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.request_input"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  requestId: z.string().min(1),
+  kind: z.enum(["clarification", "permission", "decision"]),
+  prompt: z.string().min(1),
+  options: z.array(z.string()).optional(),
+});
+
+export const AttemptResultMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.result"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  conclusion: z.string().min(1),
+  evidence: z.array(EvidenceRefSchema).default([]),
+  artifacts: AttemptResultPayloadSchema.shape.artifacts,
+  unresolved: z.array(z.string()).default([]),
+  metadata: z.record(z.unknown()).optional(),
+});
+
+export const AttemptCancelAckMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.cancel_ack"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inReplyTo: z.string().min(1),
+  status: z.enum([
+    "cancel_requested",
+    "cancel_confirmed",
+    "unsupported",
+    "not_found",
+  ]),
+  detail: z.string().optional(),
+});
+
+export const AttemptQueryResponseMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.query_response"),
+  queryId: z.string().min(1),
+  inReplyTo: z.string().min(1),
+  attemptId: z.string().min(1),
+  found: z.boolean(),
+  querySupported: z.boolean(),
+  executionHandle: z.string().optional(),
+  state: ExecutionStateSchema.optional(),
+  inputVersion: z.number().int().positive().optional(),
+  lastCheckpointId: z.string().optional(),
+  result: AttemptResultPayloadSchema.optional(),
+});
+
+export const WorkerMessageAckStageSchema = z.enum([
+  "received",
+  "submitted",
+  "processed",
+  "rejected",
+  "unsupported",
+]);
+export type WorkerMessageAckStage = z.infer<typeof WorkerMessageAckStageSchema>;
+
+export const WorkerMessageAckSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("message.ack"),
+  targetMessageId: z.string().min(1),
+  stage: WorkerMessageAckStageSchema,
+  detail: z.string().optional(),
+  attemptId: z.string().optional(),
+  inputVersion: z.number().int().positive().optional(),
+});
+
+export const WorkerToRouterMessageSchema = z.discriminatedUnion("type", [
+  WorkerRegisterMessageSchema,
+  AttemptAcceptMessageSchema,
+  AttemptStatusMessageSchema,
+  AttemptRequestInputMessageSchema,
+  AttemptResultMessageSchema,
+  AttemptCancelAckMessageSchema,
+  AttemptQueryResponseMessageSchema,
+  WorkerMessageAckSchema,
+]);
+
+export type WorkerRegisterMessage = z.infer<typeof WorkerRegisterMessageSchema>;
+export type AttemptAcceptMessage = z.infer<typeof AttemptAcceptMessageSchema>;
+export type AttemptStatusMessage = z.infer<typeof AttemptStatusMessageSchema>;
+export type AttemptRequestInputMessage = z.infer<
+  typeof AttemptRequestInputMessageSchema
+>;
+export type AttemptResultMessage = z.infer<typeof AttemptResultMessageSchema>;
+export type AttemptCancelAckMessage = z.infer<
+  typeof AttemptCancelAckMessageSchema
+>;
+export type AttemptQueryResponseMessage = z.infer<
+  typeof AttemptQueryResponseMessageSchema
+>;
+export type WorkerMessageAck = z.infer<typeof WorkerMessageAckSchema>;
+export type WorkerToRouterMessage = z.infer<typeof WorkerToRouterMessageSchema>;
+
+// ── Router -> Worker Messages ────────────────────────────────────────────────
+
+export const WorkerRegisteredMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("worker.registered"),
+  workerId: z.string().min(1),
+  serverInstanceId: z.string().min(1),
+  heartbeatIntervalMs: z.number().int().positive(),
+  reconcileAttemptIds: z.array(z.string()),
+});
+
+export const AttemptAssignMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.assign"),
+  packet: TaskPacketSchema,
+});
+
+export const AttemptAppendInputMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.append_input"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  content: z.string().min(1),
+  substantive: z.boolean(),
+  inReplyToRequestId: z.string().optional(),
+});
+
+export const AttemptCancelMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.cancel"),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  reason: z.string().min(1),
+});
+
+export const AttemptQueryMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("attempt.query"),
+  queryId: z.string().min(1),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  executionHandle: z.string().optional(),
+});
+
+export const RouterMessageAckStageSchema = z.enum([
+  "received",
+  "processed",
+  "duplicate",
+  "rejected",
+]);
+export type RouterMessageAckStage = z.infer<typeof RouterMessageAckStageSchema>;
+
+export const RouterMessageAckSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("message.ack"),
+  targetMessageId: z.string().min(1),
+  stage: RouterMessageAckStageSchema,
+  detail: z.string().optional(),
+});
+
+export const RouterToWorkerMessageSchema = z.discriminatedUnion("type", [
+  WorkerRegisteredMessageSchema,
+  AttemptAssignMessageSchema,
+  AttemptAppendInputMessageSchema,
+  AttemptCancelMessageSchema,
+  AttemptQueryMessageSchema,
+  RouterMessageAckSchema,
+]);
+
+export type WorkerRegisteredMessage = z.infer<
+  typeof WorkerRegisteredMessageSchema
+>;
+export type AttemptAssignMessage = z.infer<typeof AttemptAssignMessageSchema>;
+export type AttemptAppendInputMessage = z.infer<
+  typeof AttemptAppendInputMessageSchema
+>;
+export type AttemptCancelMessage = z.infer<typeof AttemptCancelMessageSchema>;
+export type AttemptQueryMessage = z.infer<typeof AttemptQueryMessageSchema>;
+export type RouterMessageAck = z.infer<typeof RouterMessageAckSchema>;
+export type RouterToWorkerMessage = z.infer<typeof RouterToWorkerMessageSchema>;

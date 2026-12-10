@@ -1,0 +1,153 @@
+import type {
+  AttemptResultPayload,
+  AuthScope,
+  DeliverableSpec,
+  EvidenceRef,
+} from "../protocol/index.js";
+
+/**
+ * Normalized event produced by a SourceAdapter or submitted over HTTP.
+ */
+export interface InboundEvent {
+  eventId: string;
+  source: string;
+  kind: string;
+  occurredAt: string;
+  dedupKey?: string;
+  groupKey?: string;
+  subscriptionKey?: string;
+  payload: Record<string, unknown>;
+  rawText?: string;
+}
+
+/**
+ * Adapts an external event source (group chat, iCafe, webhook, etc.) into InboundEvent.
+ */
+export interface SourceAdapter {
+  readonly name: string;
+  parse?(raw: unknown): InboundEvent | Promise<InboundEvent>;
+  start?(emit: (event: InboundEvent) => Promise<void>): void | Promise<void>;
+  stop?(): void | Promise<void>;
+}
+
+/**
+ * Required worker capabilities expressed by a WorkPlugin plan.
+ */
+export interface RequiredWorkerCapabilities {
+  supportsAppendInput?: boolean;
+  supportsQuery?: boolean;
+  supportsCancel?: boolean;
+  supportsResume?: boolean;
+}
+
+/**
+ * Initial execution plan proposed by a WorkPlugin for a new Task.
+ */
+export interface TaskPlan {
+  title: string;
+  goal: string;
+  phase: string;
+  authScope: AuthScope;
+  requiredResources?: string[];
+  requiredCapabilities?: RequiredWorkerCapabilities;
+  deliverableSpec: DeliverableSpec;
+  context: Record<string, unknown>;
+}
+
+export interface WorkPluginAttemptView {
+  attemptId: string;
+  workerId: string;
+  phase: string;
+  status: string;
+  dispatchedInputVersion: number;
+  acceptedInputVersion: number;
+  lastCheckpointId?: string;
+}
+
+/**
+ * Read-only view of a Task passed to WorkPlugin hooks.
+ */
+export interface WorkPluginContext {
+  taskId: string;
+  pluginName: string;
+  title: string;
+  goal: string;
+  phase: string;
+  status: string;
+  inputVersion: number;
+  groupKey?: string;
+  context: Record<string, unknown>;
+  attempts: WorkPluginAttemptView[];
+  evidence: EvidenceRef[];
+}
+
+export interface WorkPluginEventProposal {
+  action: "attach_evidence" | "update_input" | "ignore";
+  substantive?: boolean;
+  summary?: string;
+  contextPatch?: Record<string, unknown>;
+}
+
+export interface VerificationDecision {
+  status: "verified" | "needs_review" | "rejected" | "stale";
+  summary: string;
+  reasons: string[];
+}
+
+/**
+ * Domain workflow plugin running inside the Router process.
+ * Defines business goals, grouping keys, authorization scope, event handling, and verification.
+ */
+export interface WorkPlugin {
+  readonly name: string;
+  matches(event: InboundEvent): boolean;
+  deriveGroupKey(event: InboundEvent): string | undefined;
+  createInitialPlan(event: InboundEvent): TaskPlan;
+  onEvent?(
+    ctx: WorkPluginContext,
+    event: InboundEvent,
+  ): WorkPluginEventProposal | Promise<WorkPluginEventProposal>;
+  verifyResult(
+    ctx: WorkPluginContext,
+    result: AttemptResultPayload,
+    taskInputVersion: number,
+  ): VerificationDecision | Promise<VerificationDecision>;
+}
+
+export type NotificationKind =
+  | "result_ready"
+  | "needs_input"
+  | "anomaly"
+  | "unknown_state"
+  | "stale_result";
+
+export interface NotificationPayload {
+  idempotencyKey: string;
+  taskId: string;
+  attemptId?: string;
+  kind: NotificationKind;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * Unified result & decision notifier (CLI, IM card, webhook, etc.).
+ */
+export interface Notifier {
+  readonly name: string;
+  notify(payload: NotificationPayload): Promise<void>;
+}
+
+/**
+ * Registration surface exposed to Router-side plugins.
+ */
+export interface PluginContext {
+  registerSource(source: SourceAdapter): void;
+  registerWorkPlugin(plugin: WorkPlugin): void;
+  registerNotifier(notifier: Notifier): void;
+}
+
+export interface AxonPlugin {
+  readonly name: string;
+  register(ctx: PluginContext): void | Promise<void>;
+}

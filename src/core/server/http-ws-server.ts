@@ -1,0 +1,536 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  AppendTaskInputRequestSchema,
+  CancelTaskRequestSchema,
+  IngestEventRequestSchema,
+  ReconcileAttemptRequestSchema,
+  type RouterToWorkerMessage,
+  WorkerSyncRequestSchema,
+  WorkerToRouterMessageSchema,
+} from "../../protocol/index.js";
+import {
+  RouterAuthError,
+  RouterConflictError,
+  RouterNotFoundError,
+  type RegisterWorkerOutcome,
+  type RouterService,
+  newId,
+} from "../router/router-service.js";
+
+export interface HttpWsServerOptions {
+  router: RouterService;
+  host?: string;
+  port?: number;
+  authToken: string;
+  tls?: {
+    key: string | Buffer;
+    cert: string | Buffer;
+  };
+  supervisorIntervalMs?: number;
+}
+
+export interface ServerAddressInfo {
+  host: string;
+  port: number;
+  url: string;
+  wsUrl: string;
+}
+
+interface ActiveSocketEntry {
+  ws: WebSocket;
+  connToken: object;
+}
+
+export class HttpWsServer {
+  private readonly router: RouterService;
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly authToken: string;
+  private readonly tls?: { key: string | Buffer; cert: string | Buffer };
+  private readonly supervisorIntervalMs: number;
+
+  private readonly sockets = new Map<string, ActiveSocketEntry>();
+  private server: http.Server | https.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private supervisorTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: HttpWsServerOptions) {
+    if (!opts.authToken || opts.authToken.trim() === "") {
+      throw new Error("HttpWsServer requires a non-empty authToken");
+    }
+    this.router = opts.router;
+    this.host = opts.host ?? "127.0.0.1";
+    this.requestedPort = opts.port ?? 8787;
+    this.authToken = opts.authToken;
+    this.tls = opts.tls;
+    this.supervisorIntervalMs = opts.supervisorIntervalMs ?? 0;
+
+    this.router.setTransport({
+      send: (workerId, msg) => this.sendToWorker(workerId, msg),
+    });
+  }
+
+  async start(): Promise<ServerAddressInfo> {
+    if (this.server) {
+      return this.getAddressInfo();
+    }
+
+    await this.router.startupRecovery();
+
+    const handler = (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+    ) => {
+      void this.handleHttpRequest(req, res);
+    };
+
+    this.server = this.tls
+      ? https.createServer({ key: this.tls.key, cert: this.tls.cert }, handler)
+      : http.createServer(handler);
+
+    this.wss = new WebSocketServer({ noServer: true });
+    this.server.on("upgrade", (req, socket, head) => {
+      this.handleUpgrade(req, socket, head);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        this.server?.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.server?.off("error", onError);
+        resolve();
+      };
+      this.server!.once("error", onError);
+      this.server!.once("listening", onListening);
+      this.server!.listen(this.requestedPort, this.host);
+    });
+
+    if (this.supervisorIntervalMs > 0) {
+      this.supervisorTimer = setInterval(() => {
+        void this.router.tickSupervisor();
+      }, this.supervisorIntervalMs);
+      this.supervisorTimer.unref();
+    }
+
+    return this.getAddressInfo();
+  }
+
+  async stop(): Promise<void> {
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+      this.supervisorTimer = null;
+    }
+
+    this.router.setTransport(null);
+
+    for (const entry of this.sockets.values()) {
+      try {
+        entry.ws.terminate();
+      } catch {
+        // ignore close errors during shutdown
+      }
+    }
+    this.sockets.clear();
+
+    if (this.wss) {
+      await new Promise<void>((resolve) => {
+        this.wss!.close(() => resolve());
+      });
+      this.wss = null;
+    }
+
+    if (this.server) {
+      await new Promise<void>((resolve) => {
+        this.server!.close(() => resolve());
+      });
+      this.server = null;
+    }
+  }
+
+  getAddressInfo(): ServerAddressInfo {
+    if (!this.server) {
+      throw new Error("Server has not been started");
+    }
+    const addr = this.server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Unexpected server address format");
+    }
+    const proto = this.tls ? "https" : "http";
+    const wsProto = this.tls ? "wss" : "ws";
+    return {
+      host: this.host,
+      port: addr.port,
+      url: `${proto}://${this.host}:${addr.port}`,
+      wsUrl: `${wsProto}://${this.host}:${addr.port}`,
+    };
+  }
+
+  sendToWorker(workerId: string, msg: RouterToWorkerMessage): boolean {
+    const entry = this.sockets.get(workerId);
+    if (!entry || entry.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    entry.ws.send(JSON.stringify(msg));
+    this.router.markOutboundSent(msg.messageId);
+    return true;
+  }
+
+  private isAuthorized(req: http.IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith("Bearer ")) {
+      return false;
+    }
+    const provided = header.slice("Bearer ".length).trim();
+    if (!provided) return false;
+    const expectedHash = crypto
+      .createHash("sha256")
+      .update(this.authToken)
+      .digest();
+    const providedHash = crypto
+      .createHash("sha256")
+      .update(provided)
+      .digest();
+    return crypto.timingSafeEqual(expectedHash, providedHash);
+  }
+
+  private handleUpgrade(
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): void {
+    if (!this.isAuthorized(req)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const match = /^\/ws\/workers\/([^/]+)$/.exec(url.pathname);
+    if (!match || !this.wss) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const workerId = decodeURIComponent(match[1]);
+
+    const connToken = {};
+    try {
+      this.router.attachConnection(workerId, connToken);
+    } catch (err) {
+      if (err instanceof RouterAuthError) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.sockets.set(workerId, { ws, connToken });
+
+      ws.on("message", (rawData) => {
+        void this.handleWsMessage(workerId, ws, rawData.toString());
+      });
+
+      const cleanup = () => {
+        const current = this.sockets.get(workerId);
+        if (current?.connToken === connToken) {
+          this.sockets.delete(workerId);
+        }
+        this.router.detachConnection(workerId, connToken);
+      };
+
+      ws.on("close", cleanup);
+      ws.on("error", cleanup);
+    });
+  }
+
+  private async handleWsMessage(
+    workerId: string,
+    ws: WebSocket,
+    rawText: string,
+  ): Promise<void> {
+    let jsonObj: unknown;
+    try {
+      jsonObj = JSON.parse(rawText);
+    } catch {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            messageId: newId("msg"),
+            timestamp: new Date().toISOString(),
+            type: "message.ack",
+            targetMessageId: "unknown",
+            stage: "rejected",
+            detail: "invalid JSON",
+          }),
+        );
+      }
+      return;
+    }
+
+    const parsed = WorkerToRouterMessageSchema.safeParse(jsonObj);
+    if (!parsed.success) {
+      const candidateId =
+        typeof jsonObj === "object" &&
+        jsonObj !== null &&
+        "messageId" in jsonObj &&
+        typeof (jsonObj as { messageId: unknown }).messageId === "string"
+          ? (jsonObj as { messageId: string }).messageId
+          : "unknown";
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            messageId: newId("msg"),
+            timestamp: new Date().toISOString(),
+            type: "message.ack",
+            targetMessageId: candidateId,
+            stage: "rejected",
+            detail: parsed.error.message,
+          }),
+        );
+      }
+      return;
+    }
+
+    try {
+      const outcome = await this.router.handleWorkerMessage(
+        workerId,
+        parsed.data,
+      );
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      if (isRegisterOutcome(outcome)) {
+        ws.send(JSON.stringify(outcome.registered));
+        for (const msg of outcome.outboundToPush) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(msg));
+            this.router.markOutboundSent(msg.messageId);
+          }
+        }
+      } else {
+        ws.send(JSON.stringify(outcome));
+      }
+    } catch (err) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            messageId: newId("msg"),
+            timestamp: new Date().toISOString(),
+            type: "message.ack",
+            targetMessageId: parsed.data.messageId,
+            stage: "rejected",
+            detail: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    }
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const method = req.method ?? "GET";
+
+    if (method === "GET" && url.pathname === "/health") {
+      sendJson(res, 200, {
+        ok: true,
+        serverInstanceId: this.router.serverInstanceId,
+      });
+      return;
+    }
+
+    if (!this.isAuthorized(req)) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+
+    try {
+      // POST /api/v1/workers/:workerId/sync
+      const syncMatch = /^\/api\/v1\/workers\/([^/]+)\/sync$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && syncMatch) {
+        const workerId = decodeURIComponent(syncMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = WorkerSyncRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.syncWorker(workerId, parsed.data);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/workers/:workerId/messages
+      const msgMatch = /^\/api\/v1\/workers\/([^/]+)\/messages$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && msgMatch) {
+        const workerId = decodeURIComponent(msgMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = WorkerToRouterMessageSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.handleWorkerMessage(
+          workerId,
+          parsed.data,
+        );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/events
+      if (method === "POST" && url.pathname === "/api/v1/events") {
+        const body = await readJsonBody(req);
+        const parsed = IngestEventRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.ingestEvent(parsed.data);
+        sendJson(res, out.duplicate || out.coalesced ? 200 : 201, out);
+        return;
+      }
+
+      // GET /api/v1/tasks
+      if (method === "GET" && url.pathname === "/api/v1/tasks") {
+        const tasks = this.router.store.listTasks();
+        sendJson(res, 200, { tasks });
+        return;
+      }
+
+      // GET /api/v1/tasks/:taskId
+      const taskGetMatch = /^\/api\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
+      if (method === "GET" && taskGetMatch) {
+        const taskId = decodeURIComponent(taskGetMatch[1]);
+        const task = this.router.store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: "task not found" });
+          return;
+        }
+        sendJson(res, 200, {
+          task,
+          attempts: this.router.store.listAttemptsByTask(taskId),
+          artifacts: this.router.store.listArtifactsByTask(taskId),
+          messages: this.router.store.listMessagesByTask(taskId),
+          notifications: this.router.store.listNotificationsByTask(taskId),
+        });
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/input
+      const inputMatch = /^\/api\/v1\/tasks\/([^/]+)\/input$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && inputMatch) {
+        const taskId = decodeURIComponent(inputMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = AppendTaskInputRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.appendUserInput(taskId, parsed.data);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/cancel
+      const cancelMatch = /^\/api\/v1\/tasks\/([^/]+)\/cancel$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && cancelMatch) {
+        const taskId = decodeURIComponent(cancelMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = CancelTaskRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = this.router.requestCancel(taskId, parsed.data.reason);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/reconcile
+      const reconcileMatch = /^\/api\/v1\/tasks\/([^/]+)\/reconcile$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && reconcileMatch) {
+        const taskId = decodeURIComponent(reconcileMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = ReconcileAttemptRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = await this.router.reconcileAttemptWithEvidence(
+          taskId,
+          parsed.data,
+        );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      sendJson(res, 404, { error: "not found" });
+    } catch (err) {
+      if (err instanceof RouterAuthError) {
+        sendJson(res, 403, { error: err.message });
+      } else if (err instanceof RouterNotFoundError) {
+        sendJson(res, 404, { error: err.message });
+      } else if (err instanceof RouterConflictError) {
+        sendJson(res, 409, { error: err.message });
+      } else {
+        sendJson(res, 500, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+}
+
+function isRegisterOutcome(
+  val: unknown,
+): val is RegisterWorkerOutcome {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "registered" in val &&
+    "outboundToPush" in val
+  );
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  const payload = JSON.stringify(body);
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "application/json");
+  res.end(payload);
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}

@@ -1,0 +1,59 @@
+import { z } from "zod";
+import {
+  ActiveExecutionSummarySchema,
+  AttemptResultPayloadSchema,
+  WorkerCapabilitiesSchema,
+} from "./common.js";
+import { RouterToWorkerMessageSchema } from "./messages.js";
+
+export const WorkerSyncRequestSchema = z.object({
+  capabilities: WorkerCapabilitiesSchema.optional(),
+  activeExecutions: z.array(ActiveExecutionSummarySchema).default([]),
+});
+export type WorkerSyncRequest = z.infer<typeof WorkerSyncRequestSchema>;
+
+export const WorkerSyncResponseSchema = z.object({
+  workerId: z.string().min(1),
+  serverInstanceId: z.string().min(1),
+  pendingMessages: z.array(RouterToWorkerMessageSchema),
+  reconcileAttemptIds: z.array(z.string()),
+});
+export type WorkerSyncResponse = z.infer<typeof WorkerSyncResponseSchema>;
+
+export const IngestEventRequestSchema = z.object({
+  eventId: z.string().min(1).optional(),
+  source: z.string().min(1),
+  kind: z.string().min(1),
+  occurredAt: z.string().min(1).optional(),
+  dedupKey: z.string().min(1).optional(),
+  groupKey: z.string().min(1).optional(),
+  subscriptionKey: z.string().min(1).optional(),
+  payload: z.record(z.unknown()).default({}),
+  rawText: z.string().optional(),
+});
+export type IngestEventRequest = z.infer<typeof IngestEventRequestSchema>;
+
+export const AppendTaskInputRequestSchema = z.object({
+  content: z.string().min(1),
+  substantive: z.boolean().default(true),
+  replyToRequestId: z.string().optional(),
+});
+export type AppendTaskInputRequest = z.infer<
+  typeof AppendTaskInputRequestSchema
+>;
+
+export const CancelTaskRequestSchema = z.object({
+  reason: z.string().min(1).default("cancelled by operator"),
+});
+export type CancelTaskRequest = z.infer<typeof CancelTaskRequestSchema>;
+
+export const ReconcileAttemptRequestSchema = z.object({
+  attemptId: z.string().min(1),
+  outcome: z.enum(["running", "completed", "failed", "cancelled"]),
+  executionHandle: z.string().optional(),
+  detail: z.string().optional(),
+  result: AttemptResultPayloadSchema.optional(),
+});
+export type ReconcileAttemptRequest = z.infer<
+  typeof ReconcileAttemptRequestSchema
+>;

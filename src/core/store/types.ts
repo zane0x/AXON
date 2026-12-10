@@ -1,0 +1,300 @@
+import type {
+  AttemptResultPayload,
+  AuthScope,
+  DeliverableSpec,
+  EvidenceRef,
+  WorkerCapabilities,
+} from "../../protocol/index.js";
+import type {
+  NotificationKind,
+  RequiredWorkerCapabilities,
+  VerificationDecision,
+} from "../../sdk/index.js";
+
+export type TaskStatus =
+  | "OPEN"
+  | "DISPATCHING"
+  | "RUNNING"
+  | "WAITING_INPUT"
+  | "NEEDS_RECONCILE"
+  | "UNKNOWN"
+  | "VERIFYING"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+export type AttemptStatus =
+  | "PENDING_DISPATCH"
+  | "DISPATCHING"
+  | "RUNNING"
+  | "WAITING_INPUT"
+  | "NEEDS_RECONCILE"
+  | "UNKNOWN"
+  | "CANCEL_REQUESTED"
+  | "CANCELLED"
+  | "COMPLETED"
+  | "FAILED";
+
+export interface EventRecord {
+  eventId: string;
+  source: string;
+  kind: string;
+  occurredAt: string;
+  dedupKey: string | null;
+  groupKey: string | null;
+  subscriptionKey: string | null;
+  payloadJson: string;
+  rawText: string | null;
+  taskId: string | null;
+  createdAt: string;
+}
+
+export interface TaskRecord {
+  taskId: string;
+  pluginName: string;
+  title: string;
+  goal: string;
+  phase: string;
+  status: TaskStatus;
+  inputVersion: number;
+  groupKey: string | null;
+  requiredResourcesJson: string;
+  requiredCapabilitiesJson: string;
+  authScopeJson: string;
+  contextJson: string;
+  deliverableSpecJson: string;
+  activeAttemptId: string | null;
+  pendingInputRequestJson: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AttemptRecord {
+  attemptId: string;
+  taskId: string;
+  workerId: string;
+  phase: string;
+  status: AttemptStatus;
+  executionHandle: string | null;
+  dispatchedInputVersion: number;
+  acceptedInputVersion: number;
+  packetJson: string;
+  lastHeartbeatAt: string | null;
+  lastProgressAt: string | null;
+  lastCheckpointId: string | null;
+  evidenceJson: string;
+  resultJson: string | null;
+  verificationJson: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionRecord {
+  subscriptionId: string;
+  taskId: string;
+  matchType: string;
+  matchKey: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export type MessageDirection = "outbound" | "inbound";
+
+export type MessageDeliveryState =
+  | "pending"
+  | "sent"
+  | "received"
+  | "submitted"
+  | "processed"
+  | "duplicate"
+  | "rejected"
+  | "unsupported";
+
+export interface MessageRecord {
+  messageId: string;
+  direction: MessageDirection;
+  workerId: string;
+  taskId: string | null;
+  attemptId: string | null;
+  msgType: string;
+  payloadJson: string;
+  deliveryState: MessageDeliveryState;
+  detail: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerRecord {
+  workerId: string;
+  runtime: string;
+  capabilitiesJson: string;
+  online: boolean;
+  lastSeenAt: string;
+  updatedAt: string;
+}
+
+export interface ArtifactRecord {
+  artifactId: string;
+  taskId: string;
+  attemptId: string;
+  kind: string;
+  uri: string;
+  summary: string | null;
+  sha256: string | null;
+  createdAt: string;
+}
+
+export type NotificationStatus = "pending" | "sent" | "failed";
+
+export interface NotificationRecord {
+  notificationId: string;
+  idempotencyKey: string;
+  taskId: string;
+  attemptId: string | null;
+  kind: NotificationKind;
+  summary: string;
+  payloadJson: string;
+  status: NotificationStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PendingInputRequest {
+  requestId: string;
+  attemptId: string;
+  kind: "clarification" | "permission" | "decision";
+  prompt: string;
+  options?: string[];
+  requestedAt: string;
+}
+
+export interface ParsedTaskFields {
+  requiredResources: string[];
+  requiredCapabilities: RequiredWorkerCapabilities;
+  authScope: AuthScope;
+  context: Record<string, unknown>;
+  deliverableSpec: DeliverableSpec;
+}
+
+export interface ParsedAttemptFields {
+  evidence: EvidenceRef[];
+  result: AttemptResultPayload | null;
+  verification: VerificationDecision | null;
+}
+
+export interface ParsedWorkerFields {
+  capabilities: WorkerCapabilities;
+}
+
+/**
+ * Persistence abstraction for AXON Router control plane.
+ * All state + outbound message/intent writes execute inside Store.transaction().
+ */
+export interface Store {
+  transaction<T>(fn: () => T): T;
+  close(): void;
+
+  // Events
+  getEventById(eventId: string): EventRecord | undefined;
+  getEventByDedupKey(dedupKey: string): EventRecord | undefined;
+  insertEvent(record: EventRecord): void;
+  updateEventTaskId(eventId: string, taskId: string): void;
+  listEventsByTask(taskId: string): EventRecord[];
+
+  // Tasks
+  getTask(taskId: string): TaskRecord | undefined;
+  findOpenTaskByGroupKey(groupKey: string): TaskRecord | undefined;
+  listTasks(): TaskRecord[];
+  listOpenSchedulableTasks(): TaskRecord[];
+  insertTask(record: TaskRecord): void;
+  updateTask(
+    taskId: string,
+    patch: Partial<
+      Pick<
+        TaskRecord,
+        | "title"
+        | "goal"
+        | "phase"
+        | "status"
+        | "inputVersion"
+        | "contextJson"
+        | "activeAttemptId"
+        | "pendingInputRequestJson"
+        | "updatedAt"
+      >
+    >,
+  ): void;
+
+  // Attempts
+  getAttempt(attemptId: string): AttemptRecord | undefined;
+  listAttemptsByTask(taskId: string): AttemptRecord[];
+  listAttemptsByWorker(workerId: string): AttemptRecord[];
+  listAttemptsByStatuses(statuses: AttemptStatus[]): AttemptRecord[];
+  listActiveAttemptsForWorker(workerId: string): AttemptRecord[];
+  insertAttempt(record: AttemptRecord): void;
+  updateAttempt(
+    attemptId: string,
+    patch: Partial<
+      Pick<
+        AttemptRecord,
+        | "status"
+        | "executionHandle"
+        | "dispatchedInputVersion"
+        | "acceptedInputVersion"
+        | "lastHeartbeatAt"
+        | "lastProgressAt"
+        | "lastCheckpointId"
+        | "evidenceJson"
+        | "resultJson"
+        | "verificationJson"
+        | "error"
+        | "updatedAt"
+      >
+    >,
+  ): void;
+
+  // Subscriptions
+  findActiveTaskIdBySubscription(
+    matchType: string,
+    matchKey: string,
+  ): string | undefined;
+  insertSubscription(record: SubscriptionRecord): void;
+  listSubscriptionsByTask(taskId: string): SubscriptionRecord[];
+
+  // Messages
+  getMessage(messageId: string): MessageRecord | undefined;
+  insertMessage(record: MessageRecord): void;
+  updateMessageDelivery(
+    messageId: string,
+    deliveryState: MessageDeliveryState,
+    detail: string | null,
+    updatedAt: string,
+  ): void;
+  listPendingOutboundMessages(workerId: string): MessageRecord[];
+  listMessagesByTask(taskId: string): MessageRecord[];
+
+  // Workers
+  getWorker(workerId: string): WorkerRecord | undefined;
+  listWorkers(): WorkerRecord[];
+  upsertWorker(record: WorkerRecord): void;
+  markAllWorkersOffline(updatedAt: string): void;
+  setWorkerOnline(workerId: string, online: boolean, updatedAt: string): void;
+
+  // Artifacts
+  insertArtifact(record: ArtifactRecord): void;
+  listArtifactsByTask(taskId: string): ArtifactRecord[];
+
+  // Notifications
+  getNotificationByIdempotencyKey(
+    idempotencyKey: string,
+  ): NotificationRecord | undefined;
+  insertNotification(record: NotificationRecord): void;
+  updateNotificationStatus(
+    notificationId: string,
+    status: NotificationStatus,
+    updatedAt: string,
+  ): void;
+  listPendingNotifications(): NotificationRecord[];
+  listNotificationsByTask(taskId: string): NotificationRecord[];
+}

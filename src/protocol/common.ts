@@ -1,0 +1,129 @@
+import { z } from "zod";
+
+/**
+ * Honest granularity that a worker runtime can report when receiving appended input.
+ * - `received`: adapter received the message over the wire
+ * - `submitted`: adapter forwarded the input to the underlying runtime
+ * - `processed`: underlying runtime confirmed it incorporated the input
+ */
+export const InputAckStageSchema = z.enum([
+  "received",
+  "submitted",
+  "processed",
+]);
+export type InputAckStage = z.infer<typeof InputAckStageSchema>;
+
+/**
+ * Capability declaration sent by a worker upon registration.
+ * Capabilities describe what the worker *can* do, never what it is *authorized* to do.
+ */
+export const WorkerCapabilitiesSchema = z.object({
+  runtime: z.string().min(1),
+  resources: z.array(z.string().min(1)).default([]),
+  supportsAppendInput: z.boolean(),
+  supportsQuery: z.boolean(),
+  supportsCancel: z.boolean(),
+  supportsResume: z.boolean(),
+  inputAckGranularity: InputAckStageSchema,
+  maxConcurrency: z.number().int().positive().default(1),
+});
+export type WorkerCapabilities = z.infer<typeof WorkerCapabilitiesSchema>;
+
+/**
+ * Explicit authorization boundary attached to a TaskPacket.
+ */
+export const AuthScopeSchema = z.object({
+  mode: z.string().min(1),
+  allowedResources: z.array(z.string()).default([]),
+  allowedActions: z.array(z.string()).default([]),
+  forbiddenActions: z.array(z.string()).default([]),
+  notes: z.string().optional(),
+});
+export type AuthScope = z.infer<typeof AuthScopeSchema>;
+
+/**
+ * Reference to a persisted or external artifact (v1 passes references + metadata).
+ */
+export const ArtifactRefSchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  uri: z.string().min(1),
+  summary: z.string().optional(),
+  sha256: z.string().optional(),
+});
+export type ArtifactRef = z.infer<typeof ArtifactRefSchema>;
+
+/**
+ * Verifiable evidence item produced by a worker.
+ */
+export const EvidenceRefSchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  source: z.string().min(1),
+  excerpt: z.string().min(1),
+  artifactRefId: z.string().optional(),
+});
+export type EvidenceRef = z.infer<typeof EvidenceRefSchema>;
+
+/**
+ * Expected deliverable and verification requirements for an attempt.
+ */
+export const DeliverableSpecSchema = z.object({
+  requiredEvidenceKinds: z.array(z.string()).optional(),
+  outputFormat: z.string().optional(),
+  instructions: z.string().optional(),
+});
+export type DeliverableSpec = z.infer<typeof DeliverableSpecSchema>;
+
+/**
+ * Task Packet dispatched from Router to Worker for a single Attempt.
+ */
+export const TaskPacketSchema = z.object({
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  phase: z.string().min(1),
+  goal: z.string().min(1),
+  context: z.record(z.unknown()),
+  authScope: AuthScopeSchema,
+  deliverableSpec: DeliverableSpecSchema,
+});
+export type TaskPacket = z.infer<typeof TaskPacketSchema>;
+
+/**
+ * Result payload delivered by a worker for an Attempt, bound to inputVersion.
+ */
+export const AttemptResultPayloadSchema = z.object({
+  inputVersion: z.number().int().positive(),
+  conclusion: z.string().min(1),
+  evidence: z.array(EvidenceRefSchema).default([]),
+  artifacts: z.array(ArtifactRefSchema).default([]),
+  unresolved: z.array(z.string()).default([]),
+  metadata: z.record(z.unknown()).optional(),
+});
+export type AttemptResultPayload = z.infer<typeof AttemptResultPayloadSchema>;
+
+/**
+ * Runtime execution state reported during worker registration or query responses.
+ */
+export const ExecutionStateSchema = z.enum([
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+]);
+export type ExecutionState = z.infer<typeof ExecutionStateSchema>;
+
+/**
+ * Summary of an execution currently known to the worker adapter at reconnect/register time.
+ */
+export const ActiveExecutionSummarySchema = z.object({
+  attemptId: z.string().min(1),
+  executionHandle: z.string().optional(),
+  state: ExecutionStateSchema,
+  inputVersion: z.number().int().positive().optional(),
+  lastCheckpointId: z.string().optional(),
+});
+export type ActiveExecutionSummary = z.infer<typeof ActiveExecutionSummarySchema>;

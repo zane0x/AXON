@@ -1,6 +1,9 @@
 .vscode
 .vscode/*
-zyron
+node_modules/
+dist/
+.axon/
+*.db
+*.db-wal
+*.db-shm
 .env
-LEARNING_PLAN.md
-axon

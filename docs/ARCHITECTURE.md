@@ -1,0 +1,77 @@
+# AXON Architecture (SPA Task Router & Control Plane)
+
+AXON is an open-source, TypeScript (Node 22 ESM) **Super Personal Agent (SPA) Task Router & Control Plane**.
+
+It separates **control-plane orchestration & durability** (AXON Router) from **autonomous execution** (external Workers such as Codex, FlowerAI, or custom runtimes), so long-running work survives disconnects, laptop sleep, Router restarts, and cross-device collaboration.
+
+---
+
+## 1. Package & Module Boundaries
+
+AXON is organized as a single ESM package with **three explicit subpath exports**:
+
+| Export | Source | Purpose |
+| :--- | :--- | :--- |
+| `axon/protocol` | [src/protocol/](../src/protocol/index.ts) | Pure cross-process wire schemas (Zod) & inferred TypeScript types (`TaskPacket`, `WorkerCapabilities`, `AuthScope`, `EvidenceRef`, `ArtifactRef`, `WorkerToRouterMessage`, `RouterToWorkerMessage`, HTTP sync/control payloads). No SQLite records or internal state-machine logic. |
+| `axon/sdk` | [src/sdk/](../src/sdk/index.ts) | Router-process plugin interfaces only: `definePlugin`, `SourceAdapter`, `WorkPlugin`, `Notifier`. `WorkerAdapter` does **not** live here. |
+| `axon/worker-sdk` | [src/worker-sdk/](../src/worker-sdk/index.ts) | Worker-side runtime client (`WorkerClient`) and `WorkerAdapter` contract. All workers connect outbound to Router over the single WS/HTTP protocol. |
+
+Internal core modules live under `src/core/`:
+- [src/core/store/sqlite-store.ts](../src/core/store/sqlite-store.ts): On-disk SQLite WAL persistence via `Store` interface (`events`, `tasks`, `attempts`, `subscriptions`, `messages`, `workers`, `artifacts`, `notifications`).
+- [src/core/router/router-service.ts](../src/core/router/router-service.ts): Single authoritative state machine, event dedup/grouping/subscription router, scheduler, reconciliation engine, and supervisor.
+- [src/core/server/http-ws-server.ts](../src/core/server/http-ws-server.ts): Single-port HTTP(S) + WS(S) server sharing protocol semantics and delegating directly to `RouterService`.
+- [src/core/plugins/registry.ts](../src/core/plugins/registry.ts): Dynamic plugin loader (`use()` and `loadFromPaths()`).
+
+---
+
+## 2. Control Plane vs Worker Boundary
+
+```text
+Inbound Sources (Alert / IM / iCafe / CLI)
+        │
+        ▼
+  SourceAdapter ──► InboundEvent
+                        │
+                        ▼
+             RouterService (SQLite WAL)
+        ┌───────────────┴───────────────┐
+        │ Dedup → Subscription → Group  │
+        │ Task / Attempt State Machine  │
+        │ Outbox Messages + Reconciler  │
+        └───────────────┬───────────────┘
+                        │  Single Outbound Dispatch Path
+                        │  WS (real-time) + HTTP (/sync catch-up)
+                        ▼
+              WorkerClient (axon/worker-sdk)
+                        │
+                        ▼
+        WorkerAdapter (Simulated / Codex / FlowerAI)
+```
+
+---
+
+## 3. Core Reliability Invariants
+
+1. **Task vs Attempt Separation**: A `Task` represents long-lived work across devices and sessions; an `Attempt` represents one execution try on a `Worker`. Retrying or switching workers creates a new `Attempt` under the same `Task`.
+2. **Grouping vs Subscription Routing**:
+   - `groupKey` coalesces new alerts of the same problem into an open `Task`.
+   - `subscriptionKey` routes follow-up signals (CI updates, incident supplements, CR comments) to the subscribed `Task`.
+3. **Atomic Intent Persistence**: Task/Attempt state transitions and outbound messages (`attempt.assign`, `attempt.append_input`, `attempt.cancel`, `attempt.query`) commit inside the same `SqliteStore.transaction()`.
+4. **Disconnect & Restart Reconciliation (`NEEDS_RECONCILE` & `UNKNOWN`)**:
+   - Worker disconnects, heartbeat timeouts, or Router restarts transition active Attempts to `NEEDS_RECONCILE` — never `FAILED` and never blindly re-dispatched.
+   - On reconnect, Router reconciles active/in-flight Attempts via `attempt.query` before scheduling new work.
+   - If a worker does not support `query` and execution state cannot be verified, the Attempt transitions to `UNKNOWN` (blocking auto-relaunch, while remaining recoverable later via `reconcileAttemptWithEvidence`).
+5. **Connection Takeover Guard**: Closing an old stale WebSocket after a newer connection registered for the same `workerId` does not mark the worker offline or disrupt active Attempts.
+6. **Version-Bound Results & Honest Capability Reporting**:
+   - `inputVersion` increments only on substantive input. Results with `result.inputVersion < task.inputVersion` are retained for inspection and marked `stale` — never auto-accepted.
+   - Workers that declare `supportsAppendInput: false` never appear as delivered; Router persists the input on the Task and explicitly reports `unsupported`.
+   - Cancel transitions to `CANCEL_REQUESTED` first and only reaches `CANCELLED` upon `cancel_confirmed`.
+   - Heartbeat updates `lastHeartbeatAt` only; meaningful checkpoints/evidence update `lastProgressAt`.
+
+---
+
+## 4. Extending AXON for Private / Internal Environments
+
+Keep the open-source `AXON` repository free of internal company endpoints or credentials:
+- **Router-side extensions (`axon/sdk`)**: Implement `SourceAdapter` (e.g. internal alert/ticket webhooks), `WorkPlugin` (e.g. team SOP phases & verification rules), and `Notifier` (e.g. internal IM cards) in a private package and pass `--plugin <path>` to `axon router start`.
+- **Worker-side adapters (`axon/worker-sdk`)**: Wrap internal runtimes (e.g. FlowerAI or local Codex) in a `WorkerAdapter` and run `WorkerClient` on the machine/network that has access to that runtime.

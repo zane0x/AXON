@@ -1,0 +1,14 @@
+{
+  "eventId": "evt_sample_panic_001",
+  "source": "alertmanager",
+  "kind": "panic_alert",
+  "dedupKey": "alertmanager:checkout-api:nil-deref:2026-12-10T10:00Z",
+  "subscriptionKey": "incident:INC-2026-4091",
+  "payload": {
+    "service": "checkout-api",
+    "panicType": "nil_pointer_dereference",
+    "topFrame": "pkg/checkout/handler.go:42",
+    "message": "panic: runtime error: invalid memory address or nil pointer dereference in HandleCheckout"
+  },
+  "rawText": "goroutine 81 [running]: pkg/checkout/handler.go:42 HandleCheckout()"
+}

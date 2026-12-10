@@ -1,0 +1,292 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  HttpWsServer,
+  PluginRegistry,
+  RouterService,
+  SqliteStore,
+} from "../core/index.js";
+import { panicPlugin } from "../plugins/panic/index.js";
+import { definePlugin } from "../sdk/index.js";
+
+function parseFlags(argv: string[]): {
+  positionals: string[];
+  flags: Record<string, string | string[] | boolean>;
+} {
+  const positionals: string[] = [];
+  const flags: Record<string, string | string[] | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith("--")) {
+      positionals.push(a);
+      continue;
+    }
+    const key = a.slice(2);
+    const next = argv[i + 1];
+    if (!next || next.startsWith("--")) {
+      flags[key] = true;
+    } else {
+      i++;
+      if (key === "allow-worker" || key === "plugin" || key === "resource") {
+        const arr = Array.isArray(flags[key]) ? (flags[key] as string[]) : [];
+        arr.push(next);
+        flags[key] = arr;
+      } else {
+        flags[key] = next;
+      }
+    }
+  }
+  return { positionals, flags };
+}
+
+function getToken(flags: Record<string, string | string[] | boolean>): string {
+  return (
+    (typeof flags.token === "string" && flags.token) ||
+    process.env.AXON_TOKEN ||
+    "dev-shared-token"
+  );
+}
+
+function getRouterUrl(
+  flags: Record<string, string | string[] | boolean>,
+): string {
+  return (
+    (typeof flags.url === "string" && flags.url) ||
+    process.env.AXON_ROUTER_URL ||
+    "http://127.0.0.1:8787"
+  );
+}
+
+async function apiRequest(
+  baseUrl: string,
+  token: string,
+  method: string,
+  pathname: string,
+  body?: unknown,
+): Promise<unknown> {
+  const res = await fetch(`${baseUrl.replace(/\/+$/, "")}${pathname}`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${JSON.stringify(data)}`);
+  }
+  return data;
+}
+
+async function main(): Promise<void> {
+  const [group, sub, ...rest] = process.argv.slice(2);
+
+  if (!group || group === "--help" || group === "-h" || group === "help") {
+    printHelp();
+    return;
+  }
+
+  if (group === "router" && sub === "start") {
+    const { flags } = parseFlags(rest);
+    const host = (typeof flags.host === "string" && flags.host) || "127.0.0.1";
+    const port = Number(flags.port ?? 8787);
+    const dbPath =
+      (typeof flags.db === "string" && flags.db) ||
+      path.join(os.homedir(), ".axon", "axon.db");
+    const token = getToken(flags);
+    const allowedWorkers = Array.isArray(flags["allow-worker"])
+      ? flags["allow-worker"]
+      : ["sim-worker-1", "codex-local", "flower-remote"];
+
+    const store = new SqliteStore(dbPath);
+    const plugins = new PluginRegistry();
+    await plugins.use(panicPlugin);
+    await plugins.use(
+      definePlugin({
+        name: "cli-stdout-notifier",
+        register(ctx) {
+          ctx.registerNotifier({
+            name: "stdout",
+            async notify(payload) {
+              console.log(
+                JSON.stringify({
+                  notification: payload.kind,
+                  taskId: payload.taskId,
+                  attemptId: payload.attemptId,
+                  summary: payload.summary,
+                }),
+              );
+            },
+          });
+        },
+      }),
+    );
+
+    if (Array.isArray(flags.plugin)) {
+      await plugins.loadFromPaths(flags.plugin);
+    }
+
+    const router = new RouterService({
+      store,
+      plugins,
+      allowedWorkers,
+    });
+    const server = new HttpWsServer({
+      router,
+      host,
+      port,
+      authToken: token,
+      supervisorIntervalMs: 5000,
+    });
+
+    const info = await server.start();
+    console.log(
+      JSON.stringify({
+        event: "router_started",
+        url: info.url,
+        wsUrl: info.wsUrl,
+        dbPath,
+        allowedWorkers,
+      }),
+    );
+
+    const shutdown = async () => {
+      await server.stop();
+      store.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    return;
+  }
+
+  if (group === "worker" && sub === "sim") {
+    const scriptPath = path.resolve(
+      import.meta.dirname,
+      "../../examples/sim-worker/run-sim-worker.ts",
+    );
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", scriptPath, ...rest],
+      { stdio: "inherit" },
+    );
+    await new Promise<void>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (code) => {
+        if (code === 0 || code === null) resolve();
+        else process.exit(code);
+      });
+    });
+    return;
+  }
+
+  if (group === "event" && sub === "send") {
+    const { positionals, flags } = parseFlags(rest);
+    const file = positionals[0];
+    if (!file) throw new Error("Usage: axon event send <file> --url <url>");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const out = await apiRequest(
+      getRouterUrl(flags),
+      getToken(flags),
+      "POST",
+      "/api/v1/events",
+      raw,
+    );
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (group === "task") {
+    const { positionals, flags } = parseFlags(rest);
+    const url = getRouterUrl(flags);
+    const token = getToken(flags);
+
+    if (sub === "list") {
+      const out = await apiRequest(url, token, "GET", "/api/v1/tasks");
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "show") {
+      const taskId = positionals[0];
+      if (!taskId) throw new Error("Usage: axon task show <taskId>");
+      const out = await apiRequest(
+        url,
+        token,
+        "GET",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "input") {
+      const [taskId, ...textParts] = positionals;
+      const content = textParts.join(" ");
+      if (!taskId || !content) {
+        throw new Error(
+          "Usage: axon task input <taskId> <text> [--non-substantive] [--reply-to <reqId>]",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/input`,
+        {
+          content,
+          substantive: !flags["non-substantive"],
+          replyToRequestId:
+            typeof flags["reply-to"] === "string"
+              ? flags["reply-to"]
+              : undefined,
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "cancel") {
+      const taskId = positionals[0];
+      if (!taskId) throw new Error("Usage: axon task cancel <taskId>");
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`,
+        {
+          reason:
+            typeof flags.reason === "string"
+              ? flags.reason
+              : "cancelled via CLI",
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+  }
+
+  printHelp();
+  process.exit(1);
+}
+
+function printHelp(): void {
+  console.log(`AXON — SPA Task Router & Control Plane
+
+Usage:
+  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...]
+  axon worker sim [--url http://127.0.0.1:8787] [--worker-id sim-worker-1] [--token <token>] [--no-append] [--no-query] [--no-cancel] [--no-resume] [--resource <res> ...]
+  axon event send <json-file> --url <url> [--token <token>]
+  axon task list --url <url> [--token <token>]
+  axon task show <taskId> --url <url> [--token <token>]
+  axon task input <taskId> <text> --url <url> [--token <token>] [--non-substantive] [--reply-to <reqId>]
+  axon task cancel <taskId> --url <url> [--token <token>] [--reason <text>]
+`);
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
