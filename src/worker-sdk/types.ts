@@ -138,6 +138,7 @@ export interface WorkerClientOptions {
   authToken: string;
   adapter: WorkerAdapter;
   stateStore?: WorkerStateStore;
+  /** Defaults to true. Pending reconnects keep Node alive until stopped. */
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   hooks?: WorkerClientTransportHooks;

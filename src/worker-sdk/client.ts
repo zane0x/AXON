@@ -216,6 +216,7 @@ export class WorkerClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.stopped) return;
+    // Keep standalone workers alive between sockets so automatic reconnect can run.
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.stopped && this.autoReconnect) {
@@ -226,7 +227,6 @@ export class WorkerClient {
         });
       }
     }, this.reconnectDelayMs);
-    this.reconnectTimer.unref();
   }
 
   private async sendRegister(ws: WebSocket): Promise<void> {
