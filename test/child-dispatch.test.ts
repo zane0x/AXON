@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
+import type { AttemptAssignMessage, WorkerAttemptAdviceResponse, WorkerSyncResponse } from "../src/protocol/index.js";
+import { definePlugin, type ChildTaskSpec, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
+import { WorkerClient } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -16,7 +17,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -28,6 +29,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
         matches: (event) => event.kind === "goal" || event.kind === "ordinary",
         deriveGroupKey: () => undefined,
         ...(choices.rank && { rankReadyChildren: choices.rank }),
+        ...(choices.advice && { getAttemptAdvice: choices.advice }),
         createInitialPlan: (event) => ({ childPlanLimits: choices.limits,
           title: event.kind === "ordinary" ? "Ordinary" : "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
@@ -66,7 +68,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
     return { status: r.status, body: await r.json() };
   };
   return {
-    router, store, api,
+    router, store, api, url: addr.url,
     inspect: async (id: string) => (await api("tasks/" + id)).body,
     admit: async (eventId: string) => api("events", { eventId, source: "test", kind: "goal" }),
     sync: async (worker = "w") => ((await api(`workers/${worker}/sync`, { capabilities })).body as WorkerSyncResponse)
@@ -925,6 +927,144 @@ describe("one-level child plans through the Router HTTP API", () => {
       });
       expect((await env.inspect(a.taskId)).attempts).toHaveLength(2);
     } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("binds fresh advice to the live ordinary or child assignment, including child rework", async () => {
+    const tmp = createTempDbPath("axon-attempt-advice-");
+    let tip = "First tip";
+    const seen: WorkPluginAttemptAdviceContext[] = [];
+    const choices = { verifyA: false, plan: [makePlan()[0]], limits: { maxStarts: 2 },
+      advice(ctx: WorkPluginAttemptAdviceContext) { seen.push(ctx); return [tip]; },
+      review(ctx: DecisionPolicyContext): DecisionProposal {
+        return { action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Re-review", reworkInstructions: "Revise" };
+      } };
+    let env = await start(tmp.dbPath, choices);
+    const advicePath = (worker: string, task: string, attempt: string, version: number) =>
+      "workers/" + worker + "/tasks/" + task + "/attempts/" + attempt + "/advice?inputVersion=" + version;
+    try {
+      const ordinary = (await env.api("events", { eventId: "advice-ordinary", kind: "ordinary", source: "test" })).body.taskId;
+      const parent = (await env.admit("advice-child")).body.taskId;
+      const [a] = (await env.inspect(parent)).childPlans[0].children;
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      await env.sync();
+      const queued = (await env.inspect(ordinary)).attempts[0];
+      expect((await env.api(advicePath("w", ordinary, queued.attemptId, 1))).status).not.toBe(200);
+      expect(seen).toHaveLength(0);
+      const assigned = await env.sync();
+      const regular = assigned.find(m => m.packet.taskId === ordinary)!;
+      const child = assigned.find(m => m.packet.taskId === a.taskId)!;
+      tip = "Updated after dispatch";
+      expect((await env.api(advicePath("w", ordinary, regular.packet.attemptId, 1))).body).toMatchObject({
+        status: "available", workerId: "w", taskId: ordinary, attemptId: regular.packet.attemptId,
+        inputVersion: 1, dispatchedInputVersion: 1, notes: [tip],
+      });
+      expect((await env.api(advicePath("w2", ordinary, regular.packet.attemptId, 1))).status).toBe(404);
+      expect((await env.api(advicePath("w", a.taskId, regular.packet.attemptId, 1))).status).toBe(404);
+      expect((await env.api(advicePath("w", ordinary, regular.packet.attemptId, 2))).status).toBe(409);
+      expect((await env.api(advicePath("w", a.taskId, child.packet.attemptId, 1) + "&project=other")).status).toBe(400);
+      tip = "Child-only hint";
+      expect((await env.api(advicePath("w", a.taskId, child.packet.attemptId, 1))).body.notes).toEqual([tip]);
+      expect(seen[0].parent).toBeUndefined();
+      expect(seen[1]).toMatchObject({ parent: { taskId: parent, inputVersion: 1, childKey: "a" }, attemptId: child.packet.attemptId });
+      expect(seen[1].context).not.toHaveProperty("privateParentContext");
+      expect((await env.inspect(a.taskId)).attempts).toHaveLength(1);
+      await env.complete(child);
+      expect((await env.api(advicePath("w", a.taskId, child.packet.attemptId, 1))).status).toBe(409);
+      const review = { eventId: "advice-rework", source: "reviewer", kind: "axon.child_review",
+        subscriptionKey: a.taskId, payload: (await env.inspect(a.taskId)).parent.reviewSnapshot };
+      expect((await env.api("events", review)).body.routingStatus).toBe("ROUTED");
+      const revised = (await env.sync()).find(m => m.packet.taskId === a.taskId)!;
+      tip = "Latest for rework";
+      const newer = advicePath("w", a.taskId, revised.packet.attemptId, 2);
+      expect((await env.api(newer)).body.notes).toEqual([tip]);
+      expect((await env.api(newer)).body.notes).toEqual([tip]);
+      expect((await env.api(advicePath("w", a.taskId, child.packet.attemptId, 1))).status).toBe(409);
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      expect((await env.api(newer)).status).toBe(409);
+      const recovery = (await env.api("workers/w/sync", {
+        capabilities: { ...capabilities, supportsQuery: true },
+      })).body as WorkerSyncResponse;
+      const q = recovery.pendingMessages.find(m => m.type === "attempt.query" && m.attemptId === revised.packet.attemptId);
+      if (!q || q.type !== "attempt.query") throw new Error("Missing recovery query for the revised Attempt");
+      await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.query_response", queryId: q.queryId, inReplyTo: q.messageId,
+        attemptId: q.attemptId, found: true, querySupported: true, executionHandle: "recovered-job", state: "running", inputVersion: 2,
+      });
+      tip = "Latest after restart";
+      expect((await env.api(newer)).body.notes).toEqual([tip]);
+      expect((await env.inspect(a.taskId)).attempts).toHaveLength(2);
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("suppresses plugin failures, oversized advice and a late reply after cancellation", async () => {
+    const tmp = createTempDbPath("axon-advice-errors-");
+    let mode = "failure";
+    let release: (() => void) | undefined;
+    let aborted = false;
+    const env = await start(tmp.dbPath, { plan: [], verifyA: false, noPlan: true, async advice(ctx, signal) {
+      // Context is an isolated data snapshot, not a writable Router command.
+      const scratch = ctx.context as Record<string, unknown>;
+      scratch.testMutation = "not persisted";
+      if (mode === "failure") throw new Error("private-plugin-implementation");
+      if (mode === "size") return Array.from({ length: 10 }, () => "中".repeat(2_048));
+      if (mode === "timeout") {
+        await new Promise<void>((done) => { signal.addEventListener("abort", () => { aborted = true; done(); }, { once: true }); });
+        return ["late-timeout"];
+      }
+      await new Promise<void>((done) => { release = done; });
+      return ["late-private-advice"];
+    } });
+    try {
+      const id = (await env.admit("advice-errors")).body.taskId;
+      await env.sync();
+      const [assign] = await env.sync();
+      const path = "workers/w/tasks/" + id + "/attempts/" + assign.packet.attemptId + "/advice?inputVersion=1";
+      expect((await fetch(env.url + "/api/v1/" + path)).status).toBe(401);
+      const error = await env.api(path);
+      expect(error.body).toMatchObject({ status: "unavailable", notes: [] });
+      expect(JSON.stringify(error.body)).not.toContain("private-plugin-implementation");
+      mode = "size";
+      expect((await env.api(path)).body).toMatchObject({ status: "unavailable", notes: [] });
+      mode = "timeout";
+      expect((await env.api(path)).body.status).toBe("unavailable");
+      expect(aborted).toBe(true);
+      expect(JSON.parse((await env.inspect(id)).task.contextJson)).not.toHaveProperty("testMutation");
+      mode = "cancel";
+      const pending = env.api(path);
+      await waitUntil(() => !!release);
+      expect((await env.api("tasks/" + id + "/cancel", { reason: "Stop" })).status).toBe(200);
+      release!();
+      const stale = await pending;
+      expect(stale.status).toBe(409);
+      expect(JSON.stringify(stale.body)).not.toContain("late-private-advice");
+      expect((await env.api(path)).status).toBe(409);
+      expect((await env.inspect(id)).attempts).toHaveLength(1);
+    } finally { release?.(); await env.close(); tmp.cleanup(); }
+  });
+
+  it("lets an SDK adapter read bound advice on demand before starting, and keeps missing hooks compatible", async () => {
+    const tmp = createTempDbPath("axon-advice-sdk-");
+    const env = await start(tmp.dbPath, { plan: [], verifyA: false, noPlan: true });
+    const received: (WorkerAttemptAdviceResponse | null | undefined)[] = [];
+    const worker = new WorkerClient({ routerUrl: env.url, authToken: "test-token", workerId: "w",
+      autoReconnect: false, adapter: { capabilities: { ...capabilities, runtime: "test", inputAckGranularity: "received" },
+        async startAttempt(_packet, callbacks) {
+          received.push(await callbacks.readAttemptAdvice?.());
+          return { accepted: true, executionHandle: "adapter-started-after-read" };
+        } } });
+    try {
+      const id = (await env.admit("advice-sdk")).body.taskId;
+      await worker.connect();
+      await waitUntil(() => received.length === 1);
+      const attempt = (await env.inspect(id)).attempts[0];
+      expect(received).toEqual([expect.objectContaining({
+        status: "not_configured", notes: [], workerId: "w", taskId: id, attemptId: attempt.attemptId,
+      })]);
+      expect((await env.inspect(id)).attempts).toHaveLength(1);
+    } finally { await worker.stop(); await env.close(); tmp.cleanup(); }
   });
 
   it("rejects policy attempts to raise a ceiling, and rejects replaced same-version source results", async () => {

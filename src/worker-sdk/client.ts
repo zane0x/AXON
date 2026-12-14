@@ -6,6 +6,8 @@ import {
   RouterToWorkerMessageSchema,
   type RouterToWorkerMessage,
   type WorkerRegisterMessage,
+  type WorkerAttemptAdviceResponse,
+  WorkerAttemptAdviceResponseSchema,
   WorkerSyncResponseSchema,
   type WorkerToRouterMessage,
 } from "../protocol/index.js";
@@ -484,7 +486,7 @@ export class WorkerClient {
         }
       }
 
-      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
+      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion);
       const outcome = await this.adapter.startAttempt(packet, callbacks);
       if (outcome.accepted) {
         this.activeAttempts.set(packet.attemptId, {
@@ -709,11 +711,33 @@ export class WorkerClient {
     }
   }
 
+  private async readAttemptAdvice(taskId: string, attemptId: string, inputVersion: number): Promise<WorkerAttemptAdviceResponse | null> {
+    const w = encodeURIComponent(this.workerId);
+    const t = encodeURIComponent(taskId);
+    const a = encodeURIComponent(attemptId);
+    try {
+      const response = await fetch(`${this.routerUrl}/api/v1/workers/${w}/tasks/${t}/attempts/${a}/advice?inputVersion=${inputVersion}`, {
+        headers: { Authorization: `Bearer ${this.authToken}` },
+        redirect: "error", cache: "no-store", signal: AbortSignal.timeout(2_500),
+      });
+      if (!response.ok) return null;
+      const parsed = WorkerAttemptAdviceResponseSchema.safeParse(await response.json());
+      if (parsed.success && parsed.data.workerId === this.workerId && parsed.data.taskId === taskId &&
+          parsed.data.attemptId === attemptId && parsed.data.inputVersion === inputVersion &&
+          parsed.data.dispatchedInputVersion === inputVersion) return parsed.data;
+    } catch { /* Optional advice must not change the existing adapter start contract. */ }
+    return null;
+  }
+
   private createCallbacks(
     taskId: string,
     attemptId: string,
+    dispatchedInputVersion?: number,
   ): WorkerExecutionCallbacks {
     return {
+      ...(dispatchedInputVersion === undefined ? {} : {
+        readAttemptAdvice: () => this.readAttemptAdvice(taskId, attemptId, dispatchedInputVersion),
+      }),
       reportStarted: async (executionHandle?: string) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry && executionHandle) entry.executionHandle = executionHandle;

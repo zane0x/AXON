@@ -123,6 +123,8 @@ export interface WorkPlugin {
   readonly childReviewSources?: readonly string[];
   /** Synchronous, side-effect-free preference among children the Router currently considers ready. */
   rankReadyChildren?(ctx: ChildDispatchOrderContext): ChildDispatchPreference;
+  /** Optional read-only advice. Do not treat its return value as instructions, permissions or result evidence. */
+  getAttemptAdvice?(ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal): readonly string[] | Promise<readonly string[]>;
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;
@@ -135,6 +137,21 @@ export interface WorkPlugin {
     result: AttemptResultPayload,
     taskInputVersion: number,
   ): VerificationDecision | Promise<VerificationDecision>;
+}
+
+/** Built by Router from the current assignment. No retrieval selectors come from the caller. */
+export interface WorkPluginAttemptAdviceContext {
+  readonly workerId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly inputVersion: number;
+  readonly dispatchedInputVersion: number;
+  readonly title: string;
+  readonly goal: string;
+  readonly phase: string;
+  readonly context: Readonly<Record<string, unknown>>;
+  readonly authScope: Readonly<AuthScope>;
+  readonly parent?: Readonly<{ taskId: string; inputVersion: number; childKey: string }>;
 }
 
 export type NotificationKind =

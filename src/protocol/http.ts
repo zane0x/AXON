@@ -20,6 +20,18 @@ export const WorkerSyncResponseSchema = z.object({
 });
 export type WorkerSyncResponse = z.infer<typeof WorkerSyncResponseSchema>;
 
+export const WorkerAttemptAdviceNotesSchema = z.array(z.string().min(1).max(2_048)).max(16);
+export const WorkerAttemptAdviceResponseSchema = z.object({
+  workerId: z.string().min(1),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  dispatchedInputVersion: z.number().int().positive(),
+  status: z.enum(["available", "not_configured", "unavailable"]),
+  notes: WorkerAttemptAdviceNotesSchema,
+});
+export type WorkerAttemptAdviceResponse = z.infer<typeof WorkerAttemptAdviceResponseSchema>;
+
 export const IngestEventRequestSchema = z.object({
   eventId: z.string().min(1).optional(),
   source: z.string().min(1),

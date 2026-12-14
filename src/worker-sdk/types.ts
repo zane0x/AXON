@@ -5,12 +5,15 @@ import type {
   ExecutionState,
   RouterToWorkerMessage,
   TaskPacket,
+  WorkerAttemptAdviceResponse,
   WorkerCapabilities,
   WorkerMessageAckStage,
   WorkerToRouterMessage,
 } from "../protocol/index.js";
 
 export interface WorkerExecutionCallbacks {
+  /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
+  readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
   reportStarted(executionHandle?: string): Promise<void>;
   reportProgress(opts: {
     checkpointId?: string;

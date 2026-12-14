@@ -16,6 +16,8 @@ import {
   type AttemptResultMessage,
   type AttemptResultPayload,
   type AttemptStatusMessage,
+  WorkerAttemptAdviceNotesSchema,
+  type WorkerAttemptAdviceResponse,
   AuthScopeSchema,
   DeliverableSpecSchema,
   type EvidenceRef,
@@ -49,6 +51,7 @@ import type {
   RequiredWorkerCapabilities,
   TaskApprovalGate,
   VerificationDecision,
+  WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
 import type { PluginRegistry } from "../plugins/registry.js";
@@ -1415,6 +1418,76 @@ export class RouterService {
       });
     }
     return response;
+  }
+
+  private currentAttemptAdviceContext(workerId: string, taskId: string, attemptId: string, inputVersion: number) {
+    this.ensureWorkerAllowed(workerId);
+    const attempt = this.store.getAttempt(attemptId);
+    if (!attempt || attempt.workerId !== workerId || attempt.taskId !== taskId) {
+      throw new RouterNotFoundError("assignment not found");
+    }
+    const task = this.store.getTask(taskId);
+    const slot = this.store.getChildSlot(taskId);
+    // pre-start reads are allowed only after the Router handed off this exact assignment;
+    // ordinary tasks use outbound state, protected children also have a durable exposure bit.
+    const dispatching = attempt.status === "DISPATCHING" && task?.status === "DISPATCHING" &&
+      inputVersion === attempt.dispatchedInputVersion && this.store.getChildDispatchExposure(attemptId) !== false &&
+      this.store.listPendingOutboundMessages(workerId).some((row) => row.attemptId === attemptId &&
+        row.taskId === taskId && row.msgType === "attempt.assign" && row.deliveryState === "sent");
+    const running = attempt.status === "RUNNING" && task?.status === "RUNNING" && attempt.acceptedInputVersion === inputVersion;
+    const gate = safeParseJson<TaskApprovalGate | null>(task?.approvalGateJson, null);
+    if (!task || !this.store.getWorker(workerId)?.online || task.activeAttemptId !== attemptId ||
+        task.inputVersion !== inputVersion || (!dispatching && !running) ||
+        (slot && this.childBlockers(task, slot).length > 0) ||
+        safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []).includes("dispatch_phase") ||
+        (gate?.requiredForActions.includes("dispatch_phase") &&
+          !safeParseJson<string[]>(task.approvedKeysJson, []).includes(gate.key))) {
+      throw new RouterConflictError("assignment is no longer current or executable");
+    }
+    const context: WorkPluginAttemptAdviceContext = {
+      workerId, taskId, attemptId, inputVersion, dispatchedInputVersion: attempt.dispatchedInputVersion,
+      title: task.title, goal: task.goal, phase: task.phase,
+      authScope: AuthScopeSchema.parse(JSON.parse(task.authScopeJson)),
+      context: safeParseJson<Record<string, unknown>>(task.contextJson, {}),
+      ...(slot ? { parent: { taskId: slot.parentTaskId, inputVersion: slot.parentInputVersion, childKey: slot.childKey } } : {}),
+    };
+    return { context, plugin: this.plugins.getWorkPlugin(task.pluginName) };
+  }
+
+  async getWorkerAttemptAdvice(
+    workerId: string, taskId: string, attemptId: string, inputVersion: number,
+  ): Promise<WorkerAttemptAdviceResponse> {
+    const { context, plugin } = this.currentAttemptAdviceContext(workerId, taskId, attemptId, inputVersion);
+    const snapshot = JSON.stringify(context);
+    const binding = { workerId, taskId, attemptId, inputVersion, dispatchedInputVersion: context.dispatchedInputVersion };
+    if (!plugin?.getAttemptAdvice) return { ...binding, status: "not_configured", notes: [] };
+
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let notes: string[] | undefined;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => plugin.getAttemptAdvice!(context, controller.signal)),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            reject(new Error("advice timed out"));
+            controller.abort();
+          }, 1_500);
+        }),
+      ]);
+      const parsed = WorkerAttemptAdviceNotesSchema.safeParse(result);
+      if (parsed.success && Buffer.byteLength(JSON.stringify(parsed.data)) <= 16 * 1024) notes = parsed.data;
+    } catch {
+      // Plugin-specific errors or malformed outputs are not exposed to remote callers.
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+
+    const current = this.currentAttemptAdviceContext(workerId, taskId, attemptId, inputVersion);
+    if (current.plugin !== plugin || JSON.stringify(current.context) !== snapshot) {
+      throw new RouterConflictError("assignment changed while advice was loading");
+    }
+    return notes ? { ...binding, status: "available", notes } : { ...binding, status: "unavailable", notes: [] };
   }
 
   private reconcileWorkerOnConnectTx(

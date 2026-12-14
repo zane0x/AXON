@@ -157,3 +157,30 @@ reservation. The child and parent task queries show `lastDispatchChoice` for
 each child (the selected Attempt, preferred keys, decision mode and reason).
 It records the selection, not acknowledgement or successful execution. A custom
 Store without the selection audit capability keeps existing FIFO behavior.
+
+## Read current advice before starting an attempt
+
+A Router WorkPlugin can optionally implement `getAttemptAdvice(context, signal)`
+to return a short list of plain-text notes. An adapter can call
+`await callbacks.readAttemptAdvice?.()` in `startAttempt`, immediately before
+starting its external work. No lookup happens unless the adapter asks. An
+HTTP Worker can instead call
+`GET /api/v1/workers/<workerId>/tasks/<taskId>/attempts/<attemptId>/advice?inputVersion=<version>`
+using the same Router bearer as its existing Worker traffic.
+
+The Router builds context from the actual assignment rather than a client's
+lookup parameters. The GET binds the Worker, task, Attempt and current input
+version, and rechecks that binding before replying. It accepts a handed-off
+assignment before Worker acceptance, or a still-running attempt at the acknowledged
+input version. A cancelled, historical or not-yet-reconciled assignment is not
+eligible. The response includes both requested and dispatched versions. It is
+not cacheable. Missing hooks return `not_configured`; bad data, timeouts or
+plugin failures return `unavailable` without internal errors or advice. The
+adapter helper returns null if it cannot retrieve a valid bound response.
+The Router caps responses at 16 notes and 16 KiB of serialized note data.
+
+The existing Router bearer is a shared trust boundary, not an identity
+credential unique to each Worker; deploy only with trusted Workers and trusted
+plugins. Return only non-secret advice appropriate for the assigned Worker.
+Advice is never a permission grant, approval, verification evidence or a
+task input update. The lookup does not schedule or consume a start.
