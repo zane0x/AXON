@@ -151,6 +151,7 @@ export interface Notifier {
 export type DecisionTriggerKind =
   | "task_created"
   | "user_directive"
+  | "child_state_changed"
   | "worker_result"
   | "external_event"
   | "timer_expired";
@@ -181,6 +182,22 @@ export interface DecisionPolicyLatestResult {
   verification?: VerificationDecision;
 }
 
+export interface DecisionPolicyChildView {
+  key: string;
+  taskId: string;
+  status: string;
+  inputVersion: number;
+  dependsOn: string[];
+  blockers: string[];
+  activeAttemptId: string | null;
+  inputRequestId: string | null;
+  approvalPending: boolean;
+  verification: {
+    attemptId: string;
+    status: VerificationDecision["status"];
+  } | null;
+}
+
 export interface DecisionPolicyContext {
   trigger: DecisionTriggerInfo;
   task: WorkPluginContext & {
@@ -191,6 +208,7 @@ export interface DecisionPolicyContext {
     pendingApproval?: TaskApprovalGate;
   };
   allowedActions: DecisionActionKind[];
+  childPlan?: { inputVersion: number; children: DecisionPolicyChildView[] };
   latestResult?: DecisionPolicyLatestResult;
 }
 

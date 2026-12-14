@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec } from "../src/sdk/index.js";
-import { createTempDbPath } from "./helpers.js";
+import { definePlugin, type ChildTaskSpec, type DecisionPolicyContext, type DecisionProposal } from "../src/sdk/index.js";
+import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
 const makePlan = (): ChildTaskSpec[] => [
@@ -11,11 +12,11 @@ const makePlan = (): ChildTaskSpec[] => [
   { key: "b", title: "B", goal: "B", phase: "delivery", authScope: scope, deliverableSpec: {} },
   { key: "c", title: "C", goal: "C", phase: "delivery", authScope: scope, deliverableSpec: {}, dependsOn: ["a"] },
 ];
-const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppendInput: false,
+const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppendInput: true,
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; deferPlan?: boolean; noPlan?: boolean }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -36,6 +37,9 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
         name: "test-plan",
         decide(ctx) {
           const base = { expectedInputVersion: ctx.task.inputVersion, reason: "test" };
+          if (ctx.trigger.kind === "child_state_changed" || ctx.trigger.kind === "timer_expired") {
+            return choices.observe?.(ctx) ?? { ...base, action: "noop" };
+          }
           if (!choices.noPlan && (!choices.deferPlan || ctx.trigger.kind === "worker_result") && ctx.allowedActions.includes("dispatch_children")) {
             return { ...base, action: "dispatch_children", children: choices.plan, idempotencyKey: "same-policy-key" };
           }
@@ -44,7 +48,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
       });
     },
   }));
-  const router = new RouterService({ store, plugins, allowedWorkers: ["w"] });
+  const router = new RouterService({ store, plugins, allowedWorkers: ["w"], now: choices.now });
   const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token" });
   const addr = await server.start();
   const api = async (path: string, data?: object) => {
@@ -187,5 +191,150 @@ describe("one-level child plans through the Router HTTP API", () => {
         error: "child plan already fixed for this input version" })]));
       expect(env.store.listTasks()).toHaveLength(7);
     } finally { await env.close(); tmp.cleanup(); }
+  });
+  it("offers durable parent observations for waits, approvals and re-verification without duplicating notices", async () => {
+    const tmp = createTempDbPath("axon-child-observer-");
+    const observations: DecisionPolicyContext[] = [];
+    const choices = { plan: makePlan(), verifyA: false, observe(ctx: DecisionPolicyContext): DecisionProposal {
+      observations.push(ctx);
+      return { action: "notify", expectedInputVersion: ctx.task.inputVersion,
+        reason: "combine progress", notification: { summary: "Child state changed" } };
+    } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("observer-goal")).body.taskId;
+      const [a, b] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [assignB] = await env.sync();
+      const request = (id: string) => env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.request_input", taskId: b.taskId, attemptId: assignB.packet.attemptId,
+        requestId: id, kind: "clarification", prompt: "Which fixture?",
+      });
+      await request("ask-b");
+      await request("ask-b"); // distinct messageId, same logical request
+      for (let n = 0; n < 3; n++) await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.status", taskId: b.taskId, attemptId: assignB.packet.attemptId, kind: "heartbeat",
+      });
+      expect(observations).toHaveLength(1);
+      expect(observations[0].childPlan?.children.find((child) => child.key === "b")?.inputRequestId).toBe("ask-b");
+      expect(observations[0].allowedActions).not.toContain("dispatch_children");
+      expect((await env.api("tasks/" + b.taskId + "/input", {
+        content: "foo", substantive: true, replyToRequestId: "ask-b",
+      })).status).toBe(409);
+      expect((await env.api("tasks/" + b.taskId + "/input", {
+        content: "foo", substantive: false, replyToRequestId: "wrong",
+      })).status).toBe(409);
+      expect((await env.api("tasks/" + b.taskId + "/input", {
+        content: "Use fixture foo", substantive: false, replyToRequestId: "ask-b",
+      })).status).toBe(200);
+      await request("ask-b");
+      expect(observations).toHaveLength(2);
+      expect(observations[1].childPlan?.children.find((child) => child.key === "b")?.inputRequestId).toBeNull();
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      const assignA = (await env.sync()).find((msg) => msg.packet.taskId === a.taskId)!;
+      expect(observations).toHaveLength(3);
+      await env.complete(assignA);
+      expect(observations).toHaveLength(4);
+      choices.verifyA = true;
+      await env.complete(assignA);
+      expect(observations).toHaveLength(4); // exact result replay is not a new verification
+      await env.api("tasks/" + a.taskId + "/reverify", { attemptId: assignA.packet.attemptId, expectedInputVersion: 1 });
+      await env.api("tasks/" + a.taskId + "/reverify", { attemptId: assignA.packet.attemptId, expectedInputVersion: 1 });
+      expect(observations).toHaveLength(5);
+      expect(observations[4].childPlan?.children.find((child) => child.key === "a")?.verification?.status).toBe("verified");
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      expect(observations).toHaveLength(5);
+      const out = await env.inspect(parent);
+      expect(out.notifications.filter((n: { summary: string }) => n.summary === "Child state changed")).toHaveLength(5);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("audits an observer made stale by a reply and cancels an expired follow-up whose snapshot changed", async () => {
+    const tmp = createTempDbPath("axon-child-observer-stale-");
+    let now = new Date("2026-03-01T00:00:00Z");
+    let release: (() => void) | undefined;
+    let timerFired = false;
+    const options = { plan: makePlan(), verifyA: false, now: () => now,
+      async observe(ctx: DecisionPolicyContext): Promise<DecisionProposal> {
+        const base = { expectedInputVersion: ctx.task.inputVersion, reason: "observe" };
+        if (ctx.trigger.kind === "timer_expired") { timerFired = true; return { ...base, action: "noop" }; }
+        const b = ctx.childPlan?.children.find((c) => c.key === "b");
+        if (b?.inputRequestId === "slow") {
+          await new Promise<void>((done) => { release = done; });
+          return { ...base, action: "notify", notification: { summary: "Stale suggestion" } };
+        }
+        if (b?.inputRequestId === "timer") return { ...base, action: "schedule_timer",
+          timer: { timerKey: "follow-up", delayMs: 100, reason: "waiting" } };
+        return { ...base, action: "dispatch_children", children: makePlan() }; // not authorized from observer
+      },
+    };
+    const env = await start(tmp.dbPath, options);
+    try {
+      const parent = (await env.admit("stale-observer-goal")).body.taskId;
+      const [, b] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [assignB] = await env.sync();
+      const request = (requestId: string) => env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.request_input", taskId: b.taskId, attemptId: assignB.packet.attemptId,
+        requestId, kind: "clarification", prompt: "Which fixture?",
+      });
+      const slow = request("slow");
+      await waitUntil(() => !!release);
+      const reply = (id: string) => env.api("tasks/" + b.taskId + "/input", {
+        content: "foo", substantive: false, replyToRequestId: id,
+      });
+      expect((await reply("slow")).status).toBe(200);
+      release!();
+      await slow;
+      const out = await env.inspect(parent);
+      expect(out.decisions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ status: "stale", reason: "stale_child_observation" }),
+        expect.objectContaining({ status: "rejected", reason: "action_not_allowed:dispatch_children" }),
+      ]));
+      expect(out.notifications.some((n: { summary: string }) => n.summary === "Stale suggestion")).toBe(false);
+      await request("timer");
+      const t = env.store.getTimerByKey(`child_observer:${parent}:1:follow-up`);
+      expect(t?.status).toBe("SCHEDULED");
+      expect((await reply("timer")).status).toBe(200);
+      now = new Date(now.getTime() + 200);
+      await env.router.tickSupervisor();
+      expect(env.store.getTimerByKey(t!.timerKey)?.status).toBe("CANCELLED");
+      expect(timerFired).toBe(false);
+    } finally { release?.(); await env.close(); tmp.cleanup(); }
+  });
+  it("recovers a committed pending observation from the same on-disk snapshot after restart", async () => {
+    const tmp = createTempDbPath("axon-child-observer-recovery-");
+    const recovery = createTempDbPath("axon-child-restart-");
+    let release: (() => void) | undefined;
+    let recovered: Awaited<ReturnType<typeof start>> | undefined;
+    const env = await start(tmp.dbPath, { plan: makePlan(), verifyA: false, async observe(ctx) {
+      await new Promise<void>((done) => { release = done; });
+      return { action: "noop", expectedInputVersion: ctx.task.inputVersion, reason: "snapshot fixture" };
+    } });
+    try {
+      const parent = (await env.admit("recover-event")).body.taskId;
+      await env.sync();
+      const [assignment] = await env.sync();
+      const pending = env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.request_input", taskId: assignment.packet.taskId,
+        attemptId: assignment.packet.attemptId, requestId: "pending-on-disk", kind: "clarification", prompt: "Which fixture?",
+      });
+      await waitUntil(() => !!release);
+      expect(env.store.listPendingTriggers().some((t) => t.kind === "child_state_changed")).toBe(true);
+      // Snapshot from another connection while the observer is still in flight.
+      const snapshot = new Database(tmp.dbPath, { readonly: true });
+      try { await snapshot.backup(recovery.dbPath); } finally { snapshot.close(); }
+      release!();
+      await pending;
+      recovered = await start(recovery.dbPath, { plan: makePlan(), verifyA: false, observe(ctx) {
+        expect(ctx.childPlan?.children.find((c) => c.key === "b")?.inputRequestId).toBe("pending-on-disk");
+        return { action: "notify", expectedInputVersion: ctx.task.inputVersion, reason: "recovered",
+          notification: { summary: "Recovered pending observation" } };
+      } });
+      const read = await recovered.inspect(parent);
+      expect(read.notifications.filter((n: { summary: string }) => n.summary === "Recovered pending observation")).toHaveLength(1);
+      expect(recovered.store.listPendingTriggers()).toHaveLength(0);
+    } finally { release?.(); await recovered?.close(); await env.close(); recovery.cleanup(); tmp.cleanup(); }
   });
 });

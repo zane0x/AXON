@@ -37,6 +37,7 @@ import {
 import type {
   ChildTaskSpec,
   DecisionActionKind,
+  DecisionPolicyChildView,
   DecisionPolicyContext,
   DecisionProposal,
   DecisionTriggerKind,
@@ -269,6 +270,7 @@ export class RouterService {
   private readonly inFlightEvents = new Map<string, Promise<IngestEventResult>>();
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
+  private readonly runningChildTriggers = new Set<string>();
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -1253,6 +1255,10 @@ export class RouterService {
             continue;
           }
         }
+        if (row.msgType === "attempt.append_input" && row.taskId) {
+          const slot = this.store.getChildSlot(row.taskId);
+          if (slot && !this.childParentIsCurrent(slot)) continue;
+        }
         pendingMessages.push(JSON.parse(row.payloadJson));
         if (row.deliveryState === "pending") {
           this.store.updateMessageDelivery(
@@ -1511,6 +1517,17 @@ export class RouterService {
         );
       }
 
+      const slot = taskId ? this.store.getChildSlot(taskId) : undefined;
+      if (slot && attemptId && (msg.type === "attempt.request_input" || msg.type === "attempt.status") &&
+          (!this.childParentIsCurrent(slot) || this.store.getTask(slot.taskId)?.activeAttemptId !== attemptId)) {
+        if (!(msg.type === "attempt.status" && msg.kind === "heartbeat")) {
+          this.store.updateMessageDelivery(msg.messageId, "rejected", "inactive child attempt", now);
+        }
+        return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+          targetMessageId: msg.messageId, stage: "rejected", detail: "inactive child attempt" };
+      }
+      const childBefore = msg.type === "attempt.status" && msg.kind === "heartbeat"
+        ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
         case "attempt.accept":
           this.applyAttemptAcceptTx(msg, now);
@@ -1532,6 +1549,7 @@ export class RouterService {
           break;
       }
 
+      if (childBefore && taskId) this.captureChildLifecycleTx(taskId, childBefore, now);
       return {
         messageId: newId("msg"),
         timestamp: now,
@@ -1738,8 +1756,15 @@ export class RouterService {
           updatedAt: now,
         });
         if (nextStatus === "RUNNING") {
+          const slot = this.store.getChildSlot(att.taskId);
+          const task = slot ? this.store.getTask(att.taskId) : undefined;
+          const pending = safeParseJson<PendingInputRequest | null>(task?.pendingInputRequestJson, null);
+          const resumed = att.status === "WAITING_INPUT" && task?.activeAttemptId === att.attemptId &&
+            pending?.kind === "clarification" && pending.attemptId === att.attemptId &&
+            !!slot && this.childParentIsCurrent(slot);
           this.store.updateTask(att.taskId, {
             status: "RUNNING",
+            ...(resumed ? { pendingInputRequestJson: null } : {}),
             updatedAt: now,
           });
         }
@@ -1789,6 +1814,13 @@ export class RouterService {
     now: string,
   ): void {
     const att = this.store.getAttempt(msg.attemptId)!;
+    const slot = this.store.getChildSlot(att.taskId);
+    if (slot) {
+      const task = this.store.getTask(att.taskId)!;
+      const previous = this.store.getNotificationByIdempotencyKey(`child_input:${att.attemptId}:${msg.requestId}`);
+      if (!this.childParentIsCurrent(slot) || task.activeAttemptId !== att.attemptId ||
+          !["DISPATCHING", "RUNNING", "WAITING_INPUT"].includes(att.status) || previous) return;
+    }
     const req: PendingInputRequest = {
       requestId: msg.requestId,
       attemptId: msg.attemptId,
@@ -1809,7 +1841,7 @@ export class RouterService {
     });
     this.insertNotificationTx(
       {
-        idempotencyKey: `needs_input:${msg.requestId}`,
+        idempotencyKey: slot ? `child_input:${att.attemptId}:${msg.requestId}` : `needs_input:${msg.requestId}`,
         taskId: att.taskId,
         attemptId: att.attemptId,
         kind: "needs_input",
@@ -2360,7 +2392,12 @@ export class RouterService {
     const att = this.store.getAttempt(attemptId)!;
 
     // Re-delivery with a fresh message ID must not erase an accepted child proof.
-    if (this.store.getChildSlot(taskId) && this.verifiedChildAttempt(taskId)?.attemptId === attemptId) return;
+    if (this.store.getChildSlot(taskId) &&
+        (this.verifiedChildAttempt(taskId)?.attemptId === attemptId ||
+          (att.status === "COMPLETED" && att.resultJson !== null &&
+            att.dispatchedInputVersion === payload.inputVersion))) return;
+
+    const childBefore = this.childLifecycle(taskId);
 
     // Persist artifact references in SQLite
     for (const art of payload.artifacts) {
@@ -2550,6 +2587,8 @@ export class RouterService {
       updatedAt: now,
     });
 
+    if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
+
     const notifyKind =
       decision.status === "stale"
         ? "stale_result"
@@ -2590,8 +2629,15 @@ export class RouterService {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
 
-      if (this.store.getChildSlot(taskId)) {
-        throw new RouterConflictError("revise the parent plan instead of changing a generated child input");
+      const slot = this.store.getChildSlot(taskId);
+      const childBefore = slot ? this.childLifecycle(taskId) : null;
+      if (slot) {
+        const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
+        if (!this.childParentIsCurrent(slot) || req.substantive || !req.replyToRequestId ||
+            pending?.kind !== "clarification" || pending.requestId !== req.replyToRequestId ||
+            pending.attemptId !== task.activeAttemptId || task.status !== "WAITING_INPUT") {
+          throw new RouterConflictError("only a non-substantive reply to the current child clarification is allowed");
+        }
       }
       if (this.store.getChildPlan(taskId, task.inputVersion) && task.status === "CANCELLED") {
         throw new RouterConflictError("cannot revise a cancelled parent");
@@ -2654,6 +2700,10 @@ export class RouterService {
         req.replyToRequestId,
         now,
       );
+      if (slot && !prepared.outbound) {
+        throw new RouterConflictError("the current Worker attempt cannot accept the clarification");
+      }
+      if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       const trigger =
         !prepared.outbound && updatedTask.status !== "CANCELLED"
           ? this.enqueueTriggerTx(
@@ -2680,6 +2730,7 @@ export class RouterService {
 
     if (txOut.outbound && txOut.workerId) {
       const sent = this.trySendOutbound(txOut.workerId, txOut.outbound);
+      if (this.store.getChildSlot(taskId)) await this.flushPendingNotifications();
       return {
         taskId,
         inputVersion: txOut.inputVersion,
@@ -3174,6 +3225,7 @@ export class RouterService {
       const task = this.store.getTask(taskId)!;
       const att = this.store.getAttempt(req.attemptId)!;
 
+      const childBefore = this.childLifecycle(taskId);
       const slot = this.store.getChildSlot(taskId);
       if (this.store.getChildPlan(taskId, task.inputVersion)) {
         throw new RouterConflictError("parent completion is owned by the current child plan");
@@ -3325,6 +3377,8 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
+
       const notifyKind =
         decision.status === "stale"
           ? "stale_result"
@@ -3474,6 +3528,81 @@ export class RouterService {
         children: this.store.listChildSlots(taskId, plan.parentInputVersion).map(describe),
       })),
     };
+  }
+
+  private childView(slot: ChildSlotRecord): DecisionPolicyChildView {
+    const task = this.store.getTask(slot.taskId)!;
+    const attempts = this.store.listAttemptsByTask(task.taskId);
+    const attempt = this.getCurrentVerifiableAttempt(task, attempts);
+    const decision = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
+    const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
+    return {
+      key: slot.childKey, taskId: task.taskId, status: task.status, inputVersion: task.inputVersion,
+      dependsOn: safeParseJson<string[]>(slot.dependenciesJson, []),
+      blockers: this.verifiedChildAttempt(task.taskId) ? [] : this.childBlockers(task, slot),
+      activeAttemptId: task.activeAttemptId,
+      inputRequestId: pending?.requestId ?? null,
+      approvalPending: !!slot.approvalKey && !safeParseJson<string[]>(task.approvedKeysJson, []).includes(slot.approvalKey),
+      verification: attempt && decision && attempt.dispatchedInputVersion === task.inputVersion
+        ? { attemptId: attempt.attemptId, status: decision.status } : null,
+    };
+  }
+
+  private childLifecycle(taskId: string) {
+    const slot = this.store.getChildSlot(taskId);
+    if (!slot || !this.childParentIsCurrent(slot) || !this.plugins.hasDecisionPolicies()) return null;
+    const view = this.childView(slot);
+    return { view, key: this.childLifecycleKey(view) };
+  }
+
+  private childLifecycleKey(view: DecisionPolicyChildView): string {
+    return JSON.stringify([view.inputRequestId, view.approvalPending, view.verification]);
+  }
+
+  private captureChildLifecycleTx(
+    taskId: string, before: NonNullable<ReturnType<RouterService["childLifecycle"]>>, now: string,
+  ): void {
+    const after = this.childLifecycle(taskId);
+    if (!after || after.key === before.key) return;
+    const slot = this.store.getChildSlot(taskId)!;
+    this.enqueueTriggerTx(slot.parentTaskId, "child_state_changed", newId("child_observation"),
+      `Child ${slot.childKey} changed`, {
+        parentInputVersion: slot.parentInputVersion,
+        childTaskId: taskId,
+        childKey: slot.childKey,
+        stateKey: after.key,
+        attemptId: after.view.activeAttemptId ?? after.view.verification?.attemptId ?? before.view.activeAttemptId,
+        previous: before.view,
+        current: after.view,
+      }, now);
+  }
+
+  private childObserverPlan(parent: TaskRecord): DecisionPolicyContext["childPlan"] {
+    if (!this.store.getChildPlan(parent.taskId, parent.inputVersion)) return undefined;
+    return { inputVersion: parent.inputVersion,
+      children: this.store.listChildSlots(parent.taskId, parent.inputVersion).map((slot) => this.childView(slot)) };
+  }
+
+  private childObserverGuard(parent: TaskRecord): string {
+    return crypto.createHash("sha256").update(JSON.stringify({
+      status: parent.status, enabled: parent.approvedKeysJson, revoked: parent.revokedActionsJson,
+      gate: parent.approvalGateJson, scope: parent.authScopeJson, context: parent.contextJson,
+      plan: this.childObserverPlan(parent),
+    })).digest("hex");
+  }
+
+  private childObserverActions(actions: DecisionActionKind[]): DecisionActionKind[] {
+    return actions.filter((a) => a === "notify" || a === "schedule_timer" || a === "noop");
+  }
+
+  private async drainChildLifecycle(): Promise<void> {
+    for (const trigger of this.store.listPendingTriggers()) {
+      if (trigger.kind !== "child_state_changed" || this.runningChildTriggers.has(trigger.triggerId) ||
+          !trigger.dedupKey || this.store.getTriggerByDedupKey(trigger.dedupKey)?.status !== "PENDING") continue;
+      this.runningChildTriggers.add(trigger.triggerId);
+      try { await this.evaluateAndApplyTrigger(trigger); }
+      finally { this.runningChildTriggers.delete(trigger.triggerId); }
+    }
   }
 
   private completeVerifiedParentsTx(now: string): void {
@@ -3741,6 +3870,14 @@ export class RouterService {
 
       const dueTimers = this.store.listDueTimers(now);
       for (const timer of dueTimers) {
+        const saved = safeParseJson<Record<string, unknown>>(timer.payloadJson, {});
+        const guard = typeof saved.childObserverGuard === "string" ? saved.childObserverGuard : undefined;
+        const parent = guard ? this.store.getTask(timer.taskId) : undefined;
+        if (guard && (!parent || parent.status === "CANCELLED" || parent.status === "COMPLETED" ||
+            this.childObserverGuard(parent) !== guard)) {
+          this.store.updateTimerStatus(timer.timerId, "CANCELLED", now);
+          continue;
+        }
         this.store.updateTimerStatus(timer.timerId, "FIRED", now);
         const trig = this.enqueueTriggerTx(
           timer.taskId,
@@ -3752,7 +3889,8 @@ export class RouterService {
             timerKey: timer.timerKey,
             fireAt: timer.fireAt,
             reason: timer.reason,
-            payload: safeParseJson<Record<string, unknown>>(timer.payloadJson, {}),
+            payload: guard ? saved.payload : saved,
+            ...(guard ? { childObserverGuard: guard } : {}),
           },
           now,
         );
@@ -3928,6 +4066,7 @@ export class RouterService {
   }
 
   async flushPendingNotifications(): Promise<void> {
+    if (this.plugins.hasDecisionPolicies()) await this.drainChildLifecycle();
     const pending = this.store.listPendingNotifications();
     if (pending.length === 0) return;
     const notifiers = this.plugins.listNotifiers();
@@ -4003,6 +4142,7 @@ export class RouterService {
         );
       }
 
+      const childBefore = this.childLifecycle(taskId);
       const slot = this.store.getChildSlot(taskId);
       if (slot && (!this.childParentIsCurrent(slot) ||
           !slot.approvalKey || slot.approvalKey !== req.approvalKey || req.grantActions?.length)) {
@@ -4053,6 +4193,7 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       const trigger = this.enqueueTriggerTx(
         taskId,
         "user_directive",
@@ -4080,6 +4221,7 @@ export class RouterService {
     }
 
     if (this.store.getChildSlot(taskId) || this.store.getChildPlan(taskId, txOut.task.inputVersion)) {
+      await this.drainChildLifecycle();
       this.schedulePendingTasks();
       await this.flushPendingNotifications();
     }
@@ -4103,6 +4245,7 @@ export class RouterService {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
 
+      const childBefore = this.childLifecycle(taskId);
       const revokedActions = safeParseJson<DecisionActionKind[]>(
         task.revokedActionsJson,
         [],
@@ -4143,6 +4286,7 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       return {
         task: this.store.getTask(taskId)!,
         revokedActions,
@@ -4638,6 +4782,7 @@ export class RouterService {
         pendingApproval,
       },
       allowedActions: this.computeAllowedActions(task, latestAttempt),
+      childPlan: this.childObserverPlan(task),
       latestResult: currentVerifiableAttempt
         ? {
             attemptId: currentVerifiableAttempt.attemptId,
@@ -4677,11 +4822,18 @@ export class RouterService {
   private async evaluateAndApplyTrigger(
     trigger: TaskTriggerRecord,
   ): Promise<void> {
+    const payload = safeParseJson<{
+      parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string;
+      childObserverGuard?: string;
+    }>(trigger.payloadJson, {});
+    const isChildEvent = trigger.kind === "child_state_changed";
+    const isChildTimer = trigger.kind === "timer_expired" && typeof payload.childObserverGuard === "string";
+    const observer = isChildEvent || isChildTimer;
     const initialTask = this.store.getTask(trigger.taskId);
     if (
       !initialTask ||
       initialTask.status === "CANCELLED" ||
-      initialTask.status === "COMPLETED"
+      (initialTask.status === "COMPLETED" && !isChildEvent)
     ) {
       this.store.updateTriggerStatus(
         trigger.triggerId,
@@ -4693,6 +4845,25 @@ export class RouterService {
     }
 
     const ctx = this.buildDecisionPolicyContext(trigger, initialTask);
+    const initialGuard = observer ? this.childObserverGuard(initialTask) : undefined;
+    if (observer) {
+      ctx.allowedActions = this.childObserverActions(ctx.allowedActions);
+      if (isChildEvent && initialTask.status === "COMPLETED") {
+        const revoked = safeParseJson<DecisionActionKind[]>(initialTask.revokedActionsJson, []);
+        const gate = ctx.task.pendingApproval;
+        const candidates: DecisionActionKind[] = ["notify", "noop"];
+        ctx.allowedActions = candidates.filter((a) => !revoked.includes(a) && !gate?.requiredForActions.includes(a));
+      }
+    }
+    const currentChild = ctx.childPlan?.children.find((child) => child.taskId === payload.childTaskId);
+    const outdatedEvent = isChildEvent && (payload.parentInputVersion !== initialTask.inputVersion || !currentChild ||
+      this.childLifecycleKey(currentChild) !== payload.stateKey ||
+      (currentChild.activeAttemptId ?? currentChild.verification?.attemptId ?? null) !== (payload.attemptId ?? null));
+    if (outdatedEvent || (isChildTimer && initialGuard !== payload.childObserverGuard)) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "stale_child_observation", this.nowIso());
+      return;
+    }
+    const allowedObserverActions = observer ? [...ctx.allowedActions] : null;
     const policy = this.plugins.matchDecisionPolicy(ctx);
     if (!policy) {
       this.store.updateTriggerStatus(
@@ -4798,7 +4969,7 @@ export class RouterService {
       if (
         !freshTask ||
         freshTask.status === "CANCELLED" ||
-        freshTask.status === "COMPLETED"
+        (freshTask.status === "COMPLETED" && !isChildEvent)
       ) {
         this.recordDecisionAuditTx(
           {
@@ -4818,6 +4989,15 @@ export class RouterService {
           null,
           now,
         );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      if (observer && this.childObserverGuard(freshTask) !== initialGuard) {
+        this.recordDecisionAuditTx({
+          actionKey: null, triggerId: trigger.triggerId, taskId: freshTask.taskId, policyName: policy.name,
+          triggerKind: trigger.kind, inputVersion: freshTask.inputVersion, proposedAction: proposal.action,
+          status: "stale", reason: "stale_child_observation", payloadJson: JSON.stringify(proposal), error: null,
+        }, "PROCESSED", null, now);
         return { outcome: "done" as const, needSchedule: false };
       }
 
@@ -4865,7 +5045,9 @@ export class RouterService {
         return { outcome: "done" as const, needSchedule: false };
       }
 
-      const freshAllowed = this.computeAllowedActions(freshTask, latestAttempt);
+      const freshAllowed = observer
+        ? allowedObserverActions!
+        : this.computeAllowedActions(freshTask, latestAttempt);
       if (!freshAllowed.includes(proposal.action)) {
         this.recordDecisionAuditTx(
           {
@@ -5091,16 +5273,18 @@ export class RouterService {
             new Date(
               this.nowFn().getTime() + proposal.timer.delayMs!,
             ).toISOString();
-          const timerKey =
-            proposal.timer.timerKey ??
-            `${freshTask.taskId}:${trigger.triggerId}:timer`;
+          const timerKey = observer
+            ? `child_observer:${freshTask.taskId}:${freshTask.inputVersion}:${proposal.timer.timerKey ?? trigger.triggerId}`
+            : proposal.timer.timerKey ?? `${freshTask.taskId}:${trigger.triggerId}:timer`;
           this.store.upsertTimer({
             timerId: newId("tmr"),
             timerKey,
             taskId: freshTask.taskId,
             fireAt,
             reason: proposal.timer.reason,
-            payloadJson: JSON.stringify(proposal.timer.payload ?? {}),
+            payloadJson: JSON.stringify(observer
+              ? { childObserverGuard: initialGuard, payload: proposal.timer.payload ?? {} }
+              : proposal.timer.payload ?? {}),
             status: "SCHEDULED",
             createdAt: now,
             updatedAt: now,
