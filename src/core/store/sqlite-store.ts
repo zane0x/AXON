@@ -9,6 +9,7 @@ import type {
   ChildPlanControl,
   ChildPlanDispatch,
   ChildPlanRecord,
+  ChildPlanStartGrant,
   ChildSlotRecord,
   EventRecord,
   EventRoutingStatus,
@@ -100,6 +101,15 @@ CREATE TABLE IF NOT EXISTS child_plan_control (
   limits_json TEXT NOT NULL,
   source_json TEXT,
   PRIMARY KEY (parent_task_id, parent_input_version),
+  FOREIGN KEY (parent_task_id, parent_input_version)
+    REFERENCES child_plans(parent_task_id, parent_input_version) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS child_plan_start_grants (
+  parent_task_id TEXT NOT NULL,
+  parent_input_version INTEGER NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  PRIMARY KEY (parent_task_id, parent_input_version, idempotency_key),
   FOREIGN KEY (parent_task_id, parent_input_version)
     REFERENCES child_plans(parent_task_id, parent_input_version) ON DELETE CASCADE
 );
@@ -469,6 +479,31 @@ export class SqliteStore implements Store {
       { limits_json: string; source_json: string | null } | undefined;
     return row ? { parentTaskId, parentInputVersion: version, limits: JSON.parse(row.limits_json),
       source: row.source_json ? JSON.parse(row.source_json) : null } : undefined;
+  }
+
+  updateChildPlanControlLimits(parentTaskId: string, version: number, limits: ChildPlanLimits): void {
+    this.db.prepare(`INSERT INTO child_plan_control VALUES (?, ?, ?, NULL)
+      ON CONFLICT(parent_task_id, parent_input_version) DO UPDATE SET limits_json = excluded.limits_json`)
+      .run(parentTaskId, version, JSON.stringify(limits));
+  }
+
+  getChildPlanStartGrant(parentTaskId: string, version: number, idempotencyKey: string): ChildPlanStartGrant | undefined {
+    const row = this.db.prepare(`SELECT record_json FROM child_plan_start_grants
+      WHERE parent_task_id = ? AND parent_input_version = ? AND idempotency_key = ?`)
+      .get(parentTaskId, version, idempotencyKey) as { record_json: string } | undefined;
+    return row ? JSON.parse(row.record_json) as ChildPlanStartGrant : undefined;
+  }
+
+  listChildPlanStartGrants(parentTaskId: string, version: number): ChildPlanStartGrant[] {
+    const rows = this.db.prepare(`SELECT record_json FROM child_plan_start_grants
+      WHERE parent_task_id = ? AND parent_input_version = ? ORDER BY rowid`)
+      .all(parentTaskId, version) as Array<{ record_json: string }>;
+    return rows.map((row) => JSON.parse(row.record_json) as ChildPlanStartGrant);
+  }
+
+  insertChildPlanStartGrant(grant: ChildPlanStartGrant): void {
+    this.db.prepare("INSERT INTO child_plan_start_grants VALUES (?, ?, ?, ?)")
+      .run(grant.parentTaskId, grant.parentInputVersion, grant.idempotencyKey, JSON.stringify(grant));
   }
 
   listChildPlanDispatches(parentTaskId: string, version: number): ChildPlanDispatch[] {

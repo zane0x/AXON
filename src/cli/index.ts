@@ -345,6 +345,43 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
       return;
     }
+    if (sub === "grant-starts") {
+      const taskId = positionals[0];
+      const num = (name: string) => typeof flags[name] === "string" ? Number(flags[name]) : NaN;
+      const expectedInputVersion = num("input-version");
+      const childPlanVersion = num("plan-version");
+      const expectedStartsUsed = num("starts-used");
+      const maxStarts = num("max-starts");
+      const maxConcurrent = flags["max-concurrent"] === undefined ? undefined : num("max-concurrent");
+      const idempotencyKey = typeof flags.key === "string" ? flags.key : undefined;
+      const expectedPlanSha256 = typeof flags["plan-sha256"] === "string" ? flags["plan-sha256"] : undefined;
+      if (!taskId || !idempotencyKey || !expectedPlanSha256 ||
+          ![expectedInputVersion, childPlanVersion, expectedStartsUsed, maxStarts].every(Number.isInteger) ||
+          (maxConcurrent !== undefined && !Number.isInteger(maxConcurrent))) {
+        throw new Error(
+          "Usage: axon task grant-starts <taskId> --key <idempotencyKey> --input-version <n> --plan-version <n> --plan-sha256 <sha256> --starts-used <n> --max-starts <n> [--max-concurrent <n>] [--start-before <rfc3339>] [--reason <text>] --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/child-plan/start-grants`,
+        {
+          idempotencyKey,
+          expectedInputVersion,
+          childPlanVersion,
+          expectedPlanSha256,
+          expectedStartsUsed,
+          maxStarts,
+          maxConcurrent,
+          startBefore: typeof flags["start-before"] === "string" ? flags["start-before"] : undefined,
+          reason: typeof flags.reason === "string" ? flags.reason : undefined,
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
     if (sub === "retry") {
       const taskId = positionals[0];
       if (!taskId) {
@@ -388,6 +425,7 @@ Usage:
   axon task approve <taskId> --key <approvalKey> [--by <actor>] [--note <text>] --url <url> [--token <token>]
   axon task revoke <taskId> [--action <action> ...] [--key <approvalKey>] [--reason <text>] --url <url> [--token <token>]
   axon task retry <taskId> [--reason <text>] --url <url> [--token <token>]
+  axon task grant-starts <taskId> --key <idempotencyKey> --input-version <n> --plan-version <n> --plan-sha256 <sha256> --starts-used <n> --max-starts <n> [--max-concurrent <n>] [--start-before <rfc3339>] [--reason <text>] --url <url> [--token <token>]
 `);
 }
 

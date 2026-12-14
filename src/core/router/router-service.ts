@@ -19,6 +19,8 @@ import {
   type DeliveredResultReceipt,
   AttemptResultPayloadSchema,
   type AdoptDeliveredResultRequest,
+  GrantChildPlanStartsRequestSchema,
+  type GrantChildPlanStartsRequest,
   type VerifyDeliveredResultRequest,
   WorkerAttemptAdviceNotesSchema,
   type WorkerAttemptAdviceResponse,
@@ -65,6 +67,7 @@ import type {
   AttemptRecord,
   AttemptStatus,
   ChildDispatchChoice,
+  ChildPlanStartGrant,
   DeliveredResultRecovery,
   ChildPlanSource,
   ChildSlotRecord,
@@ -266,6 +269,19 @@ export interface RevokePermissionResult {
   task: TaskRecord;
   revokedActions: DecisionActionKind[];
   approvedKeys: string[];
+}
+
+export interface GrantChildPlanStartsResult {
+  grant: ChildPlanStartGrant;
+  idempotent: boolean;
+  childPlan: {
+    inputVersion: number;
+    planSha256: string;
+    limits: ChildPlanLimits;
+    startsUsed: number;
+    startsRemaining: number | null;
+    concurrencyUsed: number;
+  };
 }
 
 export interface RetryTaskResult {
@@ -4468,6 +4484,111 @@ export class RouterService {
     return this.childStartWindowClosed(this.childPlanStartBefore(slot)) ? ["start_window_closed"] : [];
   }
 
+  private childPlanSha256(parentTaskId: string, parentInputVersion: number, specJson: string): string {
+    let spec: unknown;
+    try { spec = JSON.parse(specJson); } catch { spec = specJson; }
+    return crypto.createHash("sha256")
+      .update(JSON.stringify({ parentTaskId, parentInputVersion, spec }))
+      .digest("hex");
+  }
+
+  /**
+   * Explicit operator grant of starts to an existing, immutable child plan.
+   * The grant only raises the plan's total start budget (to the exact
+   * authorized `maxStarts`); children, dependencies, goals and scopes are
+   * never touched, concurrency and the start window can only be retained
+   * or narrowed, and an expired window cannot be revived. Replaying the
+   * same idempotency key with the same request returns the durable grant.
+   */
+  grantChildPlanStarts(taskId: string, rawReq: GrantChildPlanStartsRequest): GrantChildPlanStartsResult {
+    const req = GrantChildPlanStartsRequestSchema.parse(rawReq);
+    const now = this.nowIso();
+    const txOut = this.store.transaction((): { grant: ChildPlanStartGrant; idempotent: boolean } => {
+      const parent = this.store.getTask(taskId);
+      if (!parent) throw new RouterNotFoundError(`task '${taskId}' not found`);
+      if (!this.store.getChildPlanStartGrant || !this.store.insertChildPlanStartGrant ||
+          !this.store.updateChildPlanControlLimits) {
+        throw new RouterConflictError("child plan start grants are unavailable with this store");
+      }
+      const existing = this.store.getChildPlanStartGrant(taskId, req.childPlanVersion, req.idempotencyKey);
+      if (existing) {
+        if (!isDeepStrictEqual(existing.request, req)) {
+          throw new RouterConflictError("conflicting child plan start grant for idempotency key");
+        }
+        return { grant: existing, idempotent: true };
+      }
+      if (req.expectedInputVersion !== parent.inputVersion || req.childPlanVersion !== req.expectedInputVersion) {
+        throw new RouterConflictError("stale parent input version for child plan start grant");
+      }
+      if (parent.status === "CANCELLED" || parent.status === "FAILED" || parent.status === "COMPLETED") {
+        throw new RouterConflictError(`cannot grant starts to child plan of task '${taskId}' in status '${parent.status}'`);
+      }
+      const plan = this.store.getChildPlan(taskId, req.childPlanVersion);
+      if (!plan) throw new RouterNotFoundError(`child plan for task '${taskId}' version ${req.childPlanVersion} not found`);
+      const planSha256 = this.childPlanSha256(taskId, req.childPlanVersion, plan.specJson);
+      if (req.expectedPlanSha256 !== planSha256) {
+        throw new RouterConflictError("child plan digest does not match the existing plan");
+      }
+      const capacity = this.childPlanCapacity(taskId, req.childPlanVersion);
+      if (req.expectedStartsUsed !== capacity.startsUsed) {
+        throw new RouterConflictError("stale startsUsed for child plan start grant");
+      }
+      const current = capacity.limits;
+      if (current.maxStarts === undefined || req.maxStarts < current.maxStarts || req.maxStarts < capacity.startsUsed) {
+        throw new RouterConflictError("start grant budget is lower than the existing child plan budget");
+      }
+      if (req.maxConcurrent !== undefined && current.maxConcurrent !== undefined &&
+          req.maxConcurrent > current.maxConcurrent) {
+        throw new RouterConflictError("start grant cannot expand the configured maxConcurrent");
+      }
+      const nowMs = this.nowFn().getTime();
+      if (current.startBefore !== undefined && nowMs >= Date.parse(current.startBefore)) {
+        throw new RouterConflictError("child plan start window has expired and cannot be revived");
+      }
+      if (req.startBefore !== undefined && current.startBefore !== undefined &&
+          Date.parse(req.startBefore) > Date.parse(current.startBefore)) {
+        throw new RouterConflictError("start grant cannot extend the configured startBefore");
+      }
+      const startBefore = req.startBefore ?? current.startBefore;
+      if (startBefore !== undefined && nowMs >= Date.parse(startBefore)) {
+        throw new RouterConflictError("child plan start window has expired and cannot be revived");
+      }
+      const limits: ChildPlanLimits = {
+        ...((req.maxConcurrent ?? current.maxConcurrent) !== undefined
+          ? { maxConcurrent: req.maxConcurrent ?? current.maxConcurrent } : {}),
+        maxStarts: req.maxStarts,
+        ...(startBefore !== undefined ? { startBefore } : {}),
+      };
+      const grant: ChildPlanStartGrant = {
+        parentTaskId: taskId,
+        parentInputVersion: req.childPlanVersion,
+        idempotencyKey: req.idempotencyKey,
+        request: req,
+        planSha256,
+        limits,
+        startsUsed: capacity.startsUsed,
+        grantedAt: now,
+      };
+      this.store.insertChildPlanStartGrant(grant);
+      this.store.updateChildPlanControlLimits(taskId, req.childPlanVersion, limits);
+      return { grant, idempotent: false };
+    });
+    this.schedulePendingTasks();
+    const capacity = this.childPlanCapacity(taskId, req.childPlanVersion);
+    return {
+      grant: txOut.grant,
+      idempotent: txOut.idempotent,
+      childPlan: {
+        inputVersion: req.childPlanVersion,
+        planSha256: txOut.grant.planSha256,
+        limits: capacity.limits,
+        startsUsed: capacity.startsUsed,
+        startsRemaining: capacity.startsRemaining,
+        concurrencyUsed: capacity.concurrencyUsed,
+      },
+    };
+  }
+
   describeChildWork(taskId: string) {
     const slot = this.store.getChildSlot(taskId);
     const plans = this.store.listChildPlans(taskId);
@@ -4527,6 +4648,8 @@ export class RouterService {
       parent: slot && { ...describe(slot), parentTaskId: slot.parentTaskId, parentInputVersion: slot.parentInputVersion },
       childPlans: plans.map((plan) => ({
         inputVersion: plan.parentInputVersion,
+        planSha256: this.childPlanSha256(taskId, plan.parentInputVersion, plan.specJson),
+        startGrants: this.store.listChildPlanStartGrants?.(taskId, plan.parentInputVersion) ?? [],
         ...this.childPlanCapacity(taskId, plan.parentInputVersion),
         startWindowClosed: this.childStartWindowClosed(
           this.store.getChildPlanControl(taskId, plan.parentInputVersion)?.limits.startBefore,

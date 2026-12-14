@@ -114,3 +114,25 @@ export const RetryTaskRequestSchema = z.object({
   reason: z.string().min(1).default("operator requested dispatch retry"),
 });
 export type RetryTaskRequest = z.infer<typeof RetryTaskRequestSchema>;
+
+/**
+ * Explicit, idempotent operator grant of starts to an existing child plan.
+ * `childPlanVersion` is the plan generation (the parent input version the
+ * plan was admitted for). `maxStarts` is the exact new total budget, not a
+ * delta. Omitted `maxConcurrent`/`startBefore` retain the plan's current
+ * values; a supplied value must retain (never widen) an existing one.
+ */
+export const GrantChildPlanStartsRequestSchema = z.object({
+  idempotencyKey: z.string().trim().min(1).max(128),
+  expectedInputVersion: z.number().int().positive(),
+  childPlanVersion: z.number().int().positive(),
+  expectedPlanSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  expectedStartsUsed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  maxStarts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  maxConcurrent: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  startBefore: z.string().datetime({ offset: true })
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid absolute start cutoff")
+    .transform((value) => new Date(value).toISOString()).optional(),
+  reason: z.string().trim().min(1).max(1_000).optional(),
+}).strict();
+export type GrantChildPlanStartsRequest = z.infer<typeof GrantChildPlanStartsRequestSchema>;
