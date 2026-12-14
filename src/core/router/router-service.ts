@@ -5005,10 +5005,11 @@ export class RouterService {
       }, "PROCESSED", null, this.nowIso());
       return;
     }
+    const allowedReviewActions: DecisionActionKind[] = [];
     if (isChildReview) {
-      const blockers = this.childReviewReworkBlockers(initialTask, reviewSource);
-      ctx.allowedActions = [...(ctx.allowedActions.includes("noop") ? ["noop" as const] : []),
-        ...(blockers.length === 0 ? ["rework" as const] : [])];
+      if (ctx.allowedActions.includes("noop")) allowedReviewActions.push("noop");
+      if (this.childReviewReworkBlockers(initialTask, reviewSource).length === 0) allowedReviewActions.push("rework");
+      ctx.allowedActions = [...allowedReviewActions];
     }
     const initialPlanSource = this.currentChildPlanSource(initialTask);
     const initialGuard = observer ? this.childObserverGuard(initialTask) : undefined;
@@ -5230,7 +5231,7 @@ export class RouterService {
 
       const reviewBlockers = isChildReview ? this.childReviewReworkBlockers(freshTask, reviewSource) : [];
       const freshAllowed = isChildReview
-        ? ctx.allowedActions.filter((action) => action === "noop" ? this.computeAllowedActions(freshTask, latestAttempt).includes("noop") : reviewBlockers.length === 0)
+        ? allowedReviewActions.filter((action) => action === "noop" ? this.computeAllowedActions(freshTask, latestAttempt).includes("noop") : reviewBlockers.length === 0)
         : observer
         ? allowedObserverActions!
         : this.computeAllowedActions(freshTask, latestAttempt);

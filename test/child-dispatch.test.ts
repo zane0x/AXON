@@ -142,10 +142,14 @@ describe("one-level child plans through the Router HTTP API", () => {
     let releaseVerify: (() => void) | undefined;
     const choices = { plan: makePlan(), verifyA: false, limits: { maxStarts: 4 },
       verifyHook: undefined as (() => Promise<void>) | undefined,
-      review: (ctx: DecisionPolicyContext): DecisionProposal => ({
-        action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Address review",
-        reworkInstructions: "Clarify the result",
-      }) };
+      review: (ctx: DecisionPolicyContext): DecisionProposal => {
+        const base = { expectedInputVersion: ctx.task.inputVersion, reason: "Address review" };
+        if (ctx.trigger.payload.eventId === "try-phase-escalation") {
+          ctx.allowedActions.push("dispatch_phase"); // The callback cannot expand the Router's commit-time allow-list.
+          return { ...base, action: "dispatch_phase", nextPhase: { phase: "other", goal: "Unrelated work" } };
+        }
+        return { ...base, action: "rework", reworkInstructions: "Clarify the result" };
+      } };
     let env = await start(tmp.dbPath, choices);
     try {
       const parent = (await env.admit("review-goal")).body.taskId;
@@ -164,6 +168,10 @@ describe("one-level child plans through the Router HTTP API", () => {
           snapshotSha256: crypto.createHash("sha256").update(JSON.stringify([attempt.resultJson, attempt.verificationJson])).digest("hex") } };
       const submit = (eventId: string) => env.api("events", { ...feedback, eventId });
       expect((await env.api("events", { ...feedback, eventId: "wrong-source", source: "other" })).body.routingStatus).toBe("IGNORED");
+      expect((await submit("try-phase-escalation")).body.routingStatus).toBe("ROUTED");
+      expect((await env.inspect(a.taskId)).decisions).toContainEqual(expect.objectContaining({
+        status: "rejected", reason: "action_not_allowed:dispatch_phase",
+      }));
       // Hold an independent re-verification while the review queues a fresh revision with no online Worker.
       choices.verifyA = true;
       choices.verifyHook = () => new Promise<void>((done) => { releaseVerify = done; });
