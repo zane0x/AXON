@@ -52,3 +52,31 @@ and parent authority after the async policy returns; stale proposals are
 discarded and recorded. A timer for an obsolete snapshot is cancelled rather
 than firing a stale reminder. Without a DecisionPolicy, the original scheduling
 and approval behavior remains unchanged.
+
+## Concurrency and start budgets
+
+A trusted WorkPlugin can put `childPlanLimits: { maxConcurrent: 1,
+maxStarts: 3 }` on the parent's initial TaskPlan. These are ceilings for each
+version of that parent's plan, shared across Workers. A DecisionPolicy can
+propose smaller values through its own `childPlanLimits` field; it cannot
+raise a configured ceiling or grant more starts by resubmitting the graph.
+Without a limit, the corresponding dimension is unchanged.
+
+The Router reserves the right to start an attempt together with its durable
+assignment, in the same SQLite transaction. Sending the same assignment
+again does not count again. A new attempt (including rework) consumes another
+start. Starts include active reservations and attempts that could already
+have reached a Worker, even if their final outcome is unclear. A definitive
+terminal state releases the concurrency slot; `UNKNOWN`, `NEEDS_RECONCILE`,
+and pending cancellation continue to occupy it. The Router only resumes an
+undelivered reservation directly when it was never handed off. A possible
+handoff is reconciled rather than blindly repeated.
+
+Each plan returned by task inspection shows its limits, reserved attempts
+and handoff status, starts used and remaining, and applicable child blockers.
+Exhausting the start budget leaves unfinished children visible and does not
+complete their parent. An admitted result-based plan also records its source
+Attempt, parent input version, and a hash of the result/verification snapshot.
+The Router confirms that exact snapshot is still current when admitting the
+plan, including when a newer Attempt replaces it without changing the input
+version.

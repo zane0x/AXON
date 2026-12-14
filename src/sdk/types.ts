@@ -49,6 +49,12 @@ export interface TaskApprovalGate {
 /**
  * Initial execution plan proposed by a WorkPlugin for a new Task.
  */
+/** Trusted WorkPlugin ceilings for each version of a parent child plan. */
+export interface ChildPlanLimits {
+  maxConcurrent?: number;
+  maxStarts?: number;
+}
+
 export interface TaskPlan {
   title: string;
   goal: string;
@@ -60,6 +66,7 @@ export interface TaskPlan {
   context: Record<string, unknown>;
   approvalGate?: TaskApprovalGate;
   requiresVerification?: boolean;
+  childPlanLimits?: ChildPlanLimits;
 }
 
 export interface WorkPluginAttemptView {
@@ -230,6 +237,8 @@ export interface DecisionProposal {
   reason: string;
   idempotencyKey?: string;
   children?: ChildTaskSpec[];
+  /** Can tighten, but never raise, the WorkPlugin ceilings. */
+  childPlanLimits?: ChildPlanLimits;
   nextPhase?: {
     phase: string;
     goal: string;

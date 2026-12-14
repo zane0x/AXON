@@ -6,6 +6,7 @@ import type {
   WorkerCapabilities,
 } from "../../protocol/index.js";
 import type {
+  ChildPlanLimits,
   DecisionTriggerKind,
   NotificationKind,
   RequiredWorkerCapabilities,
@@ -256,6 +257,28 @@ export interface ChildPlanRecord {
   specJson: string;
 }
 
+export interface ChildPlanSource {
+  attemptId: string;
+  inputVersion: number;
+  snapshotSha256: string;
+}
+
+export interface ChildPlanControl {
+  parentTaskId: string;
+  parentInputVersion: number;
+  limits: ChildPlanLimits;
+  source: ChildPlanSource | null;
+}
+
+export interface ChildPlanDispatch {
+  attemptId: string;
+  taskId: string;
+  workerId: string;
+  status: AttemptStatus;
+  /** null for attempts from before handoff tracking was introduced. */
+  exposed: boolean | null;
+}
+
 export interface ChildSlotRecord {
   parentTaskId: string;
   parentInputVersion: number;
@@ -317,6 +340,14 @@ export interface Store {
   listChildPlans(parentTaskId: string): ChildPlanRecord[];
   listActiveChildPlans(): ChildPlanRecord[];
   insertChildPlan(plan: ChildPlanRecord): void;
+  setTaskChildPlanLimits(taskId: string, limits: ChildPlanLimits): void;
+  getTaskChildPlanLimits(taskId: string): ChildPlanLimits | undefined;
+  insertChildPlanControl(control: ChildPlanControl): void;
+  getChildPlanControl(parentTaskId: string, parentInputVersion: number): ChildPlanControl | undefined;
+  listChildPlanDispatches(parentTaskId: string, parentInputVersion: number): ChildPlanDispatch[];
+  recordChildDispatch(attemptId: string): void;
+  getChildDispatchExposure(attemptId: string): boolean | null;
+  setChildDispatchExposure(attemptId: string, exposed: boolean): void;
   getChildSlot(taskId: string): ChildSlotRecord | undefined;
   listChildSlots(parentTaskId: string, parentInputVersion: number): ChildSlotRecord[];
   insertChildSlot(slot: ChildSlotRecord): void;

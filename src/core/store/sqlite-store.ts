@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import type { ChildPlanLimits } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
   AttemptStatus,
+  ChildPlanControl,
+  ChildPlanDispatch,
   ChildPlanRecord,
   ChildSlotRecord,
   EventRecord,
@@ -83,6 +86,24 @@ CREATE TABLE IF NOT EXISTS child_slots (
   PRIMARY KEY (parent_task_id, parent_input_version, child_key),
   FOREIGN KEY (parent_task_id, parent_input_version)
     REFERENCES child_plans(parent_task_id, parent_input_version) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS task_child_plan_limits (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  limits_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS child_plan_control (
+  parent_task_id TEXT NOT NULL,
+  parent_input_version INTEGER NOT NULL,
+  limits_json TEXT NOT NULL,
+  source_json TEXT,
+  PRIMARY KEY (parent_task_id, parent_input_version),
+  FOREIGN KEY (parent_task_id, parent_input_version)
+    REFERENCES child_plans(parent_task_id, parent_input_version) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS child_dispatch_exposure (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -405,6 +426,53 @@ export class SqliteStore implements Store {
   insertChildPlan(plan: ChildPlanRecord): void {
     this.db.prepare("INSERT INTO child_plans VALUES (?, ?, ?)")
       .run(plan.parentTaskId, plan.parentInputVersion, plan.specJson);
+  }
+
+  setTaskChildPlanLimits(taskId: string, limits: ChildPlanLimits): void {
+    this.db.prepare("INSERT INTO task_child_plan_limits VALUES (?, ?)").run(taskId, JSON.stringify(limits));
+  }
+
+  getTaskChildPlanLimits(taskId: string): ChildPlanLimits | undefined {
+    const row = this.db.prepare("SELECT limits_json FROM task_child_plan_limits WHERE task_id = ?")
+      .get(taskId) as { limits_json: string } | undefined;
+    return row ? JSON.parse(row.limits_json) : undefined;
+  }
+
+  insertChildPlanControl(r: ChildPlanControl): void {
+    this.db.prepare("INSERT INTO child_plan_control VALUES (?, ?, ?, ?)").run(
+      r.parentTaskId, r.parentInputVersion, JSON.stringify(r.limits), r.source ? JSON.stringify(r.source) : null,
+    );
+  }
+
+  getChildPlanControl(parentTaskId: string, version: number): ChildPlanControl | undefined {
+    const row = this.db.prepare(`SELECT limits_json, source_json FROM child_plan_control
+      WHERE parent_task_id = ? AND parent_input_version = ?`).get(parentTaskId, version) as
+      { limits_json: string; source_json: string | null } | undefined;
+    return row ? { parentTaskId, parentInputVersion: version, limits: JSON.parse(row.limits_json),
+      source: row.source_json ? JSON.parse(row.source_json) : null } : undefined;
+  }
+
+  listChildPlanDispatches(parentTaskId: string, version: number): ChildPlanDispatch[] {
+    const rows = this.db.prepare(`SELECT a.attempt_id AS attemptId, a.task_id AS taskId, a.worker_id AS workerId,
+      a.status, e.exposed FROM child_slots c JOIN attempts a ON a.task_id = c.task_id
+      LEFT JOIN child_dispatch_exposure e ON e.attempt_id = a.attempt_id
+      WHERE c.parent_task_id = ? AND c.parent_input_version = ? ORDER BY a.created_at, a.attempt_id`)
+      .all(parentTaskId, version) as Array<Omit<ChildPlanDispatch, "exposed"> & { exposed: number | null }>;
+    return rows.map((row) => ({ ...row, exposed: row.exposed === null ? null : row.exposed === 1 }));
+  }
+
+  recordChildDispatch(attemptId: string): void {
+    this.db.prepare("INSERT INTO child_dispatch_exposure (attempt_id) VALUES (?)").run(attemptId);
+  }
+
+  getChildDispatchExposure(attemptId: string): boolean | null {
+    const row = this.db.prepare("SELECT exposed FROM child_dispatch_exposure WHERE attempt_id = ?")
+      .get(attemptId) as { exposed: number } | undefined;
+    return row === undefined ? null : row.exposed === 1;
+  }
+
+  setChildDispatchExposure(attemptId: string, exposed: boolean): void {
+    this.db.prepare("UPDATE child_dispatch_exposure SET exposed = ? WHERE attempt_id = ?").run(exposed ? 1 : 0, attemptId);
   }
 
   getChildSlot(taskId: string): ChildSlotRecord | undefined {

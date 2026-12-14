@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type DecisionPolicyContext, type DecisionProposal } from "../src/sdk/index.js";
+import { definePlugin, type ChildTaskSpec, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -16,7 +16,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -26,7 +26,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
         name: "test-work",
         matches: (event) => event.kind === "goal",
         deriveGroupKey: () => undefined,
-        createInitialPlan: () => ({ title: "Parent", goal: "Parent", phase: "plan", authScope: scope,
+        createInitialPlan: () => ({ childPlanLimits: choices.limits, title: "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
         verifyResult(ctx) {
           const verified = ctx.parent ? ctx.parent.childKey !== "a" || choices.verifyA : false;
@@ -35,20 +35,21 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
       });
       ctx.registerDecisionPolicy?.({
         name: "test-plan",
-        decide(ctx) {
+        async decide(ctx) {
           const base = { expectedInputVersion: ctx.task.inputVersion, reason: "test" };
           if (ctx.trigger.kind === "child_state_changed" || ctx.trigger.kind === "timer_expired") {
             return choices.observe?.(ctx) ?? { ...base, action: "noop" };
           }
           if (!choices.noPlan && (!choices.deferPlan || ctx.trigger.kind === "worker_result") && ctx.allowedActions.includes("dispatch_children")) {
-            return { ...base, action: "dispatch_children", children: choices.plan, idempotencyKey: "same-policy-key" };
+            await choices.planChoice?.(ctx);
+            return { ...base, action: "dispatch_children", children: choices.plan, childPlanLimits: choices.requested, idempotencyKey: "same-policy-key" };
           }
           return { ...base, action: "noop" };
         },
       });
     },
   }));
-  const router = new RouterService({ store, plugins, allowedWorkers: ["w"], now: choices.now });
+  const router = new RouterService({ store, plugins, allowedWorkers: ["w", "w2"], now: choices.now });
   const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token" });
   const addr = await server.start();
   const api = async (path: string, data?: object) => {
@@ -62,13 +63,13 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
     router, store, api,
     inspect: async (id: string) => (await api("tasks/" + id)).body,
     admit: async (eventId: string) => api("events", { eventId, source: "test", kind: "goal" }),
-    sync: async () => ((await api("workers/w/sync", { capabilities })).body as WorkerSyncResponse)
+    sync: async (worker = "w") => ((await api(`workers/${worker}/sync`, { capabilities })).body as WorkerSyncResponse)
       .pendingMessages.filter((msg): msg is AttemptAssignMessage => msg.type === "attempt.assign"),
-    complete: async (assignment: AttemptAssignMessage, inputVersion = assignment.packet.inputVersion) => {
+    complete: async (assignment: AttemptAssignMessage, inputVersion = assignment.packet.inputVersion, worker = "w") => {
       const { taskId, attemptId } = assignment.packet;
-      await api("workers/w/messages", { ...envelope(), type: "attempt.accept", taskId, attemptId,
+      await api(`workers/${worker}/messages`, { ...envelope(), type: "attempt.accept", taskId, attemptId,
         inReplyTo: assignment.messageId, accepted: true });
-      return api("workers/w/messages", { ...envelope(), type: "attempt.result", taskId, attemptId,
+      return api(`workers/${worker}/messages`, { ...envelope(), type: "attempt.result", taskId, attemptId,
         inputVersion, conclusion: "Done", evidence: [], artifacts: [], unresolved: [] });
     },
     close: async () => { await server.stop(); store.close(); },
@@ -336,5 +337,130 @@ describe("one-level child plans through the Router HTTP API", () => {
       expect(read.notifications.filter((n: { summary: string }) => n.summary === "Recovered pending observation")).toHaveLength(1);
       expect(recovered.store.listPendingTriggers()).toHaveLength(0);
     } finally { release?.(); await recovered?.close(); await env.close(); recovery.cleanup(); tmp.cleanup(); }
+  });
+  it("holds one cross-Worker reservation per plan and counts explicit rework separately", async () => {
+    const tmp = createTempDbPath("axon-child-budget-");
+    const fixtures = { plan: makePlan().map(c => ({ ...c, approvalPrompt: undefined, dependsOn: [] })),
+      verifyA: false, limits: { maxConcurrent: 1, maxStarts: 3 } };
+    const env = await start(tmp.dbPath, fixtures);
+    try {
+      await env.sync("w");
+      await env.sync("w2");
+      const p = (await env.admit("limited")).body.taskId;
+      const q = (await env.admit("independent")).body.taskId;
+      const readPlan = async (id: string) => (await env.inspect(id)).childPlans[0];
+      const p0 = await readPlan(p), q0 = await readPlan(q);
+      expect(p0).toMatchObject({ startsUsed: 1, startsRemaining: 2, concurrencyUsed: 1 });
+      expect(q0).toMatchObject({ startsUsed: 1, concurrencyUsed: 1 });
+      expect(p0.children[1].blockers).toContain("plan_concurrency_limit");
+      const take = async (parent: string) => {
+        const first = await env.sync("w");
+        const second = await env.sync("w2");
+        const dispatched = [...first.map(msg => ({ msg, worker: "w" })), ...second.map(msg => ({ msg, worker: "w2" }))];
+        return dispatched.find(x => x.msg.packet.context.parentTaskId === parent);
+      };
+      const a = (await take(p))!;
+      expect(a.msg.packet.taskId).toBe(p0.children[0].taskId);
+      await env.complete(a.msg, undefined, a.worker);
+      const b = (await take(p))!;
+      expect(b.msg.packet.taskId).toBe(p0.children[1].taskId);
+      await env.api("tasks/" + a.msg.packet.taskId + "/retry", { reason: "Rework after review" });
+      await env.complete(b.msg, undefined, b.worker);
+      const again = (await take(p))!;
+      expect(again.msg.packet.taskId).toBe(a.msg.packet.taskId);
+      expect(again.msg.packet.attemptId).not.toBe(a.msg.packet.attemptId);
+      fixtures.verifyA = true;
+      await env.complete(again.msg, undefined, again.worker);
+      const done = await readPlan(p);
+      expect(done).toMatchObject({ startsUsed: 3, startsRemaining: 0, concurrencyUsed: 0 });
+      expect(done.children[2].blockers).toContain("start_budget_exhausted");
+      expect((await env.inspect(p)).task.status).not.toBe("COMPLETED");
+      expect((await env.inspect(done.children[2].taskId)).attempts).toHaveLength(0);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("recovers a reserved-unsent assignment, then reconciles the same exposed attempt after a lost acknowledgement", async () => {
+    const tmp = createTempDbPath("axon-child-recover-budget-");
+    const fixtures = { plan: makePlan().filter(c => c.key !== "c").map(c => ({ ...c, approvalPrompt: undefined })),
+      verifyA: true, limits: { maxConcurrent: 1, maxStarts: 2 } };
+    let env = await start(tmp.dbPath, fixtures);
+    try {
+      const parent = (await env.admit("recovery-budget")).body.taskId;
+      expect(await env.sync()).toHaveLength(0); // queued after first poll, never handed off
+      const [reserved] = (await env.inspect(parent)).childPlans[0].reservations;
+      expect(reserved.exposed).toBe(false);
+      await env.close();
+      env = await start(tmp.dbPath, fixtures);
+      const [seen] = await env.sync();
+      expect(seen.packet.attemptId).toBe(reserved.attemptId);
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(1);
+      await env.close(); // sent, but no accept/ack
+      env = await start(tmp.dbPath, fixtures);
+      const sync = (await env.api("workers/w/sync", {
+        capabilities: { ...capabilities, supportsQuery: true },
+      })).body as WorkerSyncResponse;
+      expect(sync.pendingMessages.filter(m => m.type === "attempt.assign")).toHaveLength(0);
+      const query = sync.pendingMessages.find(m => m.type === "attempt.query")!;
+      expect(query.attemptId).toBe(reserved.attemptId);
+      const recovered = (await env.inspect(parent)).childPlans[0];
+      expect(recovered).toMatchObject({ startsUsed: 1, concurrencyUsed: 1 });
+      expect(recovered.reservations[0]).toMatchObject({ attemptId: reserved.attemptId, exposed: true, status: "NEEDS_RECONCILE" });
+      await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.query_response", queryId: "not-issued", inReplyTo: "not-issued",
+        attemptId: query.attemptId, found: false, querySupported: true,
+      });
+      expect((await env.inspect(parent)).childPlans[0]).toMatchObject({ startsUsed: 1, concurrencyUsed: 1 });
+      await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.query_response", queryId: query.queryId, inReplyTo: query.messageId,
+        attemptId: query.attemptId, found: true, querySupported: true, executionHandle: "same-job", state: "running", inputVersion: 1,
+      });
+      expect((await env.inspect(parent)).childPlans[0].reservations[0]).toMatchObject({ attemptId: reserved.attemptId, status: "RUNNING" });
+      await env.complete(seen);
+      const [b] = await env.sync();
+      expect(b.packet.attemptId).not.toBe(reserved.attemptId);
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("rejects policy attempts to raise a ceiling, and rejects replaced same-version source results", async () => {
+    const tmp = createTempDbPath("axon-child-budget-source-");
+    let sourceA: string | undefined;
+    let release: (() => void) | undefined;
+    const fixtures = { plan: makePlan(), verifyA: false, limits: { maxConcurrent: 1, maxStarts: 3 },
+      requested: { maxConcurrent: 2 } as ChildPlanLimits, deferPlan: true,
+      async planChoice(ctx: DecisionPolicyContext) {
+        if (ctx.latestResult?.attemptId === sourceA) await new Promise<void>(r => { release = r; });
+      },
+    };
+    const env = await start(tmp.dbPath, fixtures);
+    try {
+      const invalid = (await env.admit("exceeds")).body.taskId;
+      await env.sync();
+      const first = (await env.sync())[0];
+      await env.complete(first);
+      expect((await env.inspect(invalid)).decisions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ reason: "invalid_child_plan", error: "child plan exceeds configured maxConcurrent" }),
+      ]));
+      expect((await env.inspect(invalid)).childPlans).toEqual([]);
+      fixtures.requested = { maxStarts: 2 };
+      const parent = (await env.admit("replace-source")).body.taskId;
+      const [r1] = await env.sync();
+      sourceA = r1.packet.attemptId;
+      const slow = env.complete(r1);
+      await waitUntil(() => !!release);
+      expect((await env.api("tasks/" + parent + "/retry", { reason: "New planning attempt at same version" })).status).toBe(200);
+      const [r2] = await env.sync();
+      expect(r2.packet.inputVersion).toBe(r1.packet.inputVersion);
+      await env.complete(r2);
+      release!();
+      await slow;
+      const out = await env.inspect(parent);
+      expect(out.childPlans).toHaveLength(1);
+      expect(out.childPlans[0]).toMatchObject({ limits: { maxConcurrent: 1, maxStarts: 2 },
+        source: { attemptId: r2.packet.attemptId, inputVersion: 1, snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+      expect(out.decisions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ reason: "stale_child_plan_source", status: "rejected" }),
+      ]));
+    } finally { release?.(); await env.close(); tmp.cleanup(); }
   });
 });
