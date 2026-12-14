@@ -12,6 +12,7 @@ import type {
   ChildSlotRecord,
   EventRecord,
   EventRoutingStatus,
+  ChildDispatchChoice,
   MessageDeliveryState,
   MessageRecord,
   NotificationRecord,
@@ -105,6 +106,13 @@ CREATE TABLE IF NOT EXISTS child_dispatch_exposure (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
   exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1))
 );
+
+CREATE TABLE IF NOT EXISTS child_dispatch_choices (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  details_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_child_dispatch_choices_task ON child_dispatch_choices(task_id);
 
 CREATE TABLE IF NOT EXISTS attempts (
   attempt_id TEXT PRIMARY KEY,
@@ -395,7 +403,7 @@ export class SqliteStore implements Store {
       .prepare(
         `SELECT * FROM tasks
          WHERE status = 'OPEN' AND active_attempt_id IS NULL
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC, rowid ASC`,
       )
       .all() as Record<string, unknown>[];
     return rows.map(mapTask);
@@ -459,6 +467,17 @@ export class SqliteStore implements Store {
       WHERE c.parent_task_id = ? AND c.parent_input_version = ? ORDER BY a.created_at, a.attempt_id`)
       .all(parentTaskId, version) as Array<Omit<ChildPlanDispatch, "exposed"> & { exposed: number | null }>;
     return rows.map((row) => ({ ...row, exposed: row.exposed === null ? null : row.exposed === 1 }));
+  }
+
+  recordChildDispatchChoice(choice: ChildDispatchChoice): void {
+    this.db.prepare("INSERT INTO child_dispatch_choices VALUES (?, ?, ?)")
+      .run(choice.attemptId, choice.taskId, JSON.stringify(choice));
+  }
+
+  getLatestChildDispatchChoice(taskId: string): ChildDispatchChoice | undefined {
+    const row = this.db.prepare(`SELECT details_json FROM child_dispatch_choices
+      WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`).get(taskId) as { details_json: string } | undefined;
+    return row ? JSON.parse(row.details_json) as ChildDispatchChoice : undefined;
   }
 
   recordChildDispatch(attemptId: string): void {

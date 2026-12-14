@@ -37,6 +37,7 @@ import {
 } from "../../protocol/index.js";
 import type {
   ChildPlanLimits,
+  ChildDispatchOrderContext,
   ChildTaskSpec,
   DecisionActionKind,
   DecisionPolicyChildView,
@@ -54,6 +55,7 @@ import type { PluginRegistry } from "../plugins/registry.js";
 import type {
   AttemptRecord,
   AttemptStatus,
+  ChildDispatchChoice,
   ChildPlanSource,
   ChildSlotRecord,
   EventRecord,
@@ -79,6 +81,16 @@ type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
 const childReviewTriggerPrefix = "child_review:";
 const childReviewNoticePrefix = "child_review_notice:";
 const ChildReviewNoticeGuardSchema = z.object({ source: z.string(), snapshot: ChildReviewSnapshotSchema });
+
+const ChildDispatchPreferenceSchema = z.object({
+  order: z.array(z.string()).max(32),
+  reason: z.string().trim().min(1).max(300),
+}).strict();
+
+interface ChildDispatchGroup {
+  slot: ChildSlotRecord;
+  remaining: Map<string, { task: TaskRecord; slot: ChildSlotRecord }>;
+}
 
 const DecisionActionKindSchema = z.enum([
   "wait_approval",
@@ -3703,6 +3715,7 @@ export class RouterService {
           [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId
             ? this.childPlanNewDispatchBlockers(child) : this.childQueryCutoffBlocker(task, child))],
         ...(reviewSnapshot ? { reviewSnapshot } : {}),
+        lastDispatchChoice: this.store.getLatestChildDispatchChoice?.(task.taskId) ?? null,
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
       };
     };
@@ -3842,6 +3855,86 @@ export class RouterService {
     }
   }
 
+  private groupRankableChildren(openTasks: TaskRecord[]): Map<string, ChildDispatchGroup> {
+    const slots = new Map<string, ChildDispatchGroup>();
+    if (!this.store.recordChildDispatchChoice || !this.store.getLatestChildDispatchChoice) return slots;
+    const byParent = new Map<string, ChildDispatchGroup>();
+    for (const task of openTasks) {
+      const slot = this.store.getChildSlot(task.taskId);
+      if (!slot || !this.plugins.getWorkPlugin(task.pluginName)?.rankReadyChildren ||
+          this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length) continue;
+      // Only replace these same-plan ready positions, never positions owned by other plans or ordinary tasks.
+      let group = byParent.get(slot.parentTaskId);
+      if (!group) {
+        group = { slot, remaining: new Map() };
+        byParent.set(slot.parentTaskId, group);
+      }
+      group.remaining.set(slot.childKey, { task, slot });
+      slots.set(task.taskId, group);
+    }
+    return slots;
+  }
+
+  private rankNextChild(group: ChildDispatchGroup): {
+    task: TaskRecord; choice: Omit<ChildDispatchChoice, "attemptId" | "taskId">;
+  } | undefined {
+    const { parentTaskId, parentInputVersion } = group.slot;
+    for (const [key, candidate] of group.remaining) {
+      const task = this.store.getTask(candidate.task.taskId);
+      if (!task || task.status !== "OPEN" || task.activeAttemptId ||
+          this.childBlockers(task, candidate.slot).length || this.childPlanNewDispatchBlockers(candidate.slot).length) {
+        group.remaining.delete(key);
+      } else candidate.task = task;
+    }
+    const readyKeys = [...group.remaining.keys()];
+    if (!readyKeys.length) return;
+    const plugin = this.plugins.getWorkPlugin(group.remaining.get(readyKeys[0])!.task.pluginName);
+    const capacity = this.childPlanCapacity(parentTaskId, parentInputVersion);
+    const ctx: ChildDispatchOrderContext = {
+      parentTaskId, parentInputVersion, readyKeys: [...readyKeys], limits: { ...capacity.limits },
+      startsRemaining: capacity.startsRemaining, concurrencyUsed: capacity.concurrencyUsed,
+      children: this.store.listChildSlots(parentTaskId, parentInputVersion).map((slot) => this.childView(slot)),
+    };
+    let preferredKeys: string[] = [];
+    let reason = "Default ready-child order";
+    let mode: ChildDispatchChoice["mode"] = "fifo";
+    try {
+      const proposal = plugin?.rankReadyChildren?.(ctx);
+      if (proposal instanceof Promise) void proposal.catch(() => {});
+      const parsed = ChildDispatchPreferenceSchema.safeParse(proposal);
+      if (!parsed.success || new Set(parsed.data.order).size !== parsed.data.order.length ||
+          parsed.data.order.some((key) => !group.remaining.has(key))) {
+        mode = "fallback";
+        reason = "Invalid ready-child preference";
+      } else {
+        preferredKeys = parsed.data.order;
+        reason = parsed.data.reason;
+        if (preferredKeys.length) mode = "plugin";
+      }
+    } catch {
+      mode = "fallback";
+      reason = "Ready-child preference threw";
+    }
+    const order = [...preferredKeys, ...readyKeys.filter((key) => !preferredKeys.includes(key))];
+    let selectedKey = order[0];
+    if (preferredKeys.length && readyKeys.length > 1) {
+      const counts = new Map([...group.remaining.values()].map(({ task }) => [task.taskId, 0]));
+      for (const prior of this.store.listChildPlanDispatches(parentTaskId, parentInputVersion)) {
+        if (counts.has(prior.taskId)) counts.set(prior.taskId, counts.get(prior.taskId)! + 1);
+      }
+      const count = (key: string) => counts.get(group.remaining.get(key)!.task.taskId)!;
+      const least = readyKeys.reduce((a, b) => count(a) <= count(b) ? a : b);
+      if (count(selectedKey) >= count(least) + 2) {
+        selectedKey = least;
+        mode = "fairness";
+        reason = "Ready child with fewer prior dispatch selections";
+      }
+    }
+    const { task } = group.remaining.get(selectedKey)!;
+    group.remaining.delete(selectedKey);
+    return { task, choice: { parentInputVersion, selectedKey, readyKeys, preferredKeys, mode, reason } };
+  }
+
   schedulePendingTasks(): AttemptRecord[] {
     const now = this.nowIso();
     const unexposed: Array<{ workerId: string; message: AttemptAssignMessage }> = [];
@@ -3877,7 +3970,12 @@ export class RouterService {
         );
       }
 
-      for (const task of openTasks) {
+      const rankable = this.groupRankableChildren(openTasks);
+      for (const queued of openTasks) {
+        const group = rankable.get(queued.taskId);
+        const pick = group && this.rankNextChild(group);
+        if (group && !pick) continue;
+        const task = pick?.task ?? queued;
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
         const slot = this.store.getChildSlot(task.taskId);
         if (slot && (this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length)) continue;
@@ -3974,6 +4072,7 @@ export class RouterService {
         // Use the live clock inside the final reservation transaction, not an earlier policy or queue snapshot.
         if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
         this.store.insertAttempt(attempt);
+        if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
         if (control && (control.limits.maxConcurrent !== undefined || control.limits.maxStarts !== undefined ||
             control.limits.startBefore !== undefined)) {
           this.store.recordChildDispatch(attemptId);

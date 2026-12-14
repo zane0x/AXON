@@ -134,3 +134,26 @@ and the `start_window_closed` child blocker. An eligible current review can
 still request a human decision. This release does not extend the cutoff for an
 existing plan; use a new explicitly authorized plan rather than replaying old
 approvals. Omitting the cutoff preserves existing behavior.
+
+## Prefer ready children within one plan
+
+An optional WorkPlugin method, `rankReadyChildren(ctx)`, can return
+`{ order: ["critical-child"], reason: "Unblocks verification" }`. Keep it
+synchronous, pure and fast. The snapshot includes the current parent plan
+version, child statuses, verification and blockers, effective limits and
+remaining starts, and the already-ready keys to choose from.
+
+The preference replaces only ready positions for that same plan in the
+existing queue. Unlisted children remain eligible. Invalid or duplicate keys
+and callback errors use the original order. If a preferred child has been
+selected at least twice more than another ready candidate, the Router gives
+the less-served candidate a turn. If there is no matching Worker for a
+candidate, later candidates still get checked. The callback does not change
+dependencies, scope, approvals, verification, deadlines, budgets, Worker
+matching, or previously assigned Attempts.
+
+SQLite records why it selected a child in the same transaction as the
+reservation. The child and parent task queries show `lastDispatchChoice` for
+each child (the selected Attempt, preferred keys, decision mode and reason).
+It records the selection, not acknowledgement or successful execution. A custom
+Store without the selection audit capability keeps existing FIFO behavior.
