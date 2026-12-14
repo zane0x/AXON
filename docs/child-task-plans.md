@@ -29,6 +29,32 @@ substantive input bumps its input version, inactivates its old subtree
 generation, and dependencies bound to that generation stay visibly blocked
 instead of being released by old or new results.
 
+A child may carry schema-constrained, read-only `metadata` so the Worker
+receives the scheduler's execution contract instead of guessing or
+self-reporting a task type:
+
+```json
+{ "key": "b", "title": "Implement", "goal": "...", "phase": "delivery",
+  "authScope": { "...": "..." }, "deliverableSpec": {},
+  "metadata": { "taskKind": "implementation", "executionProfile": "scratch",
+                "evidenceContract": "diff-and-tests.v1" } }
+```
+
+`taskKind` and `executionProfile` are required short lowercase identifiers
+(`[a-z][a-z0-9_-]{0,31}`); `evidenceContract` is optional
+(`[a-z][a-z0-9_.-]{0,63}`). Arbitrary objects, extra or reserved fields,
+and oversized values reject the whole plan — there is no silent fallback to
+another task type. Metadata is persisted with the child, is part of the
+immutable plan (and its digest), and is delivered verbatim as
+`TaskPacket.context.metadata` alongside `parentTaskId`,
+`parentInputVersion`, and `childKey`, unchanged across reconnect, restart,
+and redispatch; a `contextPatch` cannot rewrite it. It never modifies
+authorization: `phase`, `authScope`, and `deliverableSpec` are still
+Router-validated and a child still cannot exceed its parent's scope.
+Omitting `metadata` keeps the previous behavior for older clients. Task
+inspection and the DecisionPolicy child view expose it as `metadata`
+(`null` when unset).
+
 For example, propose A with an approval prompt, B without a dependency, and
 C with `dependsOn: ["a"]`. B can run while A waits. Approving A lets it run;
 it does not unblock C. C becomes eligible after the WorkPlugin verifies A's

@@ -247,6 +247,8 @@ export interface DecisionPolicyChildView {
   status: string;
   inputVersion: number;
   dependsOn: string[];
+  /** Scheduler-attached read-only metadata, or null when the plan set none. */
+  metadata: ChildTaskMetadata | null;
   blockers: string[];
   /** Leaf: current result independently verified. Planning: every child satisfied. */
   satisfied: boolean;
@@ -311,6 +313,23 @@ export interface DecisionPolicyContext {
  * the same tree by stable task ID ("task:<taskId>"). Dependencies release
  * only on the bound node's current-version satisfaction.
  */
+/**
+ * Schema-constrained, read-only execution metadata the scheduler attaches to
+ * a child task. It is persisted with the child and delivered verbatim in
+ * `TaskPacket.context.metadata` so a Worker never has to guess or self-report
+ * its task type. It never modifies authorization: `phase`, `authScope`, and
+ * `deliverableSpec` remain Router-validated. Values are short lowercase
+ * identifiers (`taskKind`/`executionProfile`: `[a-z][a-z0-9_-]{0,31}`;
+ * `evidenceContract`: `[a-z][a-z0-9_.-]{0,63}`); arbitrary objects, extra or
+ * reserved fields, and oversized values are rejected at plan admission.
+ * Omitting `metadata` entirely keeps the pre-metadata behavior.
+ */
+export interface ChildTaskMetadata {
+  taskKind: string;
+  executionProfile: string;
+  evidenceContract?: string;
+}
+
 export interface ChildTaskSpec {
   key: string;
   title: string;
@@ -321,6 +340,7 @@ export interface ChildTaskSpec {
   authScope: AuthScope;
   deliverableSpec: DeliverableSpec;
   approvalPrompt?: string;
+  metadata?: ChildTaskMetadata;
   /** Inline subtree; planning nodes only. */
   children?: ChildTaskSpec[];
   /** Ceilings for this planning node's own plan; can only tighten ancestor limits. */

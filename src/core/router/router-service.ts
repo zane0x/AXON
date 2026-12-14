@@ -48,6 +48,7 @@ import type {
   ChildPlanLimits,
   ChildDispatchOrderContext,
   DeliveredResultBinding,
+  ChildTaskMetadata,
   ChildTaskSpec,
   DecisionActionKind,
   DecisionPolicyChildView,
@@ -786,11 +787,11 @@ export class RouterService {
             summary: proposal.summary ?? event.rawText ?? event.kind,
             occurredAt: event.occurredAt,
           });
-          const mergedContext: Record<string, unknown> = {
+          const mergedContext: Record<string, unknown> = preserveReservedChildContext(contextObj, {
             ...contextObj,
             ...(proposal.contextPatch ?? {}),
             subscriptionEvents: subEvents,
-          };
+          });
 
           if (proposal.action === "update_input") {
             const substantive = proposal.substantive ?? true;
@@ -983,11 +984,11 @@ export class RouterService {
             kind: event.kind,
             summary: proposal.summary ?? event.rawText ?? event.kind,
           });
-          const mergedContext = {
+          const mergedContext = preserveReservedChildContext(contextObj, {
             ...contextObj,
             ...(proposal.contextPatch ?? {}),
             coalescedEvents: grouped,
-          };
+          });
 
           if (proposal.action === "update_input") {
             const substantive = proposal.substantive ?? true;
@@ -3959,6 +3960,14 @@ export class RouterService {
     return specs.find((spec) => spec.key === slot.childKey)?.kind ?? "task";
   }
 
+  /** Scheduler-attached read-only metadata bound to this child at admission. */
+  private childMetadata(task: TaskRecord): ChildTaskMetadata | null {
+    const context = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+    const metadata = context.metadata;
+    return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? metadata as ChildTaskMetadata : null;
+  }
+
   private isPlanningNode(taskId: string): boolean {
     return this.childNodeKind(taskId) === "planning";
   }
@@ -4174,6 +4183,7 @@ export class RouterService {
             parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
             childKey: child.key, kind: child.kind,
             path: (this.childNodePath(parent.taskId) ? `${this.childNodePath(parent.taskId)}/` : "") + child.path,
+            ...(child.metadata !== undefined ? { metadata: child.metadata } : {}),
           }),
           deliverableSpecJson: JSON.stringify(child.deliverableSpec),
           activeAttemptId: null, pendingInputRequestJson: null,
@@ -4608,6 +4618,7 @@ export class RouterService {
       return {
         taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
         parentTaskId: child.parentTaskId, parentInputVersion: child.parentInputVersion,
+        metadata: this.childMetadata(task),
         status: task.status, inputVersion: task.inputVersion,
         authScope: safeParseJson(task.authScopeJson, null),
         ...(kind === "planning"
@@ -4672,6 +4683,7 @@ export class RouterService {
       path: this.childNodePath(task.taskId),
       status: task.status, inputVersion: task.inputVersion,
       dependsOn: this.parseDependencyBindings(slot).map((binding) => binding.ref),
+      metadata: this.childMetadata(task),
       satisfied,
       blockers: satisfied ? [] : [
         ...this.childBlockers(task, slot),
@@ -6662,7 +6674,7 @@ export class RouterService {
             {},
           );
           const mergedCtx = proposal.nextPhase.contextPatch
-            ? { ...ctxObj, ...proposal.nextPhase.contextPatch }
+            ? preserveReservedChildContext(ctxObj, { ...ctxObj, ...proposal.nextPhase.contextPatch })
             : ctxObj;
 
           this.store.updateTask(freshTask.taskId, {
@@ -6914,6 +6926,26 @@ function eventRecordToInbound(rec: EventRecord): InboundEvent {
     payload: safeParseJson<Record<string, unknown>>(rec.payloadJson, {}),
     rawText: rec.rawText ?? undefined,
   };
+}
+
+/** Context keys bound by the Router at child admission. A contextPatch may
+ * add other keys but can never rewrite the parent binding or the
+ * scheduler-attached read-only metadata. */
+const reservedChildContextKeys = [
+  "parentTaskId", "parentInputVersion", "childKey", "kind", "path", "metadata",
+] as const;
+
+function preserveReservedChildContext(
+  original: Record<string, unknown>,
+  merged: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!("parentTaskId" in original) && !("childKey" in original)) return merged;
+  const out = { ...merged };
+  for (const key of reservedChildContextKeys) {
+    if (key in original) out[key] = original[key];
+    else delete out[key];
+  }
+  return out;
 }
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {

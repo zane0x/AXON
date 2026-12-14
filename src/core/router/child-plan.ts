@@ -18,6 +18,13 @@ export const ChildPlanLimitsSchema = z.object({
     .transform((value) => new Date(value).toISOString()).optional(),
 }).strict();
 
+const metadataId = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
+export const ChildTaskMetadataSchema = z.object({
+  taskKind: metadataId,
+  executionProfile: metadataId,
+  evidenceContract: z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/).optional(),
+}).strict();
+
 const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.lazy(() => z.object({
   key,
   title: z.string().min(1).max(200),
@@ -28,9 +35,10 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
   authScope: AuthScopeSchema,
   deliverableSpec: DeliverableSpecSchema,
   approvalPrompt: z.string().min(1).max(2000).optional(),
+  metadata: ChildTaskMetadataSchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),
   childPlanLimits: ChildPlanLimitsSchema.optional(),
-}));
+}).strict());
 
 export const ChildPlanSchema = z.array(childTaskSpecSchema).min(1).max(32);
 
@@ -109,9 +117,21 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (authScope.allowedActions.some((act) => authScope.forbiddenActions.includes(act))) {
         throw new Error(`child '${path}' both allows and forbids an action`);
       }
-      const { children: nested, ...rest } = child;
+      const { children: nested, metadata, ...rest } = child;
+      let normalizedMetadata: ChildTaskSpec["metadata"];
+      if (metadata !== undefined) {
+        const parsed = ChildTaskMetadataSchema.safeParse(metadata);
+        if (!parsed.success) throw new Error(`child '${path}' has invalid metadata`);
+        normalizedMetadata = {
+          taskKind: parsed.data.taskKind,
+          executionProfile: parsed.data.executionProfile,
+          ...(parsed.data.evidenceContract !== undefined
+            ? { evidenceContract: parsed.data.evidenceContract } : {}),
+        };
+      }
       return {
         ...rest,
+        ...(normalizedMetadata !== undefined ? { metadata: normalizedMetadata } : {}),
         kind,
         path,
         dependsOn: sorted(child.dependsOn ?? []),
