@@ -16,7 +16,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -28,7 +28,9 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
         deriveGroupKey: () => undefined,
         createInitialPlan: () => ({ childPlanLimits: choices.limits, title: "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
-        verifyResult(ctx) {
+        ...(choices.review && { childReviewSources: ["reviewer"], onEvent: () => ({ action: "attach_evidence" as const }) }),
+        async verifyResult(ctx) {
+          if (ctx.parent?.childKey === "a") await choices.verifyHook?.();
           const verified = ctx.parent ? ctx.parent.childKey !== "a" || choices.verifyA : false;
           return { status: verified ? "verified" : "needs_review", summary: "Independent review", reasons: [] };
         },
@@ -40,6 +42,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
           if (ctx.trigger.kind === "child_state_changed" || ctx.trigger.kind === "timer_expired") {
             return choices.observe?.(ctx) ?? { ...base, action: "noop" };
           }
+          if (ctx.task.parent && ctx.trigger.kind === "external_event") return choices.review?.(ctx) ?? { ...base, action: "noop" };
           if (!choices.noPlan && (!choices.deferPlan || ctx.trigger.kind === "worker_result") && ctx.allowedActions.includes("dispatch_children")) {
             await choices.planChoice?.(ctx);
             return { ...base, action: "dispatch_children", children: choices.plan, childPlanLimits: choices.requested, idempotencyKey: "same-policy-key" };
@@ -131,6 +134,152 @@ describe("one-level child plans through the Router HTTP API", () => {
         .toEqual([approved.packet.attemptId, independent.packet.attemptId, dependent.packet.attemptId]);
       expect(out.notifications).toEqual(expect.arrayContaining([expect.objectContaining({ idempotencyKey: `child_plan_verified:${parent}:v1` })]));
       for (const id of [a, b, c]) expect((await env.inspect(id)).attempts).toHaveLength(1);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("routes scoped review on A, reworks once, and keeps C behind independent verification", async () => {
+    const tmp = createTempDbPath("axon-child-review-");
+    let releaseVerify: (() => void) | undefined;
+    const choices = { plan: makePlan(), verifyA: false, limits: { maxStarts: 4 },
+      verifyHook: undefined as (() => Promise<void>) | undefined,
+      review: (ctx: DecisionPolicyContext): DecisionProposal => {
+        const base = { expectedInputVersion: ctx.task.inputVersion, reason: "Address review" };
+        if (ctx.trigger.payload.eventId === "try-phase-escalation") {
+          ctx.allowedActions.push("dispatch_phase"); // The callback cannot expand the Router's commit-time allow-list.
+          return { ...base, action: "dispatch_phase", nextPhase: { phase: "other", goal: "Unrelated work" } };
+        }
+        return { ...base, action: "rework", reworkInstructions: "Clarify the result" };
+      } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("review-goal")).body.taskId;
+      const [a, b, c] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [independent] = await env.sync();
+      expect(independent.packet.taskId).toBe(b.taskId);
+      await env.complete(independent);
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      const [first] = await env.sync();
+      expect(first.packet.taskId).toBe(a.taskId);
+      await env.complete(first);
+      const [attempt] = (await env.inspect(a.taskId)).attempts;
+      const feedback = { source: "reviewer", kind: "axon.child_review", subscriptionKey: a.taskId,
+        payload: { attemptId: first.packet.attemptId, inputVersion: 1,
+          snapshotSha256: crypto.createHash("sha256").update(JSON.stringify([attempt.resultJson, attempt.verificationJson])).digest("hex") } };
+      const submit = (eventId: string) => env.api("events", { ...feedback, eventId });
+      expect((await env.api("events", { ...feedback, eventId: "wrong-source", source: "other" })).body.routingStatus).toBe("IGNORED");
+      expect((await submit("try-phase-escalation")).body.routingStatus).toBe("ROUTED");
+      expect((await env.inspect(a.taskId)).decisions).toContainEqual(expect.objectContaining({
+        status: "rejected", reason: "action_not_allowed:dispatch_phase",
+      }));
+      // Hold an independent re-verification while the review queues a fresh revision with no online Worker.
+      choices.verifyA = true;
+      choices.verifyHook = () => new Promise<void>((done) => { releaseVerify = done; });
+      const reverify = env.api("tasks/" + a.taskId + "/reverify", {
+        attemptId: first.packet.attemptId, expectedInputVersion: 1,
+      });
+      await waitUntil(() => !!releaseVerify);
+      env.router.onWorkerDisconnect("w");
+      expect((await submit("review-a")).body).toMatchObject({ routingStatus: "ROUTED", routedBySubscription: true, taskId: a.taskId });
+      expect((await env.inspect(a.taskId)).task).toMatchObject({ status: "OPEN", inputVersion: 2 });
+      releaseVerify!();
+      expect((await reverify).body.decision.status).toBe("stale");
+      choices.verifyHook = undefined;
+      expect((await env.inspect(a.taskId)).task.status).toBe("OPEN");
+      await env.sync();
+      const [second] = await env.sync();
+      expect(second.packet.taskId).toBe(a.taskId);
+      expect(second.packet.attemptId).not.toBe(first.packet.attemptId);
+      expect(second.packet.context.reworkInstructions).toBe("Clarify the result");
+      expect((await submit("review-a")).body.duplicate).toBe(true);
+      expect((await submit("review-a-new-id")).body.routingStatus).toBe("IGNORED");
+      expect((await env.inspect(c.taskId)).parent.blockers).toContain("dependency:a");
+      expect((await env.inspect(parent)).task.status).toBe("VERIFYING");
+      choices.verifyA = true;
+      await env.complete(second);
+      const [dependent] = await env.sync();
+      expect(dependent.packet.taskId).toBe(c.taskId);
+      await env.complete(dependent);
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      expect((await submit("review-a-after-boot")).body.routingStatus).toBe("IGNORED");
+      expect((await env.inspect(a.taskId)).attempts).toHaveLength(2);
+      expect((await env.inspect(c.taskId)).attempts).toHaveLength(1);
+      const final = await env.inspect(parent);
+      expect(final.task.status).toBe("COMPLETED");
+      expect(final.childPlans[0].startsUsed).toBe(4);
+    } finally { releaseVerify?.(); await env.close(); tmp.cleanup(); }
+  });
+
+  it("recovers pending child feedback but rechecks revocation before applying the original decision", async () => {
+    const tmp = createTempDbPath("axon-review-recover-source-");
+    const recovery = createTempDbPath("axon-review-recover-copy-");
+    let release: (() => void) | undefined;
+    let restored: Awaited<ReturnType<typeof start>> | undefined;
+    const proposal = (ctx: DecisionPolicyContext): DecisionProposal => ({
+      action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Review", reworkInstructions: "Revise",
+    });
+    const choices = { plan: makePlan(), verifyA: false, async review(ctx: DecisionPolicyContext) {
+      expect(ctx.allowedActions).toContain("rework");
+      await new Promise<void>((done) => { release = done; });
+      return proposal(ctx);
+    } };
+    const env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("review-recovery-goal")).body.taskId;
+      const [a] = (await env.inspect(parent)).childPlans[0].children;
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      await env.sync();
+      const work = (await env.sync()).find((msg) => msg.packet.taskId === a.taskId)!;
+      await env.complete(work);
+      const request = { eventId: "review-recover", source: "reviewer", kind: "axon.child_review",
+        subscriptionKey: a.taskId, payload: (await env.inspect(a.taskId)).parent.reviewSnapshot };
+      const pending = env.api("events", request);
+      await waitUntil(() => !!release);
+      expect(env.store.listPendingTriggers().some((trigger) => trigger.kind === "external_event")).toBe(true);
+      const snapshot = new Database(tmp.dbPath, { readonly: true });
+      try { await snapshot.backup(recovery.dbPath); } finally { snapshot.close(); }
+      expect((await env.api("tasks/" + parent + "/revoke", { actions: ["rework"], reason: "Review authority withdrawn" })).status).toBe(200);
+      release!();
+      expect((await pending).body.routingStatus).toBe("ROUTED");
+      const original = await env.inspect(a.taskId);
+      expect(original.decisions).toContainEqual(expect.objectContaining({ status: "rejected", reason: "rework_revoked" }));
+      expect(original.attempts).toHaveLength(1);
+      restored = await start(recovery.dbPath, { ...choices, review: proposal });
+      expect((await restored.api("events", request)).body.duplicate).toBe(true);
+      expect((await restored.api("events", { ...request, eventId: "redelivered-review" })).body.reviewReason).toBe("stale_child_review");
+      const recovered = await restored.inspect(a.taskId);
+      expect(recovered.decisions).toContainEqual(expect.objectContaining({ status: "applied", proposedAction: "rework" }));
+      expect(recovered.task.inputVersion).toBe(2);
+      await restored.sync();
+      const queued = (await restored.sync()).filter((msg) => msg.packet.taskId === a.taskId);
+      expect(queued).toHaveLength(1);
+      expect((await restored.inspect(a.taskId)).attempts).toHaveLength(2);
+    } finally { release?.(); await restored?.close(); await env.close(); recovery.cleanup(); tmp.cleanup(); }
+  });
+
+  it("records budget rejection and leaves the original result awaiting verification", async () => {
+    const tmp = createTempDbPath("axon-review-budget-");
+    const env = await start(tmp.dbPath, { plan: [makePlan()[0]], verifyA: false, limits: { maxStarts: 1 },
+      review(ctx) {
+        expect(ctx.allowedActions).not.toContain("rework");
+        return { action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Over budget", reworkInstructions: "Revise" };
+      } });
+    try {
+      const parent = (await env.admit("review-budget-goal")).body.taskId;
+      const [a] = (await env.inspect(parent)).childPlans[0].children;
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      await env.sync();
+      const [work] = await env.sync();
+      await env.complete(work);
+      const feedback = await env.api("events", { eventId: "review-budget", source: "reviewer", kind: "axon.child_review",
+        subscriptionKey: a.taskId, payload: (await env.inspect(a.taskId)).parent.reviewSnapshot });
+      expect(feedback.body.routingStatus).toBe("ROUTED");
+      const result = await env.inspect(a.taskId);
+      expect(result.decisions).toContainEqual(expect.objectContaining({ status: "rejected", reason: "start_budget_exhausted" }));
+      expect(result.task).toMatchObject({ status: "VERIFYING", inputVersion: 1 });
+      expect(result.attempts).toHaveLength(1);
+      expect(await env.sync()).toHaveLength(0);
     } finally { await env.close(); tmp.cleanup(); }
   });
 
