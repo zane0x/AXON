@@ -35,6 +35,7 @@ import {
   type WorkerToRouterMessage,
 } from "../../protocol/index.js";
 import type {
+  ChildPlanLimits,
   ChildTaskSpec,
   DecisionActionKind,
   DecisionPolicyChildView,
@@ -52,6 +53,7 @@ import type { PluginRegistry } from "../plugins/registry.js";
 import type {
   AttemptRecord,
   AttemptStatus,
+  ChildPlanSource,
   ChildSlotRecord,
   EventRecord,
   EventRoutingStatus,
@@ -65,7 +67,7 @@ import type {
   TaskTriggerRecord,
 } from "../store/types.js";
 
-import { ChildPlanSchema, normalizeChildPlan, scopeWithin } from "./child-plan.js";
+import { ChildPlanLimitsSchema, ChildPlanSchema, childPlanLimits, normalizeChildPlan, scopeWithin } from "./child-plan.js";
 
 const DecisionActionKindSchema = z.enum([
   "wait_approval",
@@ -85,6 +87,7 @@ const DecisionProposalSchema = z.object({
   reason: z.string().min(1),
   idempotencyKey: z.string().min(1).optional(),
   children: ChildPlanSchema.optional(),
+  childPlanLimits: ChildPlanLimitsSchema.optional(),
   nextPhase: z
     .object({
       phase: z.string().min(1),
@@ -337,6 +340,7 @@ export class RouterService {
         "WAITING_INPUT",
       ]);
       for (const att of activeAttempts) {
+        if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
         this.store.updateAttempt(att.attemptId, {
           status: "NEEDS_RECONCILE",
           updatedAt: now,
@@ -382,6 +386,7 @@ export class RouterService {
       }
       const attempts = this.store.listActiveAttemptsForWorker(workerId);
       for (const att of attempts) {
+        if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
         if (
           att.status === "DISPATCHING" ||
           att.status === "RUNNING" ||
@@ -1050,6 +1055,9 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (plan.childPlanLimits !== undefined) {
+        this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
+      }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
       // Register task_id subscription and optional explicit event subscriptionKey
@@ -1176,6 +1184,16 @@ export class RouterService {
         }
       }
 
+      for (const row of this.store.listPendingOutboundMessages(msg.workerId)) {
+        if (row.msgType !== "attempt.assign" || !row.attemptId || !row.taskId ||
+            this.store.getChildDispatchExposure(row.attemptId) !== false) continue;
+        if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
+            !this.canDeliverChildAssignment(row.taskId) ||
+            !this.workerCanExposeChildDispatch(msg.workerId, row.taskId)) continue;
+        this.store.setChildDispatchExposure(row.attemptId, true);
+        outboundToPush.push(JSON.parse(row.payloadJson));
+      }
+
       const registered: WorkerRegisteredMessage = {
         messageId: newId("msg"),
         timestamp: now,
@@ -1259,6 +1277,11 @@ export class RouterService {
           const slot = this.store.getChildSlot(row.taskId);
           if (slot && !this.childParentIsCurrent(slot)) continue;
         }
+        if (row.msgType === "attempt.assign" && row.attemptId &&
+            this.store.getChildDispatchExposure(row.attemptId) === false) {
+          if (!row.taskId || !this.workerCanExposeChildDispatch(workerId, row.taskId)) continue;
+          this.store.setChildDispatchExposure(row.attemptId, true);
+        }
         pendingMessages.push(JSON.parse(row.payloadJson));
         if (row.deliveryState === "pending") {
           this.store.updateMessageDelivery(
@@ -1323,7 +1346,7 @@ export class RouterService {
             m.msgType === "attempt.assign" &&
             m.deliveryState === "pending",
         );
-        if (unsentAssign) {
+        if (unsentAssign && this.store.getChildDispatchExposure(att.attemptId) !== true) {
           continue;
         }
       }
@@ -1897,11 +1920,22 @@ export class RouterService {
     }
   }
 
+  private isCurrentChildDispatchQuery(workerId: string, msg: AttemptQueryResponseMessage): boolean {
+    if (this.store.getChildDispatchExposure(msg.attemptId) === null) return true;
+    const row = this.store.getMessage(msg.inReplyTo);
+    if (!row || row.direction !== "outbound" || row.msgType !== "attempt.query" ||
+        row.workerId !== workerId || row.attemptId !== msg.attemptId ||
+        (row.deliveryState !== "pending" && row.deliveryState !== "sent")) return false;
+    return safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId === msg.queryId;
+  }
+
   private applyQueryResponseWithoutResultTx(
     msg: AttemptQueryResponseMessage,
     now: string,
   ): void {
     const att = this.store.getAttempt(msg.attemptId)!;
+    if (!this.isCurrentChildDispatchQuery(att.workerId, msg)) return;
+
     this.store.updateMessageDelivery(
       msg.inReplyTo,
       msg.querySupported ? "processed" : "unsupported",
@@ -1935,7 +1969,7 @@ export class RouterService {
               m.msgType === "attempt.assign" &&
               m.deliveryState === "pending",
           );
-        if (pendingAssign) {
+        if (pendingAssign && this.store.getChildDispatchExposure(att.attemptId) !== true) {
           // Assignment hasn't even been sent to worker yet; do not race-fail it
           return;
         }
@@ -2246,6 +2280,11 @@ export class RouterService {
         );
         return { kind: "rejected" as const };
       }
+      if (!this.isCurrentChildDispatchQuery(workerId, msg) ||
+          (this.store.getChildDispatchExposure(msg.attemptId) !== null && (!msg.found || !msg.querySupported))) {
+        this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "rejected", "not a current query result", now);
+        return { kind: "rejected" as const };
+      }
       const task = this.store.getTask(att.taskId)!;
       return { kind: "ok" as const, att, task };
     });
@@ -2274,6 +2313,7 @@ export class RouterService {
 
     const resultTrigger = this.store.transaction(() => {
       if (this.store.getMessage(msg.messageId)) return null;
+      if (!this.isCurrentChildDispatchQuery(workerId, msg)) return null;
       this.insertInboundMessageTx(
         workerId,
         pre.task.taskId,
@@ -3419,15 +3459,24 @@ export class RouterService {
 
   // ── Scheduler & Supervisor ─────────────────────────────────────────────────
 
-  private admitChildPlanTx(parent: TaskRecord, proposed: ChildTaskSpec[], now: string): void {
+  private admitChildPlanTx(parent: TaskRecord, proposed: ChildTaskSpec[], proposedLimits: ChildPlanLimits,
+    source: ChildPlanSource | null, now: string): void {
     const plan = normalizeChildPlan(proposed, AuthScopeSchema.parse(JSON.parse(parent.authScopeJson)));
+    const limits = childPlanLimits(this.store.getTaskChildPlanLimits(parent.taskId) ?? {}, proposedLimits);
     const specJson = JSON.stringify(plan);
     const existing = this.store.getChildPlan(parent.taskId, parent.inputVersion);
     if (existing) {
-      if (existing.specJson !== specJson) throw new RouterConflictError("child plan already fixed for this input version");
+      const prior = this.store.getChildPlanControl(parent.taskId, parent.inputVersion);
+      if (existing.specJson !== specJson || JSON.stringify(prior?.limits ?? {}) !== JSON.stringify(limits) ||
+          (prior && JSON.stringify(prior.source) !== JSON.stringify(source))) {
+        throw new RouterConflictError("child plan already fixed for this input version");
+      }
       return;
     }
     this.store.insertChildPlan({ parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, specJson });
+    this.store.insertChildPlanControl({
+      parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, limits, source,
+    });
     for (const child of plan) {
       const taskId = newId("tsk");
       const approvalKey = child.approvalPrompt ? newId("gate") : null;
@@ -3470,6 +3519,53 @@ export class RouterService {
     const parent = this.store.getTask(slot.parentTaskId);
     return !!parent && parent.inputVersion === slot.parentInputVersion &&
       parent.status !== "CANCELLED" && parent.status !== "FAILED" && parent.status !== "COMPLETED";
+  }
+
+  private currentChildPlanSource(parent: TaskRecord): ChildPlanSource | null {
+    const attempt = this.getCurrentVerifiableAttempt(parent, this.store.listAttemptsByTask(parent.taskId));
+    if (!attempt || attempt.status !== "COMPLETED" || attempt.dispatchedInputVersion !== parent.inputVersion ||
+        safeParseJson<AttemptResultPayload | null>(attempt.resultJson, null)?.inputVersion !== parent.inputVersion) return null;
+    return {
+      attemptId: attempt.attemptId,
+      inputVersion: parent.inputVersion,
+      snapshotSha256: crypto.createHash("sha256").update(JSON.stringify([attempt.resultJson, attempt.verificationJson])).digest("hex"),
+    };
+  }
+
+  private childPlanCapacity(parentTaskId: string, version: number) {
+    const control = this.store.getChildPlanControl(parentTaskId, version);
+    const limits = control?.limits ?? {};
+    const dispatches = this.store.listChildPlanDispatches(parentTaskId, version);
+    const terminal = new Set<AttemptStatus>(["COMPLETED", "FAILED", "CANCELLED"]);
+    const reservations = dispatches.filter((dispatch) => !terminal.has(dispatch.status));
+    const used = dispatches.filter((dispatch) => !terminal.has(dispatch.status) || dispatch.exposed !== false).length;
+    return {
+      limits, source: control?.source ?? null, startsUsed: used,
+      startsRemaining: limits.maxStarts === undefined ? null : Math.max(0, limits.maxStarts - used),
+      concurrencyUsed: reservations.length, reservations,
+    };
+  }
+
+  private childPlanNewDispatchBlockers(slot: ChildSlotRecord): string[] {
+    const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
+    if (control?.limits.maxConcurrent === undefined && control?.limits.maxStarts === undefined) return [];
+    const capacity = this.childPlanCapacity(slot.parentTaskId, slot.parentInputVersion);
+    return [
+      ...(capacity.startsRemaining === 0 ? ["start_budget_exhausted"] : []),
+      ...(capacity.limits.maxConcurrent !== undefined && capacity.concurrencyUsed >= capacity.limits.maxConcurrent
+        ? ["plan_concurrency_limit"] : []),
+    ];
+  }
+
+  private workerCanExposeChildDispatch(workerId: string, taskId: string): boolean {
+    const worker = this.store.getWorker(workerId);
+    const task = this.store.getTask(taskId);
+    if (!worker?.online || !task || !this.workerMatchesTaskRequirements(worker, task)) return false;
+    const caps = safeParseJson<WorkerCapabilities | null>(worker.capabilitiesJson, null);
+    const alreadyExposed = this.store.listActiveAttemptsForWorker(workerId)
+      .filter((attempt) => this.store.getChildDispatchExposure(attempt.attemptId) !== false)
+      .length;
+    return !!caps && alreadyExposed < caps.maxConcurrency;
   }
 
   private canDeliverChildAssignment(taskId: string): boolean {
@@ -3517,7 +3613,7 @@ export class RouterService {
         dependsOn: safeParseJson<string[]>(child.dependenciesJson, []),
         blockers: verifiedAttempt ? [] : task.status === "CANCELLED" ? ["cancelled"] :
           task.status === "VERIFYING" ? [...this.childBlockers(task, child), "verification_required"] :
-          this.childBlockers(task, child),
+          [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId ? this.childPlanNewDispatchBlockers(child) : [])],
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
       };
     };
@@ -3525,6 +3621,7 @@ export class RouterService {
       parent: slot && { ...describe(slot), parentTaskId: slot.parentTaskId, parentInputVersion: slot.parentInputVersion },
       childPlans: plans.map((plan) => ({
         inputVersion: plan.parentInputVersion,
+        ...this.childPlanCapacity(taskId, plan.parentInputVersion),
         children: this.store.listChildSlots(taskId, plan.parentInputVersion).map(describe),
       })),
     };
@@ -3539,7 +3636,10 @@ export class RouterService {
     return {
       key: slot.childKey, taskId: task.taskId, status: task.status, inputVersion: task.inputVersion,
       dependsOn: safeParseJson<string[]>(slot.dependenciesJson, []),
-      blockers: this.verifiedChildAttempt(task.taskId) ? [] : this.childBlockers(task, slot),
+      blockers: this.verifiedChildAttempt(task.taskId) ? [] : [
+        ...this.childBlockers(task, slot),
+        ...(task.status === "OPEN" && !task.activeAttemptId ? this.childPlanNewDispatchBlockers(slot) : []),
+      ],
       activeAttemptId: task.activeAttemptId,
       inputRequestId: pending?.requestId ?? null,
       approvalPending: !!slot.approvalKey && !safeParseJson<string[]>(task.approvedKeysJson, []).includes(slot.approvalKey),
@@ -3628,6 +3728,7 @@ export class RouterService {
 
   schedulePendingTasks(): AttemptRecord[] {
     const now = this.nowIso();
+    const unexposed: Array<{ workerId: string; message: AttemptAssignMessage }> = [];
     const dispatched: Array<{
       workerId: string;
       attempt: AttemptRecord;
@@ -3636,6 +3737,15 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.completeVerifiedParentsTx(now);
+      for (const workerId of this.activeConnections.keys()) {
+        for (const row of this.store.listPendingOutboundMessages(workerId)) {
+          if (row.msgType === "attempt.assign" && row.attemptId &&
+              this.store.getChildDispatchExposure(row.attemptId) === false &&
+              this.store.getAttempt(row.attemptId)?.status === "DISPATCHING") {
+            unexposed.push({ workerId, message: JSON.parse(row.payloadJson) });
+          }
+        }
+      }
       const openTasks = this.store.listOpenSchedulableTasks();
       if (openTasks.length === 0) return;
 
@@ -3653,7 +3763,7 @@ export class RouterService {
       for (const task of openTasks) {
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
         const slot = this.store.getChildSlot(task.taskId);
-        if (slot && this.childBlockers(task, slot).length) continue;
+        if (slot && (this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length)) continue;
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
         const chosen = this.findEligibleWorkerForTask(
           task,
@@ -3744,6 +3854,12 @@ export class RouterService {
         };
 
         this.store.insertAttempt(attempt);
+        if (slot) {
+          const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
+          if (control?.limits.maxConcurrent !== undefined || control?.limits.maxStarts !== undefined) {
+            this.store.recordChildDispatch(attemptId);
+          }
+        }
         this.store.updateTask(task.taskId, {
           status: "DISPATCHING",
           activeAttemptId: attemptId,
@@ -3767,6 +3883,7 @@ export class RouterService {
       }
     });
 
+    for (const queued of unexposed) this.trySendOutbound(queued.workerId, queued.message);
     for (const item of dispatched) {
       this.trySendOutbound(item.workerId, item.assignMsg);
     }
@@ -3791,6 +3908,7 @@ export class RouterService {
         "RUNNING",
       ]);
       for (const att of active) {
+        if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
         const hbRef = Date.parse(att.lastHeartbeatAt ?? att.updatedAt);
         if (nowMs - hbRef > this.heartbeatTimeoutMs) {
           const worker = this.store.getWorker(att.workerId);
@@ -3948,7 +4066,17 @@ export class RouterService {
   ): boolean {
     if (!this.transport) return false;
     if (msg.type === "attempt.assign" && !this.canDeliverChildAssignment(msg.packet.taskId)) return false;
+    const expose = msg.type === "attempt.assign" &&
+      this.store.getChildDispatchExposure(msg.packet.attemptId) === false ? msg.packet.attemptId : null;
+    if (expose) {
+      if (msg.type !== "attempt.assign" || !this.workerCanExposeChildDispatch(workerId, msg.packet.taskId)) return false;
+      this.store.setChildDispatchExposure(expose, true);
+    }
     const sent = this.transport.send(workerId, msg);
+    if (!sent && expose) {
+      // The transport contract guarantees that false means no message was handed off.
+      this.store.setChildDispatchExposure(expose, false);
+    }
     if (sent) {
       const current = this.store.getMessage(msg.messageId);
       if (current && current.deliveryState === "pending") {
@@ -4845,6 +4973,7 @@ export class RouterService {
     }
 
     const ctx = this.buildDecisionPolicyContext(trigger, initialTask);
+    const initialPlanSource = this.currentChildPlanSource(initialTask);
     const initialGuard = observer ? this.childObserverGuard(initialTask) : undefined;
     if (observer) {
       ctx.allowedActions = this.childObserverActions(ctx.allowedActions);
@@ -5172,13 +5301,20 @@ export class RouterService {
             rejectPayload("stale_child_plan_trigger", "worker result does not belong to the current parent input");
             return { outcome: "done" as const, needSchedule: false };
           }
+          const freshSource = this.currentChildPlanSource(freshTask);
+          const sourceTrigger = safeParseJson<{ attemptId?: string }>(trigger.payloadJson, {});
+          if (JSON.stringify(initialPlanSource) !== JSON.stringify(freshSource) ||
+              (trigger.kind === "worker_result" && (!freshSource || sourceTrigger.attemptId !== freshSource.attemptId))) {
+            rejectPayload("stale_child_plan_source", "planning source was replaced or changed");
+            return { outcome: "done" as const, needSchedule: false };
+          }
           if (!proposal.children) {
             rejectPayload("missing_child_plan", "dispatch_children requires children");
             return { outcome: "done" as const, needSchedule: false };
           }
           try {
             // Nested transaction is a savepoint: never leave a partial graph on failure.
-            this.store.transaction(() => this.admitChildPlanTx(freshTask, proposal.children!, now));
+            this.store.transaction(() => this.admitChildPlanTx(freshTask, proposal.children!, proposal.childPlanLimits ?? {}, freshSource, now));
           } catch (err) {
             rejectPayload("invalid_child_plan", err instanceof Error ? err.message : String(err));
             return { outcome: "done" as const, needSchedule: false };

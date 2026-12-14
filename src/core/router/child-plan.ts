@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { AuthScopeSchema, DeliverableSpecSchema } from "../../protocol/index.js";
 import type { AuthScope } from "../../protocol/index.js";
-import type { ChildTaskSpec } from "../../sdk/index.js";
+import type { ChildPlanLimits, ChildTaskSpec } from "../../sdk/index.js";
 
 const key = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/);
 export const ChildPlanSchema = z.array(z.object({
@@ -14,6 +14,25 @@ export const ChildPlanSchema = z.array(z.object({
   deliverableSpec: DeliverableSpecSchema,
   approvalPrompt: z.string().min(1).max(2000).optional(),
 })).min(1).max(32);
+
+export const ChildPlanLimitsSchema = z.object({
+  maxConcurrent: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  maxStarts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+}).strict();
+
+export function childPlanLimits(ceiling: ChildPlanLimits, requested: ChildPlanLimits): ChildPlanLimits {
+  const limits: ChildPlanLimits = {};
+  for (const key of ["maxConcurrent", "maxStarts"] as const) {
+    const upper = ceiling[key];
+    const proposed = requested[key];
+    if (upper !== undefined && proposed !== undefined && proposed > upper) {
+      throw new Error(`child plan exceeds configured ${key}`);
+    }
+    const value = proposed ?? upper;
+    if (value !== undefined) limits[key] = value;
+  }
+  return limits;
+}
 
 export function scopeWithin(child: AuthScope, parent: AuthScope): boolean {
   return child.mode === parent.mode &&
