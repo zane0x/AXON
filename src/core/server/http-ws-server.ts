@@ -8,6 +8,7 @@ import {
   AppendTaskInputRequestSchema,
   ApproveTaskRequestSchema,
   CancelTaskRequestSchema,
+  GrantChildPlanStartsRequestSchema,
   IngestEventRequestSchema,
   ReconcileAttemptRequestSchema,
   RetryTaskRequestSchema,
@@ -654,6 +655,23 @@ export class HttpWsServer {
         }
         const out = this.router.retryTask(taskId, parsed.data);
         sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/child-plan/start-grants
+      const grantMatch = /^\/api\/v1\/tasks\/([^/]+)\/child-plan\/start-grants$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && grantMatch) {
+        const taskId = decodeURIComponent(grantMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = GrantChildPlanStartsRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = this.router.grantChildPlanStarts(taskId, parsed.data);
+        sendJson(res, out.idempotent ? 200 : 201, out);
         return;
       }
 

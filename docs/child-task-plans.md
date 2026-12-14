@@ -113,6 +113,48 @@ The Router confirms that exact snapshot is still current when admitting the
 plan, including when a newer Attempt replaces it without changing the input
 version.
 
+## Grant starts to an existing plan
+
+A plan can be admitted before execution is authorized, for example with
+`maxStarts: 0`. A trusted operator can later grant starts to that same plan
+without replacing its children, dependencies, goals, or scopes:
+
+```http
+POST /api/v1/tasks/<parentTaskId>/child-plan/start-grants
+Authorization: Bearer <router-token>
+Content-Type: application/json
+
+{
+  "idempotencyKey": "authorize-project-2026-03-01",
+  "expectedInputVersion": 1,
+  "childPlanVersion": 1,
+  "expectedPlanSha256": "<childPlans[].planSha256 from task inspection>",
+  "expectedStartsUsed": 0,
+  "maxStarts": 2,
+  "maxConcurrent": 1,
+  "startBefore": "2026-03-01T01:00:00.000Z",
+  "reason": "Operator authorized execution"
+}
+```
+
+`maxStarts` is the exact new total budget for the plan generation, not a
+delta. It cannot lower the existing budget. `maxConcurrent` and
+`startBefore` may be omitted to retain the current values; supplied values
+can only retain or narrow them, never expand concurrency or extend the
+window. A grant after `startBefore` is rejected rather than reviving the
+window. The parent version, plan version, immutable plan digest, and
+`expectedStartsUsed` are compare-and-swap checks: a stale or conflicting
+grant fails without mutation.
+
+The grant is stored durably and shown in `childPlans[].startGrants`.
+Retrying the same idempotency key with the same request returns the original
+grant (`200`, `idempotent: true`) without consuming another start; the same
+key with a different request is a conflict. A new grant returns `201`.
+Scheduling then proceeds under the granted limits, including after partial
+execution and across Router restart. This is an operator control operation
+behind the Router bearer credential; a DecisionPolicy or Worker proposal
+cannot grant starts. The CLI equivalent is `axon task grant-starts`.
+
 ## Send review feedback to a native child
 
 A WorkPlugin may set `childReviewSources` to opt in to specific source labels and use
@@ -163,9 +205,8 @@ completion.
 
 Inspect `childPlans[].limits.startBefore`, `childPlans[].startWindowClosed`
 and the `start_window_closed` child blocker. An eligible current review can
-still request a human decision. This release does not extend the cutoff for an
-existing plan; use a new explicitly authorized plan rather than replaying old
-approvals. Omitting the cutoff preserves existing behavior.
+still request a human decision. A start grant cannot extend or revive this
+cutoff. Omitting the cutoff preserves existing behavior.
 
 ## Prefer ready children within one plan
 

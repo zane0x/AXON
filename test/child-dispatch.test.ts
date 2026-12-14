@@ -1490,4 +1490,151 @@ describe("one-level child plans through the Router HTTP API", () => {
       ]));
     } finally { release?.(); await env.close(); tmp.cleanup(); }
   });
+  it("grants starts to an existing zero-budget plan idempotently across restart", async () => {
+    const tmp = createTempDbPath("axon-child-start-grant-");
+    const now = new Date("2026-03-01T00:00:00.000Z");
+    const startBefore = "2026-03-01T01:00:00.000Z";
+    const plan = [
+      { ...makePlan()[0], approvalPrompt: undefined },
+      { ...makePlan()[1], key: "b", dependsOn: ["a"] },
+    ];
+    const choices = { plan, verifyA: true, now: () => now,
+      limits: { maxConcurrent: 1, maxStarts: 0, startBefore } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      await env.sync();
+      const parent = (await env.admit("grant-goal")).body.taskId;
+      const before = (await env.inspect(parent)).childPlans[0];
+      const [a, b] = before.children;
+      expect(before).toMatchObject({ startsUsed: 0, startsRemaining: 0, concurrencyUsed: 0,
+        limits: { maxConcurrent: 1, maxStarts: 0, startBefore }, startGrants: [] });
+      expect(before.planSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(a.blockers).toContain("start_budget_exhausted");
+      expect(b.blockers).toContain("dependency:a");
+      expect(await env.sync()).toEqual([]);
+      const grant = {
+        idempotencyKey: "grant-two-starts", expectedInputVersion: 1, childPlanVersion: 1,
+        expectedPlanSha256: before.planSha256, expectedStartsUsed: 0,
+        maxStarts: 2, maxConcurrent: 1, startBefore, reason: "Operator authorized execution",
+      };
+      const grantPath = "tasks/" + parent + "/child-plan/start-grants";
+      const unauthenticated = await fetch(env.url + "/api/v1/" + grantPath, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(grant),
+      });
+      expect(unauthenticated.status).toBe(401);
+      for (const conflict of [
+        { ...grant, expectedPlanSha256: "0".repeat(64) },
+        { ...grant, expectedInputVersion: 2, childPlanVersion: 2 },
+        { ...grant, expectedStartsUsed: 1 },
+        { ...grant, maxConcurrent: 2 },
+        { ...grant, startBefore: "2026-03-01T02:00:00.000Z" },
+      ]) {
+        expect((await env.api(grantPath, conflict)).status).toBe(409);
+      }
+      const unchanged = (await env.inspect(parent)).childPlans[0];
+      expect(unchanged.limits).toEqual(before.limits);
+      expect(unchanged.startGrants).toEqual([]);
+      expect(unchanged.children.map((c: { taskId: string }) => c.taskId)).toEqual([a.taskId, b.taskId]);
+
+      const granted = await env.api(grantPath, grant);
+      expect(granted.status).toBe(201);
+      expect(granted.body).toMatchObject({ idempotent: false,
+        grant: { idempotencyKey: grant.idempotencyKey, planSha256: before.planSha256,
+          limits: { maxConcurrent: 1, maxStarts: 2, startBefore }, startsUsed: 0 },
+        childPlan: { startsUsed: 1, startsRemaining: 1, concurrencyUsed: 1 } });
+      const reserved = (await env.inspect(parent)).childPlans[0];
+      expect(reserved.children.map((c: { taskId: string }) => c.taskId)).toEqual([a.taskId, b.taskId]);
+      expect(reserved.children[1].blockers).toContain("dependency:a");
+      expect(reserved.reservations).toHaveLength(1);
+      expect(reserved.reservations[0].taskId).toBe(a.taskId);
+      const replay = await env.api(grantPath, grant);
+      expect(replay.status).toBe(200);
+      expect(replay.body.idempotent).toBe(true);
+      expect(replay.body.grant).toEqual(granted.body.grant);
+      expect((await env.api(grantPath, { ...grant, maxStarts: 3 })).status).toBe(409);
+
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      const recoveredReplay = await env.api(grantPath, grant);
+      expect(recoveredReplay.status).toBe(200);
+      expect(recoveredReplay.body.grant).toEqual(granted.body.grant);
+      const [assignmentA] = await env.sync();
+      expect(assignmentA.packet.taskId).toBe(a.taskId);
+      expect(assignmentA.packet.attemptId).toBe(reserved.reservations[0].attemptId);
+      expect(await env.sync()).toEqual([]);
+      await env.complete(assignmentA);
+      const [assignmentB] = await env.sync();
+      expect(assignmentB.packet.taskId).toBe(b.taskId);
+      expect((await env.inspect(parent)).childPlans[0])
+        .toMatchObject({ startsUsed: 2, startsRemaining: 0, concurrencyUsed: 1 });
+      await env.complete(assignmentB);
+      const done = await env.inspect(parent);
+      expect(done.task.status).toBe("COMPLETED");
+      expect(done.childPlans[0]).toMatchObject({ startsUsed: 2, concurrencyUsed: 0 });
+      expect(done.childPlans[0].startGrants).toHaveLength(1);
+      for (const id of [a.taskId, b.taskId]) expect((await env.inspect(id)).attempts).toHaveLength(1);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("grants additional starts after partial execution without lowering the budget", async () => {
+    const tmp = createTempDbPath("axon-child-start-grant-partial-");
+    const plan = [
+      { ...makePlan()[0], approvalPrompt: undefined },
+      { ...makePlan()[1], key: "b", dependsOn: ["a"] },
+    ];
+    const env = await start(tmp.dbPath, { plan, verifyA: true,
+      limits: { maxConcurrent: 1, maxStarts: 1 } });
+    try {
+      await env.sync();
+      const parent = (await env.admit("partial-grant-goal")).body.taskId;
+      const [assignmentA] = await env.sync();
+      await env.complete(assignmentA);
+      const before = (await env.inspect(parent)).childPlans[0];
+      expect(before).toMatchObject({ startsUsed: 1, startsRemaining: 0 });
+      expect(before.children[1].blockers).toContain("start_budget_exhausted");
+      const grantPath = "tasks/" + parent + "/child-plan/start-grants";
+      const grant = {
+        idempotencyKey: "grant-second-start", expectedInputVersion: 1, childPlanVersion: 1,
+        expectedPlanSha256: before.planSha256, expectedStartsUsed: 1, maxStarts: 2, maxConcurrent: 1,
+      };
+      expect((await env.api(grantPath, { ...grant, maxStarts: 0 })).status).toBe(409);
+      expect((await env.api(grantPath, grant)).status).toBe(201);
+      const [assignmentB] = await env.sync();
+      expect(assignmentB.packet.taskId).toBe(before.children[1].taskId);
+      await env.complete(assignmentB);
+      expect((await env.inspect(parent)).task.status).toBe("COMPLETED");
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("does not revive an expired child plan start window with a grant", async () => {
+    const tmp = createTempDbPath("axon-child-start-grant-expired-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const startBefore = "2026-03-01T00:01:00.000Z";
+    const plan = [{ ...makePlan()[0], approvalPrompt: undefined }];
+    const env = await start(tmp.dbPath, { plan, verifyA: true, now: () => now,
+      limits: { maxConcurrent: 1, maxStarts: 0, startBefore } });
+    try {
+      await env.sync();
+      const parent = (await env.admit("expired-grant-goal")).body.taskId;
+      const before = (await env.inspect(parent)).childPlans[0];
+      now = new Date(startBefore);
+      const grant = {
+        idempotencyKey: "too-late", expectedInputVersion: 1, childPlanVersion: 1,
+        expectedPlanSha256: before.planSha256, expectedStartsUsed: 0,
+        maxStarts: 1, maxConcurrent: 1, startBefore,
+      };
+      const grantPath = "tasks/" + parent + "/child-plan/start-grants";
+      expect((await env.api(grantPath, grant)).status).toBe(409);
+      expect((await env.api(grantPath,
+        { ...grant, startBefore: "2026-03-01T01:00:00.000Z" })).status).toBe(409);
+      const after = (await env.inspect(parent)).childPlans[0];
+      expect(after.limits).toEqual(before.limits);
+      expect(after.startGrants).toEqual([]);
+      expect(after.children[0].blockers).toContain("start_window_closed");
+      expect((await env.inspect(after.children[0].taskId)).attempts).toHaveLength(0);
+      expect(await env.sync()).toEqual([]);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
 });

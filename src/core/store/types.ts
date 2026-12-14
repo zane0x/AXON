@@ -3,6 +3,7 @@ import type {
   AuthScope,
   DeliverableSpec,
   EvidenceRef,
+  GrantChildPlanStartsRequest,
   WorkerCapabilities,
 } from "../../protocol/index.js";
 import type {
@@ -271,6 +272,20 @@ export interface ChildPlanControl {
   source: ChildPlanSource | null;
 }
 
+/** Durable, auditable operator start grant for one child plan generation. */
+export interface ChildPlanStartGrant {
+  parentTaskId: string;
+  parentInputVersion: number;
+  idempotencyKey: string;
+  /** The exact normalized request, replayed verbatim for idempotent retries. */
+  request: GrantChildPlanStartsRequest;
+  planSha256: string;
+  /** Effective limits after the grant was applied. */
+  limits: ChildPlanLimits;
+  startsUsed: number;
+  grantedAt: string;
+}
+
 export interface ChildPlanDispatch {
   attemptId: string;
   taskId: string;
@@ -369,6 +384,11 @@ export interface Store {
   getTaskChildPlanLimits(taskId: string): ChildPlanLimits | undefined;
   insertChildPlanControl(control: ChildPlanControl): void;
   getChildPlanControl(parentTaskId: string, parentInputVersion: number): ChildPlanControl | undefined;
+  /** Optional start-grant capability; stores without it reject grants. */
+  updateChildPlanControlLimits?(parentTaskId: string, parentInputVersion: number, limits: ChildPlanLimits): void;
+  getChildPlanStartGrant?(parentTaskId: string, parentInputVersion: number, idempotencyKey: string): ChildPlanStartGrant | undefined;
+  listChildPlanStartGrants?(parentTaskId: string, parentInputVersion: number): ChildPlanStartGrant[];
+  insertChildPlanStartGrant?(grant: ChildPlanStartGrant): void;
   listChildPlanDispatches(parentTaskId: string, parentInputVersion: number): ChildPlanDispatch[];
   recordChildDispatch(attemptId: string): void;
   getDeliveredResultRecovery?(attemptId: string): DeliveredResultRecovery | undefined;
