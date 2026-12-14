@@ -218,7 +218,7 @@ describe("P0 result commit race regressions (TOCTOU guards)", () => {
     }
   });
 
-  it("retains superseded attempt's late result without overwriting newer active attempt or task", async () => {
+  it("audits a failed superseded attempt's late result without overwriting the newer attempt or task", async () => {
     const tmp = createTempDbPath();
     const env = await startTestRouter({
       dbPath: tmp.dbPath,
@@ -284,15 +284,17 @@ describe("P0 result commit race regressions (TOCTOU guards)", () => {
         conclusion: "Superseded att1 late result",
       });
 
-      await waitUntil(() => env.store.getAttempt(att1)!.resultJson !== null, 3000);
+      await waitUntil(() => env.store.listMessagesByTask(taskId!).some(m =>
+        m.attemptId === att1 && m.msgType === "attempt.result" && m.deliveryState === "rejected" &&
+        m.payloadJson.includes("Superseded att1 late result")), 3000);
 
       // Task MUST stay RUNNING with activeAttemptId === att2!
       const taskAfterLate = env.store.getTask(taskId!)!;
       expect(taskAfterLate.activeAttemptId).toBe(att2);
       expect(taskAfterLate.status).toBe("RUNNING");
-      expect(JSON.parse(env.store.getAttempt(att1)!.verificationJson!).reasons).toContain(
-        "superseded_attempt",
-      );
+      expect(env.store.getAttempt(att1)).toMatchObject({
+        status: "FAILED", error: "operator switched worker", resultJson: null, verificationJson: null,
+      });
 
       // Now att2 finishes and completes the Task cleanly
       await adapter2.finishAttempt(att2, { inputVersion: 1 });
