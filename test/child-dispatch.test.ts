@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerAttemptAdviceResponse, WorkerSyncResponse } from "../src/protocol/index.js";
 import { definePlugin, type ChildTaskSpec, type DeliveredResultBinding, type DeliveredResultProof, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
-import { WorkerClient } from "../src/worker-sdk/index.js";
+import { FileWorkerStateStore, WorkerClient, type QueryAttemptResult, type WorkerAdapter } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -1244,6 +1245,123 @@ describe("one-level child plans through the Router HTTP API", () => {
       }
     } finally { await env.close(); tmp.cleanup(); }
   });
+
+  it.each(["online", "reconnected query", "replayed assignment"])(
+    "binds the original delivery once through %s and never restarts it", async (route) => {
+      const tmp = createTempDbPath("axon-reconcile-delivered-");
+      const plan = [makePlan()[0], makePlan()[2]].map(c => ({ ...c, approvalPrompt: undefined }));
+      let reads = 0;
+      const env = await start(tmp.dbPath, { plan, verifyA: true, limits: { maxConcurrent: 1, maxStarts: 2 },
+        recovery: receiptOperator, readDelivery(binding) { reads++; return deliveredProof(binding); } });
+      const state = new FileWorkerStateStore(join(tmp.dir, "worker.json"));
+      const launched = vi.fn(async () => ({ accepted: true, executionHandle: "one-external-job" }));
+      const ordinaryQuery = vi.fn(async (): Promise<QueryAttemptResult> => ({ found: false, querySupported: true }));
+      const makeWorker = (adapter: WorkerAdapter, onAssignment?: (msg: AttemptAssignMessage) => void) =>
+        new WorkerClient({ routerUrl: env.url, workerId: "w", authToken: "test-token", autoReconnect: false,
+          stateStore: state, adapter, hooks: { onBeforeReceive(msg) { if (msg.type === "attempt.assign") onAssignment?.(msg); } } });
+      const caps = { ...capabilities, supportsQuery: true, inputAckGranularity: "received" as const };
+      let assignment: AttemptAssignMessage | undefined;
+      let reportFailed: Parameters<WorkerAdapter["startAttempt"]>[1]["reportFailed"] | undefined;
+      const first = makeWorker({ capabilities: caps, queryAttempt: ordinaryQuery,
+        async startAttempt(_packet, callbacks) {
+          reportFailed = callbacks.reportFailed;
+          return launched();
+        } }, msg => { assignment ??= msg; });
+      let restarted: WorkerClient | undefined;
+      try {
+        const parent = (await env.admit("same-delivery-" + route)).body.taskId;
+        const [a, c] = (await env.inspect(parent)).childPlans[0].children;
+        await first.connect();
+        await waitUntil(() => env.store.getTask(a.taskId)?.status === "RUNNING");
+        if (!assignment || !reportFailed) throw new Error("original attempt not accepted");
+        const { taskId, attemptId, inputVersion } = assignment.packet;
+        const marker = { receiptId: "original-delivery", externalJobId: "one-external-job", inputVersion, sha256: receiptSha };
+        expect(env.store.getAttempt(attemptId)?.executionHandle).toBe(marker.externalJobId);
+        const recoverQuery = vi.fn(async (): Promise<QueryAttemptResult> => ({ found: true, querySupported: true,
+          state: "failed", executionHandle: marker.externalJobId, inputVersion, decodeFailureReceipt: marker }));
+        const reconnect = () => makeWorker({ capabilities: caps, startAttempt: launched, queryAttempt: recoverQuery });
+        if (route === "online") {
+          await reportFailed("Original decode error", marker);
+        } else {
+          // The provider-side fact is durable; this Worker never enqueued reportFailed.
+          await first.stop();
+          if (route === "replayed assignment") {
+            const replay = { ...assignment, ...envelope() };
+            const register = env.router.registerWorker.bind(env.router);
+            vi.spyOn(env.router, "registerWorker").mockImplementationOnce(async msg => {
+              const outcome = await register(msg);
+              return { ...outcome, outboundToPush: [replay, ...outcome.outboundToPush] };
+            });
+          }
+          restarted = reconnect();
+          await restarted.connect();
+        }
+        await waitUntil(() => env.store.getTask(taskId)?.status === "FAILED");
+        const original = await recoveryApi(env, taskId, attemptId);
+        expect(original).toMatchObject({ status: 200, body: { status: "eligible", binding: marker } });
+        const recorded = env.store.getMessage(original.body.originalFailure.messageId);
+        expect(recorded?.msgType).toBe(route === "reconnected query" ? "attempt.query_response" : "attempt.status");
+        if (route !== "online") expect(recoverQuery).toHaveBeenCalledWith(attemptId, marker.externalJobId);
+        if (route === "replayed assignment") expect(original.body.originalFailure.error).toBe("assignment replay found failed execution");
+        const failed = (await env.inspect(taskId)).attempts[0];
+        expect(failed).toMatchObject({ status: "FAILED", error: original.body.originalFailure.error, resultJson: null });
+        expect((await env.api("workers/w/messages", { ...envelope(), type: "attempt.status", taskId, attemptId,
+          kind: "failed", decodeFailureReceipt: { ...marker, receiptId: "late-replacement" } })).body.stage).toBe("rejected");
+        await first.stop();
+        await restarted?.stop();
+        restarted = reconnect();
+        await restarted.connect();
+        expect((await recoveryApi(env, taskId, attemptId)).body).toEqual(original.body);
+        expect(launched).toHaveBeenCalledTimes(1);
+        expect((await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest)).body.status).toBe("verified");
+        expect(reads).toBe(1);
+        expect((await env.inspect(taskId)).task.status).toBe("FAILED");
+        expect((await env.inspect(c.taskId)).attempts).toHaveLength(0);
+        expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(1);
+        await restarted.stop(); // Keep the follow-up unstarted so we can inspect the scheduler's assignment.
+        expect((await recoveryApi(env, taskId, attemptId, "adopt", adoptRequest)).body.status).toBe("adopted");
+        expect((await env.inspect(taskId)).attempts).toEqual([failed]);
+        await env.sync();
+        expect((await env.sync()).map(msg => msg.packet.taskId)).toEqual([c.taskId]);
+      } finally { await restarted?.stop(); await first.stop(); await env.close(); tmp.cleanup(); }
+    });
+
+  it.each(["legacy", "wrong-handle", "wrong-marker-version", "wrong-query-version", "wrong-owner", "wrong-correlation", "expired", "late-marker"])(
+    "does not register a recovery marker from a %s query", async (scenario) => {
+      const tmp = createTempDbPath("axon-reconcile-invalid-delivered-");
+      let clock = new Date("2026-03-02T12:00:00Z");
+      const plan = [makePlan()[0], makePlan()[2]].map(c => ({ ...c, approvalPrompt: undefined }));
+      const env = await start(tmp.dbPath, { plan, verifyA: true, now: () => clock,
+        limits: { startBefore: "2026-03-02T12:01:00Z", maxStarts: 2 }, recovery: receiptOperator, readDelivery: deliveredProof });
+      try {
+        const parent = (await env.admit("invalid-delivery-" + scenario)).body.taskId;
+        await env.sync();
+        const [original] = await env.sync();
+        const { taskId, attemptId, inputVersion } = original.packet;
+        const externalJobId = "original-job";
+        await env.api("workers/w/messages", { ...envelope(), type: "attempt.accept", taskId, attemptId,
+          inReplyTo: original.messageId, accepted: true, executionHandle: externalJobId });
+        const pending = (await env.api("workers/w/sync", { capabilities: { ...capabilities, supportsQuery: true } })).body as WorkerSyncResponse;
+        const q = pending.pendingMessages.find(msg => msg.type === "attempt.query");
+        if (!q || q.type !== "attempt.query") throw new Error("missing query");
+        if (scenario === "expired") clock = new Date("2026-03-02T12:01:00Z");
+        if (scenario === "late-marker") await env.api("workers/w/messages", { ...envelope(), type: "attempt.status", taskId, attemptId, kind: "failed" });
+        const response = await env.api("workers/" + (scenario === "wrong-owner" ? "w2" : "w") + "/messages", {
+          ...envelope(), type: "attempt.query_response", attemptId, inReplyTo: q.messageId,
+          queryId: scenario === "wrong-correlation" ? "other-query" : q.queryId,
+          found: true, querySupported: true, state: "failed",
+          executionHandle: scenario === "wrong-handle" ? "other-job" : externalJobId,
+          inputVersion: inputVersion + Number(scenario === "wrong-query-version"),
+          ...(scenario === "legacy" ? {} : { decodeFailureReceipt: {
+            receiptId: "receipt", externalJobId, inputVersion: inputVersion + Number(scenario === "wrong-marker-version"), sha256: receiptSha,
+          } }),
+        });
+        expect(response.body.stage).toBe(["wrong-owner", "wrong-correlation", "late-marker"].includes(scenario) ? "rejected" : "processed");
+        expect((await recoveryApi(env, taskId, attemptId)).status).toBe(404);
+        expect((await env.inspect(taskId)).attempts).toHaveLength(1);
+        expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(1);
+      } finally { await env.close(); tmp.cleanup(); }
+    });
 
   it.each(["missing-marker", "wrong-digest", "wrong-binding", "cancel-race", "new-input-race", "disabled", "unapproved", "expired", "provider-refuses", "verifier-rejects", "superseded"])(
     "does not adopt a delivered result after %s", async (scenario) => {

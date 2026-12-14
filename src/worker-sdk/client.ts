@@ -12,6 +12,7 @@ import {
   type WorkerToRouterMessage,
 } from "../protocol/index.js";
 import type {
+  QueryAttemptResult,
   WorkerActiveAttemptState,
   WorkerClientOptions,
   WorkerExecutionCallbacks,
@@ -422,9 +423,39 @@ export class WorkerClient {
         await this.enqueueReliable(rejectMsg);
         return;
       }
+      const existing = this.activeAttempts.get(packet.attemptId);
+      let existingExec: QueryAttemptResult | undefined;
+      if (!existing?.terminal && this.adapter.capabilities.supportsQuery && this.adapter.queryAttempt) {
+        const lookup = this.adapter.queryAttempt(packet.attemptId, existing?.executionHandle);
+        // If the adapter is temporarily unavailable, reuse a known assignment
+        // rather than discarding it or restarting an execution.
+        existingExec = await (existing ? lookup.catch(() => undefined) : lookup);
+      }
+      if (existingExec?.found && existingExec.querySupported && existingExec.state === "failed") {
+        const marker = existingExec.decodeFailureReceipt;
+        const handle = existingExec.executionHandle ?? existing?.executionHandle;
+        const failed: WorkerToRouterMessage = {
+          messageId: genMsgId("fail"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.status",
+          taskId: packet.taskId,
+          attemptId: packet.attemptId,
+          kind: "failed",
+          error: "assignment replay found failed execution",
+          executionHandle: handle,
+          // Do not send a new acceptance before the failure: only a previously
+          // bound execution can qualify, using the Router's existing binding.
+          decodeFailureReceipt: marker && marker.inputVersion === packet.inputVersion &&
+            (existingExec.inputVersion === undefined || existingExec.inputVersion === marker.inputVersion) &&
+            (handle === undefined || handle === marker.externalJobId) ? marker : undefined,
+        };
+        this.activeAttempts.set(packet.attemptId, { taskId: packet.taskId, executionHandle: handle, terminal: true });
+        this.seenInbound.set(msg.messageId, [failed]);
+        await this.enqueueReliable(failed);
+        return;
+      }
       // Guard against duplicate assignment of the same attemptId even with a new messageId
-      if (this.activeAttempts.has(packet.attemptId)) {
-        const existing = this.activeAttempts.get(packet.attemptId)!;
+      if (existing) {
         const acceptMsg: WorkerToRouterMessage = {
           messageId: genMsgId("acc"),
           timestamp: new Date().toISOString(),
@@ -442,48 +473,45 @@ export class WorkerClient {
       }
 
       // Check queryable external runtime before starting a fresh execution
-      if (this.adapter.capabilities.supportsQuery && this.adapter.queryAttempt) {
-        const existingExec = await this.adapter.queryAttempt(packet.attemptId);
-        if (existingExec.found) {
-          const handle = existingExec.executionHandle;
-          const isTerminal =
-            existingExec.state === "completed" ||
-            existingExec.state === "failed" ||
-            existingExec.state === "cancelled";
-          this.activeAttempts.set(packet.attemptId, {
-            taskId: packet.taskId,
-            executionHandle: handle,
-            terminal: isTerminal,
-          });
-          const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
-          if (!isTerminal && this.adapter.attachAttempt) {
-            await this.adapter.attachAttempt(
-              {
-                taskId: packet.taskId,
-                attemptId: packet.attemptId,
-                executionHandle: handle,
-              },
-              callbacks,
-            );
-          }
-          const acceptMsg: WorkerToRouterMessage = {
-            messageId: genMsgId("acc"),
-            timestamp: new Date().toISOString(),
-            type: "attempt.accept",
-            taskId: packet.taskId,
-            attemptId: packet.attemptId,
-            inReplyTo: msg.messageId,
-            accepted: true,
-            executionHandle: handle,
-          };
-          this.seenInbound.set(msg.messageId, [acceptMsg]);
-          this.persistState();
-          await this.enqueueReliable(acceptMsg);
-          if (existingExec.state === "completed" && existingExec.result) {
-            await callbacks.deliverResult(existingExec.result);
-          }
-          return;
+      if (existingExec?.found) {
+        const handle = existingExec.executionHandle;
+        const isTerminal =
+          existingExec.state === "completed" ||
+          existingExec.state === "failed" ||
+          existingExec.state === "cancelled";
+        this.activeAttempts.set(packet.attemptId, {
+          taskId: packet.taskId,
+          executionHandle: handle,
+          terminal: isTerminal,
+        });
+        const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
+        if (!isTerminal && this.adapter.attachAttempt) {
+          await this.adapter.attachAttempt(
+            {
+              taskId: packet.taskId,
+              attemptId: packet.attemptId,
+              executionHandle: handle,
+            },
+            callbacks,
+          );
         }
+        const acceptMsg: WorkerToRouterMessage = {
+          messageId: genMsgId("acc"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.accept",
+          taskId: packet.taskId,
+          attemptId: packet.attemptId,
+          inReplyTo: msg.messageId,
+          accepted: true,
+          executionHandle: handle,
+        };
+        this.seenInbound.set(msg.messageId, [acceptMsg]);
+        this.persistState();
+        await this.enqueueReliable(acceptMsg);
+        if (existingExec.state === "completed" && existingExec.result) {
+          await callbacks.deliverResult(existingExec.result);
+        }
+        return;
       }
 
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion);
@@ -662,7 +690,9 @@ export class WorkerClient {
         state: q.state,
         inputVersion: q.inputVersion,
         lastCheckpointId: q.lastCheckpointId,
-        result: q.result,
+        result: q.state === "failed" ? undefined : q.result,
+        decodeFailureReceipt: q.found && q.querySupported && q.state === "failed"
+          ? q.decodeFailureReceipt : undefined,
       };
       this.seenInbound.set(msg.messageId, [resp]);
       this.persistState();

@@ -217,7 +217,11 @@ that dedicated credential; the model supports one such principal per server.
 1. The Worker must already have accepted the original Attempt and registered its
    external execution handle. If decoding a delivered result fails, it can pass
    `decodeFailureReceipt` with `attempt.status/failed` (or as the optional second
-   argument to SDK `reportFailed`). Include `externalJobId`, an immutable
+   argument to SDK `reportFailed`). If the Worker restarts before reporting it,
+   a queryable adapter can return the same persisted marker in a found
+   `queryAttempt` reply with `querySupported: true` and `state: "failed"`.
+   The Router still requires the original accepted handle and version. Include
+   `externalJobId`, an immutable
    `receiptId`, `inputVersion`, and the SHA-256 of the original bytes. Use
    identifiers, never credentials or signed URLs. The Router saves the original
    failure and exact assignment and child-plan binding. The marker is an
