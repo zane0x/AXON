@@ -16,6 +16,9 @@ import {
   type AttemptResultMessage,
   type AttemptResultPayload,
   type AttemptStatusMessage,
+  AttemptResultPayloadSchema,
+  type AdoptDeliveredResultRequest,
+  type VerifyDeliveredResultRequest,
   WorkerAttemptAdviceNotesSchema,
   type WorkerAttemptAdviceResponse,
   AuthScopeSchema,
@@ -40,6 +43,7 @@ import {
 import type {
   ChildPlanLimits,
   ChildDispatchOrderContext,
+  DeliveredResultBinding,
   ChildTaskSpec,
   DecisionActionKind,
   DecisionPolicyChildView,
@@ -59,6 +63,7 @@ import type {
   AttemptRecord,
   AttemptStatus,
   ChildDispatchChoice,
+  DeliveredResultRecovery,
   ChildPlanSource,
   ChildSlotRecord,
   EventRecord,
@@ -303,6 +308,7 @@ export class RouterService {
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
+  private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
   private readonly sendingChildReviewNotices = new Set<string>();
 
   constructor(opts: RouterServiceOptions) {
@@ -2005,9 +2011,11 @@ export class RouterService {
       }
       case "failed":
       case "aborted": {
+        const error = msg.error ?? msg.summary ?? msg.kind;
+        if (msg.kind === "failed" && msg.decodeFailureReceipt) this.recordDecodeFailureTx(att, msg, error, now);
         this.store.updateAttempt(att.attemptId, {
           status: "FAILED",
-          error: msg.error ?? msg.summary ?? msg.kind,
+          error,
           updatedAt: now,
         });
         this.store.updateTask(att.taskId, {
@@ -3073,6 +3081,223 @@ export class RouterService {
     };
   }
 
+  private deliveredResultTaskSnapshot(task: TaskRecord): string {
+    return crypto.createHash("sha256").update(JSON.stringify([
+      task.taskId, task.inputVersion, task.pluginName, task.phase, task.goal, task.authScopeJson,
+      task.deliverableSpecJson, task.requiredResourcesJson, task.requiredCapabilitiesJson,
+    ])).digest("hex");
+  }
+
+  private deliveredResultParent(slot: ChildSlotRecord): DeliveredResultBinding["parent"] {
+    const plan = this.store.getChildPlan(slot.parentTaskId, slot.parentInputVersion);
+    if (!plan) return;
+    const parent = this.store.getTask(slot.parentTaskId);
+    if (!parent) return;
+    const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
+    return { taskId: slot.parentTaskId, inputVersion: slot.parentInputVersion, childKey: slot.childKey,
+      planSha256: crypto.createHash("sha256").update(JSON.stringify([
+        plan, control, slot, this.deliveredResultTaskSnapshot(parent),
+      ])).digest("hex") };
+  }
+
+  private recordDecodeFailureTx(attempt: AttemptRecord, msg: AttemptStatusMessage, error: string, now: string): void {
+    const task = this.store.getTask(attempt.taskId);
+    const marker = msg.decodeFailureReceipt;
+    if (!this.store.insertDeliveredResultRecovery || !this.store.getDeliveredResultRecovery ||
+        !this.store.updateDeliveredResultRecovery || !this.store.getAdoptedDeliveredResultRecovery ||
+        !task || !marker || msg.taskId !== task.taskId || task.activeAttemptId !== attempt.attemptId ||
+        !["RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE"].includes(attempt.status) ||
+        !attempt.executionHandle || attempt.executionHandle !== marker.externalJobId ||
+        attempt.resultJson !== null || attempt.dispatchedInputVersion !== marker.inputVersion ||
+        attempt.acceptedInputVersion !== marker.inputVersion || task.inputVersion !== marker.inputVersion ||
+        !this.plugins.getWorkPlugin(task.pluginName)?.readDeliveredResult ||
+        this.store.getDeliveredResultRecovery(attempt.attemptId)) return;
+    const slot = this.store.getChildSlot(task.taskId);
+    const parent = slot && this.deliveredResultParent(slot);
+    if (slot && (!parent || !this.childParentIsCurrent(slot))) return;
+    this.store.insertDeliveredResultRecovery({
+      binding: { ...marker, taskId: task.taskId, attemptId: attempt.attemptId, workerId: attempt.workerId,
+        ...(parent ? { parent } : {}) },
+      taskSnapshotSha256: this.deliveredResultTaskSnapshot(task),
+      originalFailure: { messageId: msg.messageId, error, at: now },
+      status: "eligible",
+    });
+  }
+
+  getDeliveredResultRecovery(taskId: string, attemptId: string): DeliveredResultRecovery {
+    const record = this.store.getDeliveredResultRecovery?.(attemptId);
+    if (!record || record.binding.taskId !== taskId) throw new RouterNotFoundError("no eligible delivery recovery");
+    return record;
+  }
+
+  private matchDeliveredResultRecovery(record: DeliveredResultRecovery, expectedInputVersion: number) {
+    const b = record.binding;
+    const task = this.store.getTask(b.taskId);
+    const attempt = this.store.getAttempt(b.attemptId);
+    const attempts = task && this.store.listAttemptsByTask(b.taskId);
+    if (!task || !attempt || task.status !== "FAILED" || task.activeAttemptId ||
+        task.inputVersion !== expectedInputVersion || b.inputVersion !== expectedInputVersion ||
+        attempt.taskId !== task.taskId || attempt.workerId !== b.workerId || attempt.status !== "FAILED" ||
+        attempt.executionHandle !== b.externalJobId || attempt.resultJson !== null ||
+        attempt.error !== record.originalFailure.error || attempt.dispatchedInputVersion !== expectedInputVersion ||
+        attempt.acceptedInputVersion !== expectedInputVersion || attempts?.at(-1)?.attemptId !== b.attemptId ||
+        this.deliveredResultTaskSnapshot(task) !== record.taskSnapshotSha256) return;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot ? (!b.parent || !isDeepStrictEqual(this.deliveredResultParent(slot), b.parent) ||
+        !this.childParentIsCurrent(slot) || this.childStartWindowClosed(this.childPlanStartBefore(slot))) : b.parent) return;
+    if (this.store.getChildPlan(task.taskId, task.inputVersion)) return;
+    const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    if (!plugin?.readDeliveredResult) return;
+    return { task, slot, plugin };
+  }
+
+  verifyDeliveredResult(
+    taskId: string, attemptId: string, req: VerifyDeliveredResultRequest, operatorId: string,
+  ): Promise<DeliveredResultRecovery> {
+    const record = this.getDeliveredResultRecovery(taskId, attemptId);
+    if (req.expectedInputVersion !== record.binding.inputVersion ||
+        (record.request && (record.request.id !== req.requestId || record.request.by !== operatorId ||
+          record.request.reason !== req.reason))) throw new RouterConflictError("conflicting recovery request");
+    const pending = this.runningResultRecoveries.get(attemptId);
+    if (pending) return pending;
+    const run = this.verifyDeliveredResultInternal(record, req, operatorId).finally(() => {
+      this.runningResultRecoveries.delete(attemptId);
+    });
+    this.runningResultRecoveries.set(attemptId, run);
+    return run;
+  }
+
+  private async verifyDeliveredResultInternal(
+    initial: DeliveredResultRecovery, req: VerifyDeliveredResultRequest, operatorId: string,
+  ): Promise<DeliveredResultRecovery> {
+    if (!this.store.updateDeliveredResultRecovery) throw new RouterConflictError("recovery store unavailable");
+    const { taskId, attemptId } = initial.binding;
+    const pre = this.store.transaction(() => {
+      const record = this.getDeliveredResultRecovery(taskId, attemptId);
+      if (record.request && (record.request.id !== req.requestId || record.request.by !== operatorId ||
+          record.request.reason !== req.reason)) throw new RouterConflictError("conflicting recovery request");
+      if (record.status !== "eligible" && record.status !== "pending") return { record };
+      const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
+      if (!target) throw new RouterConflictError("recovery assignment is no longer current");
+      if (!record.request) {
+        record.request = { id: req.requestId, by: operatorId, reason: req.reason, at: this.nowIso() };
+        record.status = "pending";
+        this.store.updateDeliveredResultRecovery!(record);
+      }
+      return { record, target };
+    });
+    if (!pre.target) return pre.record;
+
+    const binding = pre.record.binding;
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let result: AttemptResultPayload | undefined;
+    let verification: VerificationDecision | undefined;
+    let outcomeReason: string;
+    try {
+      const check = async () => {
+        const proof = await pre.target!.plugin.readDeliveredResult!(structuredClone(binding), controller.signal);
+        if (controller.signal.aborted) return { reason: "receipt_provider_unavailable" };
+        if (!proof || proof.outcome !== "delivered_decode_failure" || !isDeepStrictEqual(proof.binding, binding) ||
+            !(proof.originalBytes instanceof Uint8Array) || !proof.originalBytes.byteLength ||
+            proof.originalBytes.byteLength > 1024 * 1024 ||
+            crypto.createHash("sha256").update(proof.originalBytes).digest("hex") !== binding.sha256) {
+          return { reason: "delivery_proof_mismatch" };
+        }
+        const parsed = AttemptResultPayloadSchema.safeParse(proof.result);
+        if (!parsed.success || parsed.data.inputVersion !== binding.inputVersion ||
+            Buffer.byteLength(JSON.stringify(parsed.data)) > 256 * 1024) return { reason: "decoded_result_invalid" };
+        // Check again before invoking the usual verifier, and after it resolves before saving.
+        const target = this.matchDeliveredResultRecovery(pre.record, req.expectedInputVersion);
+        if (!target || target.plugin !== pre.target!.plugin) return { reason: "recovery_assignment_changed" };
+        const decision = await this.evaluateVerification(target.task, parsed.data);
+        return { result: parsed.data, verification: decision, reason: decision.status === "verified" ? "verified" : "plugin_did_not_verify" };
+      };
+      const out = await Promise.race([check(), new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => { reject(new Error("recovery timed out")); controller.abort(); }, 5_000);
+      })]);
+      result = out.result;
+      verification = out.verification;
+      outcomeReason = out.reason;
+    } catch {
+      // Leave the same request resumable. Do not leak provider failure details or create a new recovery.
+      outcomeReason = "receipt_provider_unavailable";
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+
+    return this.store.transaction(() => {
+      const record = this.getDeliveredResultRecovery(taskId, attemptId);
+      if (record.status !== "pending") return record;
+      const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
+      if (!target || target.plugin !== pre.target!.plugin || outcomeReason === "recovery_assignment_changed") {
+        record.status = "stale";
+        record.outcomeReason = "recovery_assignment_changed";
+      } else {
+        record.outcomeReason = outcomeReason;
+        if (outcomeReason !== "receipt_provider_unavailable") {
+          record.status = verification?.status === "verified" && result ? "verified" : "rejected";
+          record.verification = verification;
+          record.result = result;
+        }
+      }
+      record.decidedAt = this.nowIso();
+      this.store.updateDeliveredResultRecovery!(record);
+      return record;
+    });
+  }
+
+  adoptDeliveredResult(
+    taskId: string, attemptId: string, req: AdoptDeliveredResultRequest, operatorId: string,
+  ): DeliveredResultRecovery {
+    if (!this.store.updateDeliveredResultRecovery) throw new RouterConflictError("recovery store unavailable");
+    return this.store.transaction(() => {
+      const record = this.getDeliveredResultRecovery(taskId, attemptId);
+      if (record.request?.id !== req.requestId || record.binding.inputVersion !== req.expectedInputVersion ||
+          record.binding.sha256 !== req.verifiedSha256) throw new RouterConflictError("adoption does not match verified receipt");
+      if (record.status === "adopted") {
+        if (record.adoption?.by === operatorId && record.adoption.reason === req.reason) return record;
+        throw new RouterConflictError("receipt already adopted under a different decision");
+      }
+      if (this.store.getAdoptedDeliveredResultRecovery?.(taskId, req.expectedInputVersion)) {
+        throw new RouterConflictError("a delivered result has already been adopted at this input version");
+      }
+      const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
+      if (record.status !== "verified" || !record.result || record.verification?.status !== "verified" || !target) {
+        throw new RouterConflictError("recovery is not verified or no longer current");
+      }
+      const actions: DecisionActionKind[] = ["dispatch_phase", "reverify_result", "complete_task"];
+      const permitted = (task: TaskRecord) => {
+        const revoked = safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []);
+        const gate = safeParseJson<TaskApprovalGate | null>(task.approvalGateJson, null);
+        return !actions.some((action) => revoked.includes(action)) &&
+          (!gate || !actions.some((action) => gate.requiredForActions.includes(action)) ||
+            safeParseJson<string[]>(task.approvedKeysJson, []).includes(gate.key));
+      };
+      const parent = target.slot && this.store.getTask(target.slot.parentTaskId);
+      if (!permitted(target.task) || (target.slot && (!parent || !permitted(parent) ||
+          this.childBlockers(target.task, target.slot).length > 0 || this.childStartWindowClosed(this.childPlanStartBefore(target.slot))))) {
+        throw new RouterConflictError("recovery adoption is blocked by approval or execution constraints");
+      }
+      const now = this.nowIso();
+      const before = this.childLifecycle(taskId);
+      record.status = "adopted";
+      record.adoption = { by: operatorId, reason: req.reason, at: now };
+      this.store.updateDeliveredResultRecovery!(record);
+      this.store.updateTask(taskId, { status: "COMPLETED", activeAttemptId: null, pendingInputRequestJson: null, updatedAt: now });
+      if (before) this.captureChildLifecycleTx(taskId, before, now);
+      // Do not schedule from the recovery route. The normal scheduler may react to the adopted proof.
+      return record;
+    });
+  }
+
+  private adoptedDeliveredResult(task: TaskRecord): DeliveredResultRecovery | undefined {
+    if (task.status !== "COMPLETED" || task.activeAttemptId) return;
+    const recovered = this.store.getAdoptedDeliveredResultRecovery?.(task.taskId, task.inputVersion);
+    if (recovered?.binding.inputVersion === task.inputVersion && recovered.verification?.status === "verified" &&
+        recovered.result?.inputVersion === task.inputVersion) return recovered;
+  }
+
   /**
    * Recover an UNKNOWN or NEEDS_RECONCILE attempt using credible external evidence.
    */
@@ -3645,6 +3870,8 @@ export class RouterService {
         attempt.dispatchedInputVersion === task.inputVersion &&
         safeParseJson<AttemptResultPayload | null>(attempt.resultJson, null)?.inputVersion === task.inputVersion &&
         safeParseJson<VerificationDecision | null>(attempt.verificationJson, null)?.status === "verified") return attempt;
+    const recovered = this.adoptedDeliveredResult(task);
+    return recovered && this.store.getAttempt(recovered.binding.attemptId);
   }
 
   private childParentIsCurrent(slot: ChildSlotRecord): boolean {
@@ -3816,6 +4043,7 @@ export class RouterService {
     const describe = (child: ChildSlotRecord) => {
       const task = this.store.getTask(child.taskId)!;
       const verifiedAttempt = this.verifiedChildAttempt(child.taskId);
+      const recovered = this.adoptedDeliveredResult(task);
       const reviewSnapshot = this.childReviewSnapshot(task);
       return {
         taskId: child.taskId, key: child.childKey, status: task.status,
@@ -3827,9 +4055,13 @@ export class RouterService {
         ...(reviewSnapshot ? { reviewSnapshot } : {}),
         lastDispatchChoice: this.store.getLatestChildDispatchChoice?.(task.taskId) ?? null,
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
+        ...(recovered ? { verifiedVia: "delivered_result_recovery" } : {}),
       };
     };
+    const task = this.store.getTask(taskId);
+    const recovered = task && this.adoptedDeliveredResult(task);
     return {
+      ...(recovered ? { recoveredResult: { attemptId: recovered.binding.attemptId, inputVersion: recovered.binding.inputVersion } } : {}),
       parent: slot && { ...describe(slot), parentTaskId: slot.parentTaskId, parentInputVersion: slot.parentInputVersion },
       childPlans: plans.map((plan) => ({
         inputVersion: plan.parentInputVersion,
@@ -3848,6 +4080,7 @@ export class RouterService {
     const attempt = this.getCurrentVerifiableAttempt(task, attempts);
     const decision = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
     const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
+    const recovered = this.adoptedDeliveredResult(task);
     return {
       key: slot.childKey, taskId: task.taskId, status: task.status, inputVersion: task.inputVersion,
       dependsOn: safeParseJson<string[]>(slot.dependenciesJson, []),
@@ -3859,8 +4092,9 @@ export class RouterService {
       activeAttemptId: task.activeAttemptId,
       inputRequestId: pending?.requestId ?? null,
       approvalPending: !!slot.approvalKey && !safeParseJson<string[]>(task.approvedKeysJson, []).includes(slot.approvalKey),
-      verification: attempt && decision && attempt.dispatchedInputVersion === task.inputVersion
-        ? { attemptId: attempt.attemptId, status: decision.status } : null,
+      verification: recovered ? { attemptId: recovered.binding.attemptId, status: "verified" } :
+        attempt && decision && attempt.dispatchedInputVersion === task.inputVersion
+          ? { attemptId: attempt.attemptId, status: decision.status } : null,
     };
   }
 

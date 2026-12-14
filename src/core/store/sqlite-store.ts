@@ -13,6 +13,7 @@ import type {
   EventRecord,
   EventRoutingStatus,
   ChildDispatchChoice,
+  DeliveredResultRecovery,
   MessageDeliveryState,
   MessageRecord,
   NotificationRecord,
@@ -106,6 +107,16 @@ CREATE TABLE IF NOT EXISTS child_dispatch_exposure (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
   exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1))
 );
+
+CREATE TABLE IF NOT EXISTS delivered_result_recoveries (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  input_version INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  record_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_result_recovery_one_adoption_per_version
+  ON delivered_result_recoveries(task_id, input_version) WHERE status = 'adopted';
 
 CREATE TABLE IF NOT EXISTS child_dispatch_choices (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
@@ -478,6 +489,29 @@ export class SqliteStore implements Store {
     const row = this.db.prepare(`SELECT details_json FROM child_dispatch_choices
       WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`).get(taskId) as { details_json: string } | undefined;
     return row ? JSON.parse(row.details_json) as ChildDispatchChoice : undefined;
+  }
+
+  getDeliveredResultRecovery(attemptId: string): DeliveredResultRecovery | undefined {
+    const row = this.db.prepare("SELECT record_json FROM delivered_result_recoveries WHERE attempt_id = ?")
+      .get(attemptId) as { record_json: string } | undefined;
+    return row ? JSON.parse(row.record_json) as DeliveredResultRecovery : undefined;
+  }
+
+  getAdoptedDeliveredResultRecovery(taskId: string, inputVersion: number): DeliveredResultRecovery | undefined {
+    const row = this.db.prepare("SELECT record_json FROM delivered_result_recoveries WHERE task_id = ? AND input_version = ? AND status = 'adopted'")
+      .get(taskId, inputVersion) as { record_json: string } | undefined;
+    return row ? JSON.parse(row.record_json) as DeliveredResultRecovery : undefined;
+  }
+
+  insertDeliveredResultRecovery(record: DeliveredResultRecovery): void {
+    this.db.prepare("INSERT INTO delivered_result_recoveries VALUES (?, ?, ?, ?, ?)")
+      .run(record.binding.attemptId, record.binding.taskId, record.binding.inputVersion, record.status, JSON.stringify(record));
+  }
+
+  updateDeliveredResultRecovery(record: DeliveredResultRecovery): void {
+    const update = this.db.prepare("UPDATE delivered_result_recoveries SET status = ?, record_json = ? WHERE attempt_id = ?")
+      .run(record.status, JSON.stringify(record), record.binding.attemptId);
+    if (update.changes !== 1) throw new Error("missing delivered result recovery");
   }
 
   recordChildDispatch(attemptId: string): void {

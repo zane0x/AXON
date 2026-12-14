@@ -141,11 +141,17 @@ async function main(): Promise<void> {
       plugins,
       allowedWorkers,
     });
+    const recoveryToken = process.env.AXON_RECOVERY_OPERATOR_TOKEN;
+    const recoveryOperator = process.env.AXON_RECOVERY_OPERATOR_ID;
+    if ((recoveryToken && !recoveryOperator) || (!recoveryToken && recoveryOperator)) {
+      throw new Error("Result recovery requires both AXON_RECOVERY_OPERATOR_ID and AXON_RECOVERY_OPERATOR_TOKEN");
+    }
     const server = new HttpWsServer({
       router,
       host,
       port,
       authToken: token,
+      ...(recoveryToken && recoveryOperator ? { resultRecovery: { authToken: recoveryToken, operatorId: recoveryOperator } } : {}),
       supervisorIntervalMs: 5000,
     });
 

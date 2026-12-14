@@ -8,6 +8,7 @@ import type {
 import type {
   ChildPlanLimits,
   DecisionTriggerKind,
+  DeliveredResultBinding,
   NotificationKind,
   RequiredWorkerCapabilities,
   VerificationDecision,
@@ -299,6 +300,19 @@ export interface ChildDispatchChoice {
   reason: string;
 }
 
+export interface DeliveredResultRecovery {
+  binding: DeliveredResultBinding;
+  taskSnapshotSha256: string;
+  originalFailure: { messageId: string; error: string; at: string };
+  status: "eligible" | "pending" | "verified" | "rejected" | "stale" | "adopted";
+  request?: { id: string; by: string; reason: string; at: string };
+  verification?: VerificationDecision;
+  result?: AttemptResultPayload;
+  outcomeReason?: string;
+  decidedAt?: string;
+  adoption?: { by: string; reason: string; at: string };
+}
+
 export interface Store {
   transaction<T>(fn: () => T): T;
   close(): void;
@@ -357,6 +371,10 @@ export interface Store {
   getChildPlanControl(parentTaskId: string, parentInputVersion: number): ChildPlanControl | undefined;
   listChildPlanDispatches(parentTaskId: string, parentInputVersion: number): ChildPlanDispatch[];
   recordChildDispatch(attemptId: string): void;
+  getDeliveredResultRecovery?(attemptId: string): DeliveredResultRecovery | undefined;
+  getAdoptedDeliveredResultRecovery?(taskId: string, inputVersion: number): DeliveredResultRecovery | undefined;
+  insertDeliveredResultRecovery?(record: DeliveredResultRecovery): void;
+  updateDeliveredResultRecovery?(record: DeliveredResultRecovery): void;
   /** Optional audit capability; stores without it keep FIFO scheduling. */
   recordChildDispatchChoice?(choice: ChildDispatchChoice): void;
   getLatestChildDispatchChoice?(taskId: string): ChildDispatchChoice | undefined;

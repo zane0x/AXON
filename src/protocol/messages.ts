@@ -44,6 +44,15 @@ export const AttemptStatusKindSchema = z.enum([
 ]);
 export type AttemptStatusKind = z.infer<typeof AttemptStatusKindSchema>;
 
+/** An untrusted reference recorded at handoff failure; it is not proof of delivery by itself. */
+export const DeliveredResultReceiptSchema = z.object({
+  receiptId: z.string().min(1).max(512),
+  externalJobId: z.string().min(1).max(512),
+  inputVersion: z.number().int().positive(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type DeliveredResultReceipt = z.infer<typeof DeliveredResultReceiptSchema>;
+
 export const AttemptStatusMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.status"),
@@ -55,6 +64,7 @@ export const AttemptStatusMessageSchema = z.object({
   evidence: z.array(EvidenceRefSchema).optional(),
   error: z.string().optional(),
   executionHandle: z.string().optional(),
+  decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 
 export const AttemptRequestInputMessageSchema = z.object({

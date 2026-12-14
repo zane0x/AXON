@@ -1,6 +1,7 @@
 import type {
   ActiveExecutionSummary,
   AttemptResultPayload,
+  DeliveredResultReceipt,
   EvidenceRef,
   ExecutionState,
   RouterToWorkerMessage,
@@ -28,7 +29,7 @@ export interface WorkerExecutionCallbacks {
     options?: string[];
   }): Promise<void>;
   deliverResult(result: AttemptResultPayload): Promise<void>;
-  reportFailed(error: string): Promise<void>;
+  reportFailed(error: string, decodeFailureReceipt?: DeliveredResultReceipt): Promise<void>;
 }
 
 export interface AppendInputPayload {

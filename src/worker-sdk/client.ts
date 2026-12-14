@@ -804,7 +804,7 @@ export class WorkerClient {
           metadata: result.metadata,
         });
       },
-      reportFailed: async (error: string) => {
+      reportFailed: async (error, decodeFailureReceipt) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry) entry.terminal = true;
         await this.enqueueReliable({
@@ -815,6 +815,7 @@ export class WorkerClient {
           attemptId,
           kind: "failed",
           error,
+          ...(decodeFailureReceipt ? { decodeFailureReceipt } : {}),
         });
       },
     };

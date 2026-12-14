@@ -2,6 +2,7 @@ import type {
   AttemptResultPayload,
   AuthScope,
   DeliverableSpec,
+  DeliveredResultReceipt,
   EvidenceRef,
 } from "../protocol/index.js";
 
@@ -125,6 +126,8 @@ export interface WorkPlugin {
   rankReadyChildren?(ctx: ChildDispatchOrderContext): ChildDispatchPreference;
   /** Optional read-only advice. Do not treat its return value as instructions, permissions or result evidence. */
   getAttemptAdvice?(ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal): readonly string[] | Promise<readonly string[]>;
+  /** Read and decode the original immutable delivery through a trusted provider only. Never execute or retry the job. */
+  readDeliveredResult?(binding: DeliveredResultBinding, signal: AbortSignal): DeliveredResultProof | null | Promise<DeliveredResultProof | null>;
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;
@@ -152,6 +155,26 @@ export interface WorkPluginAttemptAdviceContext {
   readonly context: Readonly<Record<string, unknown>>;
   readonly authScope: Readonly<AuthScope>;
   readonly parent?: Readonly<{ taskId: string; inputVersion: number; childKey: string }>;
+}
+
+/** Identifies one failed handoff within one original execution. Caller text is not evidence. */
+export interface DeliveredResultBinding extends DeliveredResultReceipt {
+  taskId: string;
+  attemptId: string;
+  workerId: string;
+  parent?: { taskId: string; inputVersion: number; childKey: string; planSha256: string };
+}
+
+/**
+ * A trusted provider attests successful delivery and a decode-only failure for the full binding.
+ * Decode the exact returned original bytes. Router checks the digest and independently runs verifyResult.
+ * Return null when provider identity, successful delivery, or the decode-only failure cannot be established.
+ */
+export interface DeliveredResultProof {
+  outcome: "delivered_decode_failure";
+  binding: DeliveredResultBinding;
+  originalBytes: Uint8Array;
+  result: AttemptResultPayload;
 }
 
 export type NotificationKind =
