@@ -77,3 +77,5 @@ Keep the open-source `AXON` repository free of internal company endpoints or cre
 - **Worker-side adapters (`axon/worker-sdk`)**: Wrap internal runtimes (e.g. FlowerAI or local Codex) in a `WorkerAdapter` and run `WorkerClient` on the machine/network that has access to that runtime.
 
 Router-side policies can also propose [one-level child task plans](./child-task-plans.md) with local approval gates and verified fan-in.
+
+See [Dynamic Worker resources](dynamic-worker-resources.md) for expiring availability labels and dispatch rules.

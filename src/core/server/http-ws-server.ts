@@ -254,7 +254,7 @@ export class HttpWsServer {
       this.sockets.set(workerId, { ws, connToken });
 
       ws.on("message", (rawData) => {
-        void this.handleWsMessage(workerId, ws, rawData.toString());
+        void this.handleWsMessage(workerId, ws, rawData.toString(), connToken);
       });
 
       const cleanup = () => {
@@ -270,10 +270,13 @@ export class HttpWsServer {
     });
   }
 
+  private readonly registeredSockets = new WeakSet<WebSocket>();
+
   private async handleWsMessage(
     workerId: string,
     ws: WebSocket,
     rawText: string,
+    connToken: object,
   ): Promise<void> {
     let jsonObj: unknown;
     try {
@@ -319,13 +322,17 @@ export class HttpWsServer {
     }
 
     try {
+      if (parsed.data.type === "worker.register" && this.sockets.get(workerId)?.connToken !== connToken) return;
       const outcome = await this.router.handleWorkerMessage(
         workerId,
         parsed.data,
+        this.registeredSockets.has(ws) ? connToken : undefined,
       );
       if (ws.readyState !== WebSocket.OPEN) return;
 
       if (isRegisterOutcome(outcome)) {
+        if (this.sockets.get(workerId)?.connToken !== connToken) return;
+        this.registeredSockets.add(ws);
         ws.send(JSON.stringify(outcome.registered));
         for (const msg of outcome.outboundToPush) {
           if (ws.readyState === WebSocket.OPEN) {
@@ -517,6 +524,7 @@ export class HttpWsServer {
         }
         sendJson(res, 200, {
           task,
+          dispatchWait: this.router.describeDispatchWait(task),
           ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),

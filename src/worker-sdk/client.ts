@@ -6,6 +6,7 @@ import {
   RouterToWorkerMessageSchema,
   type RouterToWorkerMessage,
   type WorkerRegisterMessage,
+  WorkerDynamicResourcesMessageSchema,
   type WorkerAttemptAdviceResponse,
   WorkerAttemptAdviceResponseSchema,
   WorkerSyncResponseSchema,
@@ -37,6 +38,8 @@ export class WorkerClient {
   private ws: WebSocket | null = null;
   private stopped = false;
   private registered = false;
+  private dynamicResourceVersion = 0;
+  private dynamicResources: { ws: WebSocket; expiresAt: number; labels: Set<string> } | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
 
@@ -143,6 +146,25 @@ export class WorkerClient {
         sock.close();
       });
     }
+  }
+
+  /**
+   * Replace dynamic resource labels on the current registered socket. Publish an
+   * empty snapshot on lookup failure. Snapshots are not buffered or replayed;
+   * refresh again after each reconnect and before TTL expiry.
+   * Returns whether the refresh was sent, not whether Router applied it.
+   */
+  updateDynamicResources(resources: readonly string[], ttlMs: number): boolean {
+    const ws = this.ws;
+    if (!ws || !this.isConnected()) return false;
+    const snapshot = WorkerDynamicResourcesMessageSchema.parse({
+      type: "worker.dynamic_resources", messageId: genMsgId("caps"), timestamp: new Date().toISOString(),
+      version: this.dynamicResourceVersion + 1, ttlMs, resources: [...resources],
+    });
+    this.dynamicResourceVersion = snapshot.version;
+    this.dynamicResources = { ws, expiresAt: performance.now() + snapshot.ttlMs, labels: new Set(snapshot.resources) };
+    ws.send(JSON.stringify(snapshot));
+    return true;
   }
 
   private clearTimers(): void {
@@ -273,6 +295,8 @@ export class WorkerClient {
     }
 
     if (msg.type === "worker.registered") {
+      if (this.ws !== ws) return;
+      this.dynamicResources = null;
       this.registered = true;
       this.startHeartbeatLoop(msg.heartbeatIntervalMs);
       await this.flushOutbox();
@@ -515,8 +539,22 @@ export class WorkerClient {
       }
 
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion);
-      const outcome = await this.adapter.startAttempt(packet, callbacks);
-      if (outcome.accepted) {
+      const needs = packet.requiredDynamicResources;
+      const snapshot = this.dynamicResources;
+      const haveResources = !needs?.length || (snapshot && snapshot.ws === this.ws &&
+        performance.now() < snapshot.expiresAt && needs.every(label => snapshot.labels.has(label)));
+      const outcome = haveResources ? await this.adapter.startAttempt(packet, callbacks) : {
+        accepted: false, rejectionCode: "dynamic_resources_unavailable" as const,
+      };
+      const dynamicMiss = !outcome.accepted && outcome.rejectionCode === "dynamic_resources_unavailable";
+      // A handle means an external action may already exist. Preserve it and
+      // reconcile as accepted rather than advertising a safe-to-retry rejection.
+      const accepted = outcome.accepted || (dynamicMiss && !!outcome.executionHandle);
+      if (dynamicMiss) {
+        if (!accepted) this.abortedAttempts.add(packet.attemptId);
+        if (this.dynamicResources === snapshot) this.dynamicResources = null;
+      }
+      if (accepted) {
         this.activeAttempts.set(packet.attemptId, {
           taskId: packet.taskId,
           executionHandle: outcome.executionHandle,
@@ -531,9 +569,10 @@ export class WorkerClient {
         taskId: packet.taskId,
         attemptId: packet.attemptId,
         inReplyTo: msg.messageId,
-        accepted: outcome.accepted,
+        accepted,
         executionHandle: outcome.executionHandle,
-        reason: outcome.reason,
+        reason: dynamicMiss ? undefined : outcome.reason,
+        ...(dynamicMiss && !accepted ? { rejectionCode: "dynamic_resources_unavailable" as const } : {}),
       };
       this.seenInbound.set(msg.messageId, [acceptMsg]);
       this.persistState();

@@ -29,6 +29,10 @@ export const WorkerCapabilitiesSchema = z.object({
 });
 export type WorkerCapabilities = z.infer<typeof WorkerCapabilitiesSchema>;
 
+/** Labels only, never a provider catalogue, token or error. TTL is relative to receipt. */
+export const DynamicResourceLabelsSchema = z.array(z.string().trim().min(1).max(128)).max(128);
+export const DynamicResourceTtlSchema = z.number().int().min(1).max(300_000);
+
 /**
  * Explicit authorization boundary attached to a TaskPacket.
  */
@@ -87,6 +91,7 @@ export const TaskPacketSchema = z.object({
   context: z.record(z.unknown()),
   authScope: AuthScopeSchema,
   deliverableSpec: DeliverableSpecSchema,
+  requiredDynamicResources: DynamicResourceLabelsSchema.optional(),
 });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;
 

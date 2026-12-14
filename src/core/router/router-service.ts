@@ -24,6 +24,7 @@ import {
   type WorkerAttemptAdviceResponse,
   AuthScopeSchema,
   DeliverableSpecSchema,
+  DynamicResourceLabelsSchema,
   type EvidenceRef,
   type IngestEventRequest,
   type ReconcileAttemptRequest,
@@ -304,7 +305,12 @@ export class RouterService {
 
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
+  private readonly dynamicNowMs: () => number;
   private readonly activeConnections = new Map<string, object>();
+  // Availability is connection-local, never restored from the durable worker record.
+  private readonly dynamicResourceSnapshots = new Map<string, {
+    version: number; expiresAt: number; resources: Set<string>;
+  }>();
   private readonly inFlightEvents = new Map<string, Promise<IngestEventResult>>();
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
@@ -323,6 +329,8 @@ export class RouterService {
     this.decisionTimeoutMs = opts.decisionTimeoutMs ?? 5000;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
+    // Use a monotonic clock in production: NTP adjustments cannot revive leases.
+    this.dynamicNowMs = opts.now ? () => this.nowFn().getTime() : () => performance.now();
   }
 
   setTransport(transport: WorkerTransport | null): void {
@@ -344,6 +352,7 @@ export class RouterService {
    */
   attachConnection(workerId: string, connToken: object): void {
     this.ensureWorkerAllowed(workerId);
+    this.dynamicResourceSnapshots.delete(workerId);
     this.activeConnections.set(workerId, connToken);
   }
 
@@ -368,6 +377,7 @@ export class RouterService {
    * Runs once on Router boot to recover persisted state safely without blind retries.
    */
   async startupRecovery(): Promise<void> {
+    this.dynamicResourceSnapshots.clear();
     const now = this.nowIso();
     const { pendingEvents, pendingTriggers } = this.store.transaction(() => {
       this.store.markAllWorkersOffline(now);
@@ -415,6 +425,7 @@ export class RouterService {
    * Moves active attempts to NEEDS_RECONCILE rather than FAILED or blind retry.
    */
   onWorkerDisconnect(workerId: string): void {
+    this.dynamicResourceSnapshots.delete(workerId);
     const now = this.nowIso();
     this.store.transaction(() => {
       const worker = this.store.getWorker(workerId);
@@ -1130,9 +1141,12 @@ export class RouterService {
         inputVersion: 1,
         groupKey: derivedGroupKey ?? null,
         requiredResourcesJson: JSON.stringify(plan.requiredResources ?? []),
-        requiredCapabilitiesJson: JSON.stringify(
-          plan.requiredCapabilities ?? {},
-        ),
+        requiredCapabilitiesJson: JSON.stringify({
+          ...plan.requiredCapabilities,
+          ...(plan.requiredCapabilities?.dynamicResources !== undefined ? {
+            dynamicResources: DynamicResourceLabelsSchema.parse(plan.requiredCapabilities.dynamicResources),
+          } : {}),
+        }),
         authScopeJson: JSON.stringify(plan.authScope),
         contextJson: JSON.stringify(initialContext),
         deliverableSpecJson: JSON.stringify(plan.deliverableSpec),
@@ -1282,12 +1296,14 @@ export class RouterService {
         // Deadline-bound assignments use the post-registration scheduler/transport check, not the
         // register response: sending that response may await other work past the cutoff.
         const slot = this.store.getChildSlot(row.taskId);
-        if (slot && this.childPlanStartBefore(slot)) continue;
+        const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
+        // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
+        if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot))) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
             !this.canDeliverChildAssignment(row.taskId) ||
             !this.workerCanExposeChildDispatch(msg.workerId, row.taskId)) continue;
         this.store.setChildDispatchExposure(row.attemptId, true);
-        outboundToPush.push(JSON.parse(row.payloadJson));
+        outboundToPush.push(assign);
       }
 
       const registered: WorkerRegisteredMessage = {
@@ -1360,6 +1376,8 @@ export class RouterService {
       const pendingMessages: RouterToWorkerMessage[] = [];
       for (const row of pendingRows) {
         if (row.msgType === "attempt.assign" && row.attemptId) {
+          const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
+          if (assign.packet.requiredDynamicResources?.length) continue;
           const att = this.store.getAttempt(row.attemptId);
           if (
             !att ||
@@ -1624,10 +1642,32 @@ export class RouterService {
   async handleWorkerMessage(
     workerId: string,
     msg: WorkerToRouterMessage,
+    registeredConnection?: object,
   ): Promise<RouterMessageAck | RegisterWorkerOutcome> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
 
+    if (msg.type === "worker.dynamic_resources") {
+      const ack = (stage: RouterMessageAck["stage"], detail?: string): RouterMessageAck => ({
+        messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
+        stage, ...(detail ? { detail } : {}),
+      });
+      if (!registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
+          !this.store.getWorker(workerId)?.online) return ack("rejected", "current registered connection required");
+      const previous = this.dynamicResourceSnapshots.get(workerId);
+      if (previous && msg.version <= previous.version) return ack("duplicate", "unchanged or stale dynamic resources");
+      this.dynamicResourceSnapshots.set(workerId, {
+        version: msg.version, expiresAt: this.dynamicNowMs() + msg.ttlMs, resources: new Set(msg.resources),
+      });
+      this.schedulePendingTasks();
+      return ack("processed");
+    }
+
+    if (msg.type === "attempt.accept" && msg.rejectionCode &&
+        (!registeredConnection || this.activeConnections.get(workerId) !== registeredConnection)) {
+      return { messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
+        stage: "rejected", detail: "current registered connection required" };
+    }
     if (msg.type === "worker.register") {
       if (msg.workerId !== workerId) {
         throw new RouterAuthError(
@@ -1766,7 +1806,16 @@ export class RouterService {
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
         case "attempt.accept":
-          this.applyAttemptAcceptTx(msg, now);
+          if (msg.rejectionCode) {
+            if (!this.applyDynamicResourceRejectionTx(msg, now)) {
+              const detail = "not an unaccepted dynamic assignment or an execution may exist";
+              this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
+              return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+                targetMessageId: msg.messageId, stage: "rejected", detail };
+            }
+          } else {
+            this.applyAttemptAcceptTx(msg, now);
+          }
           break;
         case "attempt.status":
           this.applyAttemptStatusTx(workerId, msg, now);
@@ -1798,6 +1847,27 @@ export class RouterService {
     await this.flushPendingNotifications();
     this.schedulePendingTasks();
     return ack;
+  }
+
+  private applyDynamicResourceRejectionTx(msg: AttemptAcceptMessage, now: string): boolean {
+    const att = this.store.getAttempt(msg.attemptId)!;
+    const task = this.store.getTask(att.taskId);
+    const assignment = this.store.getMessage(msg.inReplyTo);
+    // Only an exact no-effect rejection of the unaccepted handoff may reopen.
+    if (msg.accepted || msg.executionHandle || msg.taskId !== att.taskId || !task ||
+        task.activeAttemptId !== att.attemptId || !this.requiredDynamicResources(task).length ||
+        !["DISPATCHING", "NEEDS_RECONCILE"].includes(att.status) || att.acceptedInputVersion !== 0 || att.executionHandle ||
+        this.store.getChildDispatchExposure(att.attemptId) !== true ||
+        assignment?.direction !== "outbound" || assignment.msgType !== "attempt.assign" ||
+        assignment.attemptId !== att.attemptId || assignment.workerId !== att.workerId ||
+        !["pending", "sent"].includes(assignment.deliveryState)) return false;
+    const reason = "dynamic_resources_unavailable";
+    const snapshot = this.dynamicResourceSnapshots.get(att.workerId);
+    if (snapshot) snapshot.resources.clear(); // Keep the version fence until the next fresh refresh.
+    this.store.updateAttempt(att.attemptId, { status: "FAILED", error: reason, updatedAt: now });
+    this.store.updateMessageDelivery(msg.inReplyTo, "rejected", reason, now);
+    this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+    return true;
   }
 
   private applyAttemptAcceptTx(msg: AttemptAcceptMessage, now: string): void {
@@ -4323,6 +4393,7 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      this.retireStaleDynamicReservationsTx(now);
       this.completeVerifiedParentsTx(now);
       for (const workerId of this.activeConnections.keys()) {
         for (const row of this.store.listPendingOutboundMessages(workerId)) {
@@ -4355,6 +4426,8 @@ export class RouterService {
         const task = pick?.task ?? queued;
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
         const slot = this.store.getChildSlot(task.taskId);
+        const requiredDynamic = this.requiredDynamicResources(task);
+        if (requiredDynamic.length && !this.dynamicDispatchAuthorized(task)) continue;
         if (slot && (this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length)) continue;
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
         const chosen = this.findEligibleWorkerForTask(
@@ -4415,6 +4488,7 @@ export class RouterService {
             forbiddenActions: [],
           }),
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
+          ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
         };
 
         const assignMsg: AttemptAssignMessage = {
@@ -4448,10 +4522,11 @@ export class RouterService {
         const control = slot && this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
         // Use the live clock inside the final reservation transaction, not an earlier policy or queue snapshot.
         if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
+        if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (control && (control.limits.maxConcurrent !== undefined || control.limits.maxStarts !== undefined ||
-            control.limits.startBefore !== undefined)) {
+        if (requiredDynamic.length || (control && (control.limits.maxConcurrent !== undefined ||
+            control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
           this.store.recordChildDispatch(attemptId);
         }
         this.store.updateTask(task.taskId, {
@@ -4495,9 +4570,11 @@ export class RouterService {
     const queriesToSend: Array<{ workerId: string; msg: AttemptQueryMessage }> =
       [];
     const triggersToRun: TaskTriggerRecord[] = [];
+    let retiredDynamicReservation = false;
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",
@@ -4619,7 +4696,7 @@ export class RouterService {
     for (const trig of triggersToRun) {
       await this.evaluateAndApplyTrigger(trig);
     }
-    if (this.store.listActiveChildPlans().length) this.schedulePendingTasks();
+    if (retiredDynamicReservation || this.store.listActiveChildPlans().length) this.schedulePendingTasks();
     await this.flushPendingNotifications();
   }
 
@@ -4660,7 +4737,15 @@ export class RouterService {
     msg: RouterToWorkerMessage,
   ): boolean {
     if (!this.transport) return false;
-    if (msg.type === "attempt.assign" && !this.canDeliverChildAssignment(msg.packet.taskId)) return false;
+    if (msg.type === "attempt.assign") {
+      if (!this.canDeliverChildAssignment(msg.packet.taskId)) return false;
+      const required = msg.packet.requiredDynamicResources ?? [];
+      if (required.length) {
+        const task = this.store.getTask(msg.packet.taskId);
+        if (!task || task.activeAttemptId !== msg.packet.attemptId || task.inputVersion !== msg.packet.inputVersion ||
+            !this.dynamicDispatchAuthorized(task) || !this.workerHasDynamicResources(workerId, required)) return false;
+      }
+    }
     const expose = msg.type === "attempt.assign" &&
       this.store.getChildDispatchExposure(msg.packet.attemptId) === false ? msg.packet.attemptId : null;
     if (expose) {
@@ -4962,6 +5047,8 @@ export class RouterService {
       await this.drainChildLifecycle();
       this.schedulePendingTasks();
       await this.flushPendingNotifications();
+    } else if (this.requiredDynamicResources(txOut.task).length) {
+      this.schedulePendingTasks();
     }
 
     return {
@@ -5194,8 +5281,58 @@ export class RouterService {
     );
   }
 
+  private requiredDynamicResources(task: TaskRecord): string[] {
+    return safeParseJson<RequiredWorkerCapabilities>(task.requiredCapabilitiesJson, {}).dynamicResources ?? [];
+  }
+
+  private workerHasDynamicResources(workerId: string, required: readonly string[]): boolean {
+    if (required.length === 0) return true;
+    const snapshot = this.dynamicResourceSnapshots.get(workerId);
+    if (!snapshot || !this.activeConnections.has(workerId)) return false;
+    if (this.dynamicNowMs() >= snapshot.expiresAt) snapshot.resources.clear();
+    return required.every(label => snapshot.resources.has(label));
+  }
+
+  private dynamicDispatchAuthorized(task: TaskRecord): boolean {
+    const gate = safeParseJson<TaskApprovalGate | null>(task.approvalGateJson, null);
+    return !safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []).includes("dispatch_phase") &&
+      (!gate?.requiredForActions.includes("dispatch_phase") ||
+        safeParseJson<string[]>(task.approvedKeysJson, []).includes(gate.key));
+  }
+
+  describeDispatchWait(task: TaskRecord): { reason: "dynamic_resources_unavailable"; required: string[] } | undefined {
+    const required = this.requiredDynamicResources(task);
+    const unsent = task.activeAttemptId && task.status === "DISPATCHING" &&
+      this.store.getChildDispatchExposure(task.activeAttemptId) === false;
+    if (required.length && (task.status === "OPEN" || unsent) && this.dynamicDispatchAuthorized(task) &&
+        !this.store.listWorkers().some(worker => worker.online && this.workerMatchesTaskRequirements(worker, task))) {
+      return { reason: "dynamic_resources_unavailable", required };
+    }
+  }
+
+  private retireStaleDynamicReservationsTx(now: string): boolean {
+    let retired = false;
+    for (const att of this.store.listAttemptsByStatuses(["DISPATCHING"])) {
+      if (this.store.getChildDispatchExposure(att.attemptId) !== false) continue;
+      const task = this.store.getTask(att.taskId);
+      if (!task || task.status !== "DISPATCHING" || task.activeAttemptId !== att.attemptId) continue;
+      const required = this.requiredDynamicResources(task);
+      if (!required.length || (this.workerHasDynamicResources(att.workerId, required) && this.dynamicDispatchAuthorized(task))) continue;
+      const reason = "dynamic_resources_unavailable_before_dispatch";
+      this.store.updateAttempt(att.attemptId, { status: "CANCELLED", error: reason, updatedAt: now });
+      for (const msg of this.store.listPendingOutboundMessages(att.workerId)) {
+        if (msg.msgType === "attempt.assign" && msg.attemptId === att.attemptId) {
+          this.store.updateMessageDelivery(msg.messageId, "rejected", reason, now);
+        }
+      }
+      this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+      retired = true;
+    }
+    return retired;
+  }
+
   private workerMatchesTaskRequirements(
-    worker: { runtime: string; capabilitiesJson: string },
+    worker: { workerId: string; runtime: string; capabilitiesJson: string },
     task: TaskRecord,
   ): boolean {
     const requiredResources = safeParseJson<string[]>(
@@ -5224,7 +5361,7 @@ export class RouterService {
     if (requiredCaps.supportsQuery && !caps.supportsQuery) return false;
     if (requiredCaps.supportsCancel && !caps.supportsCancel) return false;
     if (requiredCaps.supportsResume && !caps.supportsResume) return false;
-    return true;
+    return this.workerHasDynamicResources(worker.workerId, requiredCaps.dynamicResources ?? []);
   }
 
   private findEligibleWorkerForTask<
