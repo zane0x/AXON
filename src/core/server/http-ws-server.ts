@@ -430,6 +430,7 @@ export class HttpWsServer {
         }
         sendJson(res, 200, {
           task,
+          ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),
           messages: this.router.store.listMessagesByTask(taskId),

@@ -85,6 +85,7 @@ export interface WorkPluginContext {
   inputVersion: number;
   groupKey?: string;
   context: Record<string, unknown>;
+  parent?: { taskId: string; inputVersion: number; childKey: string };
   attempts: WorkPluginAttemptView[];
   evidence: EvidenceRef[];
 }
@@ -156,6 +157,7 @@ export type DecisionTriggerKind =
 
 export type DecisionActionKind =
   | "wait_approval"
+  | "dispatch_children"
   | "dispatch_phase"
   | "rework"
   | "reverify_result"
@@ -192,11 +194,24 @@ export interface DecisionPolicyContext {
   latestResult?: DecisionPolicyLatestResult;
 }
 
+/** One required deliverable in a bounded, one-level Router plan. */
+export interface ChildTaskSpec {
+  key: string;
+  title: string;
+  goal: string;
+  phase: string;
+  dependsOn?: string[];
+  authScope: AuthScope;
+  deliverableSpec: DeliverableSpec;
+  approvalPrompt?: string;
+}
+
 export interface DecisionProposal {
   action: DecisionActionKind;
   expectedInputVersion: number;
   reason: string;
   idempotencyKey?: string;
+  children?: ChildTaskSpec[];
   nextPhase?: {
     phase: string;
     goal: string;

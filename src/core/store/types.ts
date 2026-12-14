@@ -250,6 +250,21 @@ export interface ParsedWorkerFields {
  * Persistence abstraction for AXON Router control plane.
  * All state + outbound message/intent writes execute inside Store.transaction().
  */
+export interface ChildPlanRecord {
+  parentTaskId: string;
+  parentInputVersion: number;
+  specJson: string;
+}
+
+export interface ChildSlotRecord {
+  parentTaskId: string;
+  parentInputVersion: number;
+  childKey: string;
+  taskId: string;
+  dependenciesJson: string;
+  approvalKey: string | null;
+}
+
 export interface Store {
   transaction<T>(fn: () => T): T;
   close(): void;
@@ -296,6 +311,15 @@ export interface Store {
       >
     >,
   ): void;
+
+  // Router-owned child plan state, never sourced from mutable task context.
+  getChildPlan(parentTaskId: string, parentInputVersion: number): ChildPlanRecord | undefined;
+  listChildPlans(parentTaskId: string): ChildPlanRecord[];
+  listActiveChildPlans(): ChildPlanRecord[];
+  insertChildPlan(plan: ChildPlanRecord): void;
+  getChildSlot(taskId: string): ChildSlotRecord | undefined;
+  listChildSlots(parentTaskId: string, parentInputVersion: number): ChildSlotRecord[];
+  insertChildSlot(slot: ChildSlotRecord): void;
 
   // Attempts
   getAttempt(attemptId: string): AttemptRecord | undefined;
