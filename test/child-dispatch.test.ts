@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal } from "../src/sdk/index.js";
+import { definePlugin, type ChildTaskSpec, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -16,12 +16,13 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
     name: "child-test",
     register(ctx) {
+      if (choices.notify) ctx.registerNotifier({ name: "test-inbox", notify: choices.notify });
       ctx.registerWorkPlugin({
         name: "test-work",
         matches: (event) => event.kind === "goal",
@@ -281,6 +282,77 @@ describe("one-level child plans through the Router HTTP API", () => {
       expect(result.attempts).toHaveLength(1);
       expect(await env.sync()).toHaveLength(0);
     } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("queues one human decision notice for a child review even without a remaining start", async () => {
+    const tmp = createTempDbPath("axon-child-review-notice-");
+    const revoked = createTempDbPath("axon-child-review-revoked-notice-");
+    const verified = createTempDbPath("axon-child-review-verified-notice-");
+    const plan = [makePlan()[0], makePlan()[2]];
+    const choices = { plan, verifyA: false, limits: { maxStarts: 1 }, review(ctx: DecisionPolicyContext): DecisionProposal {
+      expect(ctx.allowedActions).not.toContain("rework");
+      return ctx.allowedActions.includes("notify")
+        ? { action: "notify", expectedInputVersion: ctx.task.inputVersion, reason: "Two paths", notification: {
+            kind: "needs_input", summary: "Choose between A1 and A2",
+          } }
+        : { action: "noop", expectedInputVersion: ctx.task.inputVersion, reason: "Cannot notify" };
+    } };
+    let env = await start(tmp.dbPath, choices);
+    let other: Awaited<ReturnType<typeof start>> | undefined;
+    const notices = async (instance: typeof env, id: string) => ((await instance.inspect(id)).notifications as {
+      idempotencyKey: string; status: string; kind: string; attemptId: string;
+    }[]).filter((r) => r.idempotencyKey.startsWith("child_review_notice:"));
+    const received: NotificationPayload[] = [];
+    const notify = async (p: NotificationPayload) => {
+      if (p.idempotencyKey.startsWith("child_review_notice:")) received.push(p);
+    };
+    try {
+      const parent = (await env.admit("review-notice-goal")).body.taskId;
+      const [a, c] = (await env.inspect(parent)).childPlans[0].children;
+      await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+      await env.sync();
+      const [work] = await env.sync();
+      await env.complete(work);
+      const snapshot = (await env.inspect(a.taskId)).parent.reviewSnapshot;
+      const input = { eventId: "needs-human-review", source: "reviewer", kind: "axon.child_review",
+        subscriptionKey: a.taskId, payload: snapshot };
+      expect((await env.api("events", { ...input, eventId: "wrong-source", source: "untrusted" })).body.routingStatus).toBe("IGNORED");
+      expect((await env.api("events", { ...input, eventId: "stale-snapshot",
+        payload: { ...snapshot, snapshotSha256: "0".repeat(64) } })).body.routingStatus).toBe("IGNORED");
+      expect(await notices(env, a.taskId)).toHaveLength(0);
+      expect((await env.api("events", input)).body.routingStatus).toBe("ROUTED");
+      expect((await env.api("events", input)).body.duplicate).toBe(true);
+      expect((await env.api("events", { ...input, eventId: "replay-with-new-id" })).body.routingStatus).toBe("ROUTED");
+      expect(await notices(env, a.taskId)).toEqual([expect.objectContaining({
+        status: "pending", kind: "needs_input", attemptId: work.packet.attemptId,
+      })]);
+      const db = new Database(tmp.dbPath, { readonly: true });
+      try { await db.backup(revoked.dbPath); await db.backup(verified.dbPath); } finally { db.close(); }
+      await env.close();
+      env = await start(tmp.dbPath, { ...choices, notify });
+      expect(await notices(env, a.taskId)).toEqual([expect.objectContaining({ status: "sent" })]);
+      expect(received).toHaveLength(1);
+      expect(received[0].taskId).toBe(a.taskId);
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(1);
+      expect((await env.inspect(a.taskId)).task).toMatchObject({ inputVersion: 1, status: "VERIFYING", approvedKeysJson: JSON.stringify([a.approvalKey]) });
+      expect((await env.inspect(a.taskId)).attempts).toHaveLength(1);
+      expect((await env.inspect(c.taskId)).parent.blockers).toContain("dependency:a");
+
+      other = await start(revoked.dbPath, choices);
+      expect((await other.api("tasks/" + parent + "/revoke", { actions: ["notify"], reason: "Withdraw permission" })).status).toBe(200);
+      expect((await other.api("events", { ...input, eventId: "notice-revoked" })).body.routingStatus).toBe("ROUTED");
+      await other.close();
+      other = await start(revoked.dbPath, { ...choices, notify });
+      expect(await notices(other, a.taskId)).toEqual([expect.objectContaining({ status: "failed" })]);
+      expect(received).toHaveLength(1);
+      await other.close();
+      other = await start(verified.dbPath, { ...choices, verifyA: true });
+      await other.api("tasks/" + a.taskId + "/reverify", { attemptId: work.packet.attemptId, expectedInputVersion: 1 });
+      await other.close();
+      other = await start(verified.dbPath, { ...choices, notify });
+      expect(await notices(other, a.taskId)).toEqual([expect.objectContaining({ status: "failed" })]);
+      expect(received).toHaveLength(1);
+    } finally { await other?.close(); await env.close(); verified.cleanup(); revoked.cleanup(); tmp.cleanup(); }
   });
 
   it("does not release an old graph after parent revision or cancellation, and retains late evidence", async () => {

@@ -77,6 +77,8 @@ const ChildReviewSnapshotSchema = z.object({
 });
 type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
 const childReviewTriggerPrefix = "child_review:";
+const childReviewNoticePrefix = "child_review_notice:";
+const ChildReviewNoticeGuardSchema = z.object({ source: z.string(), snapshot: ChildReviewSnapshotSchema });
 
 const DecisionActionKindSchema = z.enum([
   "wait_approval",
@@ -284,6 +286,7 @@ export class RouterService {
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
+  private readonly sendingChildReviewNotices = new Set<string>();
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -3580,6 +3583,23 @@ export class RouterService {
     return [...new Set(blockers)];
   }
 
+  private canNotifyChildReview(task: TaskRecord, source: string): boolean {
+    const slot = this.store.getChildSlot(task.taskId);
+    if (!slot || !this.childParentIsCurrent(slot)) return false;
+    const parent = this.store.getTask(slot.parentTaskId)!;
+    const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    return !!plugin?.onEvent && !!plugin.childReviewSources?.includes(source) &&
+      this.computeAllowedActions(task, undefined).includes("notify") &&
+      this.computeAllowedActions(parent, undefined).includes("notify");
+  }
+
+  private childReviewNoticeIsCurrent(payload: NotificationPayload): boolean {
+    const guard = ChildReviewNoticeGuardSchema.safeParse(payload.details?.childReviewGuard);
+    const task = this.store.getTask(payload.taskId);
+    return !!task && guard.success && this.matchesChildReview(task, guard.data.snapshot) &&
+      this.canNotifyChildReview(task, guard.data.source);
+  }
+
   private childReviewReworkBlockers(task: TaskRecord, source: string): string[] {
     const slot = this.store.getChildSlot(task.taskId)!;
     const parent = this.store.getTask(slot.parentTaskId)!;
@@ -4218,24 +4238,37 @@ export class RouterService {
     const pending = this.store.listPendingNotifications();
     if (pending.length === 0) return;
     const notifiers = this.plugins.listNotifiers();
-    if (notifiers.length === 0) return;
-
     for (const row of pending) {
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
-      let anyFailed = false;
-      for (const n of notifiers) {
-        try {
-          await n.notify(payload);
-        } catch {
-          anyFailed = true;
+      const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
+      if (childReview && (this.sendingChildReviewNotices.has(row.notificationId) ||
+          this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
+      if (childReview) this.sendingChildReviewNotices.add(row.notificationId);
+      try {
+        if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
+          this.store.updateNotificationStatus(row.notificationId, "failed", this.nowIso());
+          continue;
         }
-      }
-      if (!anyFailed) {
-        this.store.updateNotificationStatus(
-          row.notificationId,
-          "sent",
-          this.nowIso(),
-        );
+        if (!notifiers.length) continue;
+        let anyFailed = false;
+        let stale = false;
+        for (const n of notifiers) {
+          // A prior notifier may have awaited while the child changed or permission was revoked.
+          if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
+            stale = true;
+            break;
+          }
+          try {
+            await n.notify(payload);
+          } catch {
+            anyFailed = true;
+          }
+        }
+        if (stale || !anyFailed) {
+          this.store.updateNotificationStatus(row.notificationId, stale ? "failed" : "sent", this.nowIso());
+        }
+      } finally {
+        if (childReview) this.sendingChildReviewNotices.delete(row.notificationId);
       }
     }
   }
@@ -5008,6 +5041,7 @@ export class RouterService {
     const allowedReviewActions: DecisionActionKind[] = [];
     if (isChildReview) {
       if (ctx.allowedActions.includes("noop")) allowedReviewActions.push("noop");
+      if (this.canNotifyChildReview(initialTask, reviewSource)) allowedReviewActions.push("notify");
       if (this.childReviewReworkBlockers(initialTask, reviewSource).length === 0) allowedReviewActions.push("rework");
       ctx.allowedActions = [...allowedReviewActions];
     }
@@ -5128,9 +5162,12 @@ export class RouterService {
     }
 
     const proposal: DecisionProposal = parsed.data;
-    const actionKey = proposal.action !== "dispatch_children" && proposal.idempotencyKey
-      ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
+    const reviewNoticeKey = isChildReview && proposal.action === "notify" && reviewSnapshot?.success
+      ? `${childReviewNoticePrefix}${initialTask.taskId}:${reviewSnapshot.data.attemptId}:${reviewSnapshot.data.snapshotSha256}`
       : null;
+    const actionKey = reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
+      ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
+      : null);
 
     const now = this.nowIso();
     const txOut = this.store.transaction(() => {
@@ -5231,7 +5268,11 @@ export class RouterService {
 
       const reviewBlockers = isChildReview ? this.childReviewReworkBlockers(freshTask, reviewSource) : [];
       const freshAllowed = isChildReview
-        ? allowedReviewActions.filter((action) => action === "noop" ? this.computeAllowedActions(freshTask, latestAttempt).includes("noop") : reviewBlockers.length === 0)
+        ? allowedReviewActions.filter((action) => {
+            if (action === "notify") return this.canNotifyChildReview(freshTask, reviewSource);
+            if (action === "rework") return reviewBlockers.length === 0;
+            return this.computeAllowedActions(freshTask, latestAttempt).includes("noop");
+          })
         : observer
         ? allowedObserverActions!
         : this.computeAllowedActions(freshTask, latestAttempt);
@@ -5499,16 +5540,24 @@ export class RouterService {
             );
             return { outcome: "done" as const, needSchedule: false };
           }
+          if (isChildReview && proposal.notification.kind && proposal.notification.kind !== "needs_input") {
+            rejectPayload("child_review_requires_needs_input", "Child review notifications must request human input");
+            return { outcome: "done" as const, needSchedule: false };
+          }
           this.insertNotificationTx(
             {
               idempotencyKey: actionKey ?? `dec_notify:${trigger.triggerId}`,
               taskId: freshTask.taskId,
-              kind: proposal.notification.kind ?? "result_ready",
+              ...(reviewNoticeKey && reviewSnapshot?.success ? { attemptId: reviewSnapshot.data.attemptId } : {}),
+              kind: proposal.notification.kind ?? (isChildReview ? "needs_input" : "result_ready"),
               summary: proposal.notification.summary,
               details: {
                 policyName: policy.name,
                 triggerId: trigger.triggerId,
                 reason: proposal.reason,
+                ...(reviewNoticeKey && reviewSnapshot?.success ? {
+                  eventId: payload.eventId, childReviewGuard: { source: reviewSource, snapshot: reviewSnapshot.data },
+                } : {}),
               },
             },
             now,

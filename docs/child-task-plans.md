@@ -105,3 +105,15 @@ it. A temporary concurrency limit queues an approved revision. Rework advances
 the input version on the same child, preserves its scope and dependencies, and
 requires an independently verified new result before dependents can run. Parent
 lifecycle observers remain read-only.
+
+If a decision needs a person, the child review policy may return `notify` with a
+`needs_input` summary, even if the plan has no starts left. The existing notifier
+configuration, child and parent notification permissions, and the same current
+review snapshot still apply. One logical request is queued per exact result
+snapshot, including if the review is sent under a new event ID. See the child's
+`notifications` for the durable status: `pending` means queued, `sent` means the
+configured notifiers returned successfully, and `failed` indicates a suppressed
+request if the result or authorization was no longer current before delivery.
+Delivery retries reuse the same idempotency key; external notifiers should
+deduplicate retries. A notice does not create an approval, run work, change the
+child, or release a dependency.
