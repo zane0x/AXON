@@ -5,6 +5,8 @@ import type {
   ArtifactRecord,
   AttemptRecord,
   AttemptStatus,
+  ChildPlanRecord,
+  ChildSlotRecord,
   EventRecord,
   EventRoutingStatus,
   MessageDeliveryState,
@@ -63,6 +65,25 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_group_status ON tasks(group_key, status);
+
+CREATE TABLE IF NOT EXISTS child_plans (
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  parent_input_version INTEGER NOT NULL,
+  spec_json TEXT NOT NULL,
+  PRIMARY KEY (parent_task_id, parent_input_version)
+);
+
+CREATE TABLE IF NOT EXISTS child_slots (
+  parent_task_id TEXT NOT NULL,
+  parent_input_version INTEGER NOT NULL,
+  child_key TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE CASCADE,
+  dependencies_json TEXT NOT NULL,
+  approval_key TEXT,
+  PRIMARY KEY (parent_task_id, parent_input_version, child_key),
+  FOREIGN KEY (parent_task_id, parent_input_version)
+    REFERENCES child_plans(parent_task_id, parent_input_version) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS attempts (
   attempt_id TEXT PRIMARY KEY,
@@ -357,6 +378,52 @@ export class SqliteStore implements Store {
       )
       .all() as Record<string, unknown>[];
     return rows.map(mapTask);
+  }
+
+  getChildPlan(parentTaskId: string, version: number): ChildPlanRecord | undefined {
+    return this.db.prepare(`SELECT parent_task_id AS parentTaskId,
+      parent_input_version AS parentInputVersion, spec_json AS specJson
+      FROM child_plans WHERE parent_task_id = ? AND parent_input_version = ?`)
+      .get(parentTaskId, version) as ChildPlanRecord | undefined;
+  }
+
+  listChildPlans(parentTaskId: string): ChildPlanRecord[] {
+    return this.db.prepare(`SELECT parent_task_id AS parentTaskId,
+      parent_input_version AS parentInputVersion, spec_json AS specJson
+      FROM child_plans WHERE parent_task_id = ? ORDER BY parent_input_version`)
+      .all(parentTaskId) as ChildPlanRecord[];
+  }
+
+  listActiveChildPlans(): ChildPlanRecord[] {
+    return this.db.prepare(`SELECT p.parent_task_id AS parentTaskId,
+      p.parent_input_version AS parentInputVersion, p.spec_json AS specJson
+      FROM child_plans p JOIN tasks t ON t.task_id = p.parent_task_id
+      AND t.input_version = p.parent_input_version
+      WHERE t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')`).all() as ChildPlanRecord[];
+  }
+
+  insertChildPlan(plan: ChildPlanRecord): void {
+    this.db.prepare("INSERT INTO child_plans VALUES (?, ?, ?)")
+      .run(plan.parentTaskId, plan.parentInputVersion, plan.specJson);
+  }
+
+  getChildSlot(taskId: string): ChildSlotRecord | undefined {
+    return this.db.prepare(`SELECT parent_task_id AS parentTaskId, parent_input_version AS parentInputVersion,
+      child_key AS childKey, task_id AS taskId, dependencies_json AS dependenciesJson,
+      approval_key AS approvalKey FROM child_slots WHERE task_id = ?`).get(taskId) as ChildSlotRecord | undefined;
+  }
+
+  listChildSlots(parentTaskId: string, version: number): ChildSlotRecord[] {
+    return this.db.prepare(`SELECT parent_task_id AS parentTaskId, parent_input_version AS parentInputVersion,
+      child_key AS childKey, task_id AS taskId, dependencies_json AS dependenciesJson,
+      approval_key AS approvalKey FROM child_slots WHERE parent_task_id = ? AND parent_input_version = ?
+      ORDER BY child_key`).all(parentTaskId, version) as ChildSlotRecord[];
+  }
+
+  insertChildSlot(slot: ChildSlotRecord): void {
+    this.db.prepare("INSERT INTO child_slots VALUES (?, ?, ?, ?, ?, ?)")
+      .run(slot.parentTaskId, slot.parentInputVersion, slot.childKey, slot.taskId,
+        slot.dependenciesJson, slot.approvalKey);
   }
 
   insertTask(r: TaskRecord): void {
