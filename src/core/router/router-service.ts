@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   type ActiveExecutionSummary,
@@ -2136,245 +2137,126 @@ export class RouterService {
     }
   }
 
-  private async handleAttemptResult(
+  private handleAttemptResult(
     workerId: string,
     msg: AttemptResultMessage,
     now: string,
   ): Promise<RouterMessageAck> {
-    const pre = this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) {
-        return { kind: "duplicate" as const };
-      }
-      const att = this.store.getAttempt(msg.attemptId);
-      if (!att) {
-        this.insertInboundMessageTx(
-          workerId,
-          msg.taskId,
-          msg.attemptId,
-          msg,
-          "rejected",
-          "attempt not found",
-          now,
-        );
-        return { kind: "rejected" as const, detail: "attempt not found" };
-      }
-      if (att.workerId !== workerId) {
-        this.insertInboundMessageTx(
-          workerId,
-          att.taskId,
-          msg.attemptId,
-          msg,
-          "rejected",
-          "attempt belongs to another worker",
-          now,
-        );
-        return {
-          kind: "rejected" as const,
-          detail: "attempt belongs to another worker",
-        };
-      }
-      const task = this.store.getTask(att.taskId)!;
-      return { kind: "ok" as const, att, task };
-    });
-
-    if (pre.kind === "duplicate") {
-      return {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "message.ack",
-        targetMessageId: msg.messageId,
-        stage: "duplicate",
-      };
-    }
-    if (pre.kind === "rejected") {
-      return {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "message.ack",
-        targetMessageId: msg.messageId,
-        stage: "rejected",
-        detail: pre.detail,
-      };
-    }
-
-    const payload: AttemptResultPayload = {
-      inputVersion: msg.inputVersion,
-      conclusion: msg.conclusion,
-      evidence: msg.evidence,
-      artifacts: msg.artifacts,
-      unresolved: msg.unresolved,
-      metadata: msg.metadata,
-    };
-
-    const decision = await this.evaluateVerification(pre.task, payload);
-
-    let workerSlotReleased = false;
-    const resultTrigger = this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) return null;
-      this.insertInboundMessageTx(
-        workerId,
-        pre.task.taskId,
-        pre.att.attemptId,
-        msg,
-        "processed",
-        null,
-        now,
-      );
-      workerSlotReleased = this.applyResultAndCheckWorkerSlotTx(pre.task.taskId, pre.att.attemptId, payload, decision, now);
-      const updatedTask = this.store.getTask(pre.task.taskId);
-      if (
-        !updatedTask ||
-        updatedTask.status === "CANCELLED" ||
-        updatedTask.status === "COMPLETED"
-      ) {
-        return null;
-      }
-      return this.enqueueTriggerTx(
-        pre.task.taskId,
-        "worker_result",
-        `result_trig:${pre.att.attemptId}:v${payload.inputVersion}`,
-        payload.conclusion,
-        {
-          attemptId: pre.att.attemptId,
-          inputVersion: payload.inputVersion,
-          phase: pre.att.phase,
-          verificationStatus: decision.status,
-          unresolvedCount: payload.unresolved.length,
-        },
-        now,
-      );
-    });
-
-    if (resultTrigger) {
-      await this.evaluateAndApplyTrigger(resultTrigger);
-    }
-    if (workerSlotReleased || this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
-    await this.flushPendingNotifications();
-    return {
-      messageId: newId("msg"),
-      timestamp: now,
-      type: "message.ack",
-      targetMessageId: msg.messageId,
-      stage: "processed",
-    };
+    const { inputVersion, conclusion, evidence, artifacts, unresolved, metadata } = msg;
+    return this.handleWorkerResult(workerId, msg, { inputVersion, conclusion, evidence, artifacts, unresolved, metadata }, now);
   }
 
-  private async handleQueryResponseWithResult(
+  private handleQueryResponseWithResult(
     workerId: string,
     msg: AttemptQueryResponseMessage,
     now: string,
   ): Promise<RouterMessageAck> {
-    const pre = this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) {
-        return { kind: "duplicate" as const };
-      }
-      const att = this.store.getAttempt(msg.attemptId);
-      if (!att || att.workerId !== workerId) {
-        this.insertInboundMessageTx(
-          workerId,
-          att?.taskId ?? null,
-          msg.attemptId,
-          msg,
-          "rejected",
-          "invalid attempt ownership",
-          now,
-        );
-        return { kind: "rejected" as const };
-      }
-      if (!this.isCurrentChildDispatchQuery(workerId, msg) ||
-          (this.store.getChildDispatchExposure(msg.attemptId) !== null && (!msg.found || !msg.querySupported))) {
-        this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "rejected", "not a current query result", now);
-        return { kind: "rejected" as const };
-      }
-      const task = this.store.getTask(att.taskId)!;
-      return { kind: "ok" as const, att, task };
+    return this.handleWorkerResult(workerId, msg, msg.result!, now);
+  }
+
+  private classifyStoredResult(
+    task: TaskRecord,
+    attempt: AttemptRecord,
+    payload: AttemptResultPayload,
+  ): { stage: "duplicate" | "rejected"; detail: string } | null {
+    if (attempt.resultJson === null) return null;
+    const saved = safeParseJson<AttemptResultPayload | null>(attempt.resultJson, null);
+    const normalized = JSON.parse(JSON.stringify(payload)) as AttemptResultPayload;
+    if (saved && isDeepStrictEqual(saved, normalized)) {
+      return { stage: "duplicate", detail: "result already recorded for this attempt" };
+    }
+    // An older, stale report must not preclude first receipt of the current result
+    // if the same attempt is still live and owns the newer input.
+    if (saved && task.activeAttemptId === attempt.attemptId &&
+        ["DISPATCHING", "RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE", "UNKNOWN"].includes(attempt.status) &&
+        saved.inputVersion < payload.inputVersion && payload.inputVersion === task.inputVersion &&
+        safeParseJson<VerificationDecision | null>(attempt.verificationJson, null)?.status === "stale") {
+      return null;
+    }
+    return { stage: "rejected", detail: "conflicting result for an attempt with an existing result" };
+  }
+
+  private async handleWorkerResult(
+    workerId: string,
+    msg: AttemptResultMessage | AttemptQueryResponseMessage,
+    payload: AttemptResultPayload,
+    now: string,
+  ): Promise<RouterMessageAck> {
+    const ack = (stage: RouterMessageAck["stage"], detail?: string): RouterMessageAck => ({
+      messageId: newId("msg"), timestamp: now, type: "message.ack",
+      targetMessageId: msg.messageId, stage, ...(detail ? { detail } : {}),
     });
-
-    if (pre.kind === "duplicate") {
-      return {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "message.ack",
-        targetMessageId: msg.messageId,
-        stage: "duplicate",
-      };
-    }
-    if (pre.kind === "rejected") {
-      return {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "message.ack",
-        targetMessageId: msg.messageId,
-        stage: "rejected",
-        detail: "invalid attempt ownership",
-      };
-    }
-
-    const decision = await this.evaluateVerification(pre.task, msg.result!);
-
-    let workerSlotReleased = false;
-    const resultTrigger = this.store.transaction(() => {
-      if (this.store.getMessage(msg.messageId)) return null;
-      if (!this.isCurrentChildDispatchQuery(workerId, msg)) return null;
-      this.insertInboundMessageTx(
-        workerId,
-        pre.task.taskId,
-        pre.att.attemptId,
-        msg,
-        "processed",
-        null,
-        now,
-      );
-      this.store.updateMessageDelivery(
-        msg.inReplyTo,
-        "processed",
-        "found:completed",
-        now,
-      );
-      this.markOutboundAssignProcessedTx(workerId, pre.att.attemptId, now);
-      workerSlotReleased = this.applyResultAndCheckWorkerSlotTx(
-        pre.task.taskId,
-        pre.att.attemptId,
-        msg.result!,
-        decision,
-        now,
-      );
-      const updatedTask = this.store.getTask(pre.task.taskId);
-      if (
-        !updatedTask ||
-        updatedTask.status === "CANCELLED" ||
-        updatedTask.status === "COMPLETED"
-      ) {
-        return null;
-      }
-      return this.enqueueTriggerTx(
-        pre.task.taskId,
-        "worker_result",
-        `result_trig:${pre.att.attemptId}:v${msg.result!.inputVersion}`,
-        msg.result!.conclusion,
-        {
-          attemptId: pre.att.attemptId,
-          inputVersion: msg.result!.inputVersion,
-          phase: pre.att.phase,
-          verificationStatus: decision.status,
-          unresolvedCount: msg.result!.unresolved.length,
-        },
-        now,
-      );
-    });
-
-    if (resultTrigger) {
-      await this.evaluateAndApplyTrigger(resultTrigger);
-    }
-    if (workerSlotReleased || this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
-    await this.flushPendingNotifications();
-    return {
-      messageId: newId("msg"),
-      timestamp: now,
-      type: "message.ack",
-      targetMessageId: msg.messageId,
-      stage: "processed",
+    const query = msg.type === "attempt.query_response" ? msg : null;
+    const settleQueryTx = () => {
+      if (!query) return;
+      const row = this.store.getMessage(query.inReplyTo);
+      if (row?.direction !== "outbound" || row.msgType !== "attempt.query" ||
+          row.workerId !== workerId || row.attemptId !== msg.attemptId ||
+          (row.deliveryState !== "pending" && row.deliveryState !== "sent") ||
+          safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId !== query.queryId) return;
+      this.store.updateMessageDelivery(query.inReplyTo, "processed", "found:completed", now);
     };
+    const readResultTargetTx = () => {
+      if (this.store.getMessage(msg.messageId)) return { ack: ack("duplicate") };
+      const att = this.store.getAttempt(msg.attemptId);
+      const task = att ? this.store.getTask(att.taskId) : undefined;
+      if (!att || !task || att.workerId !== workerId ||
+          (msg.type === "attempt.result" && msg.taskId !== att.taskId)) {
+        const detail = query ? "invalid attempt ownership"
+          : !att ? "attempt not found"
+          : att.workerId !== workerId ? "attempt belongs to another worker" : "invalid attempt ownership";
+        this.insertInboundMessageTx(workerId, att?.taskId ?? (msg.type === "attempt.result" ? msg.taskId : null),
+          msg.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
+      }
+
+      const alreadyRecorded = this.classifyStoredResult(task, att, payload);
+      if (alreadyRecorded) {
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
+        if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();
+        return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
+      }
+      if (query && (!this.isCurrentChildDispatchQuery(workerId, query) ||
+          (this.store.getChildDispatchExposure(msg.attemptId) !== null && (!query.found || !query.querySupported)))) {
+        const detail = "not a current query result";
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
+      }
+      return { att, task };
+    };
+
+    const pre = this.store.transaction(readResultTargetTx);
+    if (pre.ack) return pre.ack;
+    const decision = await this.evaluateVerification(pre.task, payload);
+
+    const committed = this.store.transaction(() => {
+      // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
+      const current = readResultTargetTx();
+      if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
+      const { att, task } = current;
+      this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
+      if (query) {
+        settleQueryTx();
+        this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
+      }
+      const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
+      const updatedTask = this.store.getTask(task.taskId)!;
+      const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
+        ? this.enqueueTriggerTx(
+          task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
+          payload.conclusion, {
+            attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
+            verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
+          }, now,
+        ) : null;
+      return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+    });
+
+    if (committed.ack.stage !== "processed") return committed.ack;
+    if (committed.trigger) await this.evaluateAndApplyTrigger(committed.trigger);
+    if (committed.schedule) this.schedulePendingTasks();
+    await this.flushPendingNotifications();
+    return committed.ack;
   }
 
   private async evaluateVerification(
@@ -3004,16 +2886,18 @@ export class RouterService {
         );
       }
       const task = this.store.getTask(taskId)!;
+      const stored = this.classifyStoredResult(task, existing, req.result);
+      if (stored?.stage === "duplicate") return existing;
+      if (stored) throw new RouterConflictError(stored.detail);
       const decision = await this.evaluateVerification(task, req.result);
-      const workerSlotReleased = this.store.transaction(() =>
-        this.applyResultAndCheckWorkerSlotTx(
-          taskId,
-          req.attemptId,
-          req.result!,
-          decision,
-          now,
-        ),
-      );
+      const workerSlotReleased = this.store.transaction(() => {
+        const currentTask = this.store.getTask(taskId)!;
+        const currentAttempt = this.store.getAttempt(req.attemptId)!;
+        const replay = this.classifyStoredResult(currentTask, currentAttempt, req.result!);
+        if (replay?.stage === "duplicate") return false;
+        if (replay) throw new RouterConflictError(replay.detail);
+        return this.applyResultAndCheckWorkerSlotTx(taskId, req.attemptId, req.result!, decision, now);
+      });
       if (workerSlotReleased || this.store.getChildSlot(taskId)) this.schedulePendingTasks();
       await this.flushPendingNotifications();
       return this.store.getAttempt(req.attemptId)!;
