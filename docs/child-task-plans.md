@@ -32,5 +32,23 @@ and any parent completion gate is satisfied.
 - Cancelling or superseding the parent stops new child assignments, including
   undelivered ones. It does not promise to terminate external work that has
   already begun. Results and attempt history are retained; old results cannot
-  complete a newer parent plan. Revise child instructions through the parent,
-  not by appending input directly to a generated child.
+  complete a newer parent plan. Revise child instructions through the parent.
+  A non-substantive reply to a current `clarification` request may be sent to
+  the child with its exact `replyToRequestId` when the Worker supports appending
+  input. This does not approve a gate, grant permissions, or change the plan.
+
+## Observe child transitions from the parent policy
+
+DecisionPolicy receives a `child_state_changed` trigger on meaningful request,
+approval, and verification transitions, with previous and current child views.
+`ctx.childPlan` shows the current input generation, sibling dependencies,
+blocking reasons, and verification/attempt identity. Heartbeats and replayed
+requests are not new events. The Router commits the trigger with the state
+change and processes any pending triggers on restart.
+
+Child observations, including their follow-up timers, may propose only
+`notify`, `schedule_timer`, or `noop`. The Router rechecks the child snapshot
+and parent authority after the async policy returns; stale proposals are
+discarded and recorded. A timer for an obsolete snapshot is cancelled rather
+than firing a stale reminder. Without a DecisionPolicy, the original scheduling
+and approval behavior remains unchanged.
