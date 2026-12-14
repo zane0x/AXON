@@ -2208,6 +2208,7 @@ export class RouterService {
 
     const decision = await this.evaluateVerification(pre.task, payload);
 
+    let workerSlotReleased = false;
     const resultTrigger = this.store.transaction(() => {
       if (this.store.getMessage(msg.messageId)) return null;
       this.insertInboundMessageTx(
@@ -2219,7 +2220,7 @@ export class RouterService {
         null,
         now,
       );
-      this.applyVerifiedResultTx(pre.task.taskId, pre.att.attemptId, payload, decision, now);
+      workerSlotReleased = this.applyResultAndCheckWorkerSlotTx(pre.task.taskId, pre.att.attemptId, payload, decision, now);
       const updatedTask = this.store.getTask(pre.task.taskId);
       if (
         !updatedTask ||
@@ -2247,7 +2248,7 @@ export class RouterService {
     if (resultTrigger) {
       await this.evaluateAndApplyTrigger(resultTrigger);
     }
-    if (this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
+    if (workerSlotReleased || this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return {
       messageId: newId("msg"),
@@ -2311,6 +2312,7 @@ export class RouterService {
 
     const decision = await this.evaluateVerification(pre.task, msg.result!);
 
+    let workerSlotReleased = false;
     const resultTrigger = this.store.transaction(() => {
       if (this.store.getMessage(msg.messageId)) return null;
       if (!this.isCurrentChildDispatchQuery(workerId, msg)) return null;
@@ -2330,7 +2332,7 @@ export class RouterService {
         now,
       );
       this.markOutboundAssignProcessedTx(workerId, pre.att.attemptId, now);
-      this.applyVerifiedResultTx(
+      workerSlotReleased = this.applyResultAndCheckWorkerSlotTx(
         pre.task.taskId,
         pre.att.attemptId,
         msg.result!,
@@ -2364,7 +2366,7 @@ export class RouterService {
     if (resultTrigger) {
       await this.evaluateAndApplyTrigger(resultTrigger);
     }
-    if (this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
+    if (workerSlotReleased || this.store.getChildSlot(pre.task.taskId)) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return {
       messageId: newId("msg"),
@@ -2419,6 +2421,22 @@ export class RouterService {
       };
     }
     return decision;
+  }
+
+  private applyResultAndCheckWorkerSlotTx(
+    taskId: string,
+    attemptId: string,
+    payload: AttemptResultPayload,
+    decision: VerificationDecision,
+    now: string,
+  ): boolean {
+    // Match the capacity accounting in Store.listActiveAttemptsForWorker.
+    const terminal = (status: AttemptStatus) =>
+      status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
+    const before = this.store.getAttempt(attemptId)!.status;
+    this.applyVerifiedResultTx(taskId, attemptId, payload, decision, now);
+    const after = this.store.getAttempt(attemptId)!.status;
+    return !terminal(before) && terminal(after);
   }
 
   private applyVerifiedResultTx(
@@ -2987,16 +3005,16 @@ export class RouterService {
       }
       const task = this.store.getTask(taskId)!;
       const decision = await this.evaluateVerification(task, req.result);
-      this.store.transaction(() => {
-        this.applyVerifiedResultTx(
+      const workerSlotReleased = this.store.transaction(() =>
+        this.applyResultAndCheckWorkerSlotTx(
           taskId,
           req.attemptId,
           req.result!,
           decision,
           now,
-        );
-      });
-      if (this.store.getChildSlot(taskId)) this.schedulePendingTasks();
+        ),
+      );
+      if (workerSlotReleased || this.store.getChildSlot(taskId)) this.schedulePendingTasks();
       await this.flushPendingNotifications();
       return this.store.getAttempt(req.attemptId)!;
     }
