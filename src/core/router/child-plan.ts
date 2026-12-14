@@ -18,6 +18,9 @@ export const ChildPlanSchema = z.array(z.object({
 export const ChildPlanLimitsSchema = z.object({
   maxConcurrent: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   maxStarts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  startBefore: z.string().datetime({ offset: true })
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid absolute start cutoff")
+    .transform((value) => new Date(value).toISOString()).optional(),
 }).strict();
 
 export function childPlanLimits(ceiling: ChildPlanLimits, requested: ChildPlanLimits): ChildPlanLimits {
@@ -31,6 +34,12 @@ export function childPlanLimits(ceiling: ChildPlanLimits, requested: ChildPlanLi
     const value = proposed ?? upper;
     if (value !== undefined) limits[key] = value;
   }
+  if (ceiling.startBefore !== undefined && requested.startBefore !== undefined &&
+      Date.parse(requested.startBefore) > Date.parse(ceiling.startBefore)) {
+    throw new Error("child plan exceeds configured startBefore");
+  }
+  const startBefore = requested.startBefore ?? ceiling.startBefore;
+  if (startBefore !== undefined) limits.startBefore = startBefore;
   return limits;
 }
 

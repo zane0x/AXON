@@ -53,6 +53,8 @@ export interface TaskApprovalGate {
 export interface ChildPlanLimits {
   maxConcurrent?: number;
   maxStarts?: number;
+  /** Exclusive absolute RFC 3339 cutoff for starting or first handing off a child attempt. */
+  startBefore?: string;
 }
 
 export interface TaskPlan {

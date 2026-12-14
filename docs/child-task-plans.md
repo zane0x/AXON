@@ -117,3 +117,20 @@ request if the result or authorization was no longer current before delivery.
 Delivery retries reuse the same idempotency key; external notifiers should
 deduplicate retries. A notice does not create an approval, run work, change the
 child, or release a dependency.
+
+## Limit the child start window
+
+Set `childPlanLimits.startBefore` to an absolute RFC 3339 timestamp with a
+timezone. The WorkPlugin sets the outer cutoff; a decision policy may set an
+earlier one, never later. A plan persists the effective UTC timestamp for its
+input version. At the timestamp itself and afterward, it cannot reserve or hand
+off a new attempt, including queued rework. A reservation that was proven
+unexposed is retired without charging a start. Already exposed or uncertain
+work is still reconciled and can return results; expiry is not cancellation or
+completion.
+
+Inspect `childPlans[].limits.startBefore`, `childPlans[].startWindowClosed`
+and the `start_window_closed` child blocker. An eligible current review can
+still request a human decision. This release does not extend the cutoff for an
+existing plan; use a new explicitly authorized plan rather than replaying old
+approvals. Omitting the cutoff preserves existing behavior.

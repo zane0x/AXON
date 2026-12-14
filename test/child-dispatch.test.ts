@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
 import { definePlugin, type ChildTaskSpec, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
@@ -640,6 +640,142 @@ describe("one-level child plans through the Router HTTP API", () => {
       const [b] = await env.sync();
       expect(b.packet.attemptId).not.toBe(reserved.attemptId);
       expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("uses the exclusive start cutoff after first dispatch and during restart reconciliation", async () => {
+    const tmp = createTempDbPath("axon-child-cutoff-exposed-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const startBefore = "2026-03-01T00:01:00.000Z";
+    const choices = { plan: makePlan().slice(0, 2).map(c => ({ ...c, approvalPrompt: undefined })),
+      verifyA: true, now: () => now, limits: { maxConcurrent: 1, maxStarts: 3, startBefore } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("cutoff-goal")).body.taskId;
+      const plan = (await env.inspect(parent)).childPlans[0];
+      expect(plan.limits.startBefore).toBe(startBefore);
+      const [a, b] = plan.children;
+      await env.sync();
+      const [sent] = await env.sync();
+      expect(sent.packet.taskId).toBe(a.taskId);
+      await env.close(); // exposed before cutoff, but no accept acknowledgement reached Router
+      now = new Date(startBefore);
+      env = await start(tmp.dbPath, choices);
+      const recovered = (await env.api("workers/w/sync", { capabilities: { ...capabilities, supportsQuery: true } })).body as WorkerSyncResponse;
+      expect(recovered.pendingMessages.filter(m => m.type === "attempt.assign")).toHaveLength(0);
+      const query = recovered.pendingMessages.find(m => m.type === "attempt.query")!;
+      expect(query.attemptId).toBe(sent.packet.attemptId);
+      const before = (await env.inspect(parent)).childPlans[0];
+      expect(before).toMatchObject({ startWindowClosed: true, startsUsed: 1, concurrencyUsed: 1 });
+      expect(before.children.find((c: { key: string }) => c.key === "b").blockers).toContain("start_window_closed");
+      await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.query_response", queryId: query.queryId, inReplyTo: query.messageId,
+        attemptId: query.attemptId, found: true, querySupported: true, executionHandle: "same-job", state: "running", inputVersion: 1,
+      });
+      await env.complete(sent);
+      expect((await env.admit("cutoff-goal")).body.duplicate).toBe(true);
+      expect(await env.sync()).toHaveLength(0);
+      expect((await env.inspect(b.taskId)).attempts).toHaveLength(0);
+      const finished = await env.inspect(parent);
+      expect(finished.task.status).toBe("VERIFYING");
+      expect(finished.childPlans[0]).toMatchObject({ startsUsed: 1, concurrencyUsed: 0 });
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("retires a proven unexposed reservation without spending a start when boot passes the cutoff", async () => {
+    const tmp = createTempDbPath("axon-child-cutoff-unsent-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const startBefore = "2026-03-01T00:01:00.000Z";
+    const choices = { plan: [makePlan()[1]], verifyA: true, now: () => now, limits: { startBefore } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("cutoff-unsent")).body.taskId;
+      expect(await env.sync()).toHaveLength(0); // reserve after the first poll, before any handoff
+      const p = (await env.inspect(parent)).childPlans[0];
+      const [reserved] = p.reservations;
+      expect(reserved.exposed).toBe(false); // deadline-only plans must track first exposure
+      await env.close();
+      now = new Date(startBefore);
+      env = await start(tmp.dbPath, choices);
+      const sync = (await env.api("workers/w/sync", { capabilities: { ...capabilities, supportsQuery: true } })).body as WorkerSyncResponse;
+      expect(sync.pendingMessages.filter(m => m.type === "attempt.assign" || m.type === "attempt.query")).toHaveLength(0);
+      const result = await env.inspect(p.children[0].taskId);
+      expect(result.attempts).toEqual([expect.objectContaining({
+        attemptId: reserved.attemptId, status: "CANCELLED", error: "start_window_closed_before_dispatch",
+      })]);
+      expect(result.parent.blockers).toContain("start_window_closed");
+      expect((await env.inspect(parent)).childPlans[0]).toMatchObject({ startWindowClosed: true, startsUsed: 0, concurrencyUsed: 0 });
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("rechecks a deadline if HTTP catch-up spans the cutoff before the first handoff", async () => {
+    const tmp = createTempDbPath("axon-child-cutoff-live-sync-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const startBefore = "2026-03-01T00:01:00.000Z";
+    const env = await start(tmp.dbPath, { plan: [makePlan()[1]], verifyA: true, now: () => now, limits: { startBefore } });
+    try {
+      const parent = (await env.admit("cutoff-live-sync")).body.taskId;
+      expect(await env.sync()).toHaveLength(0);
+      const plan = (await env.inspect(parent)).childPlans[0];
+      expect(plan.reservations[0].exposed).toBe(false);
+      const flush = env.router.flushPendingNotifications.bind(env.router);
+      vi.spyOn(env.router, "flushPendingNotifications").mockImplementationOnce(async () => {
+        await flush();
+        now = new Date(startBefore);
+      });
+      expect(await env.sync()).toHaveLength(0);
+      const child = await env.inspect(plan.children[0].taskId);
+      expect(child.attempts[0]).toMatchObject({ status: "CANCELLED", error: "start_window_closed_before_dispatch" });
+      expect((await env.inspect(parent)).childPlans[0]).toMatchObject({ startsUsed: 0, concurrencyUsed: 0 });
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("does not start reviewed rework queued before a tightened cutoff", async () => {
+    const tmp = createTempDbPath("axon-child-cutoff-rework-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const cutoff = "2026-03-01T00:01:00.000Z";
+    const choices = { plan: makePlan().slice(0, 2).map(c => ({ ...c, approvalPrompt: undefined })),
+      verifyA: false, limits: { maxConcurrent: 1, maxStarts: 3, startBefore: "2026-03-01T00:02:00Z" },
+      requested: { startBefore: "2026-03-01T08:01:00+08:00" }, now: () => now,
+      review(ctx: DecisionPolicyContext): DecisionProposal {
+        return { action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Re-review", reworkInstructions: "Fix result" };
+      } };
+    const env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("cutoff-rework")).body.taskId;
+      const plan = (await env.inspect(parent)).childPlans[0];
+      expect(plan.limits.startBefore).toBe(cutoff);
+      const [a, b] = plan.children;
+      await env.sync();
+      const [initial] = await env.sync();
+      await env.complete(initial);
+      const [busy] = await env.sync();
+      expect(busy.packet.taskId).toBe(b.taskId);
+      const feedback = { eventId: "cutoff-review", subscriptionKey: a.taskId, source: "reviewer", kind: "axon.child_review",
+        payload: (await env.inspect(a.taskId)).parent.reviewSnapshot };
+      expect((await env.api("events", feedback)).body.routingStatus).toBe("ROUTED");
+      expect((await env.inspect(a.taskId)).parent.blockers).toContain("plan_concurrency_limit");
+      now = new Date(cutoff);
+      await env.complete(busy);
+      expect((await env.api("events", feedback)).body.duplicate).toBe(true);
+      expect(await env.sync()).toHaveLength(0);
+      const review = await env.inspect(a.taskId);
+      expect(review.parent.blockers).toContain("start_window_closed");
+      expect(review.task).toMatchObject({ inputVersion: 2, status: "OPEN" });
+      expect(review.attempts).toHaveLength(1);
+      expect((await env.inspect(parent)).childPlans[0]).toMatchObject({ startsUsed: 2, concurrencyUsed: 0, startWindowClosed: true });
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("rejects a later policy start cutoff and does not create its proposed plan", async () => {
+    const tmp = createTempDbPath("axon-child-cutoff-extension-");
+    const env = await start(tmp.dbPath, { plan: makePlan(), verifyA: false,
+      limits: { startBefore: "2026-03-01T00:01:00Z" }, requested: { startBefore: "2026-03-01T00:02:00Z" } });
+    try {
+      const parent = (await env.admit("cutoff-extension")).body.taskId;
+      const out = await env.inspect(parent);
+      expect(out.childPlans).toHaveLength(0);
+      expect(out.decisions).toContainEqual(expect.objectContaining({ status: "rejected", error: expect.stringContaining("startBefore") }));
     } finally { await env.close(); tmp.cleanup(); }
   });
 

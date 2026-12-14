@@ -1255,6 +1255,10 @@ export class RouterService {
       for (const row of this.store.listPendingOutboundMessages(msg.workerId)) {
         if (row.msgType !== "attempt.assign" || !row.attemptId || !row.taskId ||
             this.store.getChildDispatchExposure(row.attemptId) !== false) continue;
+        // Deadline-bound assignments use the post-registration scheduler/transport check, not the
+        // register response: sending that response may await other work past the cutoff.
+        const slot = this.store.getChildSlot(row.taskId);
+        if (slot && this.childPlanStartBefore(slot)) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
             !this.canDeliverChildAssignment(row.taskId) ||
             !this.workerCanExposeChildDispatch(msg.workerId, row.taskId)) continue;
@@ -1285,6 +1289,7 @@ export class RouterService {
   ): Promise<WorkerSyncResponse> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
+    const deadlineAssignments: MessageRecord[] = [];
 
     const response = this.store.transaction(() => {
       const existingWorker = this.store.getWorker(workerId);
@@ -1340,6 +1345,12 @@ export class RouterService {
           ) {
             continue;
           }
+          const slot = this.store.getChildSlot(att.taskId);
+          if (slot && this.childPlanStartBefore(slot)) {
+            // Notifications and scheduling can await or move the clock before this response leaves the Router.
+            deadlineAssignments.push(row);
+            continue;
+          }
         }
         if (row.msgType === "attempt.append_input" && row.taskId) {
           const slot = this.store.getChildSlot(row.taskId);
@@ -1371,6 +1382,26 @@ export class RouterService {
 
     await this.flushPendingNotifications();
     this.schedulePendingTasks();
+    if (deadlineAssignments.length) {
+      this.store.transaction(() => {
+        const queries = new Set(this.store.listPendingOutboundMessages(workerId)
+          .filter((row) => row.msgType === "attempt.query").map((row) => row.attemptId));
+        for (const candidate of deadlineAssignments) {
+          const att = this.store.getAttempt(candidate.attemptId!);
+          const row = this.store.getMessage(candidate.messageId);
+          if (!att || !row || (row.deliveryState !== "pending" && row.deliveryState !== "sent") ||
+              att.status !== "DISPATCHING" || queries.has(att.attemptId)) continue;
+          const unexposed = this.store.getChildDispatchExposure(att.attemptId) === false;
+          if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
+              !this.canDeliverChildAssignment(att.taskId)) continue;
+          if (unexposed) this.store.setChildDispatchExposure(att.attemptId, true);
+          if (row.deliveryState === "pending") {
+            this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
+          }
+          response.pendingMessages.push(JSON.parse(row.payloadJson));
+        }
+      });
+    }
     return response;
   }
 
@@ -3525,11 +3556,22 @@ export class RouterService {
     };
   }
 
+  private childPlanStartBefore(slot: ChildSlotRecord): string | undefined {
+    return this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion)?.limits.startBefore;
+  }
+
+  private childStartWindowClosed(startBefore: string | undefined, now = this.nowFn().getTime()): boolean {
+    return startBefore !== undefined && now >= Date.parse(startBefore);
+  }
+
   private childPlanNewDispatchBlockers(slot: ChildSlotRecord): string[] {
     const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
-    if (control?.limits.maxConcurrent === undefined && control?.limits.maxStarts === undefined) return [];
+    if (!control) return [];
+    const cutoff = this.childStartWindowClosed(control.limits.startBefore) ? ["start_window_closed"] : [];
+    if (control.limits.maxConcurrent === undefined && control.limits.maxStarts === undefined) return cutoff;
     const capacity = this.childPlanCapacity(slot.parentTaskId, slot.parentInputVersion);
     return [
+      ...cutoff,
       ...(capacity.startsRemaining === 0 ? ["start_budget_exhausted"] : []),
       ...(capacity.limits.maxConcurrent !== undefined && capacity.concurrencyUsed >= capacity.limits.maxConcurrent
         ? ["plan_concurrency_limit"] : []),
@@ -3551,7 +3593,8 @@ export class RouterService {
     const slot = this.store.getChildSlot(taskId);
     if (!slot) return true;
     const task = this.store.getTask(taskId);
-    return !!task && task.status !== "CANCELLED" && this.childBlockers(task, slot).length === 0;
+    return !!task && task.status !== "CANCELLED" && this.childBlockers(task, slot).length === 0 &&
+      !this.childStartWindowClosed(this.childPlanStartBefore(slot));
   }
 
   private childReviewSnapshot(task: TaskRecord): ChildReviewSnapshot | null {
@@ -3640,6 +3683,11 @@ export class RouterService {
     return blockers;
   }
 
+  private childQueryCutoffBlocker(task: TaskRecord, slot: ChildSlotRecord): string[] {
+    if (task.activeAttemptId && this.store.getChildDispatchExposure(task.activeAttemptId) !== false) return [];
+    return this.childStartWindowClosed(this.childPlanStartBefore(slot)) ? ["start_window_closed"] : [];
+  }
+
   describeChildWork(taskId: string) {
     const slot = this.store.getChildSlot(taskId);
     const plans = this.store.listChildPlans(taskId);
@@ -3651,8 +3699,9 @@ export class RouterService {
         taskId: child.taskId, key: child.childKey, status: task.status,
         dependsOn: safeParseJson<string[]>(child.dependenciesJson, []),
         blockers: verifiedAttempt ? [] : task.status === "CANCELLED" ? ["cancelled"] :
-          task.status === "VERIFYING" ? [...this.childBlockers(task, child), "verification_required"] :
-          [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId ? this.childPlanNewDispatchBlockers(child) : [])],
+          task.status === "VERIFYING" ? [...this.childBlockers(task, child), ...this.childQueryCutoffBlocker(task, child), "verification_required"] :
+          [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId
+            ? this.childPlanNewDispatchBlockers(child) : this.childQueryCutoffBlocker(task, child))],
         ...(reviewSnapshot ? { reviewSnapshot } : {}),
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
       };
@@ -3662,6 +3711,9 @@ export class RouterService {
       childPlans: plans.map((plan) => ({
         inputVersion: plan.parentInputVersion,
         ...this.childPlanCapacity(taskId, plan.parentInputVersion),
+        startWindowClosed: this.childStartWindowClosed(
+          this.store.getChildPlanControl(taskId, plan.parentInputVersion)?.limits.startBefore,
+        ),
         children: this.store.listChildSlots(taskId, plan.parentInputVersion).map(describe),
       })),
     };
@@ -3678,7 +3730,8 @@ export class RouterService {
       dependsOn: safeParseJson<string[]>(slot.dependenciesJson, []),
       blockers: this.verifiedChildAttempt(task.taskId) ? [] : [
         ...this.childBlockers(task, slot),
-        ...(task.status === "OPEN" && !task.activeAttemptId ? this.childPlanNewDispatchBlockers(slot) : []),
+        ...(task.status === "OPEN" && !task.activeAttemptId
+          ? this.childPlanNewDispatchBlockers(slot) : this.childQueryCutoffBlocker(task, slot)),
       ],
       activeAttemptId: task.activeAttemptId,
       inputRequestId: pending?.requestId ?? null,
@@ -3766,6 +3819,29 @@ export class RouterService {
     }
   }
 
+  private retireExpiredChildReservationsTx(now: string): void {
+    const stamp = Date.parse(now);
+    for (const plan of this.store.listActiveChildPlans()) {
+      const control = this.store.getChildPlanControl(plan.parentTaskId, plan.parentInputVersion);
+      if (!this.childStartWindowClosed(control?.limits.startBefore, stamp)) continue;
+      for (const attempt of this.store.listChildPlanDispatches(plan.parentTaskId, plan.parentInputVersion)) {
+        // Unknown or possibly handed-off work continues through reconciliation unchanged.
+        if (attempt.status !== "DISPATCHING" || attempt.exposed !== false) continue;
+        const task = this.store.getTask(attempt.taskId);
+        if (!task || task.status !== "DISPATCHING" || task.activeAttemptId !== attempt.attemptId) continue;
+        this.store.updateAttempt(attempt.attemptId, {
+          status: "CANCELLED", error: "start_window_closed_before_dispatch", updatedAt: now,
+        });
+        for (const msg of this.store.listPendingOutboundMessages(attempt.workerId)) {
+          if (msg.msgType === "attempt.assign" && msg.attemptId === attempt.attemptId) {
+            this.store.updateMessageDelivery(msg.messageId, "rejected", "start_window_closed_before_dispatch", now);
+          }
+        }
+        this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+      }
+    }
+  }
+
   schedulePendingTasks(): AttemptRecord[] {
     const now = this.nowIso();
     const unexposed: Array<{ workerId: string; message: AttemptAssignMessage }> = [];
@@ -3776,6 +3852,7 @@ export class RouterService {
     }> = [];
 
     this.store.transaction(() => {
+      this.retireExpiredChildReservationsTx(now);
       this.completeVerifiedParentsTx(now);
       for (const workerId of this.activeConnections.keys()) {
         for (const row of this.store.listPendingOutboundMessages(workerId)) {
@@ -3893,12 +3970,13 @@ export class RouterService {
           updatedAt: now,
         };
 
+        const control = slot && this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
+        // Use the live clock inside the final reservation transaction, not an earlier policy or queue snapshot.
+        if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
         this.store.insertAttempt(attempt);
-        if (slot) {
-          const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
-          if (control?.limits.maxConcurrent !== undefined || control?.limits.maxStarts !== undefined) {
-            this.store.recordChildDispatch(attemptId);
-          }
+        if (control && (control.limits.maxConcurrent !== undefined || control.limits.maxStarts !== undefined ||
+            control.limits.startBefore !== undefined)) {
+          this.store.recordChildDispatch(attemptId);
         }
         this.store.updateTask(task.taskId, {
           status: "DISPATCHING",
@@ -3943,6 +4021,7 @@ export class RouterService {
     const triggersToRun: TaskTriggerRecord[] = [];
 
     this.store.transaction(() => {
+      this.retireExpiredChildReservationsTx(now);
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",
@@ -4110,6 +4189,8 @@ export class RouterService {
       this.store.getChildDispatchExposure(msg.packet.attemptId) === false ? msg.packet.attemptId : null;
     if (expose) {
       if (msg.type !== "attempt.assign" || !this.workerCanExposeChildDispatch(workerId, msg.packet.taskId)) return false;
+      const slot = this.store.getChildSlot(msg.packet.taskId);
+      if (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot))) return false;
       this.store.setChildDispatchExposure(expose, true);
     }
     const sent = this.transport.send(workerId, msg);
