@@ -184,3 +184,19 @@ credential unique to each Worker; deploy only with trusted Workers and trusted
 plugins. Return only non-secret advice appropriate for the assigned Worker.
 Advice is never a permission grant, approval, verification evidence or a
 task input update. The lookup does not schedule or consume a start.
+
+### Results that arrive after failure
+
+A confirmed `FAILED` Attempt stays failed. If its first result arrives late,
+or failure is recorded while the plugin is verifying the result, Router
+rejects the report and retains the inbound message for audit. It does not
+record that message as the Attempt result, change the failure, or release
+dependent children. The same applies to ordinary tasks. Replaying an already
+recorded successful result does not change the outcome.
+
+The explicit reconcile endpoint can recover an unresolved `UNKNOWN`,
+`NEEDS_RECONCILE`, or `DISPATCHING` Attempt. Re-verification operates on a
+result already accepted for a `VERIFYING` task (or returns a previously
+verified result idempotently). Neither endpoint can turn a confirmed failure
+into completion. An authorized retry is a new Attempt under the existing
+limits; a late callback for the old Attempt cannot take its place.

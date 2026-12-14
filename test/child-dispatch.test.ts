@@ -1067,6 +1067,91 @@ describe("one-level child plans through the Router HTTP API", () => {
     } finally { await worker.stop(); await env.close(); tmp.cleanup(); }
   });
 
+  it.each([false, true])("preserves confirmed child failure with no stored result and never releases the dependent (verifier in flight=%s)", async (racing) => {
+    const db = createTempDbPath("axon-child-failed-result-");
+    const plan = [makePlan()[0], makePlan()[2]].map(c => ({ ...c, approvalPrompt: undefined }));
+    let release: (() => void) | undefined;
+    let calls = 0;
+    const choices = { plan, verifyA: true, limits: { maxConcurrent: 1, maxStarts: 2 },
+      async verifyHook() {
+        calls++;
+        if (racing) await new Promise<void>((done) => { release = done; });
+      } };
+    let env = await start(db.dbPath, choices);
+    try {
+      const parent = (await env.admit("failed-result-child")).body.taskId;
+      const [a, c] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [first] = await env.sync();
+      const { taskId, attemptId, inputVersion } = first.packet;
+      await env.api("workers/w/messages", { ...envelope(), type: "attempt.accept", taskId, attemptId,
+        inReplyTo: first.messageId, accepted: true });
+      const result = { ...envelope(), type: "attempt.result", taskId, attemptId, inputVersion,
+        conclusion: "Callback after failure", evidence: [], artifacts: [], unresolved: [] };
+      const send = (m: object) => env.api("workers/w/messages", m);
+      const pending = racing ? send(result) : undefined;
+      if (racing) await waitUntil(() => !!release);
+      await send({ ...envelope(), type: "attempt.status", taskId, attemptId, kind: "failed", error: "Original Worker failure" });
+      const failed = await env.inspect(a.taskId);
+      expect(failed.task).toMatchObject({ status: "FAILED", activeAttemptId: null });
+      expect(failed.attempts[0]).toMatchObject({ status: "FAILED", error: "Original Worker failure", resultJson: null });
+      expect((await env.api("tasks/" + a.taskId + "/reverify", { attemptId, expectedInputVersion: inputVersion })).status).toBe(409);
+      if (racing) release!();
+      const response = await (pending ?? send(result));
+      expect(response.body).toMatchObject({ stage: "rejected", detail: "attempt already confirmed failed" });
+      expect(calls).toBe(racing ? 1 : 0);
+      expect((await send(result)).body.stage).toBe("rejected");
+      expect(await env.sync()).toHaveLength(0);
+      expect((await env.inspect(a.taskId)).attempts[0]).toEqual(failed.attempts[0]);
+      expect((await env.inspect(a.taskId)).messages).toContainEqual(expect.objectContaining({
+        deliveryState: "rejected", payloadJson: expect.stringContaining("Callback after failure"),
+      }));
+      expect((await env.inspect(c.taskId)).attempts).toHaveLength(0);
+      await env.close();
+      env = await start(db.dbPath, choices);
+      expect((await send({ ...result, ...envelope() })).body.stage).toBe("rejected");
+      expect((await env.inspect(c.taskId)).parent.blockers).toContain("dependency:a");
+      expect((await env.inspect(parent)).task.status).toBe("VERIFYING");
+      expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(1);
+      expect(calls).toBe(racing ? 1 : 0);
+    } finally { release?.(); await env.close(); db.cleanup(); }
+  });
+
+  it("does not let delayed evidence or lifecycle messages replace an ordinary failed Attempt or its retry", async () => {
+    const db = createTempDbPath("axon-ordinary-failed-result-");
+    const env = await start(db.dbPath, { plan: [], verifyA: true, noPlan: true });
+    try {
+      const taskId = (await env.admit("failed-result-ordinary")).body.taskId;
+      await env.sync();
+      const [first] = await env.sync();
+      const { attemptId, inputVersion } = first.packet;
+      const send = (m: object) => env.api("workers/w/messages", m);
+      await send({ ...envelope(), type: "attempt.accept", taskId, attemptId, inReplyTo: first.messageId, accepted: true });
+      env.router.onWorkerDisconnect("w");
+      const sync = (await env.api("workers/w/sync", { capabilities: { ...capabilities, supportsQuery: true } })).body as WorkerSyncResponse;
+      const query = sync.pendingMessages.find(m => m.type === "attempt.query");
+      if (!query || query.type !== "attempt.query") throw new Error("Missing reconciliation query");
+      await send({ ...envelope(), type: "attempt.status", taskId, attemptId, kind: "failed", error: "Original ordinary failure" });
+      const result = { inputVersion, conclusion: "Late ordinary result", evidence: [], artifacts: [], unresolved: [] };
+      const reply = { type: "attempt.query_response", attemptId, queryId: query.queryId, inReplyTo: query.messageId,
+        found: true, querySupported: true, state: "completed", result };
+      expect((await send({ ...envelope(), ...reply })).body.stage).toBe("rejected");
+      expect(env.store.getMessage(query.messageId)?.deliveryState).toBe("rejected");
+      expect((await send({ ...envelope(), type: "attempt.status", taskId, attemptId, kind: "started" })).body.stage).toBe("rejected");
+      expect((await env.api("tasks/" + taskId + "/reconcile", { attemptId, outcome: "completed", result })).status).toBe(409);
+      expect((await env.api("tasks/" + taskId + "/retry", { reason: "Operator starts replacement" })).status).toBe(200);
+      const [replacement] = await env.sync();
+      expect(replacement.packet.attemptId).not.toBe(attemptId);
+      expect(replacement.packet.inputVersion).toBe(inputVersion);
+      expect((await send({ ...envelope(), type: "attempt.result", taskId, attemptId, ...result })).body.stage).toBe("rejected");
+      const after = await env.inspect(taskId);
+      expect(after.task.activeAttemptId).toBe(replacement.packet.attemptId);
+      expect(after.attempts.find((row: { attemptId: string }) => row.attemptId === attemptId))
+        .toMatchObject({ status: "FAILED", error: "Original ordinary failure", resultJson: null });
+      expect(after.attempts).toHaveLength(2);
+    } finally { await env.close(); db.cleanup(); }
+  });
+
   it("rejects policy attempts to raise a ceiling, and rejects replaced same-version source results", async () => {
     const tmp = createTempDbPath("axon-child-budget-source-");
     let sourceA: string | undefined;

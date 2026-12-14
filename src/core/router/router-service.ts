@@ -95,6 +95,8 @@ interface ChildDispatchGroup {
   remaining: Map<string, { task: TaskRecord; slot: ChildSlotRecord }>;
 }
 
+const confirmedFailedAttemptDetail = "attempt already confirmed failed";
+
 const DecisionActionKindSchema = z.enum([
   "wait_approval",
   "dispatch_children",
@@ -1628,6 +1630,15 @@ export class RouterService {
       return this.registerWorker(msg);
     }
 
+    // Special async handling for attempt.result and query_response with result
+    if (msg.type === "attempt.result") {
+      return this.handleAttemptResult(workerId, msg, now);
+    }
+
+    if (msg.type === "attempt.query_response" && msg.result) {
+      return this.handleQueryResponseWithResult(workerId, msg, now);
+    }
+
     // Dedup inbound messageId
     const existingInbound = this.store.getMessage(msg.messageId);
     if (existingInbound) {
@@ -1638,15 +1649,6 @@ export class RouterService {
         targetMessageId: msg.messageId,
         stage: "duplicate",
       };
-    }
-
-    // Special async handling for attempt.result and query_response with result
-    if (msg.type === "attempt.result") {
-      return this.handleAttemptResult(workerId, msg, now);
-    }
-
-    if (msg.type === "attempt.query_response" && msg.result) {
-      return this.handleQueryResponseWithResult(workerId, msg, now);
     }
 
     const ack = this.store.transaction((): RouterMessageAck => {
@@ -1707,6 +1709,18 @@ export class RouterService {
           };
         }
         taskId = att.taskId;
+        // A delayed lifecycle message must not reopen a failed assignment before its late result arrives.
+        if (att.status === "FAILED" && (msg.type === "attempt.status" || msg.type === "attempt.request_input" ||
+            msg.type === "attempt.query_response" || msg.type === "attempt.cancel_ack")) {
+          if (!(msg.type === "attempt.status" && msg.kind === "heartbeat")) {
+            this.insertInboundMessageTx(workerId, taskId, attemptId, msg, "rejected", confirmedFailedAttemptDetail, now);
+          }
+          if (msg.type === "attempt.query_response") this.closeFailedAttemptQueryTx(workerId, msg, now);
+          return {
+            messageId: newId("msg"), timestamp: now, type: "message.ack",
+            targetMessageId: msg.messageId, stage: "rejected", detail: confirmedFailedAttemptDetail,
+          };
+        }
       }
 
       // Skip persisting noisy heartbeats into messages table while still processing them
@@ -2113,6 +2127,16 @@ export class RouterService {
     return safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId === msg.queryId;
   }
 
+  private closeFailedAttemptQueryTx(workerId: string, msg: AttemptQueryResponseMessage, now: string): void {
+    const row = this.store.getMessage(msg.inReplyTo);
+    if (row?.direction === "outbound" && row.msgType === "attempt.query" &&
+        row.workerId === workerId && row.attemptId === msg.attemptId &&
+        (row.deliveryState === "pending" || row.deliveryState === "sent") &&
+        safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId === msg.queryId) {
+      this.store.updateMessageDelivery(row.messageId, "rejected", confirmedFailedAttemptDetail, now);
+    }
+  }
+
   private applyQueryResponseWithoutResultTx(
     msg: AttemptQueryResponseMessage,
     now: string,
@@ -2342,12 +2366,14 @@ export class RouterService {
     attempt: AttemptRecord,
     payload: AttemptResultPayload,
   ): { stage: "duplicate" | "rejected"; detail: string } | null {
-    if (attempt.resultJson === null) return null;
+    const failed = attempt.status === "FAILED";
+    if (attempt.resultJson === null) return failed ? { stage: "rejected", detail: confirmedFailedAttemptDetail } : null;
     const saved = safeParseJson<AttemptResultPayload | null>(attempt.resultJson, null);
     const normalized = JSON.parse(JSON.stringify(payload)) as AttemptResultPayload;
     if (saved && isDeepStrictEqual(saved, normalized)) {
       return { stage: "duplicate", detail: "result already recorded for this attempt" };
     }
+    if (failed) return { stage: "rejected", detail: confirmedFailedAttemptDetail };
     // An older, stale report must not preclude first receipt of the current result
     // if the same attempt is still live and owns the newer input.
     if (saved && task.activeAttemptId === attempt.attemptId &&
@@ -2380,7 +2406,16 @@ export class RouterService {
       this.store.updateMessageDelivery(query.inReplyTo, "processed", "found:completed", now);
     };
     const readResultTargetTx = () => {
-      if (this.store.getMessage(msg.messageId)) return { ack: ack("duplicate") };
+      const recorded = this.store.getMessage(msg.messageId);
+      if (recorded) {
+        // A rejected late report stays rejected on exact-message replay. Successful replay is unchanged.
+        if (recorded.direction === "inbound" && recorded.workerId === workerId &&
+            recorded.attemptId === msg.attemptId && recorded.msgType === msg.type &&
+            recorded.deliveryState === "rejected" && recorded.detail === confirmedFailedAttemptDetail) {
+          return { ack: ack("rejected", recorded.detail) };
+        }
+        return { ack: ack("duplicate") };
+      }
       const att = this.store.getAttempt(msg.attemptId);
       const task = att ? this.store.getTask(att.taskId) : undefined;
       if (!att || !task || att.workerId !== workerId ||
@@ -2397,6 +2432,7 @@ export class RouterService {
       if (alreadyRecorded) {
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
         if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();
+        if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeFailedAttemptQueryTx(workerId, query, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
       if (query && (!this.isCurrentChildDispatchQuery(workerId, query) ||
@@ -3350,6 +3386,7 @@ export class RouterService {
       const task = this.store.getTask(taskId)!;
       const att = this.store.getAttempt(req.attemptId)!;
 
+      if (att.status === "FAILED") throw new RouterConflictError(confirmedFailedAttemptDetail);
       const childBefore = this.childLifecycle(taskId);
       const slot = this.store.getChildSlot(taskId);
       // A reverify started before a review must not put the newly queued revision back in VERIFYING.
