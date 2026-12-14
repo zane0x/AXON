@@ -1,10 +1,33 @@
-# One-level child task plans
+# Recursive child task plans (goal trees)
 
 A Router-side DecisionPolicy can propose `dispatch_children` with
 `expectedInputVersion` and a `children` array. Each child has a stable `key`,
 `title`, `goal`, `phase`, `authScope`, and `deliverableSpec`. Set
 `dependsOn` to sibling keys and optionally set `approvalPrompt` for an
 individual child's human gate. Every child is a required deliverable.
+
+Children form a recursive goal tree, for example Project -> Story -> Task ->
+Attempt. A child with `kind: "planning"` is a pure planning node: Workers
+never receive it, and it completes only after every child is satisfied. It
+may carry an inline `children` subtree admitted atomically with the rest of
+the tree, or omit `children` and propose the next level later from its own
+DecisionPolicy triggers (`task_created`, approval, user directive, timer, or
+external event). A `kind: "task"` child (the default) is an executable leaf;
+it is satisfied only when the WorkPlugin independently verifies its current
+result. One subtree finishing never completes an ancestor early.
+
+`dependsOn` references may be a sibling key (`"t"`), a path from the
+submitted plan root (`"/a/t"`, for cross-subtree dependencies such as Story
+B's acceptance task waiting on Story A's test task), or an existing node in
+the same tree by stable task ID (`"task:<taskId>"`, for plans proposed
+later). Dependencies bind to the admitted node and ancestor generations:
+unknown nodes, cross-project references, cycles (including depending on an
+ancestor or your own descendant), out-of-scope nodes, and nested budgets
+above an ancestor ceiling are rejected before anything is written, so a
+rejected tree leaves no partial graph. Revising a planning node with
+substantive input bumps its input version, inactivates its old subtree
+generation, and dependencies bound to that generation stay visibly blocked
+instead of being released by old or new results.
 
 For example, propose A with an approval prompt, B without a dependency, and
 C with `dependsOn: ["a"]`. B can run while A waits. Approving A lets it run;
@@ -16,16 +39,22 @@ the Router completes it only after all required results independently verify
 and any parent completion gate is satisfied.
 
 - The Router admits one immutable, acyclic plan per parent input version,
-  with up to 32 first-level children. Identical proposals reuse the same slots
+  with up to 32 children per level, depth at most 8, and at most 128 nodes
+  per submitted tree. Identical proposals reuse the same slots
   and a conflicting proposal for the same input version is rejected. To
   supersede the graph, send substantive input to the parent; it may then accept a
   new plan with new child task IDs and approval keys.
 - Each child keeps the parent's authorization mode and inherits its forbidden
   actions and Worker requirements. It can only request resources and actions
-  within the parent scope. A child receives its own explicit goal and scope,
-  not the parent's task context. Children cannot propose another graph.
-- Read `GET /api/v1/tasks/:taskId` or use `axon task show` to inspect plan
-  generations, sibling dependencies, verified attempt IDs, and blockers.
+  within the parent scope, transitively up the tree. A child receives its own
+  explicit goal and scope, not the parent's task context. Only planning
+  children can propose another graph, and only within their inherited scope
+  and budget ceilings; leaf children cannot.
+- Read `GET /api/v1/tasks/:taskId` or use `axon task show` to inspect every
+  layer: stable task ID, kind, slash path, parent ID and generation, input
+  version, authorization scope, plan limits and subtree start/concurrency
+  usage, dependency bindings with satisfied state, blockers (including
+  `planning_awaiting_plan`), nested children, and actual Attempts.
   On the child, use its generated current `approvalKey` with the usual
   `axon task approve <childTaskId> --key <approvalKey>`. A parent approval or
   a key from a different generation does not approve a child.
@@ -41,7 +70,7 @@ and any parent completion gate is satisfied.
 
 DecisionPolicy receives a `child_state_changed` trigger on meaningful request,
 approval, and verification transitions, with previous and current child views.
-`ctx.childPlan` shows the current input generation, sibling dependencies,
+`ctx.childPlan` shows the current input generation, child kind/path/satisfied state, dependencies,
 blocking reasons, and verification/attempt identity. Heartbeats and replayed
 requests are not new events. The Router commits the trigger with the state
 change and processes any pending triggers on restart.
@@ -57,7 +86,10 @@ and approval behavior remains unchanged.
 
 A trusted WorkPlugin can put `childPlanLimits: { maxConcurrent: 1,
 maxStarts: 3 }` on the parent's initial TaskPlan. These are ceilings for each
-version of that parent's plan, shared across Workers. A DecisionPolicy can
+version of that parent's plan, shared across Workers. Limits cover the whole
+subtree: a root `maxStarts`/`maxConcurrent`/`startBefore` caps every
+descendant leaf start, and a planning node's own `childPlanLimits` can only
+tighten the ceilings it inherited. A DecisionPolicy can
 propose smaller values through its own `childPlanLimits` field; it cannot
 raise a configured ceiling or grant more starts by resubmitting the graph.
 Without a limit, the corresponding dimension is unchanged.

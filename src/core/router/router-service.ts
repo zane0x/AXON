@@ -80,7 +80,16 @@ import type {
   TaskTriggerRecord,
 } from "../store/types.js";
 
-import { ChildPlanLimitsSchema, ChildPlanSchema, childPlanLimits, normalizeChildPlan, scopeWithin } from "./child-plan.js";
+import { ChildPlanLimitsSchema, ChildPlanSchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
+
+/** A dependency bound at plan admission to one node generation. It releases
+ * only while that exact node and ancestor chain are still current. */
+interface ChildDependencyBinding {
+  ref: string;
+  taskId: string;
+  inputVersion: number;
+  ancestors: Array<{ taskId: string; inputVersion: number }>;
+}
 
 const ChildReviewSnapshotSchema = z.object({
   attemptId: z.string().min(1),
@@ -2898,7 +2907,13 @@ export class RouterService {
 
       const slot = this.store.getChildSlot(taskId);
       const childBefore = slot ? this.childLifecycle(taskId) : null;
-      if (slot) {
+      if (slot && this.isPlanningNode(taskId)) {
+        // Revising a planning node bumps its input version: its old subtree
+        // generation inactivates and dependencies bound to it stay blocked.
+        if (!this.childParentIsCurrent(slot) || task.status === "COMPLETED" || task.activeAttemptId) {
+          throw new RouterConflictError("planning node is not revisable in its current state");
+        }
+      } else if (slot) {
         const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
         if (!this.childParentIsCurrent(slot) || req.substantive || !req.replyToRequestId ||
             pending?.kind !== "clarification" || pending.requestId !== req.replyToRequestId ||
@@ -2945,7 +2960,7 @@ export class RouterService {
 
       this.store.updateTask(taskId, {
         inputVersion: nextVersion,
-        status: isBlockedReopen ? "OPEN" : task.status,
+        status: isBlockedReopen || (req.substantive && this.isPlanningNode(taskId)) ? "OPEN" : task.status,
         contextJson: JSON.stringify({
           ...contextObj,
           ...(isBlockedReopen ? { dispatchBlocked: false } : {}),
@@ -2967,7 +2982,7 @@ export class RouterService {
         req.replyToRequestId,
         now,
       );
-      if (slot && !prepared.outbound) {
+      if (slot && !this.isPlanningNode(taskId) && !prepared.outbound) {
         throw new RouterConflictError("the current Worker attempt cannot accept the clarification");
       }
       if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
@@ -3919,6 +3934,147 @@ export class RouterService {
 
   // ── Scheduler & Supervisor ─────────────────────────────────────────────────
 
+  /** Kind of a tree node, from the authoritative parent plan spec. */
+  private childNodeKind(taskId: string): "task" | "planning" {
+    const slot = this.store.getChildSlot(taskId);
+    if (!slot) return "task";
+    const plan = this.store.getChildPlan(slot.parentTaskId, slot.parentInputVersion);
+    const specs = plan ? safeParseJson<NormalizedChildTaskSpec[]>(plan.specJson, []) : [];
+    return specs.find((spec) => spec.key === slot.childKey)?.kind ?? "task";
+  }
+
+  private isPlanningNode(taskId: string): boolean {
+    return this.childNodeKind(taskId) === "planning";
+  }
+
+  /** Slot chain from this node up to the tree root, nearest first. */
+  private childSlotChain(taskId: string): ChildSlotRecord[] {
+    const chain: ChildSlotRecord[] = [];
+    const seen = new Set<string>();
+    let slot = this.store.getChildSlot(taskId);
+    while (slot && !seen.has(slot.taskId)) {
+      seen.add(slot.taskId);
+      chain.push(slot);
+      slot = this.store.getChildSlot(slot.parentTaskId);
+    }
+    return chain;
+  }
+
+  /** Slash path from the tree root's plan, e.g. "a/t". Root task itself: "". */
+  private childNodePath(taskId: string): string {
+    return this.childSlotChain(taskId).map((slot) => slot.childKey).reverse().join("/");
+  }
+
+  private childTreeRootId(taskId: string): string {
+    const chain = this.childSlotChain(taskId);
+    return chain.length ? chain[chain.length - 1].parentTaskId : taskId;
+  }
+
+  private parseDependencyBindings(slot: ChildSlotRecord): ChildDependencyBinding[] {
+    const raw = safeParseJson<unknown[]>(slot.dependenciesJson, []);
+    return raw.map((entry) => {
+      if (typeof entry === "string") {
+        // Legacy one-level plans stored sibling keys only.
+        const sibling = this.store.listChildSlots(slot.parentTaskId, slot.parentInputVersion)
+          .find((s) => s.childKey === entry);
+        return { ref: entry, taskId: sibling?.taskId ?? "", inputVersion: 1, ancestors: [] };
+      }
+      return entry as ChildDependencyBinding;
+    });
+  }
+
+  /** A node is satisfied when a leaf's current result is independently
+   * verified, or a planning node completed with every child satisfied. */
+  private childNodeSatisfied(taskId: string, seen = new Set<string>()): boolean {
+    if (seen.has(taskId)) return false;
+    seen.add(taskId);
+    const task = this.store.getTask(taskId);
+    if (!task || task.status !== "COMPLETED" || task.activeAttemptId) return false;
+    if (this.verifiedChildAttempt(taskId)) return true;
+    const plan = this.store.getChildPlan(taskId, task.inputVersion);
+    if (!plan) return false;
+    const children = this.store.listChildSlots(taskId, task.inputVersion);
+    return children.length > 0 && children.every((child) => this.childNodeSatisfied(child.taskId, seen));
+  }
+
+  private satisfiedAttemptIds(taskId: string, seen = new Set<string>()): string[] {
+    if (seen.has(taskId)) return [];
+    seen.add(taskId);
+    const verified = this.verifiedChildAttempt(taskId);
+    if (verified) return [verified.attemptId];
+    const task = this.store.getTask(taskId);
+    if (!task) return [];
+    return this.store.listChildSlots(taskId, task.inputVersion)
+      .flatMap((child) => this.satisfiedAttemptIds(child.taskId, seen));
+  }
+
+  private dependencySatisfied(binding: ChildDependencyBinding): boolean {
+    const target = this.store.getTask(binding.taskId);
+    if (!target) return false;
+    // The target itself may be reworked/replanned to a newer input version;
+    // only its current-version satisfaction releases the dependency, never
+    // an old result. Ancestor generations below stay pinned.
+    for (const ancestor of binding.ancestors) {
+      const task = this.store.getTask(ancestor.taskId);
+      if (!task || task.inputVersion !== ancestor.inputVersion ||
+          task.status === "CANCELLED" || task.status === "FAILED") return false;
+    }
+    return this.childNodeSatisfied(binding.taskId);
+  }
+
+  /** Validate a `task:<taskId>` dependency against the existing tree before
+   * anything is written: same project, current generation, no cycle back to
+   * the submitting parent or its ancestors, within the parent's authority. */
+  private validateExternalDependency(parent: TaskRecord, ref: string): void {
+    const targetId = ref.slice("task:".length);
+    const target = this.store.getTask(targetId);
+    if (!target || !this.store.getChildSlot(targetId)) {
+      throw new Error(`unknown dependency '${ref}'`);
+    }
+    if (this.childTreeRootId(targetId) !== this.childTreeRootId(parent.taskId)) {
+      throw new Error(`dependency '${ref}' is outside this goal tree`);
+    }
+    const chain = this.childSlotChain(targetId);
+    for (const slot of chain) {
+      const ancestor = this.store.getTask(slot.parentTaskId);
+      if (!ancestor || ancestor.inputVersion !== slot.parentInputVersion ||
+          ancestor.status === "CANCELLED" || ancestor.status === "FAILED") {
+        throw new Error(`dependency '${ref}' belongs to a superseded plan generation`);
+      }
+    }
+    const forbidden = new Set([parent.taskId,
+      ...this.childSlotChain(parent.taskId).map((slot) => slot.parentTaskId)]);
+    if (forbidden.has(targetId)) throw new Error("cyclic child dependencies");
+    // The target must not already (transitively) wait on the submitting
+    // parent or an ancestor: that parent completes only through this plan.
+    const seen = new Set<string>();
+    const stack = [targetId];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const slot = this.store.getChildSlot(current);
+      if (!slot) continue;
+      for (const binding of this.parseDependencyBindings(slot)) {
+        if (forbidden.has(binding.taskId)) throw new Error("cyclic child dependencies");
+        stack.push(binding.taskId);
+      }
+      // A planning node also waits on its children for completion.
+      const task = this.store.getTask(current);
+      if (task) {
+        for (const child of this.store.listChildSlots(current, task.inputVersion)) {
+          if (forbidden.has(child.taskId)) throw new Error("cyclic child dependencies");
+          stack.push(child.taskId);
+        }
+      }
+    }
+    const parentScope = AuthScopeSchema.parse(JSON.parse(parent.authScopeJson));
+    const targetScope = AuthScopeSchema.parse(JSON.parse(target.authScopeJson));
+    if (!scopeWithin(targetScope, parentScope)) {
+      throw new Error(`dependency '${ref}' exceeds parent authorization`);
+    }
+  }
+
   private admitChildPlanTx(parent: TaskRecord, proposed: ChildTaskSpec[], proposedLimits: ChildPlanLimits,
     source: ChildPlanSource | null, now: string): void {
     const plan = normalizeChildPlan(proposed, AuthScopeSchema.parse(JSON.parse(parent.authScopeJson)));
@@ -3933,34 +4089,157 @@ export class RouterService {
       }
       return;
     }
-    this.store.insertChildPlan({ parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, specJson });
-    this.store.insertChildPlanControl({
-      parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, limits, source,
-    });
-    for (const child of plan) {
-      const taskId = newId("tsk");
-      const approvalKey = child.approvalPrompt ? newId("gate") : null;
-      this.store.insertTask({
-        taskId, pluginName: parent.pluginName, title: child.title, goal: child.goal, phase: child.phase,
-        status: "OPEN", inputVersion: 1, groupKey: null,
-        requiredResourcesJson: parent.requiredResourcesJson,
-        requiredCapabilitiesJson: parent.requiredCapabilitiesJson,
-        authScopeJson: JSON.stringify(child.authScope),
-        contextJson: JSON.stringify({ parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, childKey: child.key }),
-        deliverableSpecJson: JSON.stringify(child.deliverableSpec),
-        activeAttemptId: null, pendingInputRequestJson: null,
-        approvalGateJson: approvalKey ? JSON.stringify({
-          key: approvalKey, prompt: child.approvalPrompt!, requiredForActions: ["dispatch_phase"],
-        } satisfies TaskApprovalGate) : null,
-        approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
+
+    // Validate the whole tree before writing anything: nested budgets must
+    // tighten (never raise) ancestor ceilings, and external dependencies
+    // must resolve inside this project. Admission runs in a savepoint, so a
+    // rejection never leaves half a tree.
+    const effectiveLimits = new Map<string, ChildPlanLimits>();
+    const validateLevel = (nodes: NormalizedChildTaskSpec[], ceiling: ChildPlanLimits) => {
+      for (const node of nodes) {
+        for (const ref of node.dependsOn) {
+          if (ref.startsWith("task:")) this.validateExternalDependency(parent, ref);
+        }
+        if (node.kind === "planning") {
+          const effective = childPlanLimits(ceiling, node.childPlanLimits ?? {});
+          effectiveLimits.set(node.path, effective);
+          if (node.children) validateLevel(node.children, effective);
+        }
+      }
+    };
+    validateLevel(plan, limits);
+
+    interface CreatedNode {
+      spec: NormalizedChildTaskSpec;
+      taskId: string;
+      parentTaskId: string;
+      parentInputVersion: number;
+      parentNode: CreatedNode | null;
+      approvalKey: string | null;
+    }
+    const created: CreatedNode[] = [];
+    const byPath = new Map<string, CreatedNode>();
+
+    const admitLevel = (
+      parentTask: TaskRecord,
+      nodes: NormalizedChildTaskSpec[],
+      levelLimits: ChildPlanLimits,
+      levelSource: ChildPlanSource | null,
+      parentNode: CreatedNode | null,
+    ) => {
+      // Store each level's spec with paths relative to that planning node,
+      // so an identical later proposal to the node itself is idempotent.
+      const specPrefix = parentNode ? parentNode.spec.path + "/" : "";
+      const stripPrefix = (node: NormalizedChildTaskSpec): NormalizedChildTaskSpec => ({
+        ...node,
+        path: node.path.startsWith(specPrefix) ? node.path.slice(specPrefix.length) : node.path,
+        ...(node.children ? { children: node.children.map(stripPrefix) } : {}),
       });
-      this.store.insertChildSlot({ parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion,
-        childKey: child.key, taskId, dependenciesJson: JSON.stringify(child.dependsOn), approvalKey });
-      if (approvalKey) this.insertNotificationTx({
-        idempotencyKey: `child_approval:${taskId}`, taskId, kind: "needs_input",
-        summary: child.approvalPrompt!,
-        details: { parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, childKey: child.key, approvalKey },
+      this.store.insertChildPlan({
+        parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
+        specJson: JSON.stringify(nodes.map(stripPrefix)),
+      });
+      this.store.insertChildPlanControl({
+        parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
+        limits: levelLimits, source: levelSource,
+      });
+      const levelNodes: CreatedNode[] = [];
+      for (const child of nodes) {
+        const taskId = newId("tsk");
+        const approvalKey = child.approvalPrompt ? newId("gate") : null;
+        const hasInlinePlan = child.kind === "planning" && child.children !== undefined;
+        this.store.insertTask({
+          taskId, pluginName: parentTask.pluginName, title: child.title, goal: child.goal, phase: child.phase,
+          status: hasInlinePlan ? "VERIFYING" : "OPEN", inputVersion: 1, groupKey: null,
+          requiredResourcesJson: parentTask.requiredResourcesJson,
+          requiredCapabilitiesJson: parentTask.requiredCapabilitiesJson,
+          authScopeJson: JSON.stringify(child.authScope),
+          contextJson: JSON.stringify({
+            parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
+            childKey: child.key, kind: child.kind,
+            path: (this.childNodePath(parent.taskId) ? `${this.childNodePath(parent.taskId)}/` : "") + child.path,
+          }),
+          deliverableSpecJson: JSON.stringify(child.deliverableSpec),
+          activeAttemptId: null, pendingInputRequestJson: null,
+          approvalGateJson: approvalKey ? JSON.stringify({
+            key: approvalKey, prompt: child.approvalPrompt!,
+            requiredForActions: [child.kind === "planning" ? "dispatch_children" : "dispatch_phase"],
+          } satisfies TaskApprovalGate) : null,
+          approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
+        });
+        const node: CreatedNode = {
+          spec: child, taskId, parentTaskId: parentTask.taskId,
+          parentInputVersion: parentTask.inputVersion, parentNode, approvalKey,
+        };
+        created.push(node);
+        levelNodes.push(node);
+        byPath.set(child.path, node);
+        if (child.kind === "planning") {
+          this.store.setTaskChildPlanLimits(taskId, effectiveLimits.get(child.path) ?? levelLimits);
+        }
+      }
+      for (const node of levelNodes) {
+        if (node.spec.kind === "planning" && node.spec.children) {
+          admitLevel(this.store.getTask(node.taskId)!, node.spec.children,
+            effectiveLimits.get(node.spec.path) ?? levelLimits, null, node);
+        }
+      }
+    };
+    admitLevel(parent, plan, limits, source, null);
+
+    // Slots last, once every node exists, so cross-subtree dependencies bind
+    // to stable task IDs and the exact ancestor generations admitted here.
+    const ancestorBinding = (node: CreatedNode): Array<{ taskId: string; inputVersion: number }> => {
+      const ancestors: Array<{ taskId: string; inputVersion: number }> = [];
+      let current: CreatedNode | null = node;
+      while (current) {
+        ancestors.push({ taskId: current.parentTaskId, inputVersion: current.parentInputVersion });
+        current = current.parentNode;
+      }
+      // Above the submitting parent, keep the existing chain generations.
+      for (const slot of this.childSlotChain(parent.taskId)) {
+        ancestors.push({ taskId: slot.parentTaskId, inputVersion: slot.parentInputVersion });
+      }
+      return ancestors;
+    };
+    for (const node of created) {
+      const bindings: ChildDependencyBinding[] = node.spec.dependsOn.map((ref) => {
+        if (ref.startsWith("task:")) {
+          const targetId = ref.slice("task:".length);
+          const target = this.store.getTask(targetId)!;
+          return {
+            ref, taskId: targetId, inputVersion: target.inputVersion,
+            ancestors: this.childSlotChain(targetId)
+              .map((slot) => ({ taskId: slot.parentTaskId, inputVersion: slot.parentInputVersion })),
+          };
+        }
+        const targetPath = ref.startsWith("/")
+          ? ref.slice(1)
+          : node.spec.path.includes("/")
+            ? `${node.spec.path.slice(0, node.spec.path.lastIndexOf("/"))}/${ref}`
+            : ref;
+        const target = byPath.get(targetPath)!;
+        return { ref, taskId: target.taskId, inputVersion: 1, ancestors: ancestorBinding(target) };
+      });
+      this.store.insertChildSlot({
+        parentTaskId: node.parentTaskId, parentInputVersion: node.parentInputVersion,
+        childKey: node.spec.key, taskId: node.taskId,
+        dependenciesJson: JSON.stringify(bindings), approvalKey: node.approvalKey,
+      });
+      if (node.approvalKey) this.insertNotificationTx({
+        idempotencyKey: `child_approval:${node.taskId}`, taskId: node.taskId, kind: "needs_input",
+        summary: node.spec.approvalPrompt!,
+        details: {
+          parentTaskId: node.parentTaskId, parentInputVersion: node.parentInputVersion,
+          childKey: node.spec.key, approvalKey: node.approvalKey,
+        },
       }, now);
+      if (node.spec.kind === "planning" && node.spec.children === undefined) {
+        // Event-driven planning: the policy gets a trigger for this node and
+        // may propose the next level; Workers never receive planning nodes.
+        this.enqueueTriggerTx(node.taskId, "task_created", `planning:${node.taskId}:v1`,
+          `Plan ${node.spec.key}`, { kind: "planning_node", path: node.spec.path }, now);
+      }
     }
     this.store.updateTask(parent.taskId, { status: "VERIFYING", updatedAt: now });
   }
@@ -3978,9 +4257,16 @@ export class RouterService {
   }
 
   private childParentIsCurrent(slot: ChildSlotRecord): boolean {
-    const parent = this.store.getTask(slot.parentTaskId);
-    return !!parent && parent.inputVersion === slot.parentInputVersion &&
-      parent.status !== "CANCELLED" && parent.status !== "FAILED" && parent.status !== "COMPLETED";
+    // Every ancestor generation must still be current: superseding or
+    // cancelling any planning ancestor inactivates the whole subtree.
+    for (const link of this.childSlotChain(slot.taskId)) {
+      const parent = this.store.getTask(link.parentTaskId);
+      if (!parent || parent.inputVersion !== link.parentInputVersion ||
+          parent.status === "CANCELLED" || parent.status === "FAILED" || parent.status === "COMPLETED") {
+        return false;
+      }
+    }
+    return true;
   }
 
   private currentChildPlanSource(parent: TaskRecord): ChildPlanSource | null {
@@ -3994,10 +4280,34 @@ export class RouterService {
     };
   }
 
+  /** All descendant slots under one plan generation, across nested plans. */
+  private descendantChildSlots(parentTaskId: string, version: number): ChildSlotRecord[] {
+    const out: ChildSlotRecord[] = [];
+    const seen = new Set<string>();
+    const walk = (taskId: string, planVersion: number) => {
+      for (const slot of this.store.listChildSlots(taskId, planVersion)) {
+        if (seen.has(slot.taskId)) continue;
+        seen.add(slot.taskId);
+        out.push(slot);
+        for (const subPlan of this.store.listChildPlans(slot.taskId)) {
+          walk(slot.taskId, subPlan.parentInputVersion);
+        }
+      }
+    };
+    walk(parentTaskId, version);
+    return out;
+  }
+
   private childPlanCapacity(parentTaskId: string, version: number) {
     const control = this.store.getChildPlanControl(parentTaskId, version);
     const limits = control?.limits ?? {};
-    const dispatches = this.store.listChildPlanDispatches(parentTaskId, version);
+    // Budgets cover the whole subtree: a root maxStarts/maxConcurrent caps
+    // every descendant leaf start, not only direct children.
+    const dispatches = this.descendantChildSlots(parentTaskId, version)
+      .flatMap((slot) => this.store.listAttemptsByTask(slot.taskId).map((attempt) => ({
+        attemptId: attempt.attemptId, taskId: attempt.taskId, workerId: attempt.workerId,
+        status: attempt.status, exposed: this.store.getChildDispatchExposure(attempt.attemptId),
+      })));
     const terminal = new Set<AttemptStatus>(["COMPLETED", "FAILED", "CANCELLED"]);
     const reservations = dispatches.filter((dispatch) => !terminal.has(dispatch.status));
     const used = dispatches.filter((dispatch) => !terminal.has(dispatch.status) || dispatch.exposed !== false).length;
@@ -4009,7 +4319,13 @@ export class RouterService {
   }
 
   private childPlanStartBefore(slot: ChildSlotRecord): string | undefined {
-    return this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion)?.limits.startBefore;
+    // The earliest cutoff on any ancestor plan binds the leaf.
+    let earliest: string | undefined;
+    for (const link of this.childSlotChain(slot.taskId)) {
+      const startBefore = this.store.getChildPlanControl(link.parentTaskId, link.parentInputVersion)?.limits.startBefore;
+      if (startBefore && (!earliest || Date.parse(startBefore) < Date.parse(earliest))) earliest = startBefore;
+    }
+    return earliest;
   }
 
   private childStartWindowClosed(startBefore: string | undefined, now = this.nowFn().getTime()): boolean {
@@ -4017,17 +4333,19 @@ export class RouterService {
   }
 
   private childPlanNewDispatchBlockers(slot: ChildSlotRecord): string[] {
-    const control = this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
-    if (!control) return [];
-    const cutoff = this.childStartWindowClosed(control.limits.startBefore) ? ["start_window_closed"] : [];
-    if (control.limits.maxConcurrent === undefined && control.limits.maxStarts === undefined) return cutoff;
-    const capacity = this.childPlanCapacity(slot.parentTaskId, slot.parentInputVersion);
-    return [
-      ...cutoff,
-      ...(capacity.startsRemaining === 0 ? ["start_budget_exhausted"] : []),
-      ...(capacity.limits.maxConcurrent !== undefined && capacity.concurrencyUsed >= capacity.limits.maxConcurrent
-        ? ["plan_concurrency_limit"] : []),
-    ];
+    const blockers = new Set<string>();
+    for (const link of this.childSlotChain(slot.taskId)) {
+      const control = this.store.getChildPlanControl(link.parentTaskId, link.parentInputVersion);
+      if (!control) continue;
+      if (this.childStartWindowClosed(control.limits.startBefore)) blockers.add("start_window_closed");
+      if (control.limits.maxConcurrent === undefined && control.limits.maxStarts === undefined) continue;
+      const capacity = this.childPlanCapacity(link.parentTaskId, link.parentInputVersion);
+      if (capacity.startsRemaining === 0) blockers.add("start_budget_exhausted");
+      if (capacity.limits.maxConcurrent !== undefined && capacity.concurrencyUsed >= capacity.limits.maxConcurrent) {
+        blockers.add("plan_concurrency_limit");
+      }
+    }
+    return [...blockers];
   }
 
   private workerCanExposeChildDispatch(workerId: string, taskId: string): boolean {
@@ -4108,31 +4426,41 @@ export class RouterService {
 
   private childBlockers(task: TaskRecord, slot: ChildSlotRecord): string[] {
     if (!this.childParentIsCurrent(slot)) return ["parent_inactive_or_superseded"];
-    const parent = this.store.getTask(slot.parentTaskId)!;
     const blockers: string[] = [];
-    const revoked = safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []);
-    const childRevoked = safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []);
-    const parentGate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
     const review = safeParseJson<{ childReviewRework?: { source: string } }>(task.contextJson, {}).childReviewRework;
-    if (review) blockers.push(...this.childReviewPermissionBlockers(task, parent, review.source));
-    if (revoked.includes("dispatch_children") || childRevoked.includes("dispatch_phase")) blockers.push("dispatch_revoked");
-    if (parentGate?.requiredForActions.includes("dispatch_children") &&
-        !safeParseJson<string[]>(parent.approvedKeysJson, []).includes(parentGate.key)) blockers.push("parent_approval_required");
-    if (!scopeWithin(AuthScopeSchema.parse(JSON.parse(task.authScopeJson)), AuthScopeSchema.parse(JSON.parse(parent.authScopeJson)))) {
-      blockers.push("authorization_no_longer_within_parent");
+    if (review) {
+      const parent = this.store.getTask(slot.parentTaskId)!;
+      blockers.push(...this.childReviewPermissionBlockers(task, parent, review.source));
     }
-    if (slot.approvalKey && !safeParseJson<string[]>(task.approvedKeysJson, []).includes(slot.approvalKey)) {
-      blockers.push("approval_required");
+    if (safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []).includes("dispatch_phase")) {
+      blockers.push("dispatch_revoked");
     }
-    const dependencies = safeParseJson<string[]>(slot.dependenciesJson, []);
-    if (dependencies.length) {
-      const siblings = this.store.listChildSlots(slot.parentTaskId, slot.parentInputVersion);
-      for (const key of dependencies) {
-        const dependency = siblings.find((s) => s.childKey === key);
-        if (!dependency || !this.verifiedChildAttempt(dependency.taskId)) blockers.push(`dependency:${key}`);
+    // Walk every ancestor: an unapproved, revoked, out-of-scope, or
+    // dependency-blocked planning ancestor blocks its whole subtree, with
+    // the reason kept explainable on the leaf.
+    for (const link of this.childSlotChain(slot.taskId)) {
+      const parent = this.store.getTask(link.parentTaskId)!;
+      const child = this.store.getTask(link.taskId)!;
+      if (safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []).includes("dispatch_children")) {
+        blockers.push("dispatch_revoked");
+      }
+      const parentGate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
+      if (parentGate?.requiredForActions.includes("dispatch_children") &&
+          !safeParseJson<string[]>(parent.approvedKeysJson, []).includes(parentGate.key)) {
+        blockers.push("parent_approval_required");
+      }
+      if (!scopeWithin(AuthScopeSchema.parse(JSON.parse(child.authScopeJson)),
+          AuthScopeSchema.parse(JSON.parse(parent.authScopeJson)))) {
+        blockers.push("authorization_no_longer_within_parent");
+      }
+      if (link.approvalKey && !safeParseJson<string[]>(child.approvedKeysJson, []).includes(link.approvalKey)) {
+        blockers.push("approval_required");
+      }
+      for (const binding of this.parseDependencyBindings(link)) {
+        if (!this.dependencySatisfied(binding)) blockers.push(`dependency:${binding.ref}`);
       }
     }
-    return blockers;
+    return [...new Set(blockers)];
   }
 
   private childQueryCutoffBlocker(task: TaskRecord, slot: ChildSlotRecord): string[] {
@@ -4143,21 +4471,52 @@ export class RouterService {
   describeChildWork(taskId: string) {
     const slot = this.store.getChildSlot(taskId);
     const plans = this.store.listChildPlans(taskId);
-    const describe = (child: ChildSlotRecord) => {
+    const describe = (child: ChildSlotRecord, seen = new Set<string>()): Record<string, unknown> => {
       const task = this.store.getTask(child.taskId)!;
+      const kind = this.childNodeKind(child.taskId);
       const verifiedAttempt = this.verifiedChildAttempt(child.taskId);
+      const satisfied = this.childNodeSatisfied(child.taskId);
       const recovered = this.adoptedDeliveredResult(task);
       const reviewSnapshot = this.childReviewSnapshot(task);
+      const bindings = this.parseDependencyBindings(child);
+      const awaitingPlan = kind === "planning" && !this.store.getChildPlan(task.taskId, task.inputVersion);
+      const nested = kind === "planning" && !seen.has(child.taskId)
+        ? this.store.listChildSlots(child.taskId, task.inputVersion)
+            .map((grandchild) => describe(grandchild, new Set([...seen, child.taskId])))
+        : undefined;
       return {
-        taskId: child.taskId, key: child.childKey, status: task.status,
-        dependsOn: safeParseJson<string[]>(child.dependenciesJson, []),
-        blockers: verifiedAttempt ? [] : task.status === "CANCELLED" ? ["cancelled"] :
-          task.status === "VERIFYING" ? [...this.childBlockers(task, child), ...this.childQueryCutoffBlocker(task, child), "verification_required"] :
-          [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId
-            ? this.childPlanNewDispatchBlockers(child) : this.childQueryCutoffBlocker(task, child))],
+        taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
+        parentTaskId: child.parentTaskId, parentInputVersion: child.parentInputVersion,
+        status: task.status, inputVersion: task.inputVersion,
+        authScope: safeParseJson(task.authScopeJson, null),
+        ...(kind === "planning"
+          ? { childPlanLimits: this.store.getTaskChildPlanLimits(child.taskId) ?? {},
+              ...this.childPlanCapacity(child.taskId, task.inputVersion) }
+          : {}),
+        dependsOn: bindings.map((binding) => binding.ref),
+        dependencies: bindings.map((binding) => ({
+          ref: binding.ref, taskId: binding.taskId, inputVersion: binding.inputVersion,
+          satisfied: this.dependencySatisfied(binding),
+        })),
+        satisfied,
+        blockers: satisfied ? [] : task.status === "CANCELLED" ? ["cancelled"] : [
+          ...this.childBlockers(task, child),
+          ...(awaitingPlan ? ["planning_awaiting_plan"] : []),
+          ...(task.status === "VERIFYING" && kind === "task"
+            ? [...this.childQueryCutoffBlocker(task, child), "verification_required"]
+            : task.status === "OPEN" && !task.activeAttemptId && kind === "task"
+              ? this.childPlanNewDispatchBlockers(child)
+              : this.childQueryCutoffBlocker(task, child)),
+        ],
         ...(reviewSnapshot ? { reviewSnapshot } : {}),
         lastDispatchChoice: this.store.getLatestChildDispatchChoice?.(task.taskId) ?? null,
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
+        verifiedAttemptIds: this.satisfiedAttemptIds(child.taskId),
+        attempts: this.store.listAttemptsByTask(child.taskId).map((attempt) => ({
+          attemptId: attempt.attemptId, status: attempt.status,
+          dispatchedInputVersion: attempt.dispatchedInputVersion,
+        })),
+        ...(nested !== undefined ? { children: nested } : {}),
         ...(recovered ? { verifiedVia: "delivered_result_recovery" } : {}),
       };
     };
@@ -4172,7 +4531,7 @@ export class RouterService {
         startWindowClosed: this.childStartWindowClosed(
           this.store.getChildPlanControl(taskId, plan.parentInputVersion)?.limits.startBefore,
         ),
-        children: this.store.listChildSlots(taskId, plan.parentInputVersion).map(describe),
+        children: this.store.listChildSlots(taskId, plan.parentInputVersion).map((child) => describe(child)),
       })),
     };
   }
@@ -4184,12 +4543,16 @@ export class RouterService {
     const decision = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
     const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
     const recovered = this.adoptedDeliveredResult(task);
+    const satisfied = this.childNodeSatisfied(task.taskId);
     return {
-      key: slot.childKey, taskId: task.taskId, status: task.status, inputVersion: task.inputVersion,
-      dependsOn: safeParseJson<string[]>(slot.dependenciesJson, []),
-      blockers: this.verifiedChildAttempt(task.taskId) ? [] : [
+      key: slot.childKey, taskId: task.taskId, kind: this.childNodeKind(task.taskId),
+      path: this.childNodePath(task.taskId),
+      status: task.status, inputVersion: task.inputVersion,
+      dependsOn: this.parseDependencyBindings(slot).map((binding) => binding.ref),
+      satisfied,
+      blockers: satisfied ? [] : [
         ...this.childBlockers(task, slot),
-        ...(task.status === "OPEN" && !task.activeAttemptId
+        ...(task.status === "OPEN" && !task.activeAttemptId && this.childNodeKind(task.taskId) === "task"
           ? this.childPlanNewDispatchBlockers(slot) : this.childQueryCutoffBlocker(task, slot)),
       ],
       activeAttemptId: task.activeAttemptId,
@@ -4209,7 +4572,7 @@ export class RouterService {
   }
 
   private childLifecycleKey(view: DecisionPolicyChildView): string {
-    return JSON.stringify([view.inputRequestId, view.approvalPending, view.verification]);
+    return JSON.stringify([view.inputRequestId, view.approvalPending, view.verification, view.satisfied]);
   }
 
   private captureChildLifecycleTx(
@@ -4248,6 +4611,18 @@ export class RouterService {
     return actions.filter((a) => a === "notify" || a === "schedule_timer" || a === "noop");
   }
 
+  private runningPlanningTriggers = new Set<string>();
+
+  private async drainPlanningTriggers(): Promise<void> {
+    for (const trigger of this.store.listPendingTriggers()) {
+      if (!trigger.dedupKey?.startsWith("planning:") || this.runningPlanningTriggers.has(trigger.triggerId) ||
+          this.store.getTriggerByDedupKey(trigger.dedupKey)?.status !== "PENDING") continue;
+      this.runningPlanningTriggers.add(trigger.triggerId);
+      try { await this.evaluateAndApplyTrigger(trigger); }
+      finally { this.runningPlanningTriggers.delete(trigger.triggerId); }
+    }
+  }
+
   private async drainChildLifecycle(): Promise<void> {
     for (const trigger of this.store.listPendingTriggers()) {
       if (trigger.kind !== "child_state_changed" || this.runningChildTriggers.has(trigger.triggerId) ||
@@ -4259,23 +4634,49 @@ export class RouterService {
   }
 
   private completeVerifiedParentsTx(now: string): void {
-    for (const plan of this.store.listActiveChildPlans()) {
-      const parent = this.store.getTask(plan.parentTaskId)!;
-      if (parent.activeAttemptId || safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []).includes("complete_task")) continue;
-      const gate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
-      if (gate?.requiredForActions.includes("complete_task") &&
-          !safeParseJson<string[]>(parent.approvedKeysJson, []).includes(gate.key)) continue;
-      const children = this.store.listChildSlots(parent.taskId, parent.inputVersion);
-      const results = children.map((child) => this.verifiedChildAttempt(child.taskId));
-      if (children.length === 0 || results.some((result) => !result)) continue;
-      this.store.updateTask(parent.taskId, { status: "COMPLETED", updatedAt: now });
-      this.insertNotificationTx({
-        idempotencyKey: `child_plan_verified:${parent.taskId}:v${parent.inputVersion}`, taskId: parent.taskId,
-        kind: "result_ready", summary: "All required child deliverables independently verified",
-        details: { inputVersion: parent.inputVersion, children: children.map((child, i) => ({
-          key: child.childKey, taskId: child.taskId, attemptId: results[i]!.attemptId,
-        })) },
-      }, now);
+    // Fixpoint: completing a planning node can satisfy its parent in the
+    // same pass, so a deep tree aggregates bottom-up without extra ticks.
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const plan of this.store.listActiveChildPlans()) {
+        const parent = this.store.getTask(plan.parentTaskId)!;
+        if (parent.activeAttemptId || safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []).includes("complete_task")) continue;
+        const gate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
+        if (gate?.requiredForActions.includes("complete_task") &&
+            !safeParseJson<string[]>(parent.approvedKeysJson, []).includes(gate.key)) continue;
+        const children = this.store.listChildSlots(parent.taskId, parent.inputVersion);
+        if (children.length === 0 || !children.every((child) => this.childNodeSatisfied(child.taskId))) continue;
+        const before = this.childLifecycle(parent.taskId);
+        this.store.updateTask(parent.taskId, { status: "COMPLETED", updatedAt: now });
+        progressed = true;
+        this.insertNotificationTx({
+          idempotencyKey: `child_plan_verified:${parent.taskId}:v${parent.inputVersion}`, taskId: parent.taskId,
+          kind: "result_ready", summary: "All required child deliverables independently verified",
+          details: { inputVersion: parent.inputVersion, children: children.map((child) => ({
+            key: child.childKey, taskId: child.taskId, kind: this.childNodeKind(child.taskId),
+            attemptId: this.verifiedChildAttempt(child.taskId)?.attemptId ?? null,
+            verifiedAttemptIds: this.satisfiedAttemptIds(child.taskId),
+          })) },
+        }, now);
+        // Let the grandparent policy observe a planning node completing.
+        const slot = this.store.getChildSlot(parent.taskId);
+        if (slot && before && this.plugins.hasDecisionPolicies()) {
+          const after = this.childLifecycle(parent.taskId);
+          if (after) {
+            this.enqueueTriggerTx(slot.parentTaskId, "child_state_changed", newId("child_observation"),
+              `Child ${slot.childKey} changed`, {
+                parentInputVersion: slot.parentInputVersion,
+                childTaskId: parent.taskId,
+                childKey: slot.childKey,
+                stateKey: after.key,
+                attemptId: after.view.activeAttemptId ?? after.view.verification?.attemptId ?? null,
+                previous: before.view,
+                current: after.view,
+              }, now);
+          }
+        }
+      }
     }
   }
 
@@ -4308,7 +4709,7 @@ export class RouterService {
     const byParent = new Map<string, ChildDispatchGroup>();
     for (const task of openTasks) {
       const slot = this.store.getChildSlot(task.taskId);
-      if (!slot || !this.plugins.getWorkPlugin(task.pluginName)?.rankReadyChildren ||
+      if (!slot || this.isPlanningNode(task.taskId) || !this.plugins.getWorkPlugin(task.pluginName)?.rankReadyChildren ||
           this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length) continue;
       // Only replace these same-plan ready positions, never positions owned by other plans or ordinary tasks.
       let group = byParent.get(slot.parentTaskId);
@@ -4425,6 +4826,7 @@ export class RouterService {
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
+        if (this.isPlanningNode(task.taskId)) continue; // planning nodes never reach a Worker
         const slot = this.store.getChildSlot(task.taskId);
         const requiredDynamic = this.requiredDynamicResources(task);
         if (requiredDynamic.length && !this.dynamicDispatchAuthorized(task)) continue;
@@ -5444,7 +5846,8 @@ export class RouterService {
     now: string,
     childReview = false,
   ): TaskTriggerRecord | null {
-    if (!childReview && (!this.plugins.hasDecisionPolicies() || this.store.getChildSlot(taskId))) {
+    if (!childReview && (!this.plugins.hasDecisionPolicies() ||
+        (this.store.getChildSlot(taskId) && !this.isPlanningNode(taskId)))) {
       return null;
     }
     if (dedupKey) {
@@ -5574,9 +5977,14 @@ export class RouterService {
       "wait_approval",
     ];
     const parentPlan = this.store.getChildPlan(task.taskId, task.inputVersion);
+    const planning = this.isPlanningNode(task.taskId);
     if (!hasLiveAttempt && !this.store.getChildSlot(task.taskId)) {
       candidate.push("dispatch_children");
       if (!parentPlan) candidate.push("dispatch_phase", "rework");
+    } else if (!hasLiveAttempt && planning && !parentPlan) {
+      // A planning node may propose the next level; it is never dispatched
+      // to a Worker and cannot complete itself.
+      candidate.push("dispatch_children");
     }
     if (
       task.status === "VERIFYING" &&
@@ -5607,7 +6015,8 @@ export class RouterService {
 
     return candidate.filter(
       (act) => !revoked.has(act) && !gateLockedActions.has(act) &&
-        !(parentPlan && (act === "complete_task" || act === "reverify_result")),
+        !(parentPlan && (act === "complete_task" || act === "reverify_result")) &&
+        !(planning && (act === "complete_task" || act === "dispatch_phase" || act === "rework")),
     );
   }
 
@@ -6363,6 +6772,8 @@ export class RouterService {
     }
 
     if (txOut.needSchedule) {
+      this.schedulePendingTasks();
+      await this.drainPlanningTriggers();
       this.schedulePendingTasks();
     }
   }
