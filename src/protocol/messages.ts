@@ -119,6 +119,7 @@ export const AttemptQueryResponseMessageSchema = z.object({
   inputVersion: z.number().int().positive().optional(),
   lastCheckpointId: z.string().optional(),
   result: AttemptResultPayloadSchema.optional(),
+  decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 
 export const WorkerMessageAckStageSchema = z.enum([

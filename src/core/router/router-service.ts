@@ -16,6 +16,7 @@ import {
   type AttemptResultMessage,
   type AttemptResultPayload,
   type AttemptStatusMessage,
+  type DeliveredResultReceipt,
   AttemptResultPayloadSchema,
   type AdoptDeliveredResultRequest,
   type VerifyDeliveredResultRequest,
@@ -1641,7 +1642,7 @@ export class RouterService {
       return this.handleAttemptResult(workerId, msg, now);
     }
 
-    if (msg.type === "attempt.query_response" && msg.result) {
+    if (msg.type === "attempt.query_response" && msg.result && !msg.decodeFailureReceipt) {
       return this.handleQueryResponseWithResult(workerId, msg, now);
     }
 
@@ -1752,6 +1753,14 @@ export class RouterService {
         }
         return { messageId: newId("msg"), timestamp: now, type: "message.ack",
           targetMessageId: msg.messageId, stage: "rejected", detail: "inactive child attempt" };
+      }
+      if (msg.type === "attempt.query_response" && msg.decodeFailureReceipt &&
+          (msg.result || !msg.found || !msg.querySupported || msg.state !== "failed" ||
+            !this.isCurrentAttemptQuery(workerId, msg))) {
+        const detail = "not a current failed query receipt";
+        this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
+        return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+          targetMessageId: msg.messageId, stage: "rejected", detail };
       }
       const childBefore = msg.type === "attempt.status" && msg.kind === "heartbeat"
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
@@ -2012,7 +2021,15 @@ export class RouterService {
       case "failed":
       case "aborted": {
         const error = msg.error ?? msg.summary ?? msg.kind;
-        if (msg.kind === "failed" && msg.decodeFailureReceipt) this.recordDecodeFailureTx(att, msg, error, now);
+        if (msg.kind === "failed") {
+          if (msg.decodeFailureReceipt && msg.taskId === att.taskId &&
+              (msg.executionHandle === undefined || msg.executionHandle === att.executionHandle)) {
+            this.recordDecodeFailureTx(att, msg.decodeFailureReceipt, msg.messageId, error, now);
+          }
+          if (msg.taskId === att.taskId && this.store.getTask(att.taskId)?.activeAttemptId === att.attemptId) {
+            this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
+          }
+        }
         this.store.updateAttempt(att.attemptId, {
           status: "FAILED",
           error,
@@ -2127,7 +2144,10 @@ export class RouterService {
   }
 
   private isCurrentChildDispatchQuery(workerId: string, msg: AttemptQueryResponseMessage): boolean {
-    if (this.store.getChildDispatchExposure(msg.attemptId) === null) return true;
+    return this.store.getChildDispatchExposure(msg.attemptId) === null || this.isCurrentAttemptQuery(workerId, msg);
+  }
+
+  private isCurrentAttemptQuery(workerId: string, msg: AttemptQueryResponseMessage): boolean {
     const row = this.store.getMessage(msg.inReplyTo);
     if (!row || row.direction !== "outbound" || row.msgType !== "attempt.query" ||
         row.workerId !== workerId || row.attemptId !== msg.attemptId ||
@@ -2271,11 +2291,20 @@ export class RouterService {
           updatedAt: now,
         });
         break;
-      case "failed":
+      case "failed": {
+        const error = "reconcile query reported failed";
+        const marker = msg.decodeFailureReceipt;
+        if (marker && handle === att.executionHandle &&
+            (msg.inputVersion === undefined || msg.inputVersion === marker.inputVersion)) {
+          const query = safeParseJson<AttemptQueryMessage | null>(this.store.getMessage(msg.inReplyTo)?.payloadJson, null);
+          if (query && (query.executionHandle === undefined || query.executionHandle === att.executionHandle)) {
+            this.recordDecodeFailureTx(att, marker, msg.messageId, error, now);
+          }
+        }
         this.store.updateAttempt(att.attemptId, {
           status: "FAILED",
           executionHandle: handle,
-          error: "reconcile query reported failed",
+          error,
           updatedAt: now,
         });
         this.store.updateTask(att.taskId, {
@@ -2284,6 +2313,7 @@ export class RouterService {
           updatedAt: now,
         });
         break;
+      }
       case "unknown":
         this.markAttemptUnknownTx(
           att,
@@ -3100,13 +3130,15 @@ export class RouterService {
       ])).digest("hex") };
   }
 
-  private recordDecodeFailureTx(attempt: AttemptRecord, msg: AttemptStatusMessage, error: string, now: string): void {
+  private recordDecodeFailureTx(
+    attempt: AttemptRecord, marker: DeliveredResultReceipt, messageId: string, error: string, now: string,
+  ): void {
     const task = this.store.getTask(attempt.taskId);
-    const marker = msg.decodeFailureReceipt;
+    const liveStatuses = ["RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE"];
     if (!this.store.insertDeliveredResultRecovery || !this.store.getDeliveredResultRecovery ||
         !this.store.updateDeliveredResultRecovery || !this.store.getAdoptedDeliveredResultRecovery ||
-        !task || !marker || msg.taskId !== task.taskId || task.activeAttemptId !== attempt.attemptId ||
-        !["RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE"].includes(attempt.status) ||
+        !task || task.activeAttemptId !== attempt.attemptId || !liveStatuses.includes(task.status) ||
+        !liveStatuses.includes(attempt.status) ||
         !attempt.executionHandle || attempt.executionHandle !== marker.externalJobId ||
         attempt.resultJson !== null || attempt.dispatchedInputVersion !== marker.inputVersion ||
         attempt.acceptedInputVersion !== marker.inputVersion || task.inputVersion !== marker.inputVersion ||
@@ -3114,12 +3146,13 @@ export class RouterService {
         this.store.getDeliveredResultRecovery(attempt.attemptId)) return;
     const slot = this.store.getChildSlot(task.taskId);
     const parent = slot && this.deliveredResultParent(slot);
-    if (slot && (!parent || !this.childParentIsCurrent(slot))) return;
+    if (slot && (!parent || !this.childParentIsCurrent(slot) ||
+        this.childStartWindowClosed(this.childPlanStartBefore(slot)))) return;
     this.store.insertDeliveredResultRecovery({
       binding: { ...marker, taskId: task.taskId, attemptId: attempt.attemptId, workerId: attempt.workerId,
         ...(parent ? { parent } : {}) },
       taskSnapshotSha256: this.deliveredResultTaskSnapshot(task),
-      originalFailure: { messageId: msg.messageId, error, at: now },
+      originalFailure: { messageId, error, at: now },
       status: "eligible",
     });
   }

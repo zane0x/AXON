@@ -54,6 +54,8 @@ export interface QueryAttemptResult {
   inputVersion?: number;
   lastCheckpointId?: string;
   result?: AttemptResultPayload;
+  /** Original handoff marker, only for a found, query-supported failed execution. Not proof. */
+  decodeFailureReceipt?: DeliveredResultReceipt;
 }
 
 export interface CancelAttemptResult {
