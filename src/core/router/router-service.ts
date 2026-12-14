@@ -70,6 +70,14 @@ import type {
 
 import { ChildPlanLimitsSchema, ChildPlanSchema, childPlanLimits, normalizeChildPlan, scopeWithin } from "./child-plan.js";
 
+const ChildReviewSnapshotSchema = z.object({
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  snapshotSha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
+const childReviewTriggerPrefix = "child_review:";
+
 const DecisionActionKindSchema = z.enum([
   "wait_approval",
   "dispatch_children",
@@ -183,6 +191,7 @@ export interface IngestEventResult {
   taskId: string | null;
   coalesced: boolean;
   routedBySubscription: boolean;
+  reviewReason?: string;
 }
 
 export interface ReverifyAttemptResult {
@@ -520,10 +529,65 @@ export class RouterService {
     return this.routeEvent(preCheck.event, now);
   }
 
+  private async routeChildReview(event: InboundEvent, now: string): Promise<IngestEventResult> {
+    const slot = event.subscriptionKey ? this.store.getChildSlot(event.subscriptionKey) : undefined;
+    const task = slot ? this.store.getTask(slot.taskId) : undefined;
+    const plugin = task ? this.plugins.getWorkPlugin(task.pluginName) : undefined;
+    const parsed = ChildReviewSnapshotSchema.safeParse(event.payload);
+    let reason = !task ? "child_not_found"
+      : !plugin?.onEvent || !plugin.childReviewSources?.includes(event.source) ? "child_review_not_enabled"
+      : !parsed.success ? "invalid_child_review_snapshot"
+      : !this.matchesChildReview(task, parsed.data) ? "stale_child_review" : undefined;
+    let summary: string | undefined;
+    if (!reason && task && plugin?.onEvent) {
+      try {
+        const proposal = await plugin.onEvent(this.buildWorkPluginContext(task), event);
+        if (proposal.action !== "attach_evidence" || proposal.substantive === true || proposal.contextPatch) {
+          reason = "child_review_not_accepted";
+        }
+        else summary = proposal.summary;
+      } catch {
+        reason = "child_review_hook_failed";
+      }
+    }
+
+    const result = this.store.transaction(() => {
+      const stored = this.store.getEventById(event.eventId)!;
+      if (stored.routingStatus !== "PENDING") return { duplicate: true, status: stored.routingStatus, taskId: stored.taskId };
+      const fresh = task ? this.store.getTask(task.taskId) : undefined;
+      if (!reason && (!fresh || !parsed.success || !this.matchesChildReview(fresh, parsed.data))) {
+        reason = "stale_child_review";
+      }
+      const status = reason ? "IGNORED" as const : "ROUTED" as const;
+      const taskId = fresh?.taskId ?? null;
+      this.store.updateEventRouting(event.eventId, status, taskId);
+      if (reason || !fresh || !parsed.success) return { duplicate: false, status, taskId };
+      const trigger = this.enqueueTriggerTx(fresh.taskId, "external_event", childReviewTriggerPrefix + event.eventId,
+        summary ?? event.rawText ?? "Child review", {
+          kind: event.kind, source: event.source, eventId: event.eventId, snapshot: parsed.data, payload: event.payload,
+        }, now, true);
+      return { duplicate: false, status, taskId, trigger };
+    });
+
+    if (result.trigger) {
+      await this.evaluateAndApplyTrigger(result.trigger);
+      await this.flushPendingNotifications();
+    }
+
+    return {
+      duplicate: result.duplicate, routingStatus: result.status, eventId: event.eventId,
+      taskId: result.taskId, coalesced: false, routedBySubscription: !result.duplicate && result.status === "ROUTED",
+      ...(reason && !result.duplicate ? { reviewReason: reason } : {}),
+    };
+  }
+
   private async routeEvent(
     event: InboundEvent,
     now: string,
   ): Promise<IngestEventResult> {
+    // Reserved review events are addressed to a native child and never fall through to task admission.
+    if (event.kind === "axon.child_review") return this.routeChildReview(event, now);
+
     // 1. Subscription routing first (kept separate from grouping)
     const subscribedTaskId = event.subscriptionKey
       ? (this.store.findActiveTaskIdBySubscription(
@@ -3169,6 +3233,16 @@ export class RouterService {
 
       const childBefore = this.childLifecycle(taskId);
       const slot = this.store.getChildSlot(taskId);
+      // A reverify started before a review must not put the newly queued revision back in VERIFYING.
+      const reviewed = slot && safeParseJson<{ childReviewRework?: { snapshot?: ChildReviewSnapshot } }>(
+        task.contextJson, {},
+      ).childReviewRework?.snapshot;
+      if (reviewed && reviewed.attemptId === att.attemptId && reviewed.inputVersion < task.inputVersion) {
+        return {
+          task, attempt: att, idempotent: false,
+          decision: { status: "stale" as const, summary: "Child result superseded by review rework", reasons: ["child_review_rework"] },
+        };
+      }
       if (this.store.getChildPlan(taskId, task.inputVersion)) {
         throw new RouterConflictError("parent completion is owned by the current child plan");
       }
@@ -3477,6 +3551,46 @@ export class RouterService {
     return !!task && task.status !== "CANCELLED" && this.childBlockers(task, slot).length === 0;
   }
 
+  private childReviewSnapshot(task: TaskRecord): ChildReviewSnapshot | null {
+    const slot = this.store.getChildSlot(task.taskId);
+    if (!slot || !this.childParentIsCurrent(slot) || task.status !== "VERIFYING" || task.activeAttemptId) return null;
+    const snapshot = this.currentChildPlanSource(task);
+    const attempt = snapshot && this.store.getAttempt(snapshot.attemptId);
+    const status = attempt && safeParseJson<VerificationDecision | null>(attempt.verificationJson, null)?.status;
+    return status === "needs_review" || status === "rejected" ? snapshot : null;
+  }
+
+  private matchesChildReview(task: TaskRecord, snapshot: ChildReviewSnapshot): boolean {
+    const current = this.childReviewSnapshot(task);
+    return !!current && current.inputVersion === snapshot.inputVersion &&
+      current.attemptId === snapshot.attemptId && current.snapshotSha256 === snapshot.snapshotSha256;
+  }
+
+  private childReviewPermissionBlockers(task: TaskRecord, parent: TaskRecord, source: string): string[] {
+    const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    const blockers: string[] = [];
+    if (!plugin?.onEvent || !plugin.childReviewSources?.includes(source)) blockers.push("child_review_not_enabled");
+    for (const record of [task, parent]) {
+      if (safeParseJson<DecisionActionKind[]>(record.revokedActionsJson, []).includes("rework")) blockers.push("rework_revoked");
+      const gate = safeParseJson<TaskApprovalGate | null>(record.approvalGateJson, null);
+      if (gate?.requiredForActions.includes("rework") && !safeParseJson<string[]>(record.approvedKeysJson, []).includes(gate.key)) {
+        blockers.push(record === parent ? "parent_rework_approval_required" : "rework_approval_required");
+      }
+    }
+    return [...new Set(blockers)];
+  }
+
+  private childReviewReworkBlockers(task: TaskRecord, source: string): string[] {
+    const slot = this.store.getChildSlot(task.taskId)!;
+    const parent = this.store.getTask(slot.parentTaskId)!;
+    return [...new Set([
+      ...this.childBlockers(task, slot),
+      ...this.childReviewPermissionBlockers(task, parent, source),
+      // Concurrency is a queue condition, whereas an exhausted start budget cannot be exceeded.
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
+    ])];
+  }
+
   private childBlockers(task: TaskRecord, slot: ChildSlotRecord): string[] {
     if (!this.childParentIsCurrent(slot)) return ["parent_inactive_or_superseded"];
     const parent = this.store.getTask(slot.parentTaskId)!;
@@ -3484,6 +3598,8 @@ export class RouterService {
     const revoked = safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []);
     const childRevoked = safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []);
     const parentGate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
+    const review = safeParseJson<{ childReviewRework?: { source: string } }>(task.contextJson, {}).childReviewRework;
+    if (review) blockers.push(...this.childReviewPermissionBlockers(task, parent, review.source));
     if (revoked.includes("dispatch_children") || childRevoked.includes("dispatch_phase")) blockers.push("dispatch_revoked");
     if (parentGate?.requiredForActions.includes("dispatch_children") &&
         !safeParseJson<string[]>(parent.approvedKeysJson, []).includes(parentGate.key)) blockers.push("parent_approval_required");
@@ -3510,12 +3626,14 @@ export class RouterService {
     const describe = (child: ChildSlotRecord) => {
       const task = this.store.getTask(child.taskId)!;
       const verifiedAttempt = this.verifiedChildAttempt(child.taskId);
+      const reviewSnapshot = this.childReviewSnapshot(task);
       return {
         taskId: child.taskId, key: child.childKey, status: task.status,
         dependsOn: safeParseJson<string[]>(child.dependenciesJson, []),
         blockers: verifiedAttempt ? [] : task.status === "CANCELLED" ? ["cancelled"] :
           task.status === "VERIFYING" ? [...this.childBlockers(task, child), "verification_required"] :
           [...this.childBlockers(task, child), ...(task.status === "OPEN" && !task.activeAttemptId ? this.childPlanNewDispatchBlockers(child) : [])],
+        ...(reviewSnapshot ? { reviewSnapshot } : {}),
         approvalKey: child.approvalKey, verifiedAttemptId: verifiedAttempt?.attemptId ?? null,
       };
     };
@@ -4597,8 +4715,9 @@ export class RouterService {
     summary: string | null,
     payload: Record<string, unknown>,
     now: string,
+    childReview = false,
   ): TaskTriggerRecord | null {
-    if (!this.plugins.hasDecisionPolicies() || this.store.getChildSlot(taskId)) {
+    if (!childReview && (!this.plugins.hasDecisionPolicies() || this.store.getChildSlot(taskId))) {
       return null;
     }
     if (dedupKey) {
@@ -4854,8 +4973,9 @@ export class RouterService {
   ): Promise<void> {
     const payload = safeParseJson<{
       parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string;
-      childObserverGuard?: string;
+      childObserverGuard?: string; snapshot?: ChildReviewSnapshot; source?: string; eventId?: string;
     }>(trigger.payloadJson, {});
+    const isChildReview = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix) === true;
     const isChildEvent = trigger.kind === "child_state_changed";
     const isChildTimer = trigger.kind === "timer_expired" && typeof payload.childObserverGuard === "string";
     const observer = isChildEvent || isChildTimer;
@@ -4863,7 +4983,7 @@ export class RouterService {
     if (
       !initialTask ||
       initialTask.status === "CANCELLED" ||
-      (initialTask.status === "COMPLETED" && !isChildEvent)
+      (initialTask.status === "COMPLETED" && !isChildEvent && !isChildReview)
     ) {
       this.store.updateTriggerStatus(
         trigger.triggerId,
@@ -4875,6 +4995,21 @@ export class RouterService {
     }
 
     const ctx = this.buildDecisionPolicyContext(trigger, initialTask);
+    const reviewSnapshot = isChildReview ? ChildReviewSnapshotSchema.safeParse(payload.snapshot) : null;
+    const reviewSource = typeof payload.source === "string" ? payload.source : "";
+    if (isChildReview && (!reviewSnapshot?.success || !this.matchesChildReview(initialTask, reviewSnapshot.data))) {
+      this.recordDecisionAuditTx({
+        actionKey: null, triggerId: trigger.triggerId, taskId: initialTask.taskId, policyName: "(none)",
+        triggerKind: trigger.kind, inputVersion: initialTask.inputVersion, proposedAction: "noop",
+        status: "stale", reason: "stale_child_review", payloadJson: trigger.payloadJson, error: null,
+      }, "PROCESSED", null, this.nowIso());
+      return;
+    }
+    if (isChildReview) {
+      const blockers = this.childReviewReworkBlockers(initialTask, reviewSource);
+      ctx.allowedActions = [...(ctx.allowedActions.includes("noop") ? ["noop" as const] : []),
+        ...(blockers.length === 0 ? ["rework" as const] : [])];
+    }
     const initialPlanSource = this.currentChildPlanSource(initialTask);
     const initialGuard = observer ? this.childObserverGuard(initialTask) : undefined;
     if (observer) {
@@ -4897,6 +5032,14 @@ export class RouterService {
     const allowedObserverActions = observer ? [...ctx.allowedActions] : null;
     const policy = this.plugins.matchDecisionPolicy(ctx);
     if (!policy) {
+      if (isChildReview) {
+        this.recordDecisionAuditTx({
+          actionKey: null, triggerId: trigger.triggerId, taskId: initialTask.taskId, policyName: "(none)",
+          triggerKind: trigger.kind, inputVersion: initialTask.inputVersion, proposedAction: "noop",
+          status: "rejected", reason: "no_matching_child_review_policy", payloadJson: trigger.payloadJson, error: null,
+        }, "PROCESSED", null, this.nowIso());
+        return;
+      }
       this.store.updateTriggerStatus(
         trigger.triggerId,
         "PROCESSED",
@@ -5000,7 +5143,7 @@ export class RouterService {
       if (
         !freshTask ||
         freshTask.status === "CANCELLED" ||
-        (freshTask.status === "COMPLETED" && !isChildEvent)
+        (freshTask.status === "COMPLETED" && !isChildEvent && !isChildReview)
       ) {
         this.recordDecisionAuditTx(
           {
@@ -5020,6 +5163,15 @@ export class RouterService {
           null,
           now,
         );
+        return { outcome: "done" as const, needSchedule: false };
+      }
+
+      if (isChildReview && (!reviewSnapshot?.success || !this.matchesChildReview(freshTask, reviewSnapshot.data))) {
+        this.recordDecisionAuditTx({
+          actionKey: null, triggerId: trigger.triggerId, taskId: freshTask.taskId, policyName: policy.name,
+          triggerKind: trigger.kind, inputVersion: freshTask.inputVersion, proposedAction: proposal.action,
+          status: "stale", reason: "stale_child_review", payloadJson: trigger.payloadJson, error: null,
+        }, "PROCESSED", null, now);
         return { outcome: "done" as const, needSchedule: false };
       }
 
@@ -5076,7 +5228,10 @@ export class RouterService {
         return { outcome: "done" as const, needSchedule: false };
       }
 
-      const freshAllowed = observer
+      const reviewBlockers = isChildReview ? this.childReviewReworkBlockers(freshTask, reviewSource) : [];
+      const freshAllowed = isChildReview
+        ? ctx.allowedActions.filter((action) => action === "noop" ? this.computeAllowedActions(freshTask, latestAttempt).includes("noop") : reviewBlockers.length === 0)
+        : observer
         ? allowedObserverActions!
         : this.computeAllowedActions(freshTask, latestAttempt);
       if (!freshAllowed.includes(proposal.action)) {
@@ -5090,8 +5245,9 @@ export class RouterService {
             inputVersion: freshTask.inputVersion,
             proposedAction: proposal.action,
             status: "rejected",
-            reason: `action_not_allowed:${proposal.action}`,
-            payloadJson: JSON.stringify(proposal),
+            reason: isChildReview && proposal.action === "rework" && reviewBlockers.length > 0
+              ? reviewBlockers.join(",") : `action_not_allowed:${proposal.action}`,
+            payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload } : proposal),
             error: `allowedActions=${JSON.stringify(freshAllowed)}`,
           },
           "PROCESSED",
@@ -5287,7 +5443,11 @@ export class RouterService {
               ...ctxObj,
               reworkInstructions: proposal.reworkInstructions,
               reworkHistory: history,
+              ...(isChildReview ? {
+                childReviewRework: { source: reviewSource, eventId: payload.eventId, snapshot: reviewSnapshot?.data },
+              } : {}),
             }),
+            ...(isChildReview ? { inputVersion: freshTask.inputVersion + 1 } : {}),
             status: "OPEN",
             updatedAt: now,
           });
@@ -5375,7 +5535,7 @@ export class RouterService {
           proposedAction: proposal.action,
           status: "applied",
           reason: proposal.reason,
-          payloadJson: JSON.stringify(proposal),
+          payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload, blockers: reviewBlockers } : proposal),
           error: null,
         },
         "PROCESSED",

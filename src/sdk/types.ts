@@ -117,6 +117,8 @@ export interface VerificationDecision {
 export interface WorkPlugin {
   readonly name: string;
   readonly requiresVerification?: boolean;
+  /** Opt in to authenticated axon.child_review events from these source labels. onEvent must accept each review. */
+  readonly childReviewSources?: readonly string[];
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;

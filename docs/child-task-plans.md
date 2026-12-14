@@ -80,3 +80,28 @@ Attempt, parent input version, and a hash of the result/verification snapshot.
 The Router confirms that exact snapshot is still current when admitting the
 plan, including when a newer Attempt replaces it without changing the input
 version.
+
+## Send review feedback to a native child
+
+A WorkPlugin may set `childReviewSources` to opt in to specific source labels and use
+`onEvent` to accept individual reviews with `{ action: "attach_evidence" }`. This
+does not allow a context patch, a graph change, or an authorization change. Source
+labels select plugin behavior; they are not credentials. The existing Router bearer
+credential still controls HTTP access. Give it only to trusted callers.
+
+Read `parent.reviewSnapshot` from `GET /api/v1/tasks/<child-id>` while that child
+is awaiting independent verification. On the existing `POST /api/v1/events`
+endpoint submit a unique `eventId`, a configured `source`, `kind: "axon.child_review"`,
+`subscriptionKey: "<child-id>"`, and the snapshot (`attemptId`, `inputVersion`,
+`snapshotSha256`) in `payload`. The payload can include review comments for the
+plugin and policy. Raw comments are not automatically sent to a Worker.
+
+`ROUTED` means the WorkPlugin accepted the review and queued a decision; it does
+not mean that rework was approved or dispatched. The child's `decisions` show
+the policy outcome and reasons, and its `attempts` show actual dispatch. The
+child's policy sees an `external_event` and may propose `rework` with instructions
+only when the current result, approval, scope, and remaining start budget allow
+it. A temporary concurrency limit queues an approved revision. Rework advances
+the input version on the same child, preserves its scope and dependencies, and
+requires an independently verified new result before dependents can run. Parent
+lifecycle observers remain read-only.
