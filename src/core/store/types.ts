@@ -288,6 +288,17 @@ export interface ChildSlotRecord {
   approvalKey: string | null;
 }
 
+export interface ChildDispatchChoice {
+  attemptId: string;
+  taskId: string;
+  parentInputVersion: number;
+  selectedKey: string;
+  readyKeys: string[];
+  preferredKeys: string[];
+  mode: "plugin" | "fifo" | "fallback" | "fairness";
+  reason: string;
+}
+
 export interface Store {
   transaction<T>(fn: () => T): T;
   close(): void;
@@ -346,6 +357,9 @@ export interface Store {
   getChildPlanControl(parentTaskId: string, parentInputVersion: number): ChildPlanControl | undefined;
   listChildPlanDispatches(parentTaskId: string, parentInputVersion: number): ChildPlanDispatch[];
   recordChildDispatch(attemptId: string): void;
+  /** Optional audit capability; stores without it keep FIFO scheduling. */
+  recordChildDispatchChoice?(choice: ChildDispatchChoice): void;
+  getLatestChildDispatchChoice?(taskId: string): ChildDispatchChoice | undefined;
   getChildDispatchExposure(attemptId: string): boolean | null;
   setChildDispatchExposure(attemptId: string, exposed: boolean): void;
   getChildSlot(taskId: string): ChildSlotRecord | undefined;

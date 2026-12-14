@@ -121,6 +121,8 @@ export interface WorkPlugin {
   readonly requiresVerification?: boolean;
   /** Opt in to authenticated axon.child_review events from these source labels. onEvent must accept each review. */
   readonly childReviewSources?: readonly string[];
+  /** Synchronous, side-effect-free preference among children the Router currently considers ready. */
+  rankReadyChildren?(ctx: ChildDispatchOrderContext): ChildDispatchPreference;
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;
@@ -207,6 +209,28 @@ export interface DecisionPolicyChildView {
     attemptId: string;
     status: VerificationDecision["status"];
   } | null;
+}
+
+/** A read-only scheduling snapshot for one current native child plan. */
+export interface ChildDispatchOrderContext {
+  readonly parentTaskId: string;
+  readonly parentInputVersion: number;
+  readonly children: ReadonlyArray<Readonly<Omit<DecisionPolicyChildView, "dependsOn" | "blockers" | "verification">> & {
+    readonly dependsOn: readonly string[];
+    readonly blockers: readonly string[];
+    readonly verification: Readonly<NonNullable<DecisionPolicyChildView["verification"]>> | null;
+  }>;
+  readonly limits: Readonly<ChildPlanLimits>;
+  readonly startsRemaining: number | null;
+  readonly concurrencyUsed: number;
+  /** Only these keys may be ranked. Matching Workers and all dispatch guards are checked separately. */
+  readonly readyKeys: readonly string[];
+}
+
+/** Unlisted ready keys remain eligible in their original queue order. */
+export interface ChildDispatchPreference {
+  readonly order: readonly string[];
+  readonly reason: string;
 }
 
 export interface DecisionPolicyContext {

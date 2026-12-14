@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
+import { definePlugin, type ChildTaskSpec, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -16,7 +16,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -25,9 +25,11 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
       if (choices.notify) ctx.registerNotifier({ name: "test-inbox", notify: choices.notify });
       ctx.registerWorkPlugin({
         name: "test-work",
-        matches: (event) => event.kind === "goal",
+        matches: (event) => event.kind === "goal" || event.kind === "ordinary",
         deriveGroupKey: () => undefined,
-        createInitialPlan: () => ({ childPlanLimits: choices.limits, title: "Parent", goal: "Parent", phase: "plan", authScope: scope,
+        ...(choices.rank && { rankReadyChildren: choices.rank }),
+        createInitialPlan: (event) => ({ childPlanLimits: choices.limits,
+          title: event.kind === "ordinary" ? "Ordinary" : "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
         ...(choices.review && { childReviewSources: ["reviewer"], onEvent: () => ({ action: "attach_evidence" as const }) }),
         async verifyResult(ctx) {
@@ -44,7 +46,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
             return choices.observe?.(ctx) ?? { ...base, action: "noop" };
           }
           if (ctx.task.parent && ctx.trigger.kind === "external_event") return choices.review?.(ctx) ?? { ...base, action: "noop" };
-          if (!choices.noPlan && (!choices.deferPlan || ctx.trigger.kind === "worker_result") && ctx.allowedActions.includes("dispatch_children")) {
+          if (ctx.task.title !== "Ordinary" && !choices.noPlan && (!choices.deferPlan || ctx.trigger.kind === "worker_result") && ctx.allowedActions.includes("dispatch_children")) {
             await choices.planChoice?.(ctx);
             return { ...base, action: "dispatch_children", children: choices.plan, childPlanLimits: choices.requested, idempotencyKey: "same-policy-key" };
           }
@@ -776,6 +778,152 @@ describe("one-level child plans through the Router HTTP API", () => {
       const out = await env.inspect(parent);
       expect(out.childPlans).toHaveLength(0);
       expect(out.decisions).toContainEqual(expect.objectContaining({ status: "rejected", error: expect.stringContaining("startBefore") }));
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("prefers newly unblocked critical-path children after reconnect and restart, without starving unlisted work", async () => {
+    const tmp = createTempDbPath("axon-child-priority-restart-");
+    const plan: ChildTaskSpec[] = [...makePlan().map(c => ({ ...c, approvalPrompt: undefined })),
+      { ...makePlan()[1], key: "d", title: "D", dependsOn: ["c"] }];
+    const choices = { plan, verifyA: true, limits: { maxConcurrent: 1, maxStarts: 4 },
+      rank(ctx: ChildDispatchOrderContext): ChildDispatchPreference {
+        const ready = new Set(ctx.readyKeys);
+        const critical = ["c", "d"].find(k => ready.has(k));
+        return { order: critical ? [critical] : [], reason: critical ? "Unblock the next dependent" : "Default" };
+      } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("ranked-goal")).body.taskId;
+      const [a, b, c, d] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [first] = await env.sync();
+      expect(first.packet.taskId).toBe(a.taskId);
+      env.store.setWorkerOnline("w", false, new Date().toISOString());
+      await env.complete(first);
+      expect((await env.inspect(b.taskId)).attempts).toHaveLength(0);
+      expect((await env.inspect(c.taskId)).attempts).toHaveLength(0);
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      await env.sync();
+      const [critical] = await env.sync();
+      expect(critical.packet.taskId).toBe(c.taskId);
+      expect((await env.inspect(c.taskId)).parent.lastDispatchChoice).toMatchObject({
+        attemptId: critical.packet.attemptId, selectedKey: "c", mode: "plugin",
+        readyKeys: ["b", "c"], preferredKeys: ["c"], reason: "Unblock the next dependent",
+      });
+      await env.complete(critical);
+      const [dependent] = await env.sync();
+      expect(dependent.packet.taskId).toBe(d.taskId);
+      await env.complete(dependent);
+      const [remaining] = await env.sync();
+      expect(remaining.packet.taskId).toBe(b.taskId);
+      await env.complete(remaining);
+      expect((await env.admit("ranked-goal")).body.duplicate).toBe(true);
+      for (const child of [a, b, c, d]) expect((await env.inspect(child.taskId)).attempts).toHaveLength(1);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["unknown", "duplicate", "throws"])("falls back to the original ready order if the hook %s", async (failure) => {
+    const tmp = createTempDbPath("axon-child-rank-invalid-");
+    const plan = makePlan().slice(0, 2).map(c => ({ ...c, approvalPrompt: undefined }));
+    const env = await start(tmp.dbPath, { plan, verifyA: true, limits: { maxConcurrent: 1 }, rank() {
+      if (failure === "throws") throw new Error("Fixture failure");
+      return { order: failure === "duplicate" ? ["b", "b"] : ["b", "foreign-plan-child"], reason: "Ignored" };
+    } });
+    try {
+      const parent = (await env.admit("bad-order")).body.taskId;
+      const [a, b] = (await env.inspect(parent)).childPlans[0].children;
+      await env.sync();
+      const [first] = await env.sync();
+      expect(first.packet.taskId).toBe(a.taskId);
+      expect((await env.inspect(a.taskId)).parent.lastDispatchChoice).toMatchObject({
+        selectedKey: "a", mode: "fallback", preferredKeys: [],
+      });
+      expect((await env.inspect(b.taskId)).attempts).toHaveLength(0);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("keeps a blocked child out of the preference and fills slots when the preferred child cannot match", async () => {
+    const tmp = createTempDbPath("axon-child-rank-compatible-");
+    const plan = [...makePlan(), { ...makePlan()[1], key: "d" }];
+    const snapshots: string[][] = [];
+    const env = await start(tmp.dbPath, { plan, verifyA: true, limits: { maxConcurrent: 2 }, rank(ctx) {
+      snapshots.push([...ctx.readyKeys]);
+      return { order: ctx.readyKeys.includes("b") ? ["b"] : [], reason: "Prefer B when a Worker can take it" };
+    } });
+    try {
+      const parent = (await env.admit("rank-with-unmatched")).body.taskId;
+      const [a, b, c, d] = (await env.inspect(parent)).childPlans[0].children;
+      // Give this single candidate fixture requirements not offered by any Worker.
+      env.store.updateTask(b.taskId, { requiredResourcesJson: JSON.stringify(["repo:unavailable"]) });
+      await env.sync();
+      const [eligible] = await env.sync();
+      expect(eligible.packet.taskId).toBe(d.taskId);
+      expect(snapshots.slice(0, 2)).toEqual([["b", "d"], ["d"]]);
+      expect(snapshots.flat()).not.toContain("a");
+      expect(snapshots.flat()).not.toContain("c");
+      for (const child of [a, b, c]) expect((await env.inspect(child.taskId)).attempts).toHaveLength(0);
+      expect((await env.inspect(parent)).childPlans[0].concurrencyUsed).toBe(1);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("does not move a newer ranked plan ahead of an older plan or an intervening ordinary task", async () => {
+    const tmp = createTempDbPath("axon-child-rank-queue-");
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const env = await start(tmp.dbPath, {
+      plan: makePlan().slice(0, 2).map(c => ({ ...c, approvalPrompt: undefined })), verifyA: true,
+      limits: { maxConcurrent: 1 }, now: () => now, rank(ctx) {
+        return { order: ctx.readyKeys.includes("b") ? ["b"] : [], reason: "B is preferred" };
+      },
+    });
+    try {
+      const older = (await env.admit("older")).body.taskId;
+      now = new Date(now.getTime() + 1);
+      const ordinary = (await env.api("events", { eventId: "ordinary", kind: "ordinary", source: "test" })).body.taskId;
+      now = new Date(now.getTime() + 1);
+      const newer = (await env.admit("newer")).body.taskId;
+      const sync = async () => ((await env.api("workers/w/sync", { capabilities: { ...capabilities, maxConcurrency: 2 } }))
+        .body as WorkerSyncResponse).pendingMessages.filter((m): m is AttemptAssignMessage => m.type === "attempt.assign");
+      await sync();
+      const assignments = await sync();
+      const [, olderPreferred] = (await env.inspect(older)).childPlans[0].children;
+      expect(new Set(assignments.map(m => m.packet.taskId))).toEqual(new Set([olderPreferred.taskId, ordinary]));
+      expect((await env.inspect(newer)).childPlans[0].startsUsed).toBe(0);
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it("does not let repeatedly preferred rework starve an unlisted sibling across restart", async () => {
+    const tmp = createTempDbPath("axon-child-rank-fairness-");
+    const plan = makePlan().slice(0, 2).map(c => ({ ...c, approvalPrompt: undefined }));
+    const choices = { plan, verifyA: false, limits: { maxConcurrent: 1, maxStarts: 5 },
+      rank(ctx: ChildDispatchOrderContext): ChildDispatchPreference {
+        return { order: ctx.readyKeys.includes("a") ? ["a"] : [], reason: "Keep iterating on A" };
+      },
+      review(ctx: DecisionPolicyContext): DecisionProposal {
+        return { action: "rework", expectedInputVersion: ctx.task.inputVersion, reason: "Review A", reworkInstructions: "Revise" };
+      } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("fairness-goal")).body.taskId;
+      const [a, b] = (await env.inspect(parent)).childPlans[0].children;
+      for (let pass = 0; pass < 2; pass++) {
+        await env.sync();
+        const [work] = await env.sync();
+        expect(work.packet.taskId).toBe(a.taskId);
+        env.store.setWorkerOnline("w", false, new Date().toISOString());
+        await env.complete(work);
+        expect((await env.api("events", { eventId: "rank-review-" + pass, kind: "axon.child_review", source: "reviewer",
+          subscriptionKey: a.taskId, payload: (await env.inspect(a.taskId)).parent.reviewSnapshot })).body.routingStatus).toBe("ROUTED");
+      }
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      await env.sync();
+      const [fair] = await env.sync();
+      expect(fair.packet.taskId).toBe(b.taskId);
+      expect((await env.inspect(b.taskId)).parent.lastDispatchChoice).toMatchObject({
+        selectedKey: "b", preferredKeys: ["a"], mode: "fairness",
+      });
+      expect((await env.inspect(a.taskId)).attempts).toHaveLength(2);
     } finally { await env.close(); tmp.cleanup(); }
   });
 
