@@ -97,7 +97,7 @@ export interface WorkPluginContext {
   inputVersion: number;
   groupKey?: string;
   context: Record<string, unknown>;
-  parent?: { taskId: string; inputVersion: number; childKey: string };
+  parent?: { taskId: string; inputVersion: number; childKey: string; kind?: "task" | "planning"; path?: string };
   attempts: WorkPluginAttemptView[];
   evidence: EvidenceRef[];
 }
@@ -240,10 +240,16 @@ export interface DecisionPolicyLatestResult {
 export interface DecisionPolicyChildView {
   key: string;
   taskId: string;
+  /** "planning" nodes only plan and aggregate; Workers receive leaf "task" nodes. */
+  kind: "task" | "planning";
+  /** Slash path from the tree root's plan, e.g. "a/t". */
+  path: string;
   status: string;
   inputVersion: number;
   dependsOn: string[];
   blockers: string[];
+  /** Leaf: current result independently verified. Planning: every child satisfied. */
+  satisfied: boolean;
   activeAttemptId: string | null;
   inputRequestId: string | null;
   approvalPending: boolean;
@@ -289,16 +295,36 @@ export interface DecisionPolicyContext {
   latestResult?: DecisionPolicyLatestResult;
 }
 
-/** One required deliverable in a bounded, one-level Router plan. */
+/**
+ * One required node in a bounded, recursive Router goal tree.
+ *
+ * A "task" node (the default) is an executable leaf dispatched to a Worker.
+ * A "planning" node is never dispatched: it either carries an inline
+ * `children` subtree admitted atomically with the rest of the tree, or it
+ * receives its own DecisionPolicy triggers and proposes `dispatch_children`
+ * for the next level later. A planning node completes only after every child
+ * is satisfied; a leaf is satisfied only by independent verification of its
+ * current result.
+ *
+ * `dependsOn` references: a sibling key ("t"), a path from the submitted
+ * plan root ("/a/t", for cross-subtree dependencies), or an existing node in
+ * the same tree by stable task ID ("task:<taskId>"). Dependencies release
+ * only on the bound node's current-version satisfaction.
+ */
 export interface ChildTaskSpec {
   key: string;
   title: string;
   goal: string;
   phase: string;
+  kind?: "task" | "planning";
   dependsOn?: string[];
   authScope: AuthScope;
   deliverableSpec: DeliverableSpec;
   approvalPrompt?: string;
+  /** Inline subtree; planning nodes only. */
+  children?: ChildTaskSpec[];
+  /** Ceilings for this planning node's own plan; can only tighten ancestor limits. */
+  childPlanLimits?: ChildPlanLimits;
 }
 
 export interface DecisionProposal {

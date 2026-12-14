@@ -4,16 +4,11 @@ import type { AuthScope } from "../../protocol/index.js";
 import type { ChildPlanLimits, ChildTaskSpec } from "../../sdk/index.js";
 
 const key = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/);
-export const ChildPlanSchema = z.array(z.object({
-  key,
-  title: z.string().min(1).max(200),
-  goal: z.string().min(1).max(8000),
-  phase: z.string().min(1).max(100),
-  dependsOn: z.array(key).max(32).default([]),
-  authScope: AuthScopeSchema,
-  deliverableSpec: DeliverableSpecSchema,
-  approvalPrompt: z.string().min(1).max(2000).optional(),
-})).min(1).max(32);
+// Dependency references: a sibling key ("t"), a path from the submitted plan
+// root ("/a/t"), or an existing tree node by stable task ID ("task:<taskId>").
+const dependencyRef = z.string().regex(
+  /^([a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}(\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})*|task:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$/,
+);
 
 export const ChildPlanLimitsSchema = z.object({
   maxConcurrent: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -22,6 +17,22 @@ export const ChildPlanLimitsSchema = z.object({
     .refine((value) => Number.isFinite(Date.parse(value)), "invalid absolute start cutoff")
     .transform((value) => new Date(value).toISOString()).optional(),
 }).strict();
+
+const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.lazy(() => z.object({
+  key,
+  title: z.string().min(1).max(200),
+  goal: z.string().min(1).max(8000),
+  phase: z.string().min(1).max(100),
+  kind: z.enum(["task", "planning"]).optional(),
+  dependsOn: z.array(dependencyRef).max(32).default([]),
+  authScope: AuthScopeSchema,
+  deliverableSpec: DeliverableSpecSchema,
+  approvalPrompt: z.string().min(1).max(2000).optional(),
+  children: z.array(childTaskSpecSchema).min(1).max(32).optional(),
+  childPlanLimits: ChildPlanLimitsSchema.optional(),
+}));
+
+export const ChildPlanSchema = z.array(childTaskSpecSchema).min(1).max(32);
 
 export function childPlanLimits(ceiling: ChildPlanLimits, requested: ChildPlanLimits): ChildPlanLimits {
   const limits: ChildPlanLimits = {};
@@ -51,38 +62,115 @@ export function scopeWithin(child: AuthScope, parent: AuthScope): boolean {
     parent.forbiddenActions.every((action) => child.forbiddenActions.includes(action));
 }
 
-export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope) {
+/** A child spec after Router normalization: kind is explicit and nested
+ * planning children are normalized recursively. `path` is relative to the
+ * submitted plan root (for example "a/t"). */
+export interface NormalizedChildTaskSpec extends Omit<ChildTaskSpec, "kind" | "children" | "dependsOn"> {
+  kind: "task" | "planning";
+  dependsOn: string[];
+  path: string;
+  children?: NormalizedChildTaskSpec[];
+}
+
+export const MAX_GOAL_TREE_DEPTH = 8;
+export const MAX_GOAL_TREE_NODES = 128;
+
+export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope): NormalizedChildTaskSpec[] {
   const sorted = (values: string[]) => [...new Set(values)].sort();
-  const plan = children.map((child) => ({
-    ...child,
-    dependsOn: sorted(child.dependsOn ?? []),
-    authScope: {
-      ...child.authScope,
-      allowedResources: sorted(child.authScope.allowedResources),
-      allowedActions: sorted(child.authScope.allowedActions),
-      forbiddenActions: sorted([...parent.forbiddenActions, ...child.authScope.forbiddenActions]),
-    },
-  })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-  const byKey = new Map(plan.map((child) => [child.key, child]));
-  if (byKey.size !== plan.length) throw new Error("duplicate child key");
-  const path = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (id: string) => {
-    if (path.has(id)) throw new Error("cyclic child dependencies");
-    if (visited.has(id)) return;
-    const child = byKey.get(id);
-    if (!child) throw new Error(`unknown dependency '${id}'`);
-    path.add(id);
-    for (const dep of child.dependsOn) visit(dep);
-    path.delete(id);
-    visited.add(id);
-  };
-  for (const child of plan) {
-    if (!scopeWithin(child.authScope, parent)) throw new Error(`child '${child.key}' exceeds parent authorization`);
-    if (child.authScope.allowedActions.some((act) => child.authScope.forbiddenActions.includes(act))) {
-      throw new Error(`child '${child.key}' both allows and forbids an action`);
+  let nodeCount = 0;
+
+  const normalizeLevel = (
+    specs: ChildTaskSpec[],
+    parentScope: AuthScope,
+    parentPath: string,
+    depth: number,
+  ): NormalizedChildTaskSpec[] => {
+    if (depth > MAX_GOAL_TREE_DEPTH) throw new Error("goal tree exceeds maximum depth");
+    const plan = specs.map((child): NormalizedChildTaskSpec => {
+      nodeCount += 1;
+      if (nodeCount > MAX_GOAL_TREE_NODES) throw new Error("goal tree exceeds maximum node count");
+      const kind = child.kind ?? "task";
+      if (kind === "task" && child.children !== undefined) {
+        throw new Error(`child '${child.key}' is not a planning node but declares children`);
+      }
+      if (kind === "task" && child.childPlanLimits !== undefined) {
+        throw new Error(`child '${child.key}' is not a planning node but declares childPlanLimits`);
+      }
+      const path = parentPath ? `${parentPath}/${child.key}` : child.key;
+      const authScope: AuthScope = {
+        ...child.authScope,
+        allowedResources: sorted(child.authScope.allowedResources),
+        allowedActions: sorted(child.authScope.allowedActions),
+        forbiddenActions: sorted([...parentScope.forbiddenActions, ...child.authScope.forbiddenActions]),
+      };
+      if (!scopeWithin(authScope, parentScope)) {
+        throw new Error(`child '${path}' exceeds parent authorization`);
+      }
+      if (authScope.allowedActions.some((act) => authScope.forbiddenActions.includes(act))) {
+        throw new Error(`child '${path}' both allows and forbids an action`);
+      }
+      const { children: nested, ...rest } = child;
+      return {
+        ...rest,
+        kind,
+        path,
+        dependsOn: sorted(child.dependsOn ?? []),
+        authScope,
+        ...(nested !== undefined
+          ? { children: normalizeLevel(nested, authScope, path, depth + 1) }
+          : {}),
+      };
+    }).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    if (new Set(plan.map((child) => child.key)).size !== plan.length) {
+      throw new Error("duplicate child key");
     }
-    visit(child.key);
-  }
+    return plan;
+  };
+
+  const plan = normalizeLevel(children, parent, "", 1);
+
+  // Resolve in-tree dependency references and reject cycles. A planning node
+  // also depends on each of its children for completion, so containment edges
+  // participate in cycle detection (depending on your own descendant, or on
+  // an ancestor, can never be satisfied).
+  const byPath = new Map<string, NormalizedChildTaskSpec>();
+  const collect = (nodes: NormalizedChildTaskSpec[]) => {
+    for (const node of nodes) {
+      byPath.set(node.path, node);
+      if (node.children) collect(node.children);
+    }
+  };
+  collect(plan);
+
+  const resolveRef = (node: NormalizedChildTaskSpec, ref: string): string | null => {
+    if (ref.startsWith("task:")) return null; // existing node, checked by the Router
+    if (ref.startsWith("/")) {
+      const target = ref.slice(1);
+      if (!byPath.has(target)) throw new Error(`unknown dependency '${ref}'`);
+      return target;
+    }
+    const parentPath = node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : "";
+    const target = parentPath ? `${parentPath}/${ref}` : ref;
+    if (!byPath.has(target)) throw new Error(`unknown dependency '${ref}'`);
+    return target;
+  };
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (path: string) => {
+    if (visiting.has(path)) throw new Error("cyclic child dependencies");
+    if (visited.has(path)) return;
+    const node = byPath.get(path)!;
+    visiting.add(path);
+    for (const ref of node.dependsOn) {
+      const target = resolveRef(node, ref);
+      if (target !== null) visit(target);
+    }
+    for (const child of node.children ?? []) visit(child.path);
+    visiting.delete(path);
+    visited.add(path);
+  };
+  for (const path of byPath.keys()) visit(path);
+
   return plan;
 }
