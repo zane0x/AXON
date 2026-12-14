@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerAttemptAdviceResponse, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
+import { definePlugin, type ChildTaskSpec, type DeliveredResultBinding, type DeliveredResultProof, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
 import { WorkerClient } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
@@ -17,7 +17,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; verifyOrdinary?: boolean; recovery?: { operatorId: string; authToken: string }; readDelivery?: (binding: DeliveredResultBinding, signal: AbortSignal) => DeliveredResultProof | null | Promise<DeliveredResultProof | null>; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -30,13 +30,14 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
         deriveGroupKey: () => undefined,
         ...(choices.rank && { rankReadyChildren: choices.rank }),
         ...(choices.advice && { getAttemptAdvice: choices.advice }),
+        ...(choices.readDelivery && { readDeliveredResult: choices.readDelivery }),
         createInitialPlan: (event) => ({ childPlanLimits: choices.limits,
           title: event.kind === "ordinary" ? "Ordinary" : "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
         ...(choices.review && { childReviewSources: ["reviewer"], onEvent: () => ({ action: "attach_evidence" as const }) }),
         async verifyResult(ctx) {
           if (ctx.parent?.childKey === "a") await choices.verifyHook?.();
-          const verified = ctx.parent ? ctx.parent.childKey !== "a" || choices.verifyA : false;
+          const verified = ctx.parent ? ctx.parent.childKey !== "a" || choices.verifyA : choices.verifyOrdinary === true;
           return { status: verified ? "verified" : "needs_review", summary: "Independent review", reasons: [] };
         },
       });
@@ -58,7 +59,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
     },
   }));
   const router = new RouterService({ store, plugins, allowedWorkers: ["w", "w2"], now: choices.now });
-  const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token" });
+  const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token", resultRecovery: choices.recovery });
   const addr = await server.start();
   const api = async (path: string, data?: object) => {
     const r = await fetch(addr.url + "/api/v1/" + path, {
@@ -82,6 +83,34 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
     },
     close: async () => { await server.stop(); store.close(); },
   };
+}
+
+const receiptOperator = { operatorId: "fixture-operator", authToken: "synthetic-recovery-operator-token-0001" };
+const originalBytes = Buffer.from("immutable synthetic receipt body");
+const receiptSha = crypto.createHash("sha256").update(originalBytes).digest("hex");
+const recoveryRequest = { requestId: "recover-one", expectedInputVersion: 1, reason: "Decoder repaired" };
+const adoptRequest = { ...recoveryRequest, verifiedSha256: receiptSha, reason: "Adopt verified original delivery" };
+const deliveredProof = (binding: DeliveredResultBinding): DeliveredResultProof => ({
+  outcome: "delivered_decode_failure", binding, originalBytes,
+  result: { inputVersion: binding.inputVersion, conclusion: "Decoded immutable original", evidence: [], artifacts: [], unresolved: [] },
+});
+const recoveryApi = async (env: Awaited<ReturnType<typeof start>>, taskId: string, attemptId: string,
+  action?: "verify" | "adopt", data?: object, token = receiptOperator.authToken) => {
+  const r = await fetch(env.url + "/api/v1/recovery/tasks/" + taskId + "/attempts/" + attemptId + (action ? "/" + action : ""), {
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    ...(data ? { method: "POST", body: JSON.stringify(data) } : {}),
+  });
+  return { status: r.status, body: await r.json() };
+};
+async function markDecodeFailure(env: Awaited<ReturnType<typeof start>>, assignment: AttemptAssignMessage, structured = true) {
+  const { taskId, attemptId, inputVersion } = assignment.packet;
+  const externalJobId = "external-job:" + attemptId;
+  await env.api("workers/w/messages", { ...envelope(), type: "attempt.accept", taskId, attemptId,
+    inReplyTo: assignment.messageId, accepted: true, executionHandle: externalJobId });
+  await env.api("workers/w/messages", { ...envelope(), type: "attempt.status", taskId, attemptId, kind: "failed",
+    error: "Original decode error", ...(structured ? { decodeFailureReceipt: {
+      externalJobId, receiptId: "immutable-receipt:" + attemptId, inputVersion, sha256: receiptSha,
+    } } : {}) });
 }
 
 describe("one-level child plans through the Router HTTP API", () => {
@@ -1150,6 +1179,156 @@ describe("one-level child plans through the Router HTTP API", () => {
         .toMatchObject({ status: "FAILED", error: "Original ordinary failure", resultJson: null });
       expect(after.attempts).toHaveLength(2);
     } finally { await env.close(); db.cleanup(); }
+  });
+
+  it.each([false, true])("verifies and explicitly adopts immutable delivery without rerunning or mutating the failed Attempt (child=%s)", async (child) => {
+    const tmp = createTempDbPath("axon-adopt-delivered-");
+    const plan = [makePlan()[0], makePlan()[2]].map(c => ({ ...c, approvalPrompt: undefined }));
+    let reads = 0;
+    const choices = { plan, noPlan: !child, verifyA: true, verifyOrdinary: true, limits: { maxConcurrent: 1, maxStarts: 2 },
+      recovery: receiptOperator, readDelivery(binding: DeliveredResultBinding) {
+        reads++;
+        expect(!!binding.parent).toBe(child);
+        return deliveredProof(binding);
+      } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const parent = (await env.admit("recovery-goal")).body.taskId;
+      await env.sync();
+      const [job] = await env.sync();
+      const { taskId, attemptId } = job.packet;
+      await markDecodeFailure(env, job);
+      const failed = (await env.inspect(taskId)).attempts[0];
+      expect(failed).toMatchObject({ status: "FAILED", error: "Original decode error", resultJson: null });
+      expect((await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest, "test-token")).status).toBe(401);
+      expect((await fetch(env.url + "/api/v1/tasks/" + taskId, {
+        headers: { authorization: "Bearer " + receiptOperator.authToken },
+      })).status).toBe(401);
+      expect((await recoveryApi(env, taskId, attemptId, "adopt", adoptRequest)).status).toBe(409);
+      expect((await recoveryApi(env, taskId, attemptId, "verify", { ...recoveryRequest, result: {} })).status).toBe(400);
+      expect(reads).toBe(0);
+      expect((await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest)).body).toMatchObject({
+        status: "verified", originalFailure: { error: "Original decode error" },
+        request: { by: "fixture-operator", reason: "Decoder repaired" },
+      });
+      expect((await env.inspect(taskId)).task.status).toBe("FAILED");
+      expect((await env.api("workers/w/messages", { ...envelope(), type: "attempt.result", taskId, attemptId,
+        inputVersion: 1, conclusion: "Cannot bypass adoption", evidence: [], artifacts: [], unresolved: [] })).body.stage).toBe("rejected");
+      expect((await env.inspect(taskId)).attempts).toEqual([failed]);
+      expect(await env.sync()).toHaveLength(0);
+      expect((await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest)).body.status).toBe("verified");
+      expect(reads).toBe(1);
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      expect((await recoveryApi(env, taskId, attemptId, "adopt", { ...adoptRequest, verifiedSha256: "f".repeat(64) })).status).toBe(409);
+      expect((await recoveryApi(env, taskId, attemptId, "adopt", adoptRequest)).body).toMatchObject({
+        status: "adopted", adoption: { by: "fixture-operator", reason: "Adopt verified original delivery" },
+      });
+      expect((await recoveryApi(env, taskId, attemptId, "adopt", adoptRequest)).body.status).toBe("adopted");
+      expect(reads).toBe(1);
+      expect((await env.inspect(taskId)).task.status).toBe("COMPLETED");
+      expect((await env.inspect(taskId)).attempts).toEqual([failed]);
+      if (child) {
+        const p = await env.inspect(parent);
+        const [, c] = p.childPlans[0].children;
+        expect(p.childPlans[0].startsUsed).toBe(1);
+        expect((await env.inspect(c.taskId)).attempts).toHaveLength(0);
+        expect((await env.inspect(taskId)).parent.verifiedVia).toBe("delivered_result_recovery");
+        await env.sync();
+        const [dependent] = await env.sync();
+        expect(dependent.packet.taskId).toBe(c.taskId);
+        await env.complete(dependent);
+        expect((await env.inspect(parent)).task.status).toBe("COMPLETED");
+        expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(2);
+        expect((await env.inspect(c.taskId)).attempts).toHaveLength(1);
+      }
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["missing-marker", "wrong-digest", "wrong-binding", "cancel-race", "new-input-race", "disabled", "unapproved", "expired", "provider-refuses", "verifier-rejects", "superseded"])(
+    "does not adopt a delivered result after %s", async (scenario) => {
+      const tmp = createTempDbPath("axon-recovery-denials-");
+      let clock = new Date("2026-03-02T12:00:00.000Z");
+      let release: (() => void) | undefined;
+      const env = await start(tmp.dbPath, { plan: [makePlan()[0], makePlan()[2]], verifyA: scenario !== "verifier-rejects",
+        now: () => clock, limits: { maxConcurrent: 1, maxStarts: 2, startBefore: "2026-03-02T12:01:00Z" },
+        recovery: scenario === "disabled" ? undefined : receiptOperator,
+        async readDelivery(binding) {
+          if (scenario === "cancel-race" || scenario === "new-input-race") await new Promise<void>((done) => { release = done; });
+          if (scenario === "provider-refuses") return null;
+          return { ...deliveredProof(binding),
+            ...(scenario === "wrong-digest" ? { originalBytes: Buffer.from("different bytes") } : {}),
+            ...(scenario === "wrong-binding" ? { binding: { ...binding, externalJobId: "different job" } } : {}) };
+        } });
+      try {
+        const parent = (await env.admit("recovery-denial")).body.taskId;
+        const [a, c] = (await env.inspect(parent)).childPlans[0].children;
+        await env.api("tasks/" + a.taskId + "/approve", { approvalKey: a.approvalKey });
+        await env.sync();
+        const [first] = await env.sync();
+        const { taskId, attemptId } = first.packet;
+        await markDecodeFailure(env, first, scenario !== "missing-marker");
+        const pending = recoveryApi(env, taskId, attemptId, "verify", recoveryRequest);
+        if (scenario === "cancel-race" || scenario === "new-input-race") {
+          await waitUntil(() => !!release);
+          if (scenario === "cancel-race") {
+            expect((await env.api("tasks/" + taskId + "/cancel", { reason: "Stop" })).status).toBe(200);
+          } else {
+            expect((await env.api("tasks/" + parent + "/input", { content: "Revise the parent goal", substantive: true })).status).toBe(200);
+          }
+          release!();
+        }
+        const outcome = await pending;
+        if (["wrong-digest", "wrong-binding", "provider-refuses", "verifier-rejects"].includes(scenario)) expect(outcome.body.status).toBe("rejected");
+        else if (scenario === "cancel-race" || scenario === "new-input-race") expect(outcome.body.status).toBe("stale");
+        else if (scenario === "missing-marker" || scenario === "disabled") expect(outcome.status).toBe(404);
+        else expect(outcome.body.status).toBe("verified");
+        if (scenario === "unapproved") {
+          await env.api("tasks/" + a.taskId + "/revoke", { approvalKeys: [a.approvalKey], reason: "Approval no longer applies" });
+        }
+        if (scenario === "expired") clock = new Date("2026-03-02T12:01:00Z");
+        if (scenario === "superseded") {
+          expect((await env.api("tasks/" + taskId + "/retry", { reason: "Explicit replacement" })).status).toBe(200);
+        }
+        expect((await recoveryApi(env, taskId, attemptId, "adopt", adoptRequest)).status).not.toBe(200);
+        expect((await env.inspect(taskId)).task.status).not.toBe("COMPLETED");
+        expect((await env.inspect(c.taskId)).attempts).toHaveLength(0);
+        expect((await env.inspect(parent)).childPlans[0].startsUsed).toBe(scenario === "superseded" ? 2 : 1);
+      } finally { release?.(); await env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("resumes only the same pending verification after interruption, without adopting it", async () => {
+    const tmp = createTempDbPath("axon-recovery-resume-");
+    let reads = 0;
+    const choices = { plan: [], noPlan: true, verifyA: true, verifyOrdinary: true, recovery: receiptOperator,
+      readDelivery(binding: DeliveredResultBinding) {
+        reads++;
+        if (reads === 1) throw new Error("provider credentials or another private failure");
+        return deliveredProof(binding);
+      } };
+    let env = await start(tmp.dbPath, choices);
+    try {
+      const taskId = (await env.admit("recovery-resume")).body.taskId;
+      await env.sync();
+      const [assignment] = await env.sync();
+      const { attemptId } = assignment.packet;
+      await markDecodeFailure(env, assignment);
+      const first = await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest);
+      expect(first.status).toBe(202);
+      expect(first.body).toMatchObject({ status: "pending", outcomeReason: "receipt_provider_unavailable" });
+      expect(JSON.stringify(first.body)).not.toContain("provider credentials");
+      await env.close();
+      env = await start(tmp.dbPath, choices);
+      expect((await recoveryApi(env, taskId, attemptId)).body.request).toEqual(first.body.request);
+      expect(reads).toBe(1);
+      expect((await recoveryApi(env, taskId, attemptId, "verify", { ...recoveryRequest, requestId: "different" })).status).toBe(409);
+      const verified = await recoveryApi(env, taskId, attemptId, "verify", recoveryRequest);
+      expect(verified.body).toMatchObject({ status: "verified", request: first.body.request });
+      expect(reads).toBe(2);
+      expect((await env.inspect(taskId)).task.status).toBe("FAILED");
+      expect((await env.inspect(taskId)).attempts).toHaveLength(1);
+    } finally { await env.close(); tmp.cleanup(); }
   });
 
   it("rejects policy attempts to raise a ceiling, and rejects replaced same-version source results", async () => {

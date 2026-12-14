@@ -4,6 +4,7 @@ import https from "node:https";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  AdoptDeliveredResultRequestSchema,
   AppendTaskInputRequestSchema,
   ApproveTaskRequestSchema,
   CancelTaskRequestSchema,
@@ -13,6 +14,7 @@ import {
   ReverifyAttemptRequestSchema,
   RevokePermissionRequestSchema,
   type RouterToWorkerMessage,
+  VerifyDeliveredResultRequestSchema,
   WorkerSyncRequestSchema,
   WorkerToRouterMessageSchema,
 } from "../../protocol/index.js";
@@ -30,6 +32,8 @@ export interface HttpWsServerOptions {
   host?: string;
   port?: number;
   authToken: string;
+  /** Default off. This credential is isolated from the shared Router/Worker bearer. */
+  resultRecovery?: { operatorId: string; authToken: string };
   tls?: {
     key: string | Buffer;
     cert: string | Buffer;
@@ -54,6 +58,7 @@ export class HttpWsServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly authToken: string;
+  private readonly resultRecovery?: { operatorId: string; authToken: string };
   private readonly tls?: { key: string | Buffer; cert: string | Buffer };
   private readonly supervisorIntervalMs: number;
 
@@ -70,6 +75,14 @@ export class HttpWsServer {
     this.host = opts.host ?? "127.0.0.1";
     this.requestedPort = opts.port ?? 8787;
     this.authToken = opts.authToken;
+    if (opts.resultRecovery) {
+      const { authToken, operatorId } = opts.resultRecovery;
+      if (!operatorId?.trim() || operatorId.length > 128 || !authToken || authToken.trim() !== authToken ||
+          Buffer.byteLength(authToken) < 32 || authToken === opts.authToken.trim()) {
+        throw new Error("Delivered result recovery requires a distinct operator credential and operator ID");
+      }
+      this.resultRecovery = { operatorId: operatorId.trim(), authToken };
+    }
     this.tls = opts.tls;
     this.supervisorIntervalMs = opts.supervisorIntervalMs ?? 0;
 
@@ -185,7 +198,7 @@ export class HttpWsServer {
     return true;
   }
 
-  private isAuthorized(req: http.IncomingMessage): boolean {
+  private isAuthorized(req: http.IncomingMessage, token = this.authToken): boolean {
     const header = req.headers.authorization;
     if (!header || !header.startsWith("Bearer ")) {
       return false;
@@ -194,7 +207,7 @@ export class HttpWsServer {
     if (!provided) return false;
     const expectedHash = crypto
       .createHash("sha256")
-      .update(this.authToken)
+      .update(token)
       .digest();
     const providedHash = crypto
       .createHash("sha256")
@@ -353,6 +366,53 @@ export class HttpWsServer {
         ok: true,
         serverInstanceId: this.router.serverInstanceId,
       });
+      return;
+    }
+
+    const recovery = /^\/api\/v1\/recovery\/tasks\/([^/]+)\/attempts\/([^/]+)(?:\/(verify|adopt))?$/.exec(url.pathname);
+    if (recovery) {
+      res.setHeader("Cache-Control", "no-store");
+      if (!this.resultRecovery) {
+        sendJson(res, 404, { error: "not found" });
+        return;
+      }
+      if (!this.isAuthorized(req, this.resultRecovery.authToken)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      try {
+        let taskId: string, attemptId: string;
+        try { taskId = decodeURIComponent(recovery[1]); attemptId = decodeURIComponent(recovery[2]); }
+        catch { sendJson(res, 400, { error: "invalid recovery assignment" }); return; }
+        if (url.search) { sendJson(res, 400, { error: "unexpected recovery query" }); return; }
+        const action = recovery[3];
+        if (method === "GET" && !action) {
+          sendJson(res, 200, this.router.getDeliveredResultRecovery(taskId, attemptId));
+          return;
+        }
+        if (method === "POST" && action) {
+          let body: unknown;
+          try { body = await readJsonBody(req, 8_192); }
+          catch { sendJson(res, 400, { error: "invalid recovery body" }); return; }
+          if (action === "verify") {
+            const parsed = VerifyDeliveredResultRequestSchema.safeParse(body);
+            if (!parsed.success) { sendJson(res, 400, { error: "invalid verification request" }); return; }
+            const record = await this.router.verifyDeliveredResult(taskId, attemptId, parsed.data, this.resultRecovery.operatorId);
+            sendJson(res, record.status === "pending" ? 202 : 200, record);
+            return;
+          }
+          const parsed = AdoptDeliveredResultRequestSchema.safeParse(body);
+          if (!parsed.success) { sendJson(res, 400, { error: "invalid adoption request" }); return; }
+          const record = this.router.adoptDeliveredResult(taskId, attemptId, parsed.data, this.resultRecovery.operatorId);
+          sendJson(res, 200, record);
+          return;
+        }
+        sendJson(res, 404, { error: "not found" });
+      } catch (err) {
+        if (err instanceof RouterNotFoundError) sendJson(res, 404, { error: err.message });
+        else if (err instanceof RouterConflictError) sendJson(res, 409, { error: err.message });
+        else sendJson(res, 500, { error: "delivered result recovery unavailable" });
+      }
       return;
     }
 
@@ -628,10 +688,14 @@ function sendJson(
   res.end(payload);
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: http.IncomingMessage, maxBytes = Infinity): Promise<unknown> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let bytes = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.byteLength;
+    if (bytes > maxBytes) { req.resume(); throw new Error("request body too large"); }
+    chunks.push(buffer);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};

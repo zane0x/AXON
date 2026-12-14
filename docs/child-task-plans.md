@@ -200,3 +200,47 @@ result already accepted for a `VERIFYING` task (or returns a previously
 verified result idempotently). Neither endpoint can turn a confirmed failure
 into completion. An authorized retry is a new Attempt under the existing
 limits; a late callback for the old Attempt cannot take its place.
+
+### Optional recovery from an immutable delivered result
+
+A deployment can opt in to two separate operator actions. Keep the feature off
+unless an independent provider integration can confirm a successful delivery
+and a decode-only handoff failure for the same external execution. For the CLI,
+set both `AXON_RECOVERY_OPERATOR_ID` and `AXON_RECOVERY_OPERATOR_TOKEN` on the
+Router, not on Workers. Use a distinct, randomly generated operator credential
+of at least 32 bytes over a protected transport. Programmatic servers use
+`HttpWsServerOptions.resultRecovery`. The shared Worker bearer is not accepted
+on the recovery routes, and the dedicated recovery credential is not accepted
+as the ordinary Router bearer. The configured ID is the audit principal for
+that dedicated credential; the model supports one such principal per server.
+
+1. The Worker must already have accepted the original Attempt and registered its
+   external execution handle. If decoding a delivered result fails, it can pass
+   `decodeFailureReceipt` with `attempt.status/failed` (or as the optional second
+   argument to SDK `reportFailed`). Include `externalJobId`, an immutable
+   `receiptId`, `inputVersion`, and the SHA-256 of the original bytes. Use
+   identifiers, never credentials or signed URLs. The Router saves the original
+   failure and exact assignment and child-plan binding. The marker is an
+   untrusted reference, not proof.
+2. An opt-in trusted WorkPlugin implements `readDeliveredResult(binding, signal)`.
+   It must independently read the same immutable result and establish both
+   successful external delivery and a decode-only failure for the binding.
+   Return the attested binding, original bytes and result decoded from those
+   bytes, or null when proof is unavailable. Never execute or retry the external
+   job in this hook. Router compares the binding and the byte digest and calls
+   the regular WorkPlugin verifier. A caller cannot submit a replacement result.
+3. With the operator credential, POST `{ requestId, expectedInputVersion, reason }`
+   to `/api/v1/recovery/tasks/<taskId>/attempts/<attemptId>/verify`. GET the base
+   path for the audit record. A transient provider failure leaves the same
+   request pending; retry it with the same ID, version and reason after recovery.
+   A verified record does **not** complete the task or start other work.
+4. To adopt, POST `{ requestId, expectedInputVersion, verifiedSha256, reason }`
+   to the same base path plus `/adopt`, where `verifiedSha256` is the verified
+   receipt digest. Router checks the current assignment, task and parent plan,
+   deadline, dependencies, approvals and revocations again. It preserves the
+   failed Attempt and original error, recording the adopted proof separately.
+   Adoption is idempotent and does not dispatch directly; eligible dependent
+   work may proceed on the next normal scheduling pass under its original budget.
+
+The old result, reconcile, and reverify paths cannot adopt a failed Attempt.
+No raw receipt bytes are persisted by this recovery flow.
