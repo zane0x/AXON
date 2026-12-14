@@ -39,6 +39,8 @@ export interface RequiredWorkerCapabilities {
   supportsQuery?: boolean;
   supportsCancel?: boolean;
   supportsResume?: boolean;
+  /** These labels must be present in a fresh, separate dynamic snapshot. */
+  dynamicResources?: string[];
 }
 
 export interface TaskApprovalGate {

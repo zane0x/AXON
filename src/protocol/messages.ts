@@ -3,6 +3,8 @@ import {
   ActiveExecutionSummarySchema,
   AttemptResultPayloadSchema,
   EvidenceRefSchema,
+  DynamicResourceLabelsSchema,
+  DynamicResourceTtlSchema,
   ExecutionStateSchema,
   TaskPacketSchema,
   WorkerCapabilitiesSchema,
@@ -23,6 +25,15 @@ export const WorkerRegisterMessageSchema = z.object({
   activeExecutions: z.array(ActiveExecutionSummarySchema).default([]),
 });
 
+export const WorkerDynamicResourcesMessageSchema = z.object({
+  ...EnvelopeBase,
+  type: z.literal("worker.dynamic_resources"),
+  version: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  ttlMs: DynamicResourceTtlSchema,
+  resources: DynamicResourceLabelsSchema,
+});
+export type WorkerDynamicResourcesMessage = z.infer<typeof WorkerDynamicResourcesMessageSchema>;
+
 export const AttemptAcceptMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.accept"),
@@ -32,6 +43,7 @@ export const AttemptAcceptMessageSchema = z.object({
   accepted: z.boolean(),
   executionHandle: z.string().optional(),
   reason: z.string().optional(),
+  rejectionCode: z.literal("dynamic_resources_unavailable").optional(),
 });
 
 export const AttemptStatusKindSchema = z.enum([
@@ -143,6 +155,7 @@ export const WorkerMessageAckSchema = z.object({
 
 export const WorkerToRouterMessageSchema = z.discriminatedUnion("type", [
   WorkerRegisterMessageSchema,
+  WorkerDynamicResourcesMessageSchema,
   AttemptAcceptMessageSchema,
   AttemptStatusMessageSchema,
   AttemptRequestInputMessageSchema,
