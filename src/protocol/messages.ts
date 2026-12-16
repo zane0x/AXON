@@ -131,6 +131,14 @@ export const AttemptQueryResponseMessageSchema = z.object({
   inputVersion: z.number().int().positive().optional(),
   lastCheckpointId: z.string().optional(),
   result: AttemptResultPayloadSchema.optional(),
+  /**
+   * Persistent identity of the terminal result carried in `result`: the
+   * messageId of the original attempt.result still held in the Worker
+   * outbox. Query recovery must reference it instead of minting a second
+   * independently processable result; ACKing this response confirms that
+   * original message as well.
+   */
+  resultMessageId: z.string().min(1).optional(),
   decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 

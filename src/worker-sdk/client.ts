@@ -24,6 +24,18 @@ function genMsgId(prefix = "wmsg"): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 }
 
+/** Key-order-insensitive JSON form for comparing result payloads. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 export class WorkerClient {
   readonly workerId: string;
   private routerUrl: string;
@@ -306,12 +318,27 @@ export class WorkerClient {
     }
 
     if (msg.type === "message.ack") {
+      const acked = this.outbox.get(msg.targetMessageId);
       this.outbox.delete(msg.targetMessageId);
+      // A query response that carried a terminal result references the
+      // original attempt.result by resultMessageId; confirming the query
+      // delivery confirms that same result, so it must not replay later
+      // under its own ID. A rejected query confirms nothing.
+      const confirmedResultId =
+        acked?.type === "attempt.query_response" &&
+        acked.resultMessageId &&
+        (msg.stage === "processed" || msg.stage === "duplicate")
+          ? acked.resultMessageId
+          : undefined;
+      if (confirmedResultId) this.outbox.delete(confirmedResultId);
       this.persistState();
-      const waiter = this.ackWaiters.get(msg.targetMessageId);
-      if (waiter) {
-        this.ackWaiters.delete(msg.targetMessageId);
-        waiter();
+      for (const id of [msg.targetMessageId, confirmedResultId]) {
+        if (!id) continue;
+        const waiter = this.ackWaiters.get(id);
+        if (waiter) {
+          this.ackWaiters.delete(id);
+          waiter();
+        }
       }
       return;
     }
@@ -650,9 +677,20 @@ export class WorkerClient {
         msg.attemptId,
         msg.executionHandle,
       );
-      const outboxResult = !q.found
-        ? this.findOutboxResult(msg.attemptId)
-        : undefined;
+      // An unacked terminal result in the durable outbox is the persistent
+      // identity for this Attempt's result. Whether the adapter forgot the
+      // execution or still reports it completed, query recovery references
+      // that original attempt.result instead of minting a second processable
+      // copy under the query response's own ID.
+      const pendingResult = this.findOutboxResult(msg.attemptId);
+      const outboxResult =
+        pendingResult &&
+        (!q.found ||
+          (q.state === "completed" &&
+            (q.inputVersion === undefined ||
+              q.inputVersion === pendingResult.inputVersion)))
+          ? pendingResult
+          : undefined;
       if (outboxResult) {
         const resp: WorkerToRouterMessage = {
           messageId: genMsgId("qres"),
@@ -676,6 +714,7 @@ export class WorkerClient {
             unresolved: outboxResult.unresolved,
             metadata: outboxResult.metadata,
           },
+          resultMessageId: outboxResult.messageId,
         };
         this.seenInbound.set(msg.messageId, [resp]);
         this.persistState();
@@ -859,6 +898,25 @@ export class WorkerClient {
       deliverResult: async (result: AttemptResultPayload) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry) entry.terminal = true;
+        // Re-delivery of the same terminal result (e.g. recovery through a
+        // duplicate assign) reuses the unacked outbox message instead of
+        // minting a new result identity for the Router to process again.
+        const pending = this.findOutboxResult(attemptId);
+        if (
+          pending &&
+          pending.inputVersion === result.inputVersion &&
+          canonicalJson({
+            inputVersion: pending.inputVersion,
+            conclusion: pending.conclusion,
+            evidence: pending.evidence,
+            artifacts: pending.artifacts,
+            unresolved: pending.unresolved,
+            metadata: pending.metadata,
+          }) === canonicalJson(result)
+        ) {
+          await this.trySendOutboxMsg(pending);
+          return;
+        }
         await this.enqueueReliable({
           messageId: genMsgId("res"),
           timestamp: new Date().toISOString(),

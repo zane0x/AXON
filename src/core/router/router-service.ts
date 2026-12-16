@@ -2562,6 +2562,42 @@ export class RouterService {
         return { ack: ack("rejected", detail) };
       }
 
+      // One persistent result identity across both delivery channels: a
+      // query response may reference the original attempt.result it
+      // recovered from the Worker outbox (resultMessageId). Whichever
+      // channel the Router confirms first, the other is a duplicate and
+      // must not be verified or trigger follow-up work again.
+      if (query?.resultMessageId) {
+        const original = this.store.getMessage(query.resultMessageId);
+        if (original && (original.direction !== "inbound" ||
+            original.msgType !== "attempt.result" || original.workerId !== workerId ||
+            original.attemptId !== msg.attemptId)) {
+          const detail = "resultMessageId does not identify an attempt.result for this attempt";
+          this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+          return { ack: ack("rejected", detail) };
+        }
+        if (original && (original.deliveryState === "processed" ||
+            original.deliveryState === "duplicate")) {
+          const detail = "result already recorded for this attempt";
+          this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "duplicate", detail, now);
+          if (query.querySupported && query.found) settleQueryTx();
+          return { ack: ack("duplicate", detail) };
+        }
+      }
+      if (!query) {
+        const confirmedByQuery = this.store.listMessagesByTask(task.taskId).some((m) =>
+          m.direction === "inbound" && m.msgType === "attempt.query_response" &&
+          m.workerId === workerId && m.attemptId === msg.attemptId &&
+          (m.deliveryState === "processed" || m.deliveryState === "duplicate") &&
+          safeParseJson<AttemptQueryResponseMessage | null>(m.payloadJson, null)
+            ?.resultMessageId === msg.messageId);
+        if (confirmedByQuery) {
+          const detail = "result already recorded for this attempt";
+          this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "duplicate", detail, now);
+          return { ack: ack("duplicate", detail) };
+        }
+      }
+
       const alreadyRecorded = this.classifyStoredResult(task, att, payload);
       if (alreadyRecorded) {
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
