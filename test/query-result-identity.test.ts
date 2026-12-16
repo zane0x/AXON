@@ -201,7 +201,6 @@ describe("query recovery durable result identity (#65)", () => {
           },
         },
       });
-
       try {
         await client.connect();
         const { taskId } = await env.router.ingestEvent({
@@ -364,6 +363,47 @@ describe("query recovery durable result identity (#65)", () => {
         result: proof,
       });
       expect(idReplayAck.stage).toBe("duplicate");
+
+      // Conflicting payload claiming the same confirmed resultMessageId must be rejected
+      const conflictIdAck = await env.postWorkerMsg({
+        messageId: "qres-id-conflict",
+        timestamp: new Date().toISOString(),
+        type: "attempt.query_response",
+        queryId: queryMsg!.queryId,
+        inReplyTo: queryMsg!.messageId,
+        attemptId,
+        found: true,
+        querySupported: true,
+        state: "completed",
+        inputVersion: 1,
+        resultMessageId: "res-compat-1",
+        result: { ...proof, conclusion: "Tampered conclusion" },
+      });
+      expect(conflictIdAck).toMatchObject({
+        stage: "rejected",
+        detail: "conflicting result for an existing resultMessageId",
+      });
+
+      // Forged resultMessageId pointing at a non-attempt.result message must be rejected
+      const forgedIdAck = await env.postWorkerMsg({
+        messageId: "qres-id-forged",
+        timestamp: new Date().toISOString(),
+        type: "attempt.query_response",
+        queryId: queryMsg!.queryId,
+        inReplyTo: queryMsg!.messageId,
+        attemptId,
+        found: true,
+        querySupported: true,
+        state: "completed",
+        inputVersion: 1,
+        resultMessageId: assign.messageId,
+        result: proof,
+      });
+      expect(forgedIdAck).toMatchObject({
+        stage: "rejected",
+        detail: "resultMessageId does not identify an attempt.result for this attempt",
+      });
+
       expect(env.getVerifyCalls()).toBe(1);
       expect(env.store.listDecisionsByTask(taskId!)).toHaveLength(decisionsBefore);
       expect(env.notifications).toHaveLength(notesBefore);

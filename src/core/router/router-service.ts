@@ -2501,10 +2501,24 @@ export class RouterService {
     att: AttemptRecord,
     canonicalResultId: string | undefined,
     payload: AttemptResultPayload,
+    isQueryResponse: boolean,
   ): { stage: "duplicate" | "rejected"; detail: string } | null {
     if (!canonicalResultId) return null;
     const normalized = JSON.parse(JSON.stringify(payload)) as AttemptResultPayload;
     const direct = this.store.getMessage(canonicalResultId);
+    if (
+      isQueryResponse &&
+      direct &&
+      (direct.direction !== "inbound" ||
+        direct.msgType !== "attempt.result" ||
+        direct.workerId !== workerId ||
+        direct.attemptId !== att.attemptId)
+    ) {
+      return {
+        stage: "rejected",
+        detail: "resultMessageId does not identify an attempt.result for this attempt",
+      };
+    }
     if (
       direct &&
       direct.direction === "inbound" &&
@@ -2630,8 +2644,14 @@ export class RouterService {
 
       const canonicalResultId = query ? query.resultMessageId : msg.messageId;
       const alreadyRecorded =
-        this.classifyByResultIdentityTx(workerId, task, att, canonicalResultId, payload) ??
-        this.classifyStoredResult(task, att, payload);
+        this.classifyByResultIdentityTx(
+          workerId,
+          task,
+          att,
+          canonicalResultId,
+          payload,
+          !!query,
+        ) ?? this.classifyStoredResult(task, att, payload);
       if (alreadyRecorded) {
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
         if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();

@@ -309,6 +309,9 @@ export class WorkerClient {
     if (msg.type === "message.ack") {
       const acked = this.outbox.get(msg.targetMessageId);
       this.outbox.delete(msg.targetMessageId);
+      // Confirming a query_response that carried resultMessageId + result also
+      // confirms the matching pending attempt.result; rejected/received keeps it.
+      let confirmedResultId: string | undefined;
       if (
         acked?.type === "attempt.query_response" &&
         acked.resultMessageId &&
@@ -322,18 +325,17 @@ export class WorkerClient {
           pendingResult.inputVersion === acked.result.inputVersion
         ) {
           this.outbox.delete(acked.resultMessageId);
-          const resultWaiter = this.ackWaiters.get(acked.resultMessageId);
-          if (resultWaiter) {
-            this.ackWaiters.delete(acked.resultMessageId);
-            resultWaiter();
-          }
+          confirmedResultId = acked.resultMessageId;
         }
       }
       this.persistState();
-      const waiter = this.ackWaiters.get(msg.targetMessageId);
-      if (waiter) {
-        this.ackWaiters.delete(msg.targetMessageId);
-        waiter();
+      for (const id of [msg.targetMessageId, confirmedResultId]) {
+        if (!id) continue;
+        const waiter = this.ackWaiters.get(id);
+        if (waiter) {
+          this.ackWaiters.delete(id);
+          waiter();
+        }
       }
       return;
     }
