@@ -2495,6 +2495,72 @@ export class RouterService {
     return this.handleWorkerResult(workerId, msg, msg.result!, now);
   }
 
+  private classifyByResultIdentityTx(
+    workerId: string,
+    task: TaskRecord,
+    att: AttemptRecord,
+    canonicalResultId: string | undefined,
+    payload: AttemptResultPayload,
+  ): { stage: "duplicate" | "rejected"; detail: string } | null {
+    if (!canonicalResultId) return null;
+    const normalized = JSON.parse(JSON.stringify(payload)) as AttemptResultPayload;
+    const direct = this.store.getMessage(canonicalResultId);
+    if (
+      direct &&
+      direct.direction === "inbound" &&
+      direct.workerId === workerId &&
+      direct.attemptId === att.attemptId &&
+      direct.msgType === "attempt.result"
+    ) {
+      if (direct.deliveryState === "processed") {
+        const parsed = safeParseJson<AttemptResultMessage | null>(direct.payloadJson, null);
+        if (parsed) {
+          const recordedPayload = JSON.parse(
+            JSON.stringify({
+              inputVersion: parsed.inputVersion,
+              conclusion: parsed.conclusion,
+              evidence: parsed.evidence,
+              artifacts: parsed.artifacts,
+              unresolved: parsed.unresolved,
+              metadata: parsed.metadata,
+            }),
+          ) as AttemptResultPayload;
+          return isDeepStrictEqual(recordedPayload, normalized)
+            ? { stage: "duplicate", detail: "result already recorded for this attempt" }
+            : { stage: "rejected", detail: "conflicting result for an existing resultMessageId" };
+        }
+      } else if (
+        direct.deliveryState === "rejected" &&
+        direct.detail === confirmedFailedAttemptDetail
+      ) {
+        return { stage: "rejected", detail: confirmedFailedAttemptDetail };
+      }
+    }
+
+    for (const row of this.store.listMessagesByTask(task.taskId)) {
+      if (
+        row.direction !== "inbound" ||
+        row.workerId !== workerId ||
+        row.attemptId !== att.attemptId ||
+        row.msgType !== "attempt.query_response"
+      ) {
+        continue;
+      }
+      const parsed = safeParseJson<AttemptQueryResponseMessage | null>(row.payloadJson, null);
+      if (parsed?.resultMessageId !== canonicalResultId) continue;
+      if (row.deliveryState === "processed" && parsed.result) {
+        const recordedPayload = JSON.parse(JSON.stringify(parsed.result)) as AttemptResultPayload;
+        return isDeepStrictEqual(recordedPayload, normalized)
+          ? { stage: "duplicate", detail: "result already recorded for this attempt" }
+          : { stage: "rejected", detail: "conflicting result for an existing resultMessageId" };
+      }
+      if (row.deliveryState === "rejected" && row.detail === confirmedFailedAttemptDetail) {
+        return { stage: "rejected", detail: confirmedFailedAttemptDetail };
+      }
+    }
+    return null;
+  }
+
   private classifyStoredResult(
     task: TaskRecord,
     attempt: AttemptRecord,
@@ -2562,7 +2628,10 @@ export class RouterService {
         return { ack: ack("rejected", detail) };
       }
 
-      const alreadyRecorded = this.classifyStoredResult(task, att, payload);
+      const canonicalResultId = query ? query.resultMessageId : msg.messageId;
+      const alreadyRecorded =
+        this.classifyByResultIdentityTx(workerId, task, att, canonicalResultId, payload) ??
+        this.classifyStoredResult(task, att, payload);
       if (alreadyRecorded) {
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
         if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();

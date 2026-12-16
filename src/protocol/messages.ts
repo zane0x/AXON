@@ -131,6 +131,7 @@ export const AttemptQueryResponseMessageSchema = z.object({
   inputVersion: z.number().int().positive().optional(),
   lastCheckpointId: z.string().optional(),
   result: AttemptResultPayloadSchema.optional(),
+  resultMessageId: z.string().min(1).optional(),
   decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 
