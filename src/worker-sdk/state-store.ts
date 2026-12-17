@@ -31,6 +31,10 @@ export class FileWorkerStateStore implements WorkerStateStore {
               (v): v is string => typeof v === "string",
             )
           : [],
+        submittedResults:
+          parsed.submittedResults && typeof parsed.submittedResults === "object"
+            ? parsed.submittedResults
+            : {},
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {

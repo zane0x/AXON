@@ -13,12 +13,21 @@ import {
   WorkerSyncResponseSchema,
   type WorkerToRouterMessage,
 } from "../protocol/index.js";
+import {
+  type AttemptResultSubmitter,
+  type SemanticResultSubmissionOutcome,
+  buildAttemptResultPayload,
+  canonicalResultJson,
+  validateSemanticResultInput,
+} from "./semantic-result.js";
 import type {
+  AppendInputResult,
   QueryAttemptResult,
   WorkerActiveAttemptState,
   WorkerClientOptions,
   WorkerExecutionCallbacks,
   WorkerStateStore,
+  WorkerSubmittedResultRecord,
 } from "./types.js";
 
 function genMsgId(prefix = "wmsg"): string {
@@ -50,6 +59,8 @@ export class WorkerClient {
   private readonly inFlightInbound = new Set<string>();
   private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
   private readonly abortedAttempts = new Set<string>();
+  private readonly submittedResults = new Map<string, WorkerSubmittedResultRecord>();
+  private readonly pendingAppendInputVersions = new Map<string, number>();
   private readonly attemptChains = new Map<string, Promise<void>>();
   private connectPromise: Promise<void> | null = null;
 
@@ -78,6 +89,31 @@ export class WorkerClient {
       for (const id of saved.abortedAttempts ?? []) {
         this.abortedAttempts.add(id);
       }
+      for (const [k, v] of Object.entries(saved.submittedResults ?? {})) {
+        this.submittedResults.set(k, v);
+      }
+      for (const m of saved.outbox) {
+        if (m.type !== "attempt.result") continue;
+        const key = this.submittedResultKey(m.attemptId, m.inputVersion);
+        if (!this.submittedResults.has(key)) {
+          const payload: AttemptResultPayload = {
+            inputVersion: m.inputVersion,
+            conclusion: m.conclusion,
+            evidence: m.evidence,
+            artifacts: m.artifacts,
+            unresolved: m.unresolved,
+            ...(m.metadata !== undefined ? { metadata: m.metadata } : {}),
+          };
+          this.submittedResults.set(key, {
+            taskId: m.taskId,
+            attemptId: m.attemptId,
+            inputVersion: m.inputVersion,
+            resultMessageId: m.messageId,
+            payloadCanonical: canonicalResultJson(payload),
+            payload,
+          });
+        }
+      }
     }
   }
 
@@ -88,7 +124,18 @@ export class WorkerClient {
       seenInbound: Object.fromEntries(this.seenInbound.entries()),
       activeAttempts: Object.fromEntries(this.activeAttempts.entries()),
       abortedAttempts: [...this.abortedAttempts],
+      submittedResults: Object.fromEntries(this.submittedResults.entries()),
     });
+  }
+
+  /**
+   * Returns an Attempt-bound semantic result submitter for a known Attempt
+   * (e.g. after Worker restart or out-of-band adapter trigger).
+   */
+  getAttemptResultSubmitter(attemptId: string): AttemptResultSubmitter | undefined {
+    const entry = this.activeAttempts.get(attemptId);
+    if (!entry) return undefined;
+    return this.createResultSubmitter(entry.taskId, attemptId, entry.inputVersion ?? 1);
   }
 
   /**
@@ -455,6 +502,7 @@ export class WorkerClient {
 
     if (msg.type === "attempt.assign") {
       const { packet } = msg;
+      this.markTaskAttemptsSuperseded(packet.taskId, packet.attemptId);
       if (this.abortedAttempts.has(packet.attemptId)) {
         const rejectMsg: WorkerToRouterMessage = {
           messageId: genMsgId("acc"),
@@ -482,6 +530,7 @@ export class WorkerClient {
       if (existingExec?.found && existingExec.querySupported && existingExec.state === "failed") {
         const marker = existingExec.decodeFailureReceipt;
         const handle = existingExec.executionHandle ?? existing?.executionHandle;
+        const failedVersion = existingExec.inputVersion ?? packet.inputVersion;
         const failed: WorkerToRouterMessage = {
           messageId: genMsgId("fail"),
           timestamp: new Date().toISOString(),
@@ -501,13 +550,27 @@ export class WorkerClient {
           taskId: packet.taskId,
           executionHandle: handle,
           terminal: true,
+          failed: true,
+          inputVersion: failedVersion,
+          latestKnownInputVersion: Math.max(
+            existing?.latestKnownInputVersion ?? 0,
+            failedVersion,
+          ),
         });
         this.seenInbound.set(msg.messageId, [failed]);
+        this.persistState();
         await this.enqueueReliable(failed);
         return;
       }
       // Guard against duplicate assignment of the same attemptId even with a new messageId
       if (existing) {
+        if (existing.inputVersion === undefined) {
+          existing.inputVersion = packet.inputVersion;
+        }
+        existing.latestKnownInputVersion = Math.max(
+          existing.latestKnownInputVersion ?? existing.inputVersion,
+          packet.inputVersion,
+        );
         const acceptMsg: WorkerToRouterMessage = {
           messageId: genMsgId("acc"),
           timestamp: new Date().toISOString(),
@@ -531,12 +594,20 @@ export class WorkerClient {
           existingExec.state === "completed" ||
           existingExec.state === "failed" ||
           existingExec.state === "cancelled";
+        const boundVersion = Math.max(
+          packet.inputVersion,
+          existingExec.inputVersion ?? packet.inputVersion,
+        );
         this.upsertActiveAttempt(packet.attemptId, {
           taskId: packet.taskId,
           executionHandle: handle,
           terminal: isTerminal,
+          inputVersion: boundVersion,
+          latestKnownInputVersion: boundVersion,
+          ...(existingExec.state === "cancelled" ? { cancelRequested: true } : {}),
+          ...(existingExec.state === "failed" ? { failed: true } : {}),
         });
-        const callbacks = this.createCallbacks(packet.taskId, packet.attemptId);
+        const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, undefined, boundVersion);
         if (!isTerminal && this.adapter.attachAttempt) {
           await this.adapter.attachAttempt(
             {
@@ -566,11 +637,19 @@ export class WorkerClient {
         return;
       }
 
-      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion);
+      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion);
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
       const haveResources = !needs?.length || (snapshot && snapshot.ws === this.ws &&
         performance.now() < snapshot.expiresAt && needs.every(label => snapshot.labels.has(label)));
+      if (haveResources) {
+        this.upsertActiveAttempt(packet.attemptId, {
+          taskId: packet.taskId,
+          terminal: false,
+          inputVersion: packet.inputVersion,
+          latestKnownInputVersion: packet.inputVersion,
+        });
+      }
       const outcome = haveResources ? await this.adapter.startAttempt(packet, callbacks) : {
         accepted: false, rejectionCode: "dynamic_resources_unavailable" as const,
       };
@@ -583,11 +662,16 @@ export class WorkerClient {
         if (this.dynamicResources === snapshot) this.dynamicResources = null;
       }
       if (accepted) {
+        const currentEntry = this.activeAttempts.get(packet.attemptId);
         this.upsertActiveAttempt(packet.attemptId, {
           taskId: packet.taskId,
           executionHandle: outcome.executionHandle,
-          terminal: false,
+          terminal: currentEntry?.terminal ?? false,
+          inputVersion: currentEntry?.inputVersion ?? packet.inputVersion,
+          latestKnownInputVersion: currentEntry?.latestKnownInputVersion ?? packet.inputVersion,
         });
+      } else if (haveResources) {
+        this.activeAttempts.delete(packet.attemptId);
       }
 
       const acceptMsg: WorkerToRouterMessage = {
@@ -609,6 +693,13 @@ export class WorkerClient {
     }
 
     if (msg.type === "attempt.append_input") {
+      const entry = this.activeAttempts.get(msg.attemptId);
+      if (entry && msg.substantive) {
+        entry.latestKnownInputVersion = Math.max(
+          entry.latestKnownInputVersion ?? entry.inputVersion ?? 1,
+          msg.inputVersion,
+        );
+      }
       if (
         !this.adapter.capabilities.supportsAppendInput ||
         !this.adapter.appendInput
@@ -629,14 +720,47 @@ export class WorkerClient {
         return;
       }
 
-      const result = await this.adapter.appendInput({
-        taskId: msg.taskId,
-        attemptId: msg.attemptId,
-        inputVersion: msg.inputVersion,
-        content: msg.content,
-        substantive: msg.substantive,
-        inReplyToRequestId: msg.inReplyToRequestId,
-      });
+      const boundVersion = msg.substantive
+        ? Math.max(entry?.inputVersion ?? 1, msg.inputVersion)
+        : (entry?.inputVersion ?? msg.inputVersion);
+      const resultSubmitter = this.createResultSubmitter(msg.taskId, msg.attemptId, boundVersion);
+      let result: AppendInputResult;
+      if (msg.substantive) {
+        this.pendingAppendInputVersions.set(msg.attemptId, boundVersion);
+      }
+      try {
+        result = await this.adapter.appendInput({
+          taskId: msg.taskId,
+          attemptId: msg.attemptId,
+          inputVersion: msg.inputVersion,
+          content: msg.content,
+          substantive: msg.substantive,
+          inReplyToRequestId: msg.inReplyToRequestId,
+          resultSubmitter,
+        });
+      } finally {
+        if (msg.substantive) {
+          this.pendingAppendInputVersions.delete(msg.attemptId);
+        }
+      }
+
+      if (
+        entry &&
+        msg.substantive &&
+        (result.stage === "received" ||
+          result.stage === "submitted" ||
+          result.stage === "processed")
+      ) {
+        entry.inputVersion = boundVersion;
+        if (
+          !entry.cancelRequested &&
+          !entry.supersededByAttemptId &&
+          !entry.failed &&
+          !this.submittedResults.has(this.submittedResultKey(msg.attemptId, boundVersion))
+        ) {
+          entry.terminal = false;
+        }
+      }
 
       const ack: WorkerToRouterMessage = {
         messageId: genMsgId("ack"),
@@ -720,6 +844,8 @@ export class WorkerClient {
         return;
       }
       if (q.found && q.querySupported) {
+        const prev = this.activeAttempts.get(msg.attemptId);
+        const boundVersion = q.inputVersion ?? prev?.inputVersion ?? 1;
         const handle = q.executionHandle ?? msg.executionHandle;
         const isTerminal =
           q.state === "completed" ||
@@ -729,6 +855,13 @@ export class WorkerClient {
           taskId: msg.taskId,
           executionHandle: handle,
           terminal: isTerminal,
+          inputVersion: boundVersion,
+          latestKnownInputVersion: Math.max(
+            prev?.latestKnownInputVersion ?? boundVersion,
+            boundVersion,
+          ),
+          ...(q.state === "cancelled" ? { cancelRequested: true } : {}),
+          ...(q.state === "failed" ? { failed: true } : {}),
         });
         if (
           (q.state === "running" || q.state === "waiting") &&
@@ -740,7 +873,7 @@ export class WorkerClient {
               attemptId: msg.attemptId,
               executionHandle: handle,
             },
-            this.createCallbacks(msg.taskId, msg.attemptId),
+            this.createCallbacks(msg.taskId, msg.attemptId, undefined, boundVersion),
           );
         }
       }
@@ -753,31 +886,42 @@ export class WorkerClient {
         this.abortedAttempts.add(msg.attemptId);
         this.persistState();
       }
+      const submittedRecord =
+        q.found && q.querySupported && q.state === "completed"
+          ? this.findSubmittedResult(msg.attemptId, q.inputVersion ?? q.result?.inputVersion)
+          : undefined;
       const queryResult =
         q.state === "failed"
           ? undefined
           : q.result ??
             (q.found &&
             q.querySupported &&
-            q.state === "completed" &&
-            outboxResult
-              ? {
-                  inputVersion: outboxResult.inputVersion,
-                  conclusion: outboxResult.conclusion,
-                  evidence: outboxResult.evidence,
-                  artifacts: outboxResult.artifacts,
-                  unresolved: outboxResult.unresolved,
-                  metadata: outboxResult.metadata,
-                }
+            q.state === "completed"
+              ? (outboxResult
+                  ? {
+                      inputVersion: outboxResult.inputVersion,
+                      conclusion: outboxResult.conclusion,
+                      evidence: outboxResult.evidence,
+                      artifacts: outboxResult.artifacts,
+                      unresolved: outboxResult.unresolved,
+                      metadata: outboxResult.metadata,
+                    }
+                  : submittedRecord?.payload)
               : undefined);
+      const preferredResultId =
+        outboxResult && outboxResult.inputVersion === queryResult?.inputVersion
+          ? outboxResult.messageId
+          : submittedRecord &&
+              queryResult &&
+              canonicalResultJson(queryResult) === submittedRecord.payloadCanonical
+            ? submittedRecord.resultMessageId
+            : undefined;
       const resultMessageId = queryResult
         ? this.getOrCreateResultMessageId(
             msg.taskId,
             msg.attemptId,
             queryResult.inputVersion,
-            outboxResult && outboxResult.inputVersion === queryResult.inputVersion
-              ? outboxResult.messageId
-              : undefined,
+            preferredResultId,
           )
         : undefined;
       const resp: WorkerToRouterMessage = {
@@ -807,6 +951,10 @@ export class WorkerClient {
     }
 
     if (msg.type === "attempt.cancel") {
+      const activeEntry = this.activeAttempts.get(msg.attemptId);
+      if (activeEntry) {
+        activeEntry.cancelRequested = true;
+      }
       if (
         !this.adapter.capabilities.supportsCancel ||
         !this.adapter.cancelAttempt
@@ -822,6 +970,7 @@ export class WorkerClient {
           detail: "adapter does not support cancel",
         };
         this.seenInbound.set(msg.messageId, [cack]);
+        this.persistState();
         await this.enqueueReliable(cack);
         return;
       }
@@ -869,11 +1018,18 @@ export class WorkerClient {
     taskId: string,
     attemptId: string,
     dispatchedInputVersion?: number,
+    submitterInputVersion = dispatchedInputVersion ?? 1,
   ): WorkerExecutionCallbacks {
+    const resultSubmitter = this.createResultSubmitter(
+      taskId,
+      attemptId,
+      submitterInputVersion,
+    );
     return {
       ...(dispatchedInputVersion === undefined ? {} : {
         readAttemptAdvice: () => this.readAttemptAdvice(taskId, attemptId, dispatchedInputVersion),
       }),
+      resultSubmitter,
       reportStarted: async (executionHandle?: string) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry && executionHandle) entry.executionHandle = executionHandle;
@@ -929,6 +1085,17 @@ export class WorkerClient {
           attemptId,
           result.inputVersion,
         );
+        const recordKey = this.submittedResultKey(attemptId, result.inputVersion);
+        if (!this.submittedResults.has(recordKey)) {
+          this.submittedResults.set(recordKey, {
+            taskId,
+            attemptId,
+            inputVersion: result.inputVersion,
+            resultMessageId: messageId,
+            payloadCanonical: canonicalResultJson(result),
+            payload: result,
+          });
+        }
         const existingOutbox = this.outbox.get(messageId);
         if (
           existingOutbox?.type === "attempt.result" &&
@@ -955,7 +1122,10 @@ export class WorkerClient {
       },
       reportFailed: async (error, decodeFailureReceipt) => {
         const entry = this.activeAttempts.get(attemptId);
-        if (entry) entry.terminal = true;
+        if (entry) {
+          entry.terminal = true;
+          entry.failed = true;
+        }
         await this.enqueueReliable({
           messageId: genMsgId("fail"),
           timestamp: new Date().toISOString(),
@@ -970,11 +1140,260 @@ export class WorkerClient {
     };
   }
 
+  private createResultSubmitter(
+    taskId: string,
+    attemptId: string,
+    inputVersion: number,
+  ): AttemptResultSubmitter {
+    return {
+      taskId,
+      attemptId,
+      inputVersion,
+      submit: (input: unknown) =>
+        this.submitSemanticResult(taskId, attemptId, inputVersion, input),
+    };
+  }
+
+  private async submitSemanticResult(
+    taskId: string,
+    attemptId: string,
+    boundInputVersion: number,
+    rawInput: unknown,
+  ): Promise<SemanticResultSubmissionOutcome> {
+    if (this.abortedAttempts.has(attemptId)) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "attempt_aborted",
+        detail: `attempt ${attemptId} was aborted`,
+      };
+    }
+
+    const entry = this.activeAttempts.get(attemptId);
+    if (!entry || entry.taskId !== taskId) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "attempt_not_active",
+        detail: `attempt ${attemptId} is not active on this worker`,
+      };
+    }
+
+    if (entry.supersededByAttemptId) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "attempt_superseded",
+        detail: `attempt ${attemptId} was superseded by ${entry.supersededByAttemptId}`,
+      };
+    }
+
+    if (entry.cancelRequested) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "attempt_cancelled",
+        detail: `attempt ${attemptId} has been cancelled`,
+      };
+    }
+
+    if (entry.failed) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "attempt_failed",
+        detail: `attempt ${attemptId} already failed`,
+      };
+    }
+
+    const currentVersion = entry.inputVersion ?? 1;
+    const latestKnownVersion = Math.max(
+      currentVersion,
+      entry.latestKnownInputVersion ?? currentVersion,
+    );
+    const pendingVersion = this.pendingAppendInputVersions.get(attemptId);
+    if (boundInputVersion < latestKnownVersion) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "input_version_superseded",
+        detail: `inputVersion ${boundInputVersion} was superseded by ${latestKnownVersion}`,
+      };
+    }
+    if (
+      boundInputVersion !== currentVersion &&
+      boundInputVersion !== pendingVersion
+    ) {
+      return {
+        ok: false,
+        status: "stale",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        reason: "input_version_not_active",
+        detail: `inputVersion ${boundInputVersion} is not the active inputVersion (${currentVersion})`,
+      };
+    }
+
+    const validated = validateSemanticResultInput(rawInput);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        status: "validation_error",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        issues: validated.issues,
+        detail: validated.detail,
+      };
+    }
+
+    const payload = buildAttemptResultPayload(boundInputVersion, validated.data);
+    const payloadCanonical = canonicalResultJson(payload);
+    const recordKey = this.submittedResultKey(attemptId, boundInputVersion);
+    const existingRecord = this.submittedResults.get(recordKey);
+
+    if (existingRecord) {
+      if (existingRecord.payloadCanonical === payloadCanonical) {
+        const pendingMsg = this.outbox.get(existingRecord.resultMessageId);
+        if (pendingMsg) {
+          await this.trySendOutboxMsg(pendingMsg);
+        }
+        return {
+          ok: true,
+          status: "duplicate",
+          taskId,
+          attemptId,
+          inputVersion: boundInputVersion,
+          resultMessageId: existingRecord.resultMessageId,
+          payload,
+        };
+      }
+      return {
+        ok: false,
+        status: "conflict",
+        taskId,
+        attemptId,
+        inputVersion: boundInputVersion,
+        existingResultMessageId: existingRecord.resultMessageId,
+        detail: `conflicting semantic result for attempt ${attemptId} at inputVersion ${boundInputVersion}`,
+      };
+    }
+
+    const resultMessageId = this.getOrCreateResultMessageId(
+      taskId,
+      attemptId,
+      boundInputVersion,
+    );
+    this.submittedResults.set(recordKey, {
+      taskId,
+      attemptId,
+      inputVersion: boundInputVersion,
+      resultMessageId,
+      payloadCanonical,
+      payload,
+    });
+
+    await this.enqueueReliable({
+      messageId: resultMessageId,
+      timestamp: new Date().toISOString(),
+      type: "attempt.result",
+      taskId,
+      attemptId,
+      inputVersion: payload.inputVersion,
+      conclusion: payload.conclusion,
+      evidence: payload.evidence,
+      artifacts: payload.artifacts,
+      unresolved: payload.unresolved,
+      metadata: payload.metadata,
+    });
+
+    return {
+      ok: true,
+      status: "accepted",
+      taskId,
+      attemptId,
+      inputVersion: boundInputVersion,
+      resultMessageId,
+      payload,
+    };
+  }
+
+  private submittedResultKey(attemptId: string, inputVersion: number): string {
+    return `${attemptId}:${inputVersion}`;
+  }
+
+  private findSubmittedResult(
+    attemptId: string,
+    inputVersion?: number,
+  ): WorkerSubmittedResultRecord | undefined {
+    if (inputVersion !== undefined) {
+      return this.submittedResults.get(
+        this.submittedResultKey(attemptId, inputVersion),
+      );
+    }
+    let best: WorkerSubmittedResultRecord | undefined;
+    for (const rec of this.submittedResults.values()) {
+      if (rec.attemptId !== attemptId) continue;
+      if (!best || rec.inputVersion > best.inputVersion) {
+        best = rec;
+      }
+    }
+    return best;
+  }
+
+  private markTaskAttemptsSuperseded(taskId: string, newAttemptId: string): void {
+    for (const [otherId, otherState] of this.activeAttempts.entries()) {
+      if (
+        otherId !== newAttemptId &&
+        otherState.taskId === taskId &&
+        !otherState.supersededByAttemptId
+      ) {
+        otherState.supersededByAttemptId = newAttemptId;
+        otherState.terminal = true;
+      }
+    }
+  }
+
   private upsertActiveAttempt(
     attemptId: string,
-    update: { taskId: string; executionHandle?: string; terminal: boolean },
+    update: {
+      taskId: string;
+      executionHandle?: string;
+      terminal: boolean;
+      inputVersion?: number;
+      latestKnownInputVersion?: number;
+      cancelRequested?: boolean;
+      supersededByAttemptId?: string;
+      failed?: boolean;
+    },
   ): WorkerActiveAttemptState {
     const prev = this.activeAttempts.get(attemptId);
+    const inputVersion = update.inputVersion ?? prev?.inputVersion;
+    const latestKnownInputVersion =
+      update.latestKnownInputVersion ?? prev?.latestKnownInputVersion;
+    const cancelRequested = update.cancelRequested ?? prev?.cancelRequested;
+    const supersededByAttemptId =
+      update.supersededByAttemptId ?? prev?.supersededByAttemptId;
+    const failed = update.failed ?? prev?.failed;
     const next: WorkerActiveAttemptState = {
       taskId: update.taskId,
       executionHandle: update.executionHandle ?? prev?.executionHandle,
@@ -982,6 +1401,11 @@ export class WorkerClient {
       ...(prev?.resultMessageIds
         ? { resultMessageIds: { ...prev.resultMessageIds } }
         : {}),
+      ...(inputVersion !== undefined ? { inputVersion } : {}),
+      ...(latestKnownInputVersion !== undefined ? { latestKnownInputVersion } : {}),
+      ...(cancelRequested !== undefined ? { cancelRequested } : {}),
+      ...(supersededByAttemptId !== undefined ? { supersededByAttemptId } : {}),
+      ...(failed !== undefined ? { failed } : {}),
     };
     this.activeAttempts.set(attemptId, next);
     return next;
@@ -1008,6 +1432,17 @@ export class WorkerClient {
         ...(prev?.resultMessageIds ?? {}),
         [versionKey]: existingId,
       },
+      ...(prev?.inputVersion !== undefined ? { inputVersion: prev.inputVersion } : {}),
+      ...(prev?.latestKnownInputVersion !== undefined
+        ? { latestKnownInputVersion: prev.latestKnownInputVersion }
+        : {}),
+      ...(prev?.cancelRequested !== undefined
+        ? { cancelRequested: prev.cancelRequested }
+        : {}),
+      ...(prev?.supersededByAttemptId !== undefined
+        ? { supersededByAttemptId: prev.supersededByAttemptId }
+        : {}),
+      ...(prev?.failed !== undefined ? { failed: prev.failed } : {}),
     });
     return existingId;
   }
