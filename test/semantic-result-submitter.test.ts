@@ -20,8 +20,11 @@ import {
   type AppendInputPayload,
   type AttemptResultSubmitter,
   FileWorkerStateStore,
+  InvalidHostProvenanceError,
   type QueryAttemptResult,
+  type SemanticHostProvenance,
   type SemanticResultSubmissionOutcome,
+  type SemanticResultSubmitOptions,
   type WorkerAdapter,
   WorkerClient,
   type WorkerExecutionCallbacks,
@@ -98,12 +101,13 @@ class ToolCallWorkerAdapter implements WorkerAdapter {
   async invokeSubmitTool(
     attemptId: string,
     rawArgs: unknown,
+    options?: SemanticResultSubmitOptions,
   ): Promise<SemanticResultSubmissionOutcome> {
     const submitter = this.submitters.get(attemptId);
     if (!submitter) {
       throw new Error(`No submitter bound for ${attemptId}`);
     }
-    const outcome = await submitter.submit(rawArgs);
+    const outcome = await submitter.submit(rawArgs, options);
     if (outcome.ok) {
       this.states.set(attemptId, "completed");
     }
@@ -183,6 +187,7 @@ class ControlledFileWorkerAdapter implements WorkerAdapter {
 
   async ingestControlledFile(
     attemptId: string,
+    options?: SemanticResultSubmitOptions,
   ): Promise<SemanticResultSubmissionOutcome> {
     const submitter = this.submitters.get(attemptId);
     if (!submitter) {
@@ -191,7 +196,7 @@ class ControlledFileWorkerAdapter implements WorkerAdapter {
     const raw = JSON.parse(
       fs.readFileSync(this.resultFilePath(attemptId), "utf8"),
     ) as unknown;
-    const outcome = await submitter.submit(raw);
+    const outcome = await submitter.submit(raw, options);
     if (outcome.ok) {
       this.states.set(attemptId, "completed");
     }
@@ -1071,6 +1076,410 @@ describe("Attempt-bound semantic result submission (#69)", () => {
       await syncClient.stop();
       await noAppendClient.stop();
       await env.close();
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("Trusted host provenance channel for semantic submission (#72)", () => {
+  it("persists adapter-observed host provenance separately from executor input across two adapters, rejects executor metadata/provenance and reserved/sensitive provenance fields, and preserves SDK suggestions", async () => {
+    const tmp = createTempDbPath("axon-sem-prov-");
+    const dropDir = fs.mkdtempSync(path.join(os.tmpdir(), "axon-drop-prov-"));
+    const env = await startHarness(tmp.dbPath, ["w-tool-prov", "w-file-prov"]);
+
+    const toolAdapter = new ToolCallWorkerAdapter();
+    const fileAdapter = new ControlledFileWorkerAdapter(dropDir);
+    const sentTool: WorkerToRouterMessage[] = [];
+    const sentFile: WorkerToRouterMessage[] = [];
+
+    const toolClient = new WorkerClient({
+      workerId: "w-tool-prov",
+      routerUrl: env.addr.url,
+      authToken: "semantic-token",
+      adapter: toolAdapter,
+      autoReconnect: false,
+      hooks: {
+        onBeforeSend: (m) => {
+          sentTool.push(m);
+        },
+      },
+    });
+    const fileClient = new WorkerClient({
+      workerId: "w-file-prov",
+      routerUrl: env.addr.url,
+      authToken: "semantic-token",
+      adapter: fileAdapter,
+      autoReconnect: false,
+      hooks: {
+        onBeforeSend: (m) => {
+          sentFile.push(m);
+        },
+      },
+    });
+
+    const provenanceA: SemanticHostProvenance = {
+      sourceRef: "host://ci/run-A",
+      engine: "codex-cli",
+      externalJobId: "job-A-101",
+      runtimeTags: ["isolated", "readonly"],
+    };
+    const provenanceFile: SemanticHostProvenance = {
+      sourceRef: "host://sandbox/file-drop-1",
+      engine: "flower-runtime",
+      workspaceId: "ws-42",
+    };
+
+    try {
+      // 1. ToolCallWorkerAdapter: executor tries to smuggle provenance in metadata/provenance -> validation_error
+      await toolClient.connect();
+      const t1 = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "svc-prov-1", panicType: "panic", topFrame: "p1.go:1" },
+      });
+      await waitUntil(() => env.store.getTask(t1.taskId!)?.status === "RUNNING", 5000);
+      const a1 = env.store.getTask(t1.taskId!)!.activeAttemptId!;
+
+      const smuggleMeta = await toolAdapter.invokeSubmitTool(
+        a1,
+        {
+          conclusion: "Executor attempted to supply metadata",
+          evidence: validSemanticEvidence,
+          metadata: { sourceRef: "forged" },
+        },
+        { provenance: provenanceA },
+      );
+      expect(smuggleMeta).toMatchObject({
+        ok: false,
+        status: "validation_error",
+      });
+      if (!smuggleMeta.ok && smuggleMeta.status === "validation_error") {
+        expect(smuggleMeta.issues.some((i) => i.path.join(".") === "metadata" && i.code === "forbidden_protocol_field")).toBe(true);
+      }
+
+      const smuggleProv = await toolAdapter.invokeSubmitTool(a1, {
+        conclusion: "Executor attempted to supply provenance",
+        evidence: validSemanticEvidence,
+        provenance: { sourceRef: "forged" },
+      });
+      expect(smuggleProv).toMatchObject({ ok: false, status: "validation_error" });
+
+      // 2. Reserved & sensitive field collisions on trusted provenance channel are rejected cleanly
+      const reservedCollision = await toolAdapter.invokeSubmitTool(
+        a1,
+        {
+          conclusion: "Valid executor conclusion",
+          evidence: validSemanticEvidence,
+        },
+        {
+          provenance: {
+            sourceRef: "host://ci/run-A",
+            semanticSuggestion: { kind: "ready_for_verification" },
+            taskId: "evil-task",
+            inputVersion: 99,
+          } as unknown as SemanticHostProvenance,
+        },
+      );
+      expect(reservedCollision).toMatchObject({ ok: false, status: "validation_error" });
+      if (!reservedCollision.ok && reservedCollision.status === "validation_error") {
+        const byPath = new Map(reservedCollision.issues.map((i) => [i.path.join("."), i.code]));
+        expect(byPath.get("provenance.semanticSuggestion")).toBe("reserved_provenance_field");
+        expect(byPath.get("provenance.taskId")).toBe("reserved_provenance_field");
+        expect(byPath.get("provenance.inputVersion")).toBe("reserved_provenance_field");
+      }
+
+      const sensitiveCollision = await toolAdapter.invokeSubmitTool(
+        a1,
+        { conclusion: "Valid executor conclusion", evidence: validSemanticEvidence },
+        { provenance: { sourceRef: "A", apiKey: "sk-secret-123" } },
+      );
+      expect(sensitiveCollision).toMatchObject({ ok: false, status: "validation_error" });
+      if (!sensitiveCollision.ok && sensitiveCollision.status === "validation_error") {
+        expect(sensitiveCollision.issues[0].code).toBe("sensitive_provenance_field");
+      }
+
+      // Eager handle creation rejects reserved/sensitive provenance immediately
+      expect(() =>
+        toolClient.getAttemptResultSubmitter(a1, {
+          provenance: { status: "COMPLETED" } as unknown as SemanticHostProvenance,
+        }),
+      ).toThrow(InvalidHostProvenanceError);
+      expect(() =>
+        toolAdapter.submitters.get(a1)!.withProvenance({
+          authToken: "secret",
+        }),
+      ).toThrow(InvalidHostProvenanceError);
+
+      // Nothing leaked to Router yet
+      expect(sentTool.some((m) => m.type === "attempt.result")).toBe(false);
+
+      // 3. Trusted handle bound via withProvenance(A) + executor semantic suggestion coexist without collision
+      const boundA = toolAdapter.submitters.get(a1)!.withProvenance(provenanceA);
+      expect(boundA.hostProvenance).toEqual(provenanceA);
+      // Attempting to re-bind a different provenance onto an already-bound handle fails
+      expect(() => boundA.withProvenance({ sourceRef: "B", engine: "other" })).toThrow(
+        InvalidHostProvenanceError,
+      );
+      const mismatchOnBound = await boundA.submit(
+        { conclusion: "Valid", evidence: validSemanticEvidence },
+        { provenance: { sourceRef: "B", engine: "other" } },
+      );
+      expect(mismatchOnBound).toMatchObject({ ok: false, status: "validation_error" });
+
+      const acceptedTool = await boundA.submit({
+        conclusion: "Confirmed nil deref in svc-prov-1",
+        evidence: validSemanticEvidence,
+        suggestion: {
+          kind: "ready_for_verification",
+          confidence: "high",
+          summary: "All checks green",
+        },
+      });
+      expect(acceptedTool.ok).toBe(true);
+      if (acceptedTool.ok) {
+        expect(acceptedTool.status).toBe("accepted");
+        expect(acceptedTool.payload.metadata).toEqual({
+          semanticSuggestion: {
+            kind: "ready_for_verification",
+            confidence: "high",
+            summary: "All checks green",
+          },
+          hostProvenance: provenanceA,
+        });
+      }
+      await waitUntil(() => env.store.getTask(t1.taskId!)?.status === "COMPLETED", 5000);
+      const storedAttempt1 = env.store.getAttempt(a1)!;
+      expect(JSON.parse(storedAttempt1.resultJson!).metadata).toEqual({
+        semanticSuggestion: {
+          kind: "ready_for_verification",
+          confidence: "high",
+          summary: "All checks green",
+        },
+        hostProvenance: provenanceA,
+      });
+
+      // 4. ControlledFileWorkerAdapter submits via submit(..., { provenance: provenanceFile })
+      await toolClient.stop();
+      await fileClient.connect();
+
+      const t2 = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "svc-prov-2", panicType: "panic", topFrame: "p2.go:2" },
+      });
+      await waitUntil(() => env.store.getTask(t2.taskId!)?.status === "RUNNING", 5000);
+      const a2 = env.store.getTask(t2.taskId!)!.activeAttemptId!;
+      fs.writeFileSync(
+        filePathFor(dropDir, a2),
+        JSON.stringify({
+          conclusion: "Confirmed bug via controlled file",
+          evidence: validSemanticEvidence,
+        }),
+        "utf8",
+      );
+      const acceptedFile = await fileAdapter.ingestControlledFile(a2, {
+        provenance: provenanceFile,
+      });
+      expect(acceptedFile).toMatchObject({
+        ok: true,
+        status: "accepted",
+      });
+      await waitUntil(() => env.store.getTask(t2.taskId!)?.status === "COMPLETED", 5000);
+      const wireFile = sentFile.find((m) => m.type === "attempt.result");
+      expect(wireFile?.type === "attempt.result" ? wireFile.metadata : undefined).toEqual({
+        hostProvenance: provenanceFile,
+      });
+    } finally {
+      await toolClient.stop();
+      await fileClient.stop();
+      await env.close();
+      fs.rmSync(dropDir, { recursive: true, force: true });
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces provenance consistency across duplicate replay, provenance conflict, and worker restart + query recovery", async () => {
+    const tmp = createTempDbPath("axon-sem-prov-restart-");
+    const dropDir = fs.mkdtempSync(path.join(os.tmpdir(), "axon-drop-prov-restart-"));
+    const stateFile = path.join(dropDir, "worker-state.json");
+    const env = await startHarness(tmp.dbPath, ["w-prov-restart"]);
+
+    const provenanceA: SemanticHostProvenance = {
+      sourceRef: "A",
+      engine: "codex-v2",
+      host: "worker-node-1",
+    };
+    const provenanceB: SemanticHostProvenance = {
+      sourceRef: "B",
+      engine: "codex-v2",
+      host: "worker-node-2",
+    };
+
+    const adapter1 = new ControlledFileWorkerAdapter(dropDir);
+    let dropOutboundResult = true;
+    const client1 = new WorkerClient({
+      workerId: "w-prov-restart",
+      routerUrl: env.addr.url,
+      authToken: "semantic-token",
+      adapter: adapter1,
+      stateStore: new FileWorkerStateStore(stateFile),
+      autoReconnect: false,
+      hooks: {
+        onBeforeSend: (m) => {
+          if (dropOutboundResult && m.type === "attempt.result") return false;
+          return true;
+        },
+      },
+    });
+
+    let client2: WorkerClient | null = null;
+    try {
+      await client1.connect();
+
+      // Task 1: Submitted with provenance A while wire attempt.result is dropped -> persisted in outbox
+      const t1 = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "svc-pr-1", panicType: "panic", topFrame: "pr1.go:1" },
+      });
+      await waitUntil(() => env.store.getTask(t1.taskId!)?.status === "RUNNING", 5000);
+      const a1 = env.store.getTask(t1.taskId!)!.activeAttemptId!;
+
+      const semanticConclusion = {
+        conclusion: "Same conclusion text",
+        evidence: validSemanticEvidence,
+      };
+      fs.writeFileSync(filePathFor(dropDir, a1), JSON.stringify(semanticConclusion), "utf8");
+      const firstSubmit = await adapter1.ingestControlledFile(a1, {
+        provenance: provenanceA,
+      });
+      expect(firstSubmit.ok).toBe(true);
+      if (!firstSubmit.ok) throw new Error("expected accepted");
+      const originalId = firstSubmit.resultMessageId;
+
+      // Verify persisted outbox carries provenance A
+      const persistedBeforeRestart = new FileWorkerStateStore(stateFile).load()!;
+      const outboxResult = persistedBeforeRestart.outbox.find((m) => m.type === "attempt.result");
+      expect(outboxResult?.type === "attempt.result" ? outboxResult.metadata : undefined).toEqual({
+        hostProvenance: provenanceA,
+      });
+
+      // Same semantic conclusion with DIFFERENT provenance B before restart -> conflict!
+      const conflictB = await client1
+        .getAttemptResultSubmitter(a1, { provenance: provenanceB })!
+        .submit(semanticConclusion);
+      expect(conflictB).toMatchObject({
+        ok: false,
+        status: "conflict",
+        existingResultMessageId: originalId,
+      });
+
+      // Same semantic conclusion with NO provenance when A was recorded -> conflict!
+      const conflictNone = await client1
+        .getAttemptResultSubmitter(a1)!
+        .submit(semanticConclusion);
+      expect(conflictNone).toMatchObject({
+        ok: false,
+        status: "conflict",
+        existingResultMessageId: originalId,
+      });
+
+      // Task 2: Submitted with NO provenance initially -> later submission WITH provenance B is conflict
+      const t2 = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "svc-pr-2", panicType: "panic", topFrame: "pr2.go:2" },
+      });
+      await waitUntil(() => env.store.getTask(t2.taskId!)?.status === "RUNNING", 5000);
+      const a2 = env.store.getTask(t2.taskId!)!.activeAttemptId!;
+      fs.writeFileSync(filePathFor(dropDir, a2), JSON.stringify(semanticConclusion), "utf8");
+      const noProvSubmit = await adapter1.ingestControlledFile(a2);
+      expect(noProvSubmit).toMatchObject({ ok: true, status: "accepted" });
+      if (noProvSubmit.ok) {
+        expect(noProvSubmit.payload.metadata).toBeUndefined();
+      }
+      const addProvLater = await client1
+        .getAttemptResultSubmitter(a2, { provenance: provenanceB })!
+        .submit(semanticConclusion);
+      expect(addProvLater).toMatchObject({
+        ok: false,
+        status: "conflict",
+      });
+
+      // Restart WorkerClient with fresh adapter2, reconnecting to Router
+      await client1.stop();
+      env.router.onWorkerDisconnect("w-prov-restart");
+      dropOutboundResult = false;
+
+      const adapter2 = new ControlledFileWorkerAdapter(dropDir);
+      adapter2.states.set(a1, "completed");
+      adapter2.inputVersions.set(a1, 1);
+      adapter2.states.set(a2, "completed");
+      adapter2.inputVersions.set(a2, 1);
+
+      const sent2: WorkerToRouterMessage[] = [];
+      client2 = new WorkerClient({
+        workerId: "w-prov-restart",
+        routerUrl: env.addr.url,
+        authToken: "semantic-token",
+        adapter: adapter2,
+        stateStore: new FileWorkerStateStore(stateFile),
+        autoReconnect: false,
+        hooks: {
+          onBeforeSend: (m) => {
+            sent2.push(m);
+            return true;
+          },
+        },
+      });
+      await client2.connect();
+
+      await waitUntil(() => env.store.getTask(t1.taskId!)?.status === "COMPLETED", 5000);
+      await waitUntil(() => env.store.getTask(t2.taskId!)?.status === "COMPLETED", 5000);
+
+      // Query recovery preserved provenance A and original resultMessageId
+      const qRes1 = sent2.find(
+        (m): m is Extract<WorkerToRouterMessage, { type: "attempt.query_response" }> =>
+          m.type === "attempt.query_response" && m.attemptId === a1,
+      );
+      expect(qRes1).toBeDefined();
+      expect(qRes1!.resultMessageId).toBe(originalId);
+      expect(qRes1!.result?.metadata).toEqual({ hostProvenance: provenanceA });
+      expect(JSON.parse(env.store.getAttempt(a1)!.resultJson!).metadata).toEqual({
+        hostProvenance: provenanceA,
+      });
+
+      // After restart: replaying same conclusion with DIFFERENT provenance B -> conflict (NOT duplicate!)
+      const postRestartConflictB = await client2
+        .getAttemptResultSubmitter(a1, { provenance: provenanceB })!
+        .submit(semanticConclusion);
+      expect(postRestartConflictB).toMatchObject({
+        ok: false,
+        status: "conflict",
+        existingResultMessageId: originalId,
+      });
+
+      // After restart: replaying same conclusion with SAME provenance A (reordered keys) -> duplicate, same ID
+      const postRestartDupA = await client2
+        .getAttemptResultSubmitter(a1, {
+          provenance: { host: "worker-node-1", engine: "codex-v2", sourceRef: "A" },
+        })!
+        .submit(semanticConclusion);
+      expect(postRestartDupA).toMatchObject({
+        ok: true,
+        status: "duplicate",
+        resultMessageId: originalId,
+      });
+      if (postRestartDupA.ok) {
+        expect(postRestartDupA.payload.metadata).toEqual({
+          hostProvenance: provenanceA,
+        });
+      }
+    } finally {
+      await client2?.stop();
+      await client1.stop();
+      await env.close();
+      fs.rmSync(dropDir, { recursive: true, force: true });
       tmp.cleanup();
     }
   });

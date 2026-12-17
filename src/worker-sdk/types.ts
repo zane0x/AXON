@@ -11,7 +11,10 @@ import type {
   WorkerMessageAckStage,
   WorkerToRouterMessage,
 } from "../protocol/index.js";
-import type { AttemptResultSubmitter } from "./semantic-result.js";
+import type {
+  AttemptResultSubmitter,
+  SemanticHostProvenance,
+} from "./semantic-result.js";
 
 export interface WorkerExecutionCallbacks {
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
@@ -94,6 +97,7 @@ export interface WorkerSubmittedResultRecord {
   resultMessageId: string;
   payloadCanonical: string;
   payload: AttemptResultPayload;
+  hostProvenance?: SemanticHostProvenance;
 }
 
 export interface WorkerPersistedState {
