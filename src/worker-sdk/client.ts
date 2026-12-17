@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import {
+  type AttemptResultMessage,
   type AttemptResultPayload,
   type EvidenceRef,
   RouterToWorkerMessageSchema,
@@ -22,18 +23,6 @@ import type {
 
 function genMsgId(prefix = "wmsg"): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-}
-
-/** Key-order-insensitive JSON form for comparing result payloads. */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
 }
 
 export class WorkerClient {
@@ -320,17 +309,25 @@ export class WorkerClient {
     if (msg.type === "message.ack") {
       const acked = this.outbox.get(msg.targetMessageId);
       this.outbox.delete(msg.targetMessageId);
-      // A query response that carried a terminal result references the
-      // original attempt.result by resultMessageId; confirming the query
-      // delivery confirms that same result, so it must not replay later
-      // under its own ID. A rejected query confirms nothing.
-      const confirmedResultId =
+      // Confirming a query_response that carried resultMessageId + result also
+      // confirms the matching pending attempt.result; rejected/received keeps it.
+      let confirmedResultId: string | undefined;
+      if (
         acked?.type === "attempt.query_response" &&
         acked.resultMessageId &&
+        acked.result &&
         (msg.stage === "processed" || msg.stage === "duplicate")
-          ? acked.resultMessageId
-          : undefined;
-      if (confirmedResultId) this.outbox.delete(confirmedResultId);
+      ) {
+        const pendingResult = this.outbox.get(acked.resultMessageId);
+        if (
+          pendingResult?.type === "attempt.result" &&
+          pendingResult.attemptId === acked.attemptId &&
+          pendingResult.inputVersion === acked.result.inputVersion
+        ) {
+          this.outbox.delete(acked.resultMessageId);
+          confirmedResultId = acked.resultMessageId;
+        }
+      }
       this.persistState();
       for (const id of [msg.targetMessageId, confirmedResultId]) {
         if (!id) continue;
@@ -500,7 +497,11 @@ export class WorkerClient {
             (existingExec.inputVersion === undefined || existingExec.inputVersion === marker.inputVersion) &&
             (handle === undefined || handle === marker.externalJobId) ? marker : undefined,
         };
-        this.activeAttempts.set(packet.attemptId, { taskId: packet.taskId, executionHandle: handle, terminal: true });
+        this.upsertActiveAttempt(packet.attemptId, {
+          taskId: packet.taskId,
+          executionHandle: handle,
+          terminal: true,
+        });
         this.seenInbound.set(msg.messageId, [failed]);
         await this.enqueueReliable(failed);
         return;
@@ -530,7 +531,7 @@ export class WorkerClient {
           existingExec.state === "completed" ||
           existingExec.state === "failed" ||
           existingExec.state === "cancelled";
-        this.activeAttempts.set(packet.attemptId, {
+        this.upsertActiveAttempt(packet.attemptId, {
           taskId: packet.taskId,
           executionHandle: handle,
           terminal: isTerminal,
@@ -582,7 +583,7 @@ export class WorkerClient {
         if (this.dynamicResources === snapshot) this.dynamicResources = null;
       }
       if (accepted) {
-        this.activeAttempts.set(packet.attemptId, {
+        this.upsertActiveAttempt(packet.attemptId, {
           taskId: packet.taskId,
           executionHandle: outcome.executionHandle,
           terminal: false,
@@ -669,6 +670,7 @@ export class WorkerClient {
           querySupported: false,
         };
         this.seenInbound.set(msg.messageId, [resp]);
+        this.persistState();
         await this.enqueueReliable(resp);
         return;
       }
@@ -677,21 +679,17 @@ export class WorkerClient {
         msg.attemptId,
         msg.executionHandle,
       );
-      // An unacked terminal result in the durable outbox is the persistent
-      // identity for this Attempt's result. Whether the adapter forgot the
-      // execution or still reports it completed, query recovery references
-      // that original attempt.result instead of minting a second processable
-      // copy under the query response's own ID.
-      const pendingResult = this.findOutboxResult(msg.attemptId);
-      const outboxResult =
-        pendingResult &&
-        (!q.found ||
-          (q.state === "completed" &&
-            (q.inputVersion === undefined ||
-              q.inputVersion === pendingResult.inputVersion)))
-          ? pendingResult
-          : undefined;
-      if (outboxResult) {
+      const outboxResult = this.findOutboxResult(
+        msg.attemptId,
+        q.found ? q.inputVersion : undefined,
+      );
+      if (!q.found && outboxResult) {
+        const resultMessageId = this.getOrCreateResultMessageId(
+          msg.taskId,
+          msg.attemptId,
+          outboxResult.inputVersion,
+          outboxResult.messageId,
+        );
         const resp: WorkerToRouterMessage = {
           messageId: genMsgId("qres"),
           timestamp: new Date().toISOString(),
@@ -706,6 +704,7 @@ export class WorkerClient {
             msg.executionHandle,
           state: "completed",
           inputVersion: outboxResult.inputVersion,
+          resultMessageId,
           result: {
             inputVersion: outboxResult.inputVersion,
             conclusion: outboxResult.conclusion,
@@ -714,7 +713,6 @@ export class WorkerClient {
             unresolved: outboxResult.unresolved,
             metadata: outboxResult.metadata,
           },
-          resultMessageId: outboxResult.messageId,
         };
         this.seenInbound.set(msg.messageId, [resp]);
         this.persistState();
@@ -727,7 +725,7 @@ export class WorkerClient {
           q.state === "completed" ||
           q.state === "failed" ||
           q.state === "cancelled";
-        this.activeAttempts.set(msg.attemptId, {
+        this.upsertActiveAttempt(msg.attemptId, {
           taskId: msg.taskId,
           executionHandle: handle,
           terminal: isTerminal,
@@ -755,6 +753,33 @@ export class WorkerClient {
         this.abortedAttempts.add(msg.attemptId);
         this.persistState();
       }
+      const queryResult =
+        q.state === "failed"
+          ? undefined
+          : q.result ??
+            (q.found &&
+            q.querySupported &&
+            q.state === "completed" &&
+            outboxResult
+              ? {
+                  inputVersion: outboxResult.inputVersion,
+                  conclusion: outboxResult.conclusion,
+                  evidence: outboxResult.evidence,
+                  artifacts: outboxResult.artifacts,
+                  unresolved: outboxResult.unresolved,
+                  metadata: outboxResult.metadata,
+                }
+              : undefined);
+      const resultMessageId = queryResult
+        ? this.getOrCreateResultMessageId(
+            msg.taskId,
+            msg.attemptId,
+            queryResult.inputVersion,
+            outboxResult && outboxResult.inputVersion === queryResult.inputVersion
+              ? outboxResult.messageId
+              : undefined,
+          )
+        : undefined;
       const resp: WorkerToRouterMessage = {
         messageId: genMsgId("qres"),
         timestamp: new Date().toISOString(),
@@ -766,11 +791,14 @@ export class WorkerClient {
         querySupported: q.querySupported,
         executionHandle: q.executionHandle,
         state: q.state,
-        inputVersion: q.inputVersion,
+        inputVersion: q.inputVersion ?? queryResult?.inputVersion,
         lastCheckpointId: q.lastCheckpointId,
-        result: q.state === "failed" ? undefined : q.result,
-        decodeFailureReceipt: q.found && q.querySupported && q.state === "failed"
-          ? q.decodeFailureReceipt : undefined,
+        result: queryResult,
+        ...(resultMessageId ? { resultMessageId } : {}),
+        decodeFailureReceipt:
+          q.found && q.querySupported && q.state === "failed"
+            ? q.decodeFailureReceipt
+            : undefined,
       };
       this.seenInbound.set(msg.messageId, [resp]);
       this.persistState();
@@ -896,29 +924,23 @@ export class WorkerClient {
         });
       },
       deliverResult: async (result: AttemptResultPayload) => {
-        const entry = this.activeAttempts.get(attemptId);
-        if (entry) entry.terminal = true;
-        // Re-delivery of the same terminal result (e.g. recovery through a
-        // duplicate assign) reuses the unacked outbox message instead of
-        // minting a new result identity for the Router to process again.
-        const pending = this.findOutboxResult(attemptId);
+        const messageId = this.getOrCreateResultMessageId(
+          taskId,
+          attemptId,
+          result.inputVersion,
+        );
+        const existingOutbox = this.outbox.get(messageId);
         if (
-          pending &&
-          pending.inputVersion === result.inputVersion &&
-          canonicalJson({
-            inputVersion: pending.inputVersion,
-            conclusion: pending.conclusion,
-            evidence: pending.evidence,
-            artifacts: pending.artifacts,
-            unresolved: pending.unresolved,
-            metadata: pending.metadata,
-          }) === canonicalJson(result)
+          existingOutbox?.type === "attempt.result" &&
+          existingOutbox.attemptId === attemptId &&
+          existingOutbox.inputVersion === result.inputVersion
         ) {
-          await this.trySendOutboxMsg(pending);
+          this.persistState();
+          await this.trySendOutboxMsg(existingOutbox);
           return;
         }
         await this.enqueueReliable({
-          messageId: genMsgId("res"),
+          messageId,
           timestamp: new Date().toISOString(),
           type: "attempt.result",
           taskId,
@@ -948,13 +970,66 @@ export class WorkerClient {
     };
   }
 
-  private findOutboxResult(attemptId: string) {
+  private upsertActiveAttempt(
+    attemptId: string,
+    update: { taskId: string; executionHandle?: string; terminal: boolean },
+  ): WorkerActiveAttemptState {
+    const prev = this.activeAttempts.get(attemptId);
+    const next: WorkerActiveAttemptState = {
+      taskId: update.taskId,
+      executionHandle: update.executionHandle ?? prev?.executionHandle,
+      terminal: update.terminal,
+      ...(prev?.resultMessageIds
+        ? { resultMessageIds: { ...prev.resultMessageIds } }
+        : {}),
+    };
+    this.activeAttempts.set(attemptId, next);
+    return next;
+  }
+
+  private getOrCreateResultMessageId(
+    taskId: string,
+    attemptId: string,
+    inputVersion: number,
+    preferredMessageId?: string,
+  ): string {
+    const versionKey = String(inputVersion);
+    const prev = this.activeAttempts.get(attemptId);
+    const existingId =
+      this.findOutboxResult(attemptId, inputVersion)?.messageId ??
+      prev?.resultMessageIds?.[versionKey] ??
+      preferredMessageId ??
+      genMsgId("res");
+    this.activeAttempts.set(attemptId, {
+      taskId: prev?.taskId ?? taskId,
+      executionHandle: prev?.executionHandle,
+      terminal: true,
+      resultMessageIds: {
+        ...(prev?.resultMessageIds ?? {}),
+        [versionKey]: existingId,
+      },
+    });
+    return existingId;
+  }
+
+  private findOutboxResult(
+    attemptId: string,
+    inputVersion?: number,
+  ): AttemptResultMessage | undefined {
+    let best: AttemptResultMessage | undefined;
     for (const msg of this.outbox.values()) {
-      if (msg.type === "attempt.result" && msg.attemptId === attemptId) {
-        return msg;
+      if (msg.type !== "attempt.result" || msg.attemptId !== attemptId) {
+        continue;
+      }
+      if (inputVersion !== undefined) {
+        if (msg.inputVersion === inputVersion) return msg;
+        continue;
+      }
+      if (!best || msg.inputVersion > best.inputVersion) {
+        best = msg;
       }
     }
-    return undefined;
+    return best;
   }
 
   private async enqueueReliable(msg: WorkerToRouterMessage): Promise<void> {

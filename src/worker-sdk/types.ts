@@ -73,6 +73,8 @@ export interface WorkerActiveAttemptState {
   taskId: string;
   executionHandle?: string;
   terminal: boolean;
+  /** Durable attempt.result messageId per inputVersion, shared across direct delivery and query recovery. */
+  resultMessageIds?: Record<string, string>;
 }
 
 export interface WorkerPersistedState {
