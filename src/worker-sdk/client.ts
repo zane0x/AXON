@@ -15,9 +15,13 @@ import {
 } from "../protocol/index.js";
 import {
   type AttemptResultSubmitter,
+  InvalidHostProvenanceError,
+  type SemanticHostProvenance,
   type SemanticResultSubmissionOutcome,
+  type SemanticResultSubmitOptions,
   buildAttemptResultPayload,
   canonicalResultJson,
+  validateHostProvenance,
   validateSemanticResultInput,
 } from "./semantic-result.js";
 import type {
@@ -131,11 +135,28 @@ export class WorkerClient {
   /**
    * Returns an Attempt-bound semantic result submitter for a known Attempt
    * (e.g. after Worker restart or out-of-band adapter trigger).
+   * Trusted adapters may optionally bind `options.provenance` at handle creation.
    */
-  getAttemptResultSubmitter(attemptId: string): AttemptResultSubmitter | undefined {
+  getAttemptResultSubmitter(
+    attemptId: string,
+    options?: SemanticResultSubmitOptions,
+  ): AttemptResultSubmitter | undefined {
+    let boundProvenance: SemanticHostProvenance | undefined;
+    if (options?.provenance !== undefined) {
+      const checked = validateHostProvenance(options.provenance);
+      if (!checked.ok) {
+        throw new InvalidHostProvenanceError(checked.detail, checked.issues);
+      }
+      boundProvenance = checked.data;
+    }
     const entry = this.activeAttempts.get(attemptId);
     if (!entry) return undefined;
-    return this.createResultSubmitter(entry.taskId, attemptId, entry.inputVersion ?? 1);
+    return this.createResultSubmitter(
+      entry.taskId,
+      attemptId,
+      entry.inputVersion ?? 1,
+      boundProvenance,
+    );
   }
 
   /**
@@ -1144,13 +1165,50 @@ export class WorkerClient {
     taskId: string,
     attemptId: string,
     inputVersion: number,
+    boundProvenance?: SemanticHostProvenance,
   ): AttemptResultSubmitter {
     return {
       taskId,
       attemptId,
       inputVersion,
-      submit: (input: unknown) =>
-        this.submitSemanticResult(taskId, attemptId, inputVersion, input),
+      ...(boundProvenance ? { hostProvenance: boundProvenance } : {}),
+      withProvenance: (provenance: SemanticHostProvenance) => {
+        const checked = validateHostProvenance(provenance);
+        if (!checked.ok) {
+          throw new InvalidHostProvenanceError(checked.detail, checked.issues);
+        }
+        if (
+          boundProvenance &&
+          canonicalResultJson(boundProvenance) !== canonicalResultJson(checked.data)
+        ) {
+          throw new InvalidHostProvenanceError(
+            "Host provenance is already bound to a different value on this submitter handle",
+            [
+              {
+                path: ["provenance"],
+                code: "provenance_already_bound",
+                message:
+                  "Host provenance is already bound to a different value on this submitter handle",
+              },
+            ],
+          );
+        }
+        return this.createResultSubmitter(
+          taskId,
+          attemptId,
+          inputVersion,
+          checked.data,
+        );
+      },
+      submit: (input: unknown, options?: SemanticResultSubmitOptions) =>
+        this.submitSemanticResult(
+          taskId,
+          attemptId,
+          inputVersion,
+          input,
+          boundProvenance,
+          options,
+        ),
     };
   }
 
@@ -1159,6 +1217,8 @@ export class WorkerClient {
     attemptId: string,
     boundInputVersion: number,
     rawInput: unknown,
+    boundProvenance?: SemanticHostProvenance,
+    options?: SemanticResultSubmitOptions,
   ): Promise<SemanticResultSubmissionOutcome> {
     if (this.abortedAttempts.has(attemptId)) {
       return {
@@ -1253,6 +1313,69 @@ export class WorkerClient {
       };
     }
 
+    let effectiveProvenance = boundProvenance;
+    if (options !== undefined) {
+      if (
+        typeof options !== "object" ||
+        options === null ||
+        Array.isArray(options)
+      ) {
+        return {
+          ok: false,
+          status: "validation_error",
+          taskId,
+          attemptId,
+          inputVersion: boundInputVersion,
+          issues: [
+            {
+              path: ["options"],
+              code: "invalid_type",
+              message: "Expected an options object for submit()",
+            },
+          ],
+          detail: "options: Expected an options object for submit()",
+        };
+      }
+      if (options.provenance !== undefined) {
+        const checkedProvenance = validateHostProvenance(options.provenance);
+        if (!checkedProvenance.ok) {
+          return {
+            ok: false,
+            status: "validation_error",
+            taskId,
+            attemptId,
+            inputVersion: boundInputVersion,
+            issues: checkedProvenance.issues,
+            detail: checkedProvenance.detail,
+          };
+        }
+        if (
+          boundProvenance &&
+          canonicalResultJson(boundProvenance) !==
+            canonicalResultJson(checkedProvenance.data)
+        ) {
+          return {
+            ok: false,
+            status: "validation_error",
+            taskId,
+            attemptId,
+            inputVersion: boundInputVersion,
+            issues: [
+              {
+                path: ["provenance"],
+                code: "provenance_already_bound",
+                message:
+                  "Host provenance passed to submit() conflicts with handle-bound provenance",
+              },
+            ],
+            detail:
+              "provenance: Host provenance passed to submit() conflicts with handle-bound provenance",
+          };
+        }
+        effectiveProvenance = checkedProvenance.data;
+      }
+    }
+
     const validated = validateSemanticResultInput(rawInput);
     if (!validated.ok) {
       return {
@@ -1266,7 +1389,11 @@ export class WorkerClient {
       };
     }
 
-    const payload = buildAttemptResultPayload(boundInputVersion, validated.data);
+    const payload = buildAttemptResultPayload(
+      boundInputVersion,
+      validated.data,
+      effectiveProvenance,
+    );
     const payloadCanonical = canonicalResultJson(payload);
     const recordKey = this.submittedResultKey(attemptId, boundInputVersion);
     const existingRecord = this.submittedResults.get(recordKey);
@@ -1287,6 +1414,13 @@ export class WorkerClient {
           payload,
         };
       }
+      const existingProvenanceCanonical = canonicalResultJson(
+        existingRecord.hostProvenance ??
+          existingRecord.payload.metadata?.hostProvenance,
+      );
+      const nextProvenanceCanonical = canonicalResultJson(effectiveProvenance);
+      const provenanceMismatch =
+        existingProvenanceCanonical !== nextProvenanceCanonical;
       return {
         ok: false,
         status: "conflict",
@@ -1294,7 +1428,9 @@ export class WorkerClient {
         attemptId,
         inputVersion: boundInputVersion,
         existingResultMessageId: existingRecord.resultMessageId,
-        detail: `conflicting semantic result for attempt ${attemptId} at inputVersion ${boundInputVersion}`,
+        detail: provenanceMismatch
+          ? `conflicting host provenance for attempt ${attemptId} at inputVersion ${boundInputVersion}`
+          : `conflicting semantic result for attempt ${attemptId} at inputVersion ${boundInputVersion}`,
       };
     }
 
@@ -1310,6 +1446,7 @@ export class WorkerClient {
       resultMessageId,
       payloadCanonical,
       payload,
+      ...(effectiveProvenance ? { hostProvenance: effectiveProvenance } : {}),
     });
 
     await this.enqueueReliable({
