@@ -11,10 +11,13 @@ import type {
   WorkerMessageAckStage,
   WorkerToRouterMessage,
 } from "../protocol/index.js";
+import type { AttemptResultSubmitter } from "./semantic-result.js";
 
 export interface WorkerExecutionCallbacks {
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
   readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
+  /** Attempt-bound semantic result submission handle managed by Worker SDK. */
+  readonly resultSubmitter: AttemptResultSubmitter;
   reportStarted(executionHandle?: string): Promise<void>;
   reportProgress(opts: {
     checkpointId?: string;
@@ -39,6 +42,8 @@ export interface AppendInputPayload {
   content: string;
   substantive: boolean;
   inReplyToRequestId?: string;
+  /** Updated semantic result submitter bound to this appended inputVersion. */
+  readonly resultSubmitter?: AttemptResultSubmitter;
 }
 
 export interface AppendInputResult {
@@ -75,6 +80,20 @@ export interface WorkerActiveAttemptState {
   terminal: boolean;
   /** Durable attempt.result messageId per inputVersion, shared across direct delivery and query recovery. */
   resultMessageIds?: Record<string, string>;
+  inputVersion?: number;
+  latestKnownInputVersion?: number;
+  cancelRequested?: boolean;
+  supersededByAttemptId?: string;
+  failed?: boolean;
+}
+
+export interface WorkerSubmittedResultRecord {
+  taskId: string;
+  attemptId: string;
+  inputVersion: number;
+  resultMessageId: string;
+  payloadCanonical: string;
+  payload: AttemptResultPayload;
 }
 
 export interface WorkerPersistedState {
@@ -82,6 +101,7 @@ export interface WorkerPersistedState {
   seenInbound: Record<string, WorkerToRouterMessage[]>;
   activeAttempts: Record<string, WorkerActiveAttemptState>;
   abortedAttempts?: string[];
+  submittedResults?: Record<string, WorkerSubmittedResultRecord>;
 }
 
 /**
