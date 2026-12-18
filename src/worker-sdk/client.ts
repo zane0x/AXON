@@ -658,6 +658,23 @@ export class WorkerClient {
         return;
       }
 
+      if (packet.priorAttempt && packet.priorAttempt.workerId !== this.workerId) {
+        const rejectMsg: WorkerToRouterMessage = {
+          messageId: genMsgId("acc"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.accept",
+          taskId: packet.taskId,
+          attemptId: packet.attemptId,
+          inReplyTo: msg.messageId,
+          accepted: false,
+          reason: "priorAttempt workerId does not match this worker",
+        };
+        this.seenInbound.set(msg.messageId, [rejectMsg]);
+        this.persistState();
+        await this.enqueueReliable(rejectMsg);
+        return;
+      }
+
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion);
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;

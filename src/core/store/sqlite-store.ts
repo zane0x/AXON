@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { ChildPlanLimits } from "../../sdk/index.js";
+import type { ChildPlanLimits, TaskReworkPolicy } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
@@ -24,6 +24,8 @@ import type {
   TaskDecisionRecord,
   TaskDecisionStatus,
   TaskRecord,
+  TaskReworkBinding,
+  TaskReworkRebindRecord,
   TaskTimerRecord,
   TaskTimerStatus,
   TaskTriggerRecord,
@@ -134,6 +136,23 @@ CREATE TABLE IF NOT EXISTS child_dispatch_choices (
   details_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_child_dispatch_choices_task ON child_dispatch_choices(task_id);
+
+CREATE TABLE IF NOT EXISTS task_rework_policies (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  policy_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_rework_bindings (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  binding_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_rework_rebinds (
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  PRIMARY KEY (task_id, idempotency_key)
+);
 
 CREATE TABLE IF NOT EXISTS attempts (
   attempt_id TEXT PRIMARY KEY,
@@ -580,6 +599,51 @@ export class SqliteStore implements Store {
     this.db.prepare("INSERT INTO child_slots VALUES (?, ?, ?, ?, ?, ?)")
       .run(slot.parentTaskId, slot.parentInputVersion, slot.childKey, slot.taskId,
         slot.dependenciesJson, slot.approvalKey);
+  }
+
+  setTaskReworkPolicy(taskId: string, policy: TaskReworkPolicy): void {
+    this.db.prepare(`INSERT INTO task_rework_policies (task_id, policy_json) VALUES (?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET policy_json = excluded.policy_json`)
+      .run(taskId, JSON.stringify(policy));
+  }
+
+  getTaskReworkPolicy(taskId: string): TaskReworkPolicy | undefined {
+    const row = this.db.prepare("SELECT policy_json FROM task_rework_policies WHERE task_id = ?")
+      .get(taskId) as { policy_json: string } | undefined;
+    return row ? (JSON.parse(row.policy_json) as TaskReworkPolicy) : undefined;
+  }
+
+  upsertTaskReworkBinding(taskId: string, binding: TaskReworkBinding): void {
+    this.db.prepare(`INSERT INTO task_rework_bindings (task_id, binding_json) VALUES (?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET binding_json = excluded.binding_json`)
+      .run(taskId, JSON.stringify(binding));
+  }
+
+  getTaskReworkBinding(taskId: string): TaskReworkBinding | undefined {
+    const row = this.db.prepare("SELECT binding_json FROM task_rework_bindings WHERE task_id = ?")
+      .get(taskId) as { binding_json: string } | undefined;
+    return row ? (JSON.parse(row.binding_json) as TaskReworkBinding) : undefined;
+  }
+
+  deleteTaskReworkBinding(taskId: string): void {
+    this.db.prepare("DELETE FROM task_rework_bindings WHERE task_id = ?").run(taskId);
+  }
+
+  getTaskReworkRebind(taskId: string, idempotencyKey: string): TaskReworkRebindRecord | undefined {
+    const row = this.db.prepare(`SELECT record_json FROM task_rework_rebinds
+      WHERE task_id = ? AND idempotency_key = ?`).get(taskId, idempotencyKey) as { record_json: string } | undefined;
+    return row ? (JSON.parse(row.record_json) as TaskReworkRebindRecord) : undefined;
+  }
+
+  listTaskReworkRebinds(taskId: string): TaskReworkRebindRecord[] {
+    const rows = this.db.prepare(`SELECT record_json FROM task_rework_rebinds
+      WHERE task_id = ? ORDER BY rowid ASC`).all(taskId) as Array<{ record_json: string }>;
+    return rows.map((row) => JSON.parse(row.record_json) as TaskReworkRebindRecord);
+  }
+
+  insertTaskReworkRebind(record: TaskReworkRebindRecord): void {
+    this.db.prepare("INSERT INTO task_rework_rebinds (task_id, idempotency_key, record_json) VALUES (?, ?, ?)")
+      .run(record.taskId, record.idempotencyKey, JSON.stringify(record));
   }
 
   insertTask(r: TaskRecord): void {

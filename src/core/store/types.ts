@@ -4,6 +4,7 @@ import type {
   DeliverableSpec,
   EvidenceRef,
   GrantChildPlanStartsRequest,
+  RebindTaskRequest,
   WorkerCapabilities,
 } from "../../protocol/index.js";
 import type {
@@ -12,6 +13,7 @@ import type {
   DeliveredResultBinding,
   NotificationKind,
   RequiredWorkerCapabilities,
+  TaskReworkPolicy,
   VerificationDecision,
 } from "../../sdk/index.js";
 
@@ -328,6 +330,35 @@ export interface DeliveredResultRecovery {
   adoption?: { by: string; reason: string; at: string };
 }
 
+export interface TaskReworkBinding {
+  inputVersion: number;
+  phase: string;
+  priorAttemptId: string;
+  targetWorkerId: string;
+  priorInputVersion: number;
+  authScopeSha256: string;
+  inputConstraintsSha256: string;
+  mode: "pinned" | "rebound";
+  rebound?: {
+    idempotencyKey: string;
+    mode: "release_worker_pin" | "reconfirm_same_worker";
+    reason: string;
+    at: string;
+    previousWorkerId: string;
+    previousAttemptId: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskReworkRebindRecord {
+  taskId: string;
+  idempotencyKey: string;
+  request: RebindTaskRequest;
+  binding: TaskReworkBinding;
+  reboundAt: string;
+}
+
 export interface Store {
   transaction<T>(fn: () => T): T;
   close(): void;
@@ -403,6 +434,16 @@ export interface Store {
   getChildSlot(taskId: string): ChildSlotRecord | undefined;
   listChildSlots(parentTaskId: string, parentInputVersion: number): ChildSlotRecord[];
   insertChildSlot(slot: ChildSlotRecord): void;
+
+  // Stateful rework policy, binding & explicit rebind audit
+  setTaskReworkPolicy(taskId: string, policy: TaskReworkPolicy): void;
+  getTaskReworkPolicy(taskId: string): TaskReworkPolicy | undefined;
+  upsertTaskReworkBinding(taskId: string, binding: TaskReworkBinding): void;
+  getTaskReworkBinding(taskId: string): TaskReworkBinding | undefined;
+  deleteTaskReworkBinding(taskId: string): void;
+  getTaskReworkRebind(taskId: string, idempotencyKey: string): TaskReworkRebindRecord | undefined;
+  listTaskReworkRebinds(taskId: string): TaskReworkRebindRecord[];
+  insertTaskReworkRebind(record: TaskReworkRebindRecord): void;
 
   // Attempts
   getAttempt(attemptId: string): AttemptRecord | undefined;

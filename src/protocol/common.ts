@@ -79,6 +79,13 @@ export const DeliverableSpecSchema = z.object({
 });
 export type DeliverableSpec = z.infer<typeof DeliverableSpecSchema>;
 
+export const PriorAttemptBindingSchema = z.object({
+  attemptId: z.string().min(1),
+  workerId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+}).strict();
+export type PriorAttemptBinding = z.infer<typeof PriorAttemptBindingSchema>;
+
 /**
  * Task Packet dispatched from Router to Worker for a single Attempt.
  */
@@ -92,6 +99,7 @@ export const TaskPacketSchema = z.object({
   authScope: AuthScopeSchema,
   deliverableSpec: DeliverableSpecSchema,
   requiredDynamicResources: DynamicResourceLabelsSchema.optional(),
+  priorAttempt: PriorAttemptBindingSchema.optional(),
 });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;
 
