@@ -10,6 +10,7 @@ import {
   CancelTaskRequestSchema,
   GrantChildPlanStartsRequestSchema,
   IngestEventRequestSchema,
+  RebindTaskRequestSchema,
   ReconcileAttemptRequestSchema,
   RetryTaskRequestSchema,
   ReverifyAttemptRequestSchema,
@@ -526,6 +527,7 @@ export class HttpWsServer {
         sendJson(res, 200, {
           task,
           dispatchWait: this.router.describeDispatchWait(task),
+          ...this.router.describeTaskRework(taskId),
           ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),
@@ -655,6 +657,23 @@ export class HttpWsServer {
         }
         const out = this.router.retryTask(taskId, parsed.data);
         sendJson(res, 200, out);
+        return;
+      }
+
+      // POST /api/v1/tasks/:taskId/rebind
+      const rebindMatch = /^\/api\/v1\/tasks\/([^/]+)\/rebind$/.exec(
+        url.pathname,
+      );
+      if (method === "POST" && rebindMatch) {
+        const taskId = decodeURIComponent(rebindMatch[1]);
+        const body = await readJsonBody(req);
+        const parsed = RebindTaskRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.flatten() });
+          return;
+        }
+        const out = this.router.rebindTask(taskId, parsed.data);
+        sendJson(res, out.idempotent ? 200 : 201, out);
         return;
       }
 

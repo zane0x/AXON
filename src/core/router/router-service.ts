@@ -21,6 +21,7 @@ import {
   type AdoptDeliveredResultRequest,
   GrantChildPlanStartsRequestSchema,
   type GrantChildPlanStartsRequest,
+  type RebindTaskRequest,
   type VerifyDeliveredResultRequest,
   WorkerAttemptAdviceNotesSchema,
   type WorkerAttemptAdviceResponse,
@@ -59,6 +60,7 @@ import type {
   NotificationPayload,
   RequiredWorkerCapabilities,
   TaskApprovalGate,
+  TaskReworkPolicy,
   VerificationDecision,
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
@@ -80,11 +82,13 @@ import type {
   Store,
   TaskDecisionRecord,
   TaskRecord,
+  TaskReworkBinding,
+  TaskReworkRebindRecord,
   TaskStatus,
   TaskTriggerRecord,
 } from "../store/types.js";
 
-import { ChildPlanLimitsSchema, ChildPlanSchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
+import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
 
 /** A dependency bound at plan admission to one node generation. It releases
  * only while that exact node and ancestor chain are still current. */
@@ -290,6 +294,31 @@ export interface RetryTaskResult {
   dispatchGeneration: number;
   dispatchedAttemptId: string | null;
   resumedFromAttemptId: string | null;
+}
+
+export type DispatchWaitInfo =
+  | { reason: "dynamic_resources_unavailable"; required: string[] }
+  | {
+      reason:
+        | "pinned_worker_busy"
+        | "pinned_worker_offline"
+        | "pinned_worker_incompatible"
+        | "pinned_rework_input_changed"
+        | "pinned_rework_authorization_changed";
+      workerId: string;
+      priorAttemptId: string;
+      priorInputVersion: number;
+      bindingInputVersion: number;
+      currentInputVersion: number;
+      details?: string[];
+      rebindAllowed: boolean;
+    };
+
+export interface RebindTaskResult {
+  idempotent: boolean;
+  task: TaskRecord;
+  binding: TaskReworkBinding;
+  dispatchedAttemptId: string | null;
 }
 
 interface DispatchRejectionEntry {
@@ -1190,6 +1219,9 @@ export class RouterService {
       if (plan.childPlanLimits !== undefined) {
         this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
       }
+      if (plan.reworkPolicy !== undefined) {
+        this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
+      }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
       // Register task_id subscription and optional explicit event subscriptionKey
@@ -1301,6 +1333,8 @@ export class RouterService {
           {},
         );
         if (ctxObj.dispatchBlocked !== true) continue;
+        const binding = this.store.getTaskReworkBinding(blockedTask.taskId);
+        if (binding?.mode === "pinned" && binding.targetWorkerId !== msg.workerId) continue;
         const excluded = this.getRejectedWorkerIdsForCurrentCycle(blockedTask);
         if (excluded.has(msg.workerId)) continue;
         if (this.workerMatchesTaskRequirements(tempWorkerRecord, blockedTask)) {
@@ -1327,6 +1361,7 @@ export class RouterService {
         if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot))) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
             !this.canDeliverChildAssignment(row.taskId) ||
+            !this.canDeliverPinnedReworkAssignment(msg.workerId, assign.packet) ||
             !this.workerCanExposeChildDispatch(msg.workerId, row.taskId)) continue;
         this.store.setChildDispatchExposure(row.attemptId, true);
         outboundToPush.push(assign);
@@ -1408,6 +1443,7 @@ export class RouterService {
           if (
             !att ||
             !this.canDeliverChildAssignment(att.taskId) ||
+            !this.canDeliverPinnedReworkAssignment(workerId, assign.packet) ||
             att.status !== "DISPATCHING" ||
             queryPendingAttempts.has(att.attemptId)
           ) {
@@ -1460,8 +1496,10 @@ export class RouterService {
           if (!att || !row || (row.deliveryState !== "pending" && row.deliveryState !== "sent") ||
               att.status !== "DISPATCHING" || queries.has(att.attemptId)) continue;
           const unexposed = this.store.getChildDispatchExposure(att.attemptId) === false;
+          const assignPacket = (JSON.parse(row.payloadJson) as AttemptAssignMessage).packet;
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
-              !this.canDeliverChildAssignment(att.taskId)) continue;
+              !this.canDeliverChildAssignment(att.taskId) ||
+              !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
           if (unexposed) this.store.setChildDispatchExposure(att.attemptId, true);
           if (row.deliveryState === "pending") {
             this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
@@ -2959,6 +2997,11 @@ export class RouterService {
       updatedAt: now,
     });
 
+    const pendingBinding = this.store.getTaskReworkBinding(taskId);
+    if (pendingBinding && pendingBinding.inputVersion <= payload.inputVersion) {
+      this.store.deleteTaskReworkBinding(taskId);
+    }
+
     const nextTaskStatus =
       decision.status === "verified" ? "COMPLETED" : "VERIFYING";
     this.store.updateTask(taskId, {
@@ -3251,6 +3294,7 @@ export class RouterService {
       }
 
       if (!task.activeAttemptId) {
+        this.store.deleteTaskReworkBinding(taskId);
         this.store.updateTask(taskId, {
           status: "CANCELLED",
           updatedAt: now,
@@ -3607,7 +3651,7 @@ export class RouterService {
       }
     });
 
-    if (req.outcome === "failed") {
+    if (req.outcome === "failed" || req.outcome === "cancelled") {
       this.schedulePendingTasks();
     }
     return this.store.getAttempt(req.attemptId)!;
@@ -4257,6 +4301,7 @@ export class RouterService {
         parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
         limits: levelLimits, source: levelSource,
       });
+      const parentPolicy = this.store.getTaskReworkPolicy(parentTask.taskId);
       const levelNodes: CreatedNode[] = [];
       for (const child of nodes) {
         const taskId = newId("tsk");
@@ -4282,6 +4327,10 @@ export class RouterService {
           } satisfies TaskApprovalGate) : null,
           approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
         });
+        const effectiveReworkPolicy = child.reworkPolicy ?? parentPolicy;
+        if (effectiveReworkPolicy) {
+          this.store.setTaskReworkPolicy(taskId, effectiveReworkPolicy);
+        }
         const node: CreatedNode = {
           spec: child, taskId, parentTaskId: parentTask.taskId,
           parentInputVersion: parentTask.inputVersion, parentNode, approvalKey,
@@ -4704,10 +4753,16 @@ export class RouterService {
         ? this.store.listChildSlots(child.taskId, task.inputVersion)
             .map((grandchild) => describe(grandchild, new Set([...seen, child.taskId])))
         : undefined;
+      const reworkPolicy = this.store.getTaskReworkPolicy(child.taskId);
+      const reworkBinding = this.store.getTaskReworkBinding(child.taskId);
+      const dispatchWait = this.describeDispatchWait(task);
       return {
         taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
         parentTaskId: child.parentTaskId, parentInputVersion: child.parentInputVersion,
         metadata: this.childMetadata(task),
+        ...(reworkPolicy ? { reworkPolicy } : {}),
+        ...(reworkBinding ? { reworkBinding } : {}),
+        ...(dispatchWait ? { dispatchWait } : {}),
         status: task.status, inputVersion: task.inputVersion,
         authScope: safeParseJson(task.authScopeJson, null),
         ...(kind === "planning"
@@ -4934,7 +4989,8 @@ export class RouterService {
     for (const task of openTasks) {
       const slot = this.store.getChildSlot(task.taskId);
       if (!slot || this.isPlanningNode(task.taskId) || !this.plugins.getWorkPlugin(task.pluginName)?.rankReadyChildren ||
-          this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length) continue;
+          this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length ||
+          this.pinnedReworkBlocked(task)) continue;
       // Only replace these same-plan ready positions, never positions owned by other plans or ordinary tasks.
       let group = byParent.get(slot.parentTaskId);
       if (!group) {
@@ -4954,7 +5010,8 @@ export class RouterService {
     for (const [key, candidate] of group.remaining) {
       const task = this.store.getTask(candidate.task.taskId);
       if (!task || task.status !== "OPEN" || task.activeAttemptId ||
-          this.childBlockers(task, candidate.slot).length || this.childPlanNewDispatchBlockers(candidate.slot).length) {
+          this.childBlockers(task, candidate.slot).length || this.childPlanNewDispatchBlockers(candidate.slot).length ||
+          this.pinnedReworkBlocked(task)) {
         group.remaining.delete(key);
       } else candidate.task = task;
     }
@@ -5019,6 +5076,7 @@ export class RouterService {
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
       this.retireStaleDynamicReservationsTx(now);
+      this.retireStalePinnedReservationsTx(now);
       this.completeVerifiedParentsTx(now);
       for (const workerId of this.activeConnections.keys()) {
         for (const row of this.store.listPendingOutboundMessages(workerId)) {
@@ -5055,6 +5113,8 @@ export class RouterService {
         const requiredDynamic = this.requiredDynamicResources(task);
         if (requiredDynamic.length && !this.dynamicDispatchAuthorized(task)) continue;
         if (slot && (this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length)) continue;
+        const binding = this.store.getTaskReworkBinding(task.taskId);
+        if (binding?.mode === "pinned" && this.pinnedReworkBlocked(task, binding)) continue;
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
         const chosen = this.findEligibleWorkerForTask(
           task,
@@ -5066,10 +5126,12 @@ export class RouterService {
         if (!chosen) {
           if (
             excludedWorkers.size > 0 &&
-            workers.some((w) => this.workerMatchesTaskRequirements(w, task)) &&
-            workers
-              .filter((w) => this.workerMatchesTaskRequirements(w, task))
-              .every((w) => excludedWorkers.has(w.workerId))
+            (binding?.mode === "pinned"
+              ? excludedWorkers.has(binding.targetWorkerId)
+              : workers.some((w) => this.workerMatchesTaskRequirements(w, task)) &&
+                workers
+                  .filter((w) => this.workerMatchesTaskRequirements(w, task))
+                  .every((w) => excludedWorkers.has(w.workerId)))
           ) {
             const ctxObj = safeParseJson<Record<string, unknown>>(
               task.contextJson,
@@ -5115,6 +5177,15 @@ export class RouterService {
           }),
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
+          ...(binding?.mode === "pinned"
+            ? {
+                priorAttempt: {
+                  attemptId: binding.priorAttemptId,
+                  workerId: binding.targetWorkerId,
+                  inputVersion: binding.priorInputVersion,
+                },
+              }
+            : {}),
         };
 
         const assignMsg: AttemptAssignMessage = {
@@ -5151,7 +5222,7 @@ export class RouterService {
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (requiredDynamic.length || (control && (control.limits.maxConcurrent !== undefined ||
+        if (requiredDynamic.length || binding?.mode === "pinned" || (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
           this.store.recordChildDispatch(attemptId);
         }
@@ -5197,10 +5268,12 @@ export class RouterService {
       [];
     const triggersToRun: TaskTriggerRecord[] = [];
     let retiredDynamicReservation = false;
+    let retiredPinnedReservation = false;
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
+      retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",
@@ -5322,7 +5395,7 @@ export class RouterService {
     for (const trig of triggersToRun) {
       await this.evaluateAndApplyTrigger(trig);
     }
-    if (retiredDynamicReservation || this.store.listActiveChildPlans().length) this.schedulePendingTasks();
+    if (retiredDynamicReservation || retiredPinnedReservation || this.store.listActiveChildPlans().length) this.schedulePendingTasks();
     await this.flushPendingNotifications();
   }
 
@@ -5365,6 +5438,7 @@ export class RouterService {
     if (!this.transport) return false;
     if (msg.type === "attempt.assign") {
       if (!this.canDeliverChildAssignment(msg.packet.taskId)) return false;
+      if (!this.canDeliverPinnedReworkAssignment(workerId, msg.packet)) return false;
       const required = msg.packet.requiredDynamicResources ?? [];
       if (required.length) {
         const task = this.store.getTask(msg.packet.taskId);
@@ -5673,7 +5747,7 @@ export class RouterService {
       await this.drainChildLifecycle();
       this.schedulePendingTasks();
       await this.flushPendingNotifications();
-    } else if (this.requiredDynamicResources(txOut.task).length) {
+    } else if (this.requiredDynamicResources(txOut.task).length || this.store.getTaskReworkBinding(taskId)) {
       this.schedulePendingTasks();
     }
 
@@ -5926,14 +6000,530 @@ export class RouterService {
         safeParseJson<string[]>(task.approvedKeysJson, []).includes(gate.key));
   }
 
-  describeDispatchWait(task: TaskRecord): { reason: "dynamic_resources_unavailable"; required: string[] } | undefined {
-    const required = this.requiredDynamicResources(task);
+  rebindTask(taskId: string, req: RebindTaskRequest): RebindTaskResult {
+    const now = this.nowIso();
+
+    const txOut = this.store.transaction(() => {
+      const existingRebind = this.store.getTaskReworkRebind(taskId, req.idempotencyKey);
+      if (existingRebind) {
+        if (isDeepStrictEqual(existingRebind.request, req)) {
+          const currentTask = this.store.getTask(taskId);
+          if (!currentTask) {
+            throw new RouterNotFoundError(`task '${taskId}' not found`);
+          }
+          return {
+            idempotent: true as const,
+            binding: existingRebind.binding,
+          };
+        }
+        throw new RouterConflictError("rebind idempotencyKey already used with a different request");
+      }
+
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new RouterNotFoundError(`task '${taskId}' not found`);
+      }
+      if (
+        task.status === "CANCELLED" ||
+        task.status === "COMPLETED" ||
+        task.status === "FAILED" ||
+        task.status === "RUNNING" ||
+        task.status === "NEEDS_RECONCILE" ||
+        task.status === "UNKNOWN" ||
+        task.status === "VERIFYING"
+      ) {
+        throw new RouterConflictError(
+          `cannot rebind task '${taskId}' in status '${task.status}'`,
+        );
+      }
+
+      const binding = this.store.getTaskReworkBinding(taskId);
+      if (!binding || binding.mode !== "pinned") {
+        throw new RouterConflictError(
+          `task '${taskId}' does not have an active pinned rework binding`,
+        );
+      }
+      if (req.expectedInputVersion !== task.inputVersion) {
+        throw new RouterConflictError(
+          `rebind expectedInputVersion ${req.expectedInputVersion} does not match current task inputVersion ${task.inputVersion}`,
+        );
+      }
+      if (req.expectedPriorAttemptId !== binding.priorAttemptId) {
+        throw new RouterConflictError(
+          `rebind expectedPriorAttemptId '${req.expectedPriorAttemptId}' does not match bound priorAttempt '${binding.priorAttemptId}'`,
+        );
+      }
+
+      if (task.activeAttemptId !== null) {
+        const unexposed =
+          task.status === "DISPATCHING" &&
+          this.store.getChildDispatchExposure(task.activeAttemptId) === false;
+        if (!unexposed) {
+          throw new RouterConflictError(
+            `cannot rebind task '${taskId}' with live attempt '${task.activeAttemptId}'`,
+          );
+        }
+        const activeAtt = this.store.getAttempt(task.activeAttemptId);
+        if (activeAtt) {
+          const reason = "rebound_before_dispatch";
+          this.store.updateAttempt(activeAtt.attemptId, {
+            status: "CANCELLED",
+            error: reason,
+            updatedAt: now,
+          });
+          for (const msg of this.store.listPendingOutboundMessages(activeAtt.workerId)) {
+            if (msg.msgType === "attempt.assign" && msg.attemptId === activeAtt.attemptId) {
+              this.store.updateMessageDelivery(msg.messageId, "rejected", reason, now);
+            }
+          }
+        }
+      }
+
+      const slot = this.store.getChildSlot(taskId);
+      if (slot) {
+        if (!this.childParentIsCurrent(slot)) {
+          throw new RouterConflictError("child task parent plan is inactive or superseded");
+        }
+        const blockers = this.childBlockers(task, slot);
+        if (blockers.length > 0) {
+          throw new RouterConflictError(`child rework rebind blocked: ${blockers.join(",")}`);
+        }
+        if (this.childStartWindowClosed(this.childPlanStartBefore(slot))) {
+          throw new RouterConflictError("child rework rebind blocked: start_window_closed");
+        }
+      } else {
+        const revoked = safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []);
+        if (revoked.includes("rework") || revoked.includes("dispatch_phase")) {
+          throw new RouterConflictError("rework or dispatch permission is revoked");
+        }
+        const gate = safeParseJson<TaskApprovalGate | null>(task.approvalGateJson, null);
+        const approvedKeys = safeParseJson<string[]>(task.approvedKeysJson, []);
+        if (
+          gate &&
+          (gate.requiredForActions.includes("rework") || gate.requiredForActions.includes("dispatch_phase")) &&
+          !approvedKeys.includes(gate.key)
+        ) {
+          throw new RouterConflictError(`approval required for gate '${gate.key}'`);
+        }
+      }
+
+      const nextBinding: TaskReworkBinding = {
+        inputVersion: task.inputVersion,
+        phase: task.phase,
+        priorAttemptId: binding.priorAttemptId,
+        targetWorkerId: binding.targetWorkerId,
+        priorInputVersion: binding.priorInputVersion,
+        authScopeSha256: this.taskAuthScopeSha256(task),
+        inputConstraintsSha256: this.taskInputConstraintsSha256(task),
+        mode: req.mode === "release_worker_pin" ? "rebound" : "pinned",
+        rebound: {
+          idempotencyKey: req.idempotencyKey,
+          mode: req.mode,
+          reason: req.reason,
+          at: now,
+          previousWorkerId: binding.targetWorkerId,
+          previousAttemptId: binding.priorAttemptId,
+        },
+        createdAt: binding.createdAt,
+        updatedAt: now,
+      };
+      this.store.upsertTaskReworkBinding(taskId, nextBinding);
+      this.store.insertTaskReworkRebind({
+        taskId,
+        idempotencyKey: req.idempotencyKey,
+        request: req,
+        binding: nextBinding,
+        reboundAt: now,
+      });
+
+      const contextObj = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+      const hadRejected =
+        contextObj.dispatchBlocked === true ||
+        this.getRejectedWorkerIdsForCurrentCycle(task).size > 0;
+      const bumpGeneration = req.mode === "reconfirm_same_worker" && hadRejected;
+      const nextGeneration =
+        (typeof contextObj.dispatchGeneration === "number" ? contextObj.dispatchGeneration : 0) +
+        (bumpGeneration ? 1 : 0);
+      const shouldUpdateContext = contextObj.dispatchBlocked === true || bumpGeneration;
+
+      this.store.updateTask(taskId, {
+        status: "OPEN",
+        activeAttemptId: null,
+        pendingInputRequestJson: null,
+        ...(shouldUpdateContext
+          ? {
+              contextJson: JSON.stringify({
+                ...contextObj,
+                ...(bumpGeneration ? { dispatchGeneration: nextGeneration } : {}),
+                dispatchBlocked: false,
+                dispatchBlockedReason: null,
+                reboundAt: now,
+              }),
+            }
+          : {}),
+        updatedAt: now,
+      });
+
+      return {
+        idempotent: false as const,
+        binding: nextBinding,
+      };
+    });
+
+    if (txOut.idempotent) {
+      return {
+        idempotent: true,
+        task: this.store.getTask(taskId)!,
+        binding: txOut.binding,
+        dispatchedAttemptId: null,
+      };
+    }
+
+    const dispatched = this.schedulePendingTasks();
+    const dispatchedForTask = dispatched.find((a) => a.taskId === taskId);
+    return {
+      idempotent: false,
+      task: this.store.getTask(taskId)!,
+      binding: txOut.binding,
+      dispatchedAttemptId: dispatchedForTask?.attemptId ?? null,
+    };
+  }
+
+  describeTaskRework(taskId: string) {
+    const policy = this.store.getTaskReworkPolicy(taskId);
+    const binding = this.store.getTaskReworkBinding(taskId);
+    const rebinds = this.store.listTaskReworkRebinds(taskId);
+    return {
+      ...(policy ? { reworkPolicy: policy } : {}),
+      ...(binding ? { reworkBinding: binding } : {}),
+      ...(rebinds.length ? { reworkRebinds: rebinds } : {}),
+    };
+  }
+
+  private taskReworkPolicy(taskId: string): TaskReworkPolicy {
+    return this.store.getTaskReworkPolicy(taskId) ?? { affinity: "none" };
+  }
+
+  private taskAuthScopeSha256(task: TaskRecord): string {
+    const scope = AuthScopeSchema.parse(
+      safeParseJson(task.authScopeJson, {
+        mode: "read_only",
+        allowedResources: [],
+        allowedActions: [],
+        forbiddenActions: [],
+      }),
+    );
+    const canonical = {
+      mode: scope.mode,
+      allowedResources: [...new Set(scope.allowedResources)].sort(),
+      allowedActions: [...new Set(scope.allowedActions)].sort(),
+      forbiddenActions: [...new Set(scope.forbiddenActions)].sort(),
+      ...(scope.notes !== undefined ? { notes: scope.notes } : {}),
+    };
+    return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+  }
+
+  private taskInputConstraintsSha256(task: TaskRecord): string {
+    const requiredResources = [...new Set(safeParseJson<string[]>(task.requiredResourcesJson, []))].sort();
+    const requiredCaps = safeParseJson<RequiredWorkerCapabilities>(task.requiredCapabilitiesJson, {});
+    const canonicalCaps = {
+      ...requiredCaps,
+      ...(requiredCaps.dynamicResources !== undefined
+        ? { dynamicResources: [...new Set(requiredCaps.dynamicResources)].sort() }
+        : {}),
+    };
+    const deliverableSpec = safeParseJson<Record<string, unknown>>(task.deliverableSpecJson, {});
+    return crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          inputVersion: task.inputVersion,
+          phase: task.phase,
+          requiredResources,
+          requiredCapabilities: canonicalCaps,
+          deliverableSpec,
+        }),
+      )
+      .digest("hex");
+  }
+
+  private resolveTrustedPriorAttemptForReworkTx(
+    task: TaskRecord,
+    attempts: AttemptRecord[],
+    reviewAttemptId?: string,
+  ): AttemptRecord | undefined {
+    const isUsablePrior = (att: AttemptRecord | undefined): att is AttemptRecord => {
+      if (!att || att.taskId !== task.taskId) return false;
+      if (att.status !== "COMPLETED" || att.phase !== task.phase || att.resultJson === null) {
+        return false;
+      }
+      const parsedResult = safeParseJson<AttemptResultPayload | null>(att.resultJson, null);
+      if (!parsedResult || parsedResult.inputVersion !== att.dispatchedInputVersion) {
+        return false;
+      }
+      return att.dispatchedInputVersion <= task.inputVersion;
+    };
+
+    if (reviewAttemptId) {
+      const att = this.store.getAttempt(reviewAttemptId);
+      if (!isUsablePrior(att) || att.dispatchedInputVersion !== task.inputVersion) {
+        return undefined;
+      }
+      return att;
+    }
+
+    const att = this.getCurrentVerifiableAttempt(task, attempts);
+    if (!isUsablePrior(att)) return undefined;
+    const verification = safeParseJson<VerificationDecision | null>(att.verificationJson, null);
+    if (verification?.status === "stale") return undefined;
+    return att;
+  }
+
+  private pinnedReworkAuthBlockers(task: TaskRecord, binding: TaskReworkBinding): string[] {
+    const blockers: string[] = [];
+    if (this.taskAuthScopeSha256(task) !== binding.authScopeSha256) {
+      blockers.push("auth_scope_changed");
+    }
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot) {
+      for (const b of this.childBlockers(task, slot)) {
+        if (!b.startsWith("dependency:")) blockers.push(b);
+      }
+    } else {
+      const revoked = safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []);
+      if (revoked.includes("rework")) blockers.push("rework_revoked");
+      if (revoked.includes("dispatch_phase")) blockers.push("dispatch_revoked");
+      const gate = safeParseJson<TaskApprovalGate | null>(task.approvalGateJson, null);
+      const approvedKeys = safeParseJson<string[]>(task.approvedKeysJson, []);
+      if (
+        gate &&
+        (gate.requiredForActions.includes("rework") || gate.requiredForActions.includes("dispatch_phase")) &&
+        !approvedKeys.includes(gate.key)
+      ) {
+        blockers.push("approval_required");
+      }
+    }
+    return [...new Set(blockers)];
+  }
+
+  private pinnedReworkInputDiff(task: TaskRecord, binding: TaskReworkBinding): string[] {
+    const diff: string[] = [];
+    if (task.inputVersion !== binding.inputVersion) diff.push("input_version_changed");
+    if (task.phase !== binding.phase) diff.push("phase_changed");
+    if (this.taskInputConstraintsSha256(task) !== binding.inputConstraintsSha256 && diff.length === 0) {
+      diff.push("input_constraints_changed");
+    }
+    return diff;
+  }
+
+  private pinnedReworkBlocked(task: TaskRecord, binding = this.store.getTaskReworkBinding(task.taskId)): boolean {
+    if (!binding || binding.mode !== "pinned") return false;
+    return (
+      this.pinnedReworkAuthBlockers(task, binding).length > 0 ||
+      this.pinnedReworkInputDiff(task, binding).length > 0
+    );
+  }
+
+  private canDeliverPinnedReworkAssignment(workerId: string, packet: TaskPacket): boolean {
+    if (!packet.priorAttempt) return true;
+    const task = this.store.getTask(packet.taskId);
+    if (
+      !task ||
+      task.activeAttemptId !== packet.attemptId ||
+      task.inputVersion !== packet.inputVersion ||
+      task.phase !== packet.phase
+    ) {
+      return false;
+    }
+    const binding = this.store.getTaskReworkBinding(task.taskId);
+    if (
+      !binding ||
+      binding.mode !== "pinned" ||
+      binding.targetWorkerId !== workerId ||
+      binding.priorAttemptId !== packet.priorAttempt.attemptId ||
+      binding.priorInputVersion !== packet.priorAttempt.inputVersion
+    ) {
+      return false;
+    }
+    return !this.pinnedReworkBlocked(task, binding);
+  }
+
+  private workerStaticMismatchDetails(
+    worker: { workerId: string; runtime: string; capabilitiesJson: string },
+    task: TaskRecord,
+  ): string[] {
+    const details: string[] = [];
+    if (this.allowedWorkers && !this.allowedWorkers.has(worker.workerId)) {
+      details.push("worker_not_allowed");
+    }
+    const requiredResources = safeParseJson<string[]>(task.requiredResourcesJson, []);
+    const requiredCaps = safeParseJson<RequiredWorkerCapabilities>(task.requiredCapabilitiesJson, {});
+    const caps = safeParseJson<WorkerCapabilities>(worker.capabilitiesJson, {
+      runtime: worker.runtime,
+      resources: [],
+      supportsAppendInput: false,
+      supportsQuery: false,
+      supportsCancel: false,
+      supportsResume: false,
+      inputAckGranularity: "received",
+      maxConcurrency: 1,
+    });
+    for (const res of requiredResources) {
+      if (!caps.resources.includes(res)) {
+        details.push(`missing_resource:${res}`);
+      }
+    }
+    if (requiredCaps.supportsAppendInput && !caps.supportsAppendInput) details.push("missing_cap:supportsAppendInput");
+    if (requiredCaps.supportsQuery && !caps.supportsQuery) details.push("missing_cap:supportsQuery");
+    if (requiredCaps.supportsCancel && !caps.supportsCancel) details.push("missing_cap:supportsCancel");
+    if (requiredCaps.supportsResume && !caps.supportsResume) details.push("missing_cap:supportsResume");
+    const dynamicReq = requiredCaps.dynamicResources ?? [];
+    if (dynamicReq.length > 0 && !this.workerHasDynamicResources(worker.workerId, dynamicReq)) {
+      details.push("dynamic_resources_unavailable");
+    }
+    return details;
+  }
+
+  private evaluatePinnedReworkWait(
+    task: TaskRecord,
+    binding: TaskReworkBinding,
+    activeCounts?: Map<string, number>,
+  ): DispatchWaitInfo | undefined {
+    const slot = this.store.getChildSlot(task.taskId);
+    const startWindowClosed = !!slot && this.childStartWindowClosed(this.childPlanStartBefore(slot));
+    const authBlockers = this.pinnedReworkAuthBlockers(task, binding);
+    if (authBlockers.length > 0) {
+      return {
+        reason: "pinned_rework_authorization_changed",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        details: authBlockers,
+        rebindAllowed: !startWindowClosed && authBlockers.every((b) => b === "auth_scope_changed"),
+      };
+    }
+
+    const inputDiff = this.pinnedReworkInputDiff(task, binding);
+    if (inputDiff.length > 0) {
+      return {
+        reason: "pinned_rework_input_changed",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        details: inputDiff,
+        rebindAllowed: !startWindowClosed,
+      };
+    }
+
+    const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
+    if (excludedWorkers.has(binding.targetWorkerId)) {
+      return {
+        reason: "pinned_worker_incompatible",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        details: ["worker_rejected_attempt"],
+        rebindAllowed: !startWindowClosed,
+      };
+    }
+
+    const worker = this.store.getWorker(binding.targetWorkerId);
+    if (!worker || !worker.online) {
+      return {
+        reason: "pinned_worker_offline",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        rebindAllowed: !startWindowClosed,
+      };
+    }
+
+    const mismatches = this.workerStaticMismatchDetails(worker, task);
+    if (mismatches.length > 0) {
+      return {
+        reason: "pinned_worker_incompatible",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        details: mismatches,
+        rebindAllowed: !startWindowClosed,
+      };
+    }
+
+    const caps = safeParseJson<WorkerCapabilities>(worker.capabilitiesJson, {
+      runtime: worker.runtime,
+      resources: [],
+      supportsAppendInput: false,
+      supportsQuery: false,
+      supportsCancel: false,
+      supportsResume: false,
+      inputAckGranularity: "received",
+      maxConcurrency: 1,
+    });
+    const count = activeCounts?.get(worker.workerId) ?? this.store.listActiveAttemptsForWorker(worker.workerId).length;
+    if (count >= caps.maxConcurrency) {
+      return {
+        reason: "pinned_worker_busy",
+        workerId: binding.targetWorkerId,
+        priorAttemptId: binding.priorAttemptId,
+        priorInputVersion: binding.priorInputVersion,
+        bindingInputVersion: binding.inputVersion,
+        currentInputVersion: task.inputVersion,
+        rebindAllowed: !startWindowClosed,
+      };
+    }
+
+    return undefined;
+  }
+
+  describeDispatchWait(task: TaskRecord): DispatchWaitInfo | undefined {
     const unsent = task.activeAttemptId && task.status === "DISPATCHING" &&
       this.store.getChildDispatchExposure(task.activeAttemptId) === false;
+    const contextObj = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+    const dispatchBlocked = task.status === "WAITING_INPUT" && contextObj.dispatchBlocked === true;
+    const binding = this.store.getTaskReworkBinding(task.taskId);
+    if (binding?.mode === "pinned" && (task.status === "OPEN" || unsent || dispatchBlocked)) {
+      const pinnedWait = this.evaluatePinnedReworkWait(task, binding);
+      if (pinnedWait) return pinnedWait;
+    }
+    const required = this.requiredDynamicResources(task);
     if (required.length && (task.status === "OPEN" || unsent) && this.dynamicDispatchAuthorized(task) &&
         !this.store.listWorkers().some(worker => worker.online && this.workerMatchesTaskRequirements(worker, task))) {
       return { reason: "dynamic_resources_unavailable", required };
     }
+  }
+
+  private retireStalePinnedReservationsTx(now: string): boolean {
+    let retired = false;
+    for (const att of this.store.listAttemptsByStatuses(["DISPATCHING"])) {
+      if (this.store.getChildDispatchExposure(att.attemptId) !== false) continue;
+      const packet = safeParseJson<TaskPacket | null>(att.packetJson, null);
+      if (!packet?.priorAttempt) continue;
+      if (this.canDeliverPinnedReworkAssignment(att.workerId, packet)) continue;
+      const reason = "pinned_rework_constraints_changed_before_dispatch";
+      this.store.updateAttempt(att.attemptId, { status: "CANCELLED", error: reason, updatedAt: now });
+      for (const msg of this.store.listPendingOutboundMessages(att.workerId)) {
+        if (msg.msgType === "attempt.assign" && msg.attemptId === att.attemptId) {
+          this.store.updateMessageDelivery(msg.messageId, "rejected", reason, now);
+        }
+      }
+      const task = this.store.getTask(att.taskId);
+      if (task && task.status === "DISPATCHING" && task.activeAttemptId === att.attemptId) {
+        this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+      }
+      retired = true;
+    }
+    return retired;
   }
 
   private retireStaleDynamicReservationsTx(now: string): boolean {
@@ -5998,6 +6588,27 @@ export class RouterService {
     activeCounts: Map<string, number>,
     excludedWorkerIds: Set<string>,
   ): T | undefined {
+    const binding = this.store.getTaskReworkBinding(task.taskId);
+    if (binding?.mode === "pinned") {
+      if (this.pinnedReworkBlocked(task, binding)) return undefined;
+      if (this.allowedWorkers && !this.allowedWorkers.has(binding.targetWorkerId)) return undefined;
+      const target = workers.find((w) => w.workerId === binding.targetWorkerId);
+      if (!target || excludedWorkerIds.has(target.workerId)) return undefined;
+      const caps = safeParseJson<WorkerCapabilities>(target.capabilitiesJson, {
+        runtime: target.runtime,
+        resources: [],
+        supportsAppendInput: false,
+        supportsQuery: false,
+        supportsCancel: false,
+        supportsResume: false,
+        inputAckGranularity: "received",
+        maxConcurrency: 1,
+      });
+      const count = activeCounts.get(target.workerId) ?? 0;
+      if (count >= caps.maxConcurrency) return undefined;
+      return this.workerMatchesTaskRequirements(target, task) ? target : undefined;
+    }
+
     return workers.find((w) => {
       if (excludedWorkerIds.has(w.workerId)) return false;
       const caps = safeParseJson<WorkerCapabilities>(w.capabilitiesJson, {
@@ -6766,6 +7377,7 @@ export class RouterService {
             ? preserveReservedChildContext(ctxObj, { ...ctxObj, ...proposal.nextPhase.contextPatch })
             : ctxObj;
 
+          this.store.deleteTaskReworkBinding(freshTask.taskId);
           this.store.updateTask(freshTask.taskId, {
             phase: proposal.nextPhase.phase,
             goal: proposal.nextPhase.goal,
@@ -6795,6 +7407,22 @@ export class RouterService {
             );
             return { outcome: "done" as const, needSchedule: false };
           }
+          const reworkPolicy = this.taskReworkPolicy(freshTask.taskId);
+          const priorAttempt =
+            reworkPolicy.affinity === "same_worker"
+              ? this.resolveTrustedPriorAttemptForReworkTx(
+                  freshTask,
+                  latestAttempts,
+                  isChildReview && reviewSnapshot?.success ? reviewSnapshot.data.attemptId : undefined,
+                )
+              : undefined;
+          if (reworkPolicy.affinity === "same_worker" && !priorAttempt) {
+            rejectPayload(
+              "missing_prior_attempt",
+              "stateful rework requires a Router-confirmed completed prior attempt",
+            );
+            return { outcome: "done" as const, needSchedule: false };
+          }
           const ctxObj = safeParseJson<Record<string, unknown>>(
             freshTask.contextJson,
             {},
@@ -6820,6 +7448,23 @@ export class RouterService {
             status: "OPEN",
             updatedAt: now,
           });
+          if (reworkPolicy.affinity === "same_worker" && priorAttempt) {
+            const updatedForBinding = this.store.getTask(freshTask.taskId)!;
+            this.store.upsertTaskReworkBinding(freshTask.taskId, {
+              inputVersion: updatedForBinding.inputVersion,
+              phase: updatedForBinding.phase,
+              priorAttemptId: priorAttempt.attemptId,
+              targetWorkerId: priorAttempt.workerId,
+              priorInputVersion: priorAttempt.dispatchedInputVersion,
+              authScopeSha256: this.taskAuthScopeSha256(updatedForBinding),
+              inputConstraintsSha256: this.taskInputConstraintsSha256(updatedForBinding),
+              mode: "pinned",
+              createdAt: now,
+              updatedAt: now,
+            });
+          } else {
+            this.store.deleteTaskReworkBinding(freshTask.taskId);
+          }
           needSchedule = true;
           break;
         }

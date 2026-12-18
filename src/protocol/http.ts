@@ -115,6 +115,15 @@ export const RetryTaskRequestSchema = z.object({
 });
 export type RetryTaskRequest = z.infer<typeof RetryTaskRequestSchema>;
 
+export const RebindTaskRequestSchema = z.object({
+  idempotencyKey: z.string().trim().min(1).max(128),
+  expectedInputVersion: z.number().int().positive(),
+  expectedPriorAttemptId: z.string().min(1),
+  mode: z.enum(["release_worker_pin", "reconfirm_same_worker"]).default("release_worker_pin"),
+  reason: z.string().trim().min(1).max(1_000),
+}).strict();
+export type RebindTaskRequest = z.infer<typeof RebindTaskRequestSchema>;
+
 /**
  * Explicit, idempotent operator grant of starts to an existing child plan.
  * `childPlanVersion` is the plan generation (the parent input version the

@@ -347,3 +347,12 @@ that dedicated credential; the model supports one such principal per server.
 
 The old result, reconcile, and reverify paths cannot adopt a failed Attempt.
 No raw receipt bytes are persisted by this recovery flow.
+
+## Stateful rework affinity and prior attempt binding
+
+By default (`reworkPolicy` omitted or `{ affinity: "none" }`), rework uses standard capability-based scheduling across all eligible online Workers. A WorkPlugin may opt in per task (`TaskPlan.reworkPolicy = { affinity: "same_worker" }`) or per child (`ChildTaskSpec.reworkPolicy = { affinity: "same_worker" }`, inherited by descendants unless overridden; disallowed on `kind: "planning"` nodes) when the external runtime stores session state in Worker-local persistent storage.
+
+- When `rework` triggers with `affinity: "same_worker"`, Router resolves the trusted completed prior `AttemptRecord` from SQLite (never from `TaskPacket.context`, `executionHandle`, or worker-reported `metadata`), records a durable Router-owned rework binding (`reworkBinding`), and pins the rework Attempt to that `workerId` with `TaskPacket.priorAttempt = { attemptId, workerId, inputVersion }`.
+- If the pinned Worker is busy (`pinned_worker_busy`), offline (`pinned_worker_offline`), or missing required capabilities (`pinned_worker_incompatible`), Router keeps the task queued in `OPEN` (`dispatchWait`), consumes neither a start budget nor a concurrency slot, and does not spill over to another Worker. Once the pinned Worker becomes free, Router dispatches the pinned Attempt exactly once.
+- If task authorization or input constraints change while waiting (`pinned_rework_authorization_changed` or `pinned_rework_input_changed`), Router halts automatic dispatch until resolved.
+- When a pinned Worker is permanently unavailable or has lost local state, an operator can call `POST /api/v1/tasks/:taskId/rebind` (or `axon task rebind`) with CAS guards (`expectedInputVersion`, `expectedPriorAttemptId`) and `idempotencyKey` to either `release_worker_pin` (allowing fresh dispatch without `priorAttempt` on any eligible Worker) or `reconfirm_same_worker` (re-confirming revised input/constraints on the pinned Worker), subject to all existing approvals, revocations, child deadlines, and budgets.

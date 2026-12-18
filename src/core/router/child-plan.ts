@@ -25,6 +25,10 @@ export const ChildTaskMetadataSchema = z.object({
   evidenceContract: z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/).optional(),
 }).strict();
 
+export const TaskReworkPolicySchema = z.object({
+  affinity: z.enum(["none", "same_worker"]),
+}).strict();
+
 const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.lazy(() => z.object({
   key,
   title: z.string().min(1).max(200),
@@ -36,6 +40,7 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
   deliverableSpec: DeliverableSpecSchema,
   approvalPrompt: z.string().min(1).max(2000).optional(),
   metadata: ChildTaskMetadataSchema.optional(),
+  reworkPolicy: TaskReworkPolicySchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),
   childPlanLimits: ChildPlanLimitsSchema.optional(),
 }).strict());
@@ -104,6 +109,9 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (kind === "task" && child.childPlanLimits !== undefined) {
         throw new Error(`child '${child.key}' is not a planning node but declares childPlanLimits`);
       }
+      if (kind === "planning" && child.reworkPolicy !== undefined) {
+        throw new Error(`child '${child.key}' is a planning node and cannot declare reworkPolicy`);
+      }
       const path = parentPath ? `${parentPath}/${child.key}` : child.key;
       const authScope: AuthScope = {
         ...child.authScope,
@@ -117,7 +125,7 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (authScope.allowedActions.some((act) => authScope.forbiddenActions.includes(act))) {
         throw new Error(`child '${path}' both allows and forbids an action`);
       }
-      const { children: nested, metadata, ...rest } = child;
+      const { children: nested, metadata, reworkPolicy, ...rest } = child;
       let normalizedMetadata: ChildTaskSpec["metadata"];
       if (metadata !== undefined) {
         const parsed = ChildTaskMetadataSchema.safeParse(metadata);
@@ -129,9 +137,13 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
             ? { evidenceContract: parsed.data.evidenceContract } : {}),
         };
       }
+      const normalizedReworkPolicy = reworkPolicy !== undefined
+        ? { affinity: reworkPolicy.affinity }
+        : undefined;
       return {
         ...rest,
         ...(normalizedMetadata !== undefined ? { metadata: normalizedMetadata } : {}),
+        ...(normalizedReworkPolicy !== undefined ? { reworkPolicy: normalizedReworkPolicy } : {}),
         kind,
         path,
         dependsOn: sorted(child.dependsOn ?? []),

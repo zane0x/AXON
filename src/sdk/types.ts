@@ -60,6 +60,12 @@ export interface ChildPlanLimits {
   startBefore?: string;
 }
 
+export type ReworkAffinityMode = "none" | "same_worker";
+
+export interface TaskReworkPolicy {
+  affinity: ReworkAffinityMode;
+}
+
 export interface TaskPlan {
   title: string;
   goal: string;
@@ -72,6 +78,7 @@ export interface TaskPlan {
   approvalGate?: TaskApprovalGate;
   requiresVerification?: boolean;
   childPlanLimits?: ChildPlanLimits;
+  reworkPolicy?: TaskReworkPolicy;
 }
 
 export interface WorkPluginAttemptView {
@@ -341,6 +348,7 @@ export interface ChildTaskSpec {
   deliverableSpec: DeliverableSpec;
   approvalPrompt?: string;
   metadata?: ChildTaskMetadata;
+  reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
   children?: ChildTaskSpec[];
   /** Ceilings for this planning node's own plan; can only tighten ancestor limits. */

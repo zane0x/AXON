@@ -404,6 +404,42 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
       return;
     }
+    if (sub === "rebind") {
+      const taskId = positionals[0];
+      const idempotencyKey = typeof flags.key === "string" ? flags.key : undefined;
+      const expectedInputVersion =
+        typeof flags["input-version"] === "string" ? Number(flags["input-version"]) : NaN;
+      const expectedPriorAttemptId =
+        typeof flags["prior-attempt"] === "string" ? flags["prior-attempt"] : undefined;
+      const mode = typeof flags.mode === "string" ? flags.mode : "release_worker_pin";
+      const reason = typeof flags.reason === "string" ? flags.reason : "rebound via CLI";
+      if (
+        !taskId ||
+        !idempotencyKey ||
+        !expectedPriorAttemptId ||
+        !Number.isInteger(expectedInputVersion) ||
+        expectedInputVersion <= 0
+      ) {
+        throw new Error(
+          "Usage: axon task rebind <taskId> --key <idempotencyKey> --input-version <n> --prior-attempt <attemptId> [--mode release_worker_pin|reconfirm_same_worker] [--reason <text>] --url <url>",
+        );
+      }
+      const out = await apiRequest(
+        url,
+        token,
+        "POST",
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/rebind`,
+        {
+          idempotencyKey,
+          expectedInputVersion,
+          expectedPriorAttemptId,
+          mode,
+          reason,
+        },
+      );
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
   }
 
   printHelp();
@@ -425,6 +461,7 @@ Usage:
   axon task approve <taskId> --key <approvalKey> [--by <actor>] [--note <text>] --url <url> [--token <token>]
   axon task revoke <taskId> [--action <action> ...] [--key <approvalKey>] [--reason <text>] --url <url> [--token <token>]
   axon task retry <taskId> [--reason <text>] --url <url> [--token <token>]
+  axon task rebind <taskId> --key <idempotencyKey> --input-version <n> --prior-attempt <attemptId> [--mode release_worker_pin|reconfirm_same_worker] [--reason <text>] --url <url> [--token <token>]
   axon task grant-starts <taskId> --key <idempotencyKey> --input-version <n> --plan-version <n> --plan-sha256 <sha256> --starts-used <n> --max-starts <n> [--max-concurrent <n>] [--start-before <rfc3339>] [--reason <text>] --url <url> [--token <token>]
 `);
 }
