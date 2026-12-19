@@ -2,13 +2,16 @@ import { z } from "zod";
 import {
   ActiveExecutionSummarySchema,
   AttemptResultPayloadSchema,
+  RouterTerminalAttemptSchema,
   WorkerCapabilitiesSchema,
+  WorkerTrackedAttemptRefSchema,
 } from "./common.js";
 import { RouterToWorkerMessageSchema } from "./messages.js";
 
 export const WorkerSyncRequestSchema = z.object({
   capabilities: WorkerCapabilitiesSchema.optional(),
   activeExecutions: z.array(ActiveExecutionSummarySchema).default([]),
+  trackedAttempts: z.array(WorkerTrackedAttemptRefSchema).max(1000).default([]),
 });
 export type WorkerSyncRequest = z.infer<typeof WorkerSyncRequestSchema>;
 
@@ -17,6 +20,7 @@ export const WorkerSyncResponseSchema = z.object({
   serverInstanceId: z.string().min(1),
   pendingMessages: z.array(RouterToWorkerMessageSchema),
   reconcileAttemptIds: z.array(z.string()),
+  terminalAttempts: z.array(RouterTerminalAttemptSchema).optional(),
 });
 export type WorkerSyncResponse = z.infer<typeof WorkerSyncResponseSchema>;
 

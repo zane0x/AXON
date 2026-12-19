@@ -140,3 +140,24 @@ export const ActiveExecutionSummarySchema = z.object({
   lastCheckpointId: z.string().optional(),
 });
 export type ActiveExecutionSummary = z.infer<typeof ActiveExecutionSummarySchema>;
+
+export const WorkerTrackedAttemptRefSchema = z.object({
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+}).strict();
+export type WorkerTrackedAttemptRef = z.infer<typeof WorkerTrackedAttemptRefSchema>;
+
+export const TerminalAttemptStatusSchema = z.enum([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+]);
+export type TerminalAttemptStatus = z.infer<typeof TerminalAttemptStatusSchema>;
+
+export const RouterTerminalAttemptSchema = z.object({
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  workerId: z.string().min(1),
+  status: TerminalAttemptStatusSchema,
+}).strict();
+export type RouterTerminalAttempt = z.infer<typeof RouterTerminalAttemptSchema>;
