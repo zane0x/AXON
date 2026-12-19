@@ -6,8 +6,10 @@ import {
   DynamicResourceLabelsSchema,
   DynamicResourceTtlSchema,
   ExecutionStateSchema,
+  RouterTerminalAttemptSchema,
   TaskPacketSchema,
   WorkerCapabilitiesSchema,
+  WorkerTrackedAttemptRefSchema,
 } from "./common.js";
 
 const EnvelopeBase = {
@@ -23,6 +25,7 @@ export const WorkerRegisterMessageSchema = z.object({
   workerId: z.string().min(1),
   capabilities: WorkerCapabilitiesSchema,
   activeExecutions: z.array(ActiveExecutionSummarySchema).default([]),
+  trackedAttempts: z.array(WorkerTrackedAttemptRefSchema).max(1000).default([]),
 });
 
 export const WorkerDynamicResourcesMessageSchema = z.object({
@@ -198,6 +201,7 @@ export const WorkerRegisteredMessageSchema = z.object({
   serverInstanceId: z.string().min(1),
   heartbeatIntervalMs: z.number().int().positive(),
   reconcileAttemptIds: z.array(z.string()),
+  terminalAttempts: z.array(RouterTerminalAttemptSchema).optional(),
 });
 
 export const AttemptAssignMessageSchema = z.object({
@@ -248,6 +252,7 @@ export const RouterMessageAckSchema = z.object({
   targetMessageId: z.string().min(1),
   stage: RouterMessageAckStageSchema,
   detail: z.string().optional(),
+  terminalAttempt: RouterTerminalAttemptSchema.optional(),
 });
 
 export const RouterToWorkerMessageSchema = z.discriminatedUnion("type", [

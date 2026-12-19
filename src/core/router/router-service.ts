@@ -35,6 +35,7 @@ import {
   type ReverifyAttemptRequest,
   type RevokePermissionRequest,
   type RouterMessageAck,
+  type RouterTerminalAttempt,
   type RouterToWorkerMessage,
   type TaskPacket,
   type WorkerCapabilities,
@@ -43,6 +44,7 @@ import {
   type WorkerRegisteredMessage,
   type WorkerSyncRequest,
   type WorkerSyncResponse,
+  type WorkerTrackedAttemptRef,
   type WorkerToRouterMessage,
 } from "../../protocol/index.js";
 import type {
@@ -1319,6 +1321,10 @@ export class RouterService {
           msg.activeExecutions,
           now,
         );
+      const terminalAttempts = this.resolveTerminalTrackedAttemptsTx(
+        msg.workerId,
+        msg.trackedAttempts ?? [],
+      );
 
       // Reopen tasks blocked by other workers' rejections if this newly registered worker can run them
       const blockedTasks = this.store
@@ -1375,6 +1381,7 @@ export class RouterService {
         serverInstanceId: this.serverInstanceId,
         heartbeatIntervalMs: this.heartbeatIntervalMs,
         reconcileAttemptIds,
+        terminalAttempts,
       };
 
       return { registered, outboundToPush };
@@ -1426,6 +1433,10 @@ export class RouterService {
         req.activeExecutions,
         now,
         { onlyNeedsReconcile: this.isConnectionActive(workerId) },
+      );
+      const terminalAttempts = this.resolveTerminalTrackedAttemptsTx(
+        workerId,
+        req.trackedAttempts ?? [],
       );
 
       const pendingRows = this.store.listPendingOutboundMessages(workerId);
@@ -1481,6 +1492,7 @@ export class RouterService {
         serverInstanceId: this.serverInstanceId,
         pendingMessages,
         reconcileAttemptIds,
+        terminalAttempts,
       };
     });
 
@@ -1579,6 +1591,55 @@ export class RouterService {
       throw new RouterConflictError("assignment changed while advice was loading");
     }
     return notes ? { ...binding, status: "available", notes } : { ...binding, status: "unavailable", notes: [] };
+  }
+
+  private toRouterTerminalAttempt(
+    att: AttemptRecord,
+    workerId: string,
+    expectedTaskId?: string | null,
+  ): RouterTerminalAttempt | undefined {
+    if (att.workerId !== workerId) return undefined;
+    if (
+      expectedTaskId !== undefined &&
+      expectedTaskId !== null &&
+      att.taskId !== expectedTaskId
+    ) {
+      return undefined;
+    }
+    if (
+      att.status !== "COMPLETED" &&
+      att.status !== "FAILED" &&
+      att.status !== "CANCELLED"
+    ) {
+      return undefined;
+    }
+    return {
+      taskId: att.taskId,
+      attemptId: att.attemptId,
+      workerId: att.workerId,
+      status: att.status,
+    };
+  }
+
+  private resolveTerminalTrackedAttemptsTx(
+    workerId: string,
+    trackedAttempts: WorkerTrackedAttemptRef[],
+  ): RouterTerminalAttempt[] {
+    const out: RouterTerminalAttempt[] = [];
+    const seen = new Set<string>();
+    for (const ref of trackedAttempts) {
+      const key = `${ref.taskId}\0${ref.attemptId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const att = this.store.getAttempt(ref.attemptId);
+      const terminal = att
+        ? this.toRouterTerminalAttempt(att, workerId, ref.taskId)
+        : undefined;
+      if (terminal) {
+        out.push(terminal);
+      }
+    }
+    return out;
   }
 
   private reconcileWorkerOnConnectTx(
@@ -1776,8 +1837,9 @@ export class RouterService {
 
       const attemptId =
         "attemptId" in msg ? msg.attemptId : undefined;
-      let taskId: string | null =
+      const msgTaskId: string | null =
         "taskId" in msg ? msg.taskId : null;
+      let taskId: string | null = msgTaskId;
 
       if (attemptId) {
         const att = this.store.getAttempt(attemptId);
@@ -1820,16 +1882,56 @@ export class RouterService {
           };
         }
         taskId = att.taskId;
+        const terminalAttempt = this.toRouterTerminalAttempt(att, workerId, msgTaskId);
         // A delayed lifecycle message must not reopen a failed assignment before its late result arrives.
         if (att.status === "FAILED" && (msg.type === "attempt.status" || msg.type === "attempt.request_input" ||
             msg.type === "attempt.query_response" || msg.type === "attempt.cancel_ack")) {
           if (!(msg.type === "attempt.status" && msg.kind === "heartbeat")) {
             this.insertInboundMessageTx(workerId, taskId, attemptId, msg, "rejected", confirmedFailedAttemptDetail, now);
           }
-          if (msg.type === "attempt.query_response") this.closeFailedAttemptQueryTx(workerId, msg, now);
+          if (msg.type === "attempt.query_response") this.closeAttemptQueryTx(workerId, msg, confirmedFailedAttemptDetail, now);
           return {
             messageId: newId("msg"), timestamp: now, type: "message.ack",
             targetMessageId: msg.messageId, stage: "rejected", detail: confirmedFailedAttemptDetail,
+            ...(terminalAttempt ? { terminalAttempt } : {}),
+          };
+        }
+        if (
+          msg.type === "attempt.status" &&
+          msg.kind === "heartbeat" &&
+          msgTaskId !== null &&
+          msgTaskId !== att.taskId
+        ) {
+          return {
+            messageId: newId("msg"),
+            timestamp: now,
+            type: "message.ack",
+            targetMessageId: msg.messageId,
+            stage: "rejected",
+            detail: "attempt task mismatch",
+          };
+        }
+        if (
+          (att.status === "CANCELLED" || att.status === "COMPLETED") &&
+          (msg.type === "attempt.status" ||
+            msg.type === "attempt.request_input" ||
+            msg.type === "attempt.query_response")
+        ) {
+          const detail = `attempt is terminal (${att.status})`;
+          if (!(msg.type === "attempt.status" && msg.kind === "heartbeat")) {
+            this.insertInboundMessageTx(workerId, taskId, attemptId, msg, "rejected", detail, now);
+          }
+          if (msg.type === "attempt.query_response") {
+            this.closeAttemptQueryTx(workerId, msg, detail, now);
+          }
+          return {
+            messageId: newId("msg"),
+            timestamp: now,
+            type: "message.ack",
+            targetMessageId: msg.messageId,
+            stage: "rejected",
+            detail,
+            ...(terminalAttempt ? { terminalAttempt } : {}),
           };
         }
       }
@@ -1899,12 +2001,17 @@ export class RouterService {
       }
 
       if (childBefore && taskId) this.captureChildLifecycleTx(taskId, childBefore, now);
+      const postAtt = attemptId ? this.store.getAttempt(attemptId) : undefined;
+      const terminalAttempt = postAtt
+        ? this.toRouterTerminalAttempt(postAtt, workerId, msgTaskId)
+        : undefined;
       return {
         messageId: newId("msg"),
         timestamp: now,
         type: "message.ack",
         targetMessageId: msg.messageId,
         stage: "processed",
+        ...(terminalAttempt ? { terminalAttempt } : {}),
       };
     });
 
@@ -2068,6 +2175,13 @@ export class RouterService {
     now: string,
   ): void {
     const att = this.store.getAttempt(msg.attemptId)!;
+    if (
+      att.status === "CANCELLED" ||
+      att.status === "COMPLETED" ||
+      att.status === "FAILED"
+    ) {
+      return;
+    }
     const worker = this.store.getWorker(workerId);
     if (worker) {
       this.store.setWorkerOnline(workerId, true, now);
@@ -2243,6 +2357,13 @@ export class RouterService {
       msg.detail ?? msg.status,
       now,
     );
+    if (
+      att.status === "CANCELLED" ||
+      att.status === "COMPLETED" ||
+      att.status === "FAILED"
+    ) {
+      return;
+    }
 
     if (msg.status === "cancel_requested") {
       this.store.updateAttempt(att.attemptId, {
@@ -2256,6 +2377,7 @@ export class RouterService {
       });
       const task = this.store.getTask(att.taskId);
       if (task && task.activeAttemptId === att.attemptId) {
+        this.store.deleteTaskReworkBinding(att.taskId);
         this.store.updateTask(att.taskId, {
           status: "CANCELLED",
           activeAttemptId: null,
@@ -2289,13 +2411,13 @@ export class RouterService {
     return safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId === msg.queryId;
   }
 
-  private closeFailedAttemptQueryTx(workerId: string, msg: AttemptQueryResponseMessage, now: string): void {
+  private closeAttemptQueryTx(workerId: string, msg: AttemptQueryResponseMessage, detail: string, now: string): void {
     const row = this.store.getMessage(msg.inReplyTo);
     if (row?.direction === "outbound" && row.msgType === "attempt.query" &&
         row.workerId === workerId && row.attemptId === msg.attemptId &&
         (row.deliveryState === "pending" || row.deliveryState === "sent") &&
         safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null)?.queryId === msg.queryId) {
-      this.store.updateMessageDelivery(row.messageId, "rejected", confirmedFailedAttemptDetail, now);
+      this.store.updateMessageDelivery(row.messageId, "rejected", detail, now);
     }
   }
 
@@ -2313,6 +2435,14 @@ export class RouterService {
       now,
     );
 
+    if (
+      att.status === "CANCELLED" ||
+      att.status === "COMPLETED" ||
+      att.status === "FAILED"
+    ) {
+      return;
+    }
+
     if (!msg.querySupported) {
       this.markAttemptUnknownTx(
         att,
@@ -2324,6 +2454,33 @@ export class RouterService {
 
     if (!msg.found) {
       // Worker reliably supports query and confirmed it does NOT have this execution.
+      if (att.status === "CANCEL_REQUESTED") {
+        const outboundForWorker = this.store.listPendingOutboundMessages(att.workerId);
+        for (const row of outboundForWorker) {
+          if (row.attemptId === att.attemptId && row.msgType === "attempt.assign") {
+            this.store.updateMessageDelivery(
+              row.messageId,
+              "rejected",
+              "superseded_by_cancel_query_not_found",
+              now,
+            );
+          }
+        }
+        this.store.updateAttempt(att.attemptId, {
+          status: "CANCELLED",
+          updatedAt: now,
+        });
+        const task = this.store.getTask(att.taskId);
+        if (task && task.activeAttemptId === att.attemptId) {
+          this.store.deleteTaskReworkBinding(att.taskId);
+          this.store.updateTask(att.taskId, {
+            status: "CANCELLED",
+            activeAttemptId: null,
+            updatedAt: now,
+          });
+        }
+        return;
+      }
       if (
         att.status !== "DISPATCHING" &&
         att.status !== "NEEDS_RECONCILE"
@@ -2386,39 +2543,50 @@ export class RouterService {
     );
 
     switch (msg.state) {
-      case "running":
+      case "running": {
+        const nextAttemptStatus =
+          att.status === "CANCEL_REQUESTED" ? "CANCEL_REQUESTED" : "RUNNING";
         this.store.updateAttempt(att.attemptId, {
-          status: "RUNNING",
+          status: nextAttemptStatus,
           executionHandle: handle,
           lastCheckpointId: checkpoint,
           acceptedInputVersion: acceptedVer,
           lastHeartbeatAt: now,
           updatedAt: now,
         });
-        this.store.updateTask(att.taskId, {
-          status: "RUNNING",
-          updatedAt: now,
-        });
+        if (att.status !== "CANCEL_REQUESTED") {
+          this.store.updateTask(att.taskId, {
+            status: "RUNNING",
+            updatedAt: now,
+          });
+        }
         break;
-      case "waiting":
+      }
+      case "waiting": {
+        const nextAttemptStatus =
+          att.status === "CANCEL_REQUESTED" ? "CANCEL_REQUESTED" : "WAITING_INPUT";
         this.store.updateAttempt(att.attemptId, {
-          status: "WAITING_INPUT",
+          status: nextAttemptStatus,
           executionHandle: handle,
           lastCheckpointId: checkpoint,
           lastHeartbeatAt: now,
           updatedAt: now,
         });
-        this.store.updateTask(att.taskId, {
-          status: "WAITING_INPUT",
-          updatedAt: now,
-        });
+        if (att.status !== "CANCEL_REQUESTED") {
+          this.store.updateTask(att.taskId, {
+            status: "WAITING_INPUT",
+            updatedAt: now,
+          });
+        }
         break;
+      }
       case "cancelled":
         this.store.updateAttempt(att.attemptId, {
           status: "CANCELLED",
           executionHandle: handle,
           updatedAt: now,
         });
+        this.store.deleteTaskReworkBinding(att.taskId);
         this.store.updateTask(att.taskId, {
           status: "CANCELLED",
           activeAttemptId: null,
@@ -2693,7 +2861,7 @@ export class RouterService {
       if (alreadyRecorded) {
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, alreadyRecorded.stage, alreadyRecorded.detail, now);
         if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();
-        if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeFailedAttemptQueryTx(workerId, query, now);
+        if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
       if (query && (!this.isCurrentChildDispatchQuery(workerId, query) ||
@@ -3584,7 +3752,8 @@ export class RouterService {
     if (
       existing.status !== "UNKNOWN" &&
       existing.status !== "NEEDS_RECONCILE" &&
-      existing.status !== "DISPATCHING"
+      existing.status !== "DISPATCHING" &&
+      !(existing.status === "CANCEL_REQUESTED" && req.outcome === "cancelled")
     ) {
       throw new RouterConflictError(
         `attempt '${req.attemptId}' in status '${existing.status}' does not need reconciliation`,
@@ -3639,6 +3808,7 @@ export class RouterService {
           updatedAt: now,
         });
       } else if (req.outcome === "cancelled") {
+        this.store.deleteTaskReworkBinding(taskId);
         this.store.updateAttempt(req.attemptId, {
           status: "CANCELLED",
           updatedAt: now,

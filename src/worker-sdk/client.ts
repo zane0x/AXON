@@ -5,6 +5,7 @@ import {
   type AttemptResultPayload,
   type EvidenceRef,
   RouterToWorkerMessageSchema,
+  type RouterTerminalAttempt,
   type RouterToWorkerMessage,
   type WorkerRegisterMessage,
   WorkerDynamicResourcesMessageSchema,
@@ -12,6 +13,7 @@ import {
   WorkerAttemptAdviceResponseSchema,
   WorkerSyncResponseSchema,
   type WorkerToRouterMessage,
+  type WorkerTrackedAttemptRef,
 } from "../protocol/index.js";
 import {
   type AttemptResultSubmitter,
@@ -335,6 +337,7 @@ export class WorkerClient {
       workerId: this.workerId,
       capabilities: this.adapter.capabilities,
       activeExecutions,
+      trackedAttempts: this.listNonTerminalTrackedAttempts(),
     };
 
     if (ws.readyState === WebSocket.OPEN) {
@@ -367,14 +370,19 @@ export class WorkerClient {
       if (this.ws !== ws) return;
       this.dynamicResources = null;
       this.registered = true;
-      this.startHeartbeatLoop(msg.heartbeatIntervalMs);
+      this.applyRouterTerminalAttempts(msg.terminalAttempts);
       await this.flushOutbox();
       await this.performHttpSync();
+      if (this.ws !== ws || !this.registered || this.stopped) return;
+      this.startHeartbeatLoop(msg.heartbeatIntervalMs);
       onRegisteredResolved();
       return;
     }
 
     if (msg.type === "message.ack") {
+      if (msg.terminalAttempt) {
+        this.applyRouterTerminalAttempts([msg.terminalAttempt], { persist: false });
+      }
       const acked = this.outbox.get(msg.targetMessageId);
       this.outbox.delete(msg.targetMessageId);
       // Confirming a query_response that carried resultMessageId + result also
@@ -437,6 +445,7 @@ export class WorkerClient {
     const activeExecutions = this.adapter.listActiveExecutions
       ? await this.adapter.listActiveExecutions()
       : [];
+    const trackedAttempts = this.listNonTerminalTrackedAttempts();
 
     const res = await fetch(
       `${this.routerUrl}/api/v1/workers/${encodeURIComponent(this.workerId)}/sync`,
@@ -449,6 +458,7 @@ export class WorkerClient {
         body: JSON.stringify({
           capabilities: this.adapter.capabilities,
           activeExecutions,
+          trackedAttempts,
         }),
       },
     );
@@ -458,6 +468,7 @@ export class WorkerClient {
     const parsed = WorkerSyncResponseSchema.safeParse(json);
     if (!parsed.success) return;
 
+    this.applyRouterTerminalAttempts(parsed.data.terminalAttempts);
     for (const msg of parsed.data.pendingMessages) {
       await this.handleRouterCommand(msg);
     }
@@ -885,7 +896,12 @@ export class WorkerClient {
         const prev = this.activeAttempts.get(msg.attemptId);
         const boundVersion = q.inputVersion ?? prev?.inputVersion ?? 1;
         const handle = q.executionHandle ?? msg.executionHandle;
+        const alreadyConfirmedTerminal = Boolean(
+          prev?.terminal &&
+            (prev.cancelRequested || prev.failed || prev.supersededByAttemptId),
+        );
         const isTerminal =
+          alreadyConfirmedTerminal ||
           q.state === "completed" ||
           q.state === "failed" ||
           q.state === "cancelled";
@@ -902,6 +918,7 @@ export class WorkerClient {
           ...(q.state === "failed" ? { failed: true } : {}),
         });
         if (
+          !isTerminal &&
           (q.state === "running" || q.state === "waiting") &&
           this.adapter.attachAttempt
         ) {
@@ -1512,6 +1529,43 @@ export class WorkerClient {
       }
     }
     return best;
+  }
+
+  private listNonTerminalTrackedAttempts(): WorkerTrackedAttemptRef[] {
+    const out: WorkerTrackedAttemptRef[] = [];
+    for (const [attemptId, info] of this.activeAttempts.entries()) {
+      if (info.terminal) continue;
+      out.push({ taskId: info.taskId, attemptId });
+    }
+    return out;
+  }
+
+  private applyRouterTerminalAttempts(
+    terminalAttempts?: RouterTerminalAttempt[],
+    opts?: { persist?: boolean },
+  ): boolean {
+    if (!terminalAttempts?.length) return false;
+    let changed = false;
+    for (const item of terminalAttempts) {
+      if (item.workerId !== this.workerId) continue;
+      const entry = this.activeAttempts.get(item.attemptId);
+      if (!entry || entry.taskId !== item.taskId) continue;
+      if (!entry.terminal) {
+        entry.terminal = true;
+        changed = true;
+      }
+      if (item.status === "CANCELLED" && !entry.cancelRequested) {
+        entry.cancelRequested = true;
+        changed = true;
+      } else if (item.status === "FAILED" && !entry.failed) {
+        entry.failed = true;
+        changed = true;
+      }
+    }
+    if (changed && opts?.persist !== false) {
+      this.persistState();
+    }
+    return changed;
   }
 
   private markTaskAttemptsSuperseded(taskId: string, newAttemptId: string): void {
