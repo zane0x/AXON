@@ -48,6 +48,7 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
   deliverableSpec: DeliverableSpecSchema,
   approvalPrompt: z.string().min(1).max(2000).optional(),
   ownerReviewBefore: OwnerReviewDeadlineSchema.optional(),
+  ownerHandoffToParent: z.boolean().optional(),
   metadata: ChildTaskMetadataSchema.optional(),
   reworkPolicy: TaskReworkPolicySchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),

@@ -17,6 +17,8 @@ import type {
   TaskContinuationPolicy,
   TrustedGoalPrincipal,
   GoalOwnerBinding,
+  GoalCounterevidence,
+  GoalParentHandoffSummary,
   ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
@@ -435,6 +437,8 @@ export interface GoalOwnerRecord extends GoalOwnerBinding {
   revision: string;
   verifierPrincipalId: string;
   verifierRevision: string;
+  arbiterRevision?: string;
+  handoffToParent?: true;
 }
 
 export interface GoalReviewCase {
@@ -451,6 +455,27 @@ export interface GoalReviewCase {
   authorityBinding: string;
   verifier: TrustedGoalPrincipal;
   owner: GoalOwnerRecord;
+  parentHandoffEdge?: GoalParentHandoffEdge;
+}
+
+export interface GoalArbitrationRecord {
+  triggerId: string;
+  caseId: string;
+  ownerProposalDigest: string;
+  counterevidence: GoalCounterevidence;
+}
+
+export interface GoalParentHandoffEdge {
+  parentTaskId: string;
+  parentInputVersion: number;
+  childKey: string;
+  parentAuthority: string;
+}
+
+export interface GoalParentHandoffRecord extends GoalParentHandoffSummary {
+  edge: GoalParentHandoffEdge;
+  arbitrationTriggerId: string;
+  disputeDigest: string;
 }
 
 export interface GoalOwnerStore {
@@ -459,6 +484,11 @@ export interface GoalOwnerStore {
   setBinding(taskId: string, owner: GoalOwnerRecord): void;
   getBinding(taskId: string): GoalOwnerRecord | undefined;
   insertCase(reviewCase: GoalReviewCase): void;
+  insertArbitration(arbitration: GoalArbitrationRecord): void;
+  getArbitration(triggerId: string): GoalArbitrationRecord | undefined;
+  getArbitrationForCase(caseId: string): GoalArbitrationRecord | undefined;
+  insertParentHandoff(handoff: GoalParentHandoffRecord): void;
+  listParentHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentHandoffRecord[];
   getCase(triggerId: string): GoalReviewCase | undefined;
   getLatestCase(taskId: string): GoalReviewCase | undefined;
 }

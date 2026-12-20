@@ -68,6 +68,10 @@ import type {
   TaskApprovalGate,
   TaskReworkPolicy,
   VerificationDecision,
+  GoalArbitrationInput,
+  GoalArbitrationVerdict,
+  GoalCounterevidence,
+  GoalParentHandoffSummary,
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
@@ -86,6 +90,9 @@ import type {
   EventRoutingStatus,
   GoalOwnerRecord,
   GoalReviewCase,
+  GoalArbitrationRecord,
+  GoalParentHandoffEdge,
+  GoalParentHandoffRecord,
   MessageDeliveryState,
   MessageRecord,
   PendingInputRequest,
@@ -261,12 +268,29 @@ const GoalOwnerBindingSchema = z.object({
     approvalKey: z.string().min(1).max(128).refine((key) => key.trim() === key, "approval key must be nonblank and exact"),
     useChildApprovalGate: z.boolean().optional(),
   }).strict().optional(),
+  arbitration: z.object({
+    arbiter: z.string().min(1).max(128),
+    principalId: z.string().min(1).max(128),
+    requireWorkerPrincipal: z.boolean().optional(),
+  }).strict().optional(),
+  handoffUnresolved: z.boolean().optional(),
+}).strict();
+
+const GoalCounterevidenceSchema = z.object({
+  statement: z.string().min(1).max(1200).refine((value) => !!value.trim()),
+  evidenceIds: z.array(z.string().min(1).max(128)).min(1).max(12)
+    .refine((ids) => new Set(ids).size === ids.length, "duplicate evidence references"),
+}).strict();
+const GoalArbitrationVerdictSchema = z.object({
+  disposition: z.enum(["uphold", "suggest_local_follow_up", "unresolved"]),
+  reason: z.string().min(1).max(1200).refine((value) => !!value.trim()),
 }).strict();
 
 const ContinuationProposalSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("noop"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000) }).strict(),
+  z.object({ action: z.literal("noop"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000), counterevidence: GoalCounterevidenceSchema.optional() }).strict(),
   z.object({ action: z.literal("rework"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000),
-    reworkInstructions: z.string().min(1).max(8000), strategyId: StrategyIdSchema.optional() }).strict(),
+    reworkInstructions: z.string().min(1).max(8000), strategyId: StrategyIdSchema.optional(),
+    counterevidence: GoalCounterevidenceSchema.optional() }).strict(),
 ]);
 
 export interface RouterServiceOptions {
@@ -1312,9 +1336,26 @@ export class RouterService {
         if (Date.parse(owner.reviewBefore) > Date.parse(plan.continuation.decideBefore)) {
           throw new Error("goal owner review deadline exceeds continuation budget");
         }
+        if (owner.handoffUnresolved && !owner.arbitration) {
+          throw new Error("goal handoff requires an independently arbitrated dispute");
+        }
+        let arbiterRevision: string | undefined;
+        if (owner.arbitration) {
+          if (owner.arbitration.requireWorkerPrincipal) {
+            throw new Error("arbiter cannot require producer independence: no authenticated Worker administrative principal is available");
+          }
+          const arbiter = this.plugins.getGoalArbiter(owner.arbitration.arbiter);
+          const principal = arbiter && this.plugins.getTrustedArbiterRegistration(arbiter)?.principal;
+          if (!principal || principal.principalId !== owner.arbitration.principalId ||
+              principal.principalId === owner.principalId || principal.principalId === verifierPrincipal.principalId) {
+            throw new Error("goal arbitration requires a distinct host-registered arbiter principal");
+          }
+          arbiterRevision = principal.revision;
+        }
         this.store.goalOwners.setBinding(candidateTaskId, {
           ...owner, revision: ownerPrincipal.revision,
           verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
+          ...(arbiterRevision ? { arbiterRevision } : {}),
         });
       }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
@@ -4671,9 +4712,14 @@ export class RouterService {
         if (before && (!parentOwner || Date.parse(before) > Date.parse(parentOwner.reviewBefore))) {
           throw new Error("child may only tighten the inherited goal-owner review deadline");
         }
+        if (node.ownerHandoffToParent && (!parentOwner?.handoffUnresolved || !parentOwner.arbitration)) {
+          throw new Error("child handoff requires the trusted owning goal's arbitration and handoff opt-in");
+        }
         const owner = parentOwner && { ...parentOwner, ...(before ? { reviewBefore: before } : {}) };
         if (owner) {
           if (!owner.applyAdvice?.useChildApprovalGate) delete owner.applyAdvice;
+          delete owner.handoffToParent; // An admitted door does not grant the same permission to other edges.
+          if (node.ownerHandoffToParent) owner.handoffToParent = true;
           effectiveOwners.set(node.path, owner);
         }
         for (const ref of node.dependsOn) {
@@ -5809,7 +5855,9 @@ export class RouterService {
         this.continuationNow(call.rootTaskId);
         continuationStore!.markContinuationReconcilePending(call.triggerId);
         if (task && trigger && config && this.isContinuationTriggerPending(trigger.triggerId)) {
-          this.finishContinuationTrigger(trigger, task, config.policy, "continuation_result_unknown");
+          const arbiter = trigger.kind === "goal_arbitration" && this.store.goalOwners?.getBinding(task.taskId)?.arbitration?.arbiter;
+          this.finishContinuationTrigger(trigger, task, arbiter ? { ...config.policy, executor: arbiter } : config.policy,
+            "continuation_result_unknown");
         }
       }
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
@@ -6287,10 +6335,10 @@ export class RouterService {
         updatedAt: now,
       });
 
-      if (this.store.goalOwners?.getBinding(taskId)?.applyAdvice &&
+      if (this.needsGoalAuthorityRevision(taskId) &&
           (JSON.stringify(approvedKeys) !== task.approvedKeysJson || nextGateJson !== task.approvalGateJson ||
             (req.grantActions?.length ?? 0) > 0)) {
-        this.store.goalOwners.advanceAuthorityRevision(taskId);
+        this.store.goalOwners!.advanceAuthorityRevision(taskId);
       }
       if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       const trigger = this.enqueueTriggerTx(
@@ -6387,9 +6435,9 @@ export class RouterService {
         updatedAt: now,
       });
 
-      if (this.store.goalOwners?.getBinding(taskId)?.applyAdvice &&
+      if (this.needsGoalAuthorityRevision(taskId) &&
           (JSON.stringify(revokedActions) !== task.revokedActionsJson || JSON.stringify(filteredKeys) !== task.approvedKeysJson)) {
-        this.store.goalOwners.advanceAuthorityRevision(taskId);
+        this.store.goalOwners!.advanceAuthorityRevision(taskId);
         const targets = [taskId, ...this.descendantChildSlots(taskId, task.inputVersion).map((slot) => slot.taskId)];
         for (const target of targets) {
           const current = this.store.getTask(target);
@@ -7753,6 +7801,30 @@ export class RouterService {
     return verification?.status === "rejected" || verification?.status === "needs_review" ? snapshot : null;
   }
 
+  private goalCounterevidenceRecords(caseRecord: GoalReviewCase) {
+    const attempt = this.store.getAttempt(caseRecord.attemptId);
+    const byId = new Map<string, Readonly<{ id: string; kind: string; excerpt: string }> | null>();
+    if (!attempt || attempt.taskId !== caseRecord.taskId) return byId;
+    const raw = safeParseJson<unknown>(attempt.evidenceJson, []);
+    if (!Array.isArray(raw)) return byId;
+    for (const item of raw as unknown[]) {
+      if (!item || typeof item !== "object" || !("id" in item) ||
+          typeof item.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.id)) continue;
+      const id = item.id;
+      // Reject ambiguous IDs even when the conflicting occurrence is not otherwise visible.
+      const kind = "kind" in item && item.kind;
+      const excerpt = "excerpt" in item && item.excerpt;
+      byId.set(id, byId.has(id) || typeof kind !== "string" || !kind || kind.length > 80 ||
+        typeof excerpt !== "string" || !excerpt || excerpt.length > 1200 ? null : Object.freeze({ id, kind, excerpt }));
+    }
+    return byId;
+  }
+
+  private goalCounterevidenceRefs(caseRecord: GoalReviewCase): readonly string[] {
+    return Object.freeze([...this.goalCounterevidenceRecords(caseRecord)].filter(([, item]) => !!item)
+      .map(([id]) => id).sort().slice(0, 32));
+  }
+
   private async evaluateContinuation(
     trigger: TaskTriggerRecord,
     inputTask: TaskRecord,
@@ -7824,6 +7896,7 @@ export class RouterService {
         ...(goalCase ? { goalReview: Object.freeze({
           caseId: goalCase.triggerId, verifierPrincipalId: goalCase.verifier.principalId,
           evidenceSha256: goalCase.evidenceSha256, reviewBefore: goalCase.owner.reviewBefore,
+          ...(goalCase.owner.arbitration ? { counterevidenceRefs: this.goalCounterevidenceRefs(goalCase) } : {}),
         }) } : {}),
       });
       const reserved: ContinuationCallRecord = {
@@ -7864,7 +7937,8 @@ export class RouterService {
     return store.transaction(() => {
       if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
       const now = this.continuationNow(rootTaskId);
-      if (now >= prepared.call.expiresAtMs || !parsed.success) {
+      if (now >= prepared.call.expiresAtMs || !parsed.success ||
+          (parsed.data.counterevidence && !goalCase?.owner.arbitration)) {
         const reason = now >= prepared.call.expiresAtMs ? "continuation_deadline" : "invalid_continuation_proposal";
         store.markContinuationRejected(trigger.triggerId);
         this.finishContinuationTrigger(trigger, inputTask, policy, reason);
@@ -7876,13 +7950,18 @@ export class RouterService {
   }
 
   /** Current authority from the durable task and its admitted generation, never a review payload. */
+  private needsGoalAuthorityRevision(taskId: string): boolean {
+    const owner = this.store.goalOwners?.getBinding(taskId);
+    return !!(owner?.applyAdvice || owner?.arbitration);
+  }
+
   private goalReviewAuthorityBinding(task: TaskRecord): string {
     const nodes = [task, ...this.childSlotChain(task.taskId).map((slot) => this.store.getTask(slot.parentTaskId))];
     return crypto.createHash("sha256").update(JSON.stringify(nodes.map((node) => node && [
       node.taskId, node.inputVersion, node.phase, node.authScopeJson, node.requiredResourcesJson,
       node.requiredCapabilitiesJson, node.approvalGateJson, node.approvedKeysJson, node.revokedActionsJson,
-      ...(this.store.goalOwners?.getBinding(node.taskId)?.applyAdvice ?
-        [node.title, node.goal, node.deliverableSpecJson, this.store.goalOwners.authorityRevision(node.taskId)] : []),
+      ...(this.needsGoalAuthorityRevision(node.taskId) ?
+        [node.title, node.goal, node.deliverableSpecJson, this.store.goalOwners!.authorityRevision(node.taskId)] : []),
     ]))).digest("hex");
   }
 
@@ -7906,6 +7985,22 @@ export class RouterService {
       crypto.createHash("sha256").update(attempt.evidenceJson).digest("hex") === goalCase.evidenceSha256;
   }
 
+  private currentGoalParentHandoffEdge(child: TaskRecord, owner: GoalOwnerRecord): GoalParentHandoffEdge | null {
+    if (!owner.handoffUnresolved || !owner.handoffToParent || !owner.arbitration) return null;
+    const slot = this.store.getChildSlot(child.taskId);
+    if (!slot || slot.taskId !== child.taskId || slot.parentTaskId === child.taskId ||
+        !this.childParentIsCurrent(slot) || this.childBlockers(child, slot).length) return null;
+    const parent = this.store.getTask(slot.parentTaskId);
+    const parentOwner = parent && this.store.goalOwners?.getBinding(parent.taskId);
+    if (!parent || !parentOwner?.handoffUnresolved || parentOwner.principalId !== owner.principalId ||
+        !isDeepStrictEqual(parentOwner.arbitration, owner.arbitration) || parentOwner.arbiterRevision !== owner.arbiterRevision ||
+        parent.activeAttemptId || (parent.status !== "OPEN" && parent.status !== "VERIFYING")) return null;
+    return {
+      parentTaskId: parent.taskId, parentInputVersion: slot.parentInputVersion, childKey: slot.childKey,
+      parentAuthority: this.goalReviewAuthorityBinding(parent),
+    };
+  }
+
   private enqueueGoalOwnerCaseTx(
     task: TaskRecord, attemptId: string, owner: GoalOwnerRecord, verifier: TrustedGoalPrincipal | undefined, now: string,
   ): TaskTriggerRecord | null {
@@ -7914,8 +8009,10 @@ export class RouterService {
     const snapshot = this.continuationSource(task);
     const attempt = snapshot && this.store.getAttempt(snapshot.attemptId);
     if (!snapshot || !attempt?.verificationJson || attempt.attemptId !== attemptId || attempt.phase !== task.phase) return null;
+    const parentHandoffEdge = this.currentGoalParentHandoffEdge(task, owner);
     const proof = {
       taskId: task.taskId, inputVersion: task.inputVersion, phase: task.phase, attemptId,
+      ...(parentHandoffEdge ? { parentHandoffEdge } : {}),
       snapshotSha256: snapshot.snapshotSha256,
       evidenceSha256: crypto.createHash("sha256").update(attempt.evidenceJson).digest("hex"),
       opinionJson: attempt.verificationJson, authorityBinding: this.goalReviewAuthorityBinding(task), verifier, owner,
@@ -7957,6 +8054,20 @@ export class RouterService {
     });
   }
 
+  private enqueueGoalArbitrationTx(
+    goalCase: GoalReviewCase, counterevidence: GoalCounterevidence, proposalJson: string, now: string,
+  ): TaskTriggerRecord | null {
+    const store = this.store.goalOwners!;
+    if (store.getArbitrationForCase(goalCase.triggerId)) return null;
+    const trigger = this.enqueueTriggerTx(goalCase.taskId, "goal_arbitration", `goal_arbitration:${goalCase.triggerId}`,
+      "Trusted owner requests independent arbitration", {}, now, true);
+    if (trigger) store.insertArbitration({
+      triggerId: trigger.triggerId, caseId: goalCase.triggerId, counterevidence,
+      ownerProposalDigest: crypto.createHash("sha256").update(proposalJson).digest("hex"),
+    });
+    return trigger;
+  }
+
   private async evaluateGoalOwnerCase(trigger: TaskTriggerRecord): Promise<void> {
     const goalCase = this.store.goalOwners?.getCase(trigger.triggerId);
     const task = this.store.getTask(trigger.taskId);
@@ -7969,6 +8080,7 @@ export class RouterService {
     const outcome = await this.evaluateContinuation(trigger, task, goalCase, null, config, goalCase);
     if (!outcome) return;
     const parsed = ContinuationProposalSchema.safeParse(outcome.proposal);
+    let arbitration: TaskTriggerRecord | null = null;
     const needsSchedule = this.store.continuation!.transaction(() => {
       if (!this.isContinuationTriggerPending(trigger.triggerId)) return false;
       const current = this.store.getTask(trigger.taskId);
@@ -8001,10 +8113,19 @@ export class RouterService {
       const audit = { triggerId: trigger.triggerId, taskId: current.taskId, inputVersion: current.inputVersion,
         policyName: goalCase.owner.executor, triggerKind: trigger.kind, status: "applied" as const, error: null };
       const payload = { caseId: trigger.triggerId, advice: proposal };
-      if (!goalCase.owner.applyAdvice) {
+      if (proposal.counterevidence) {
+        const acceptedIds = this.goalCounterevidenceRefs(goalCase);
+        if (!goalCase.owner.arbitration || !proposal.counterevidence.evidenceIds.every((id) => acceptedIds.includes(id))) {
+          return reject("invalid_goal_counterevidence");
+        }
+      }
+      if (!goalCase.owner.applyAdvice || proposal.counterevidence) {
         this.recordDecisionAuditTx({ ...audit, actionKey: `goal_owner_advice:${trigger.triggerId}`,
-          proposedAction: "goal_owner_advice", reason: "advisory_only", payloadJson: JSON.stringify(payload) },
-          "PROCESSED", null, now);
+          proposedAction: "goal_owner_advice", reason: proposal.counterevidence ? "arbitration_pending" : "advisory_only",
+          payloadJson: JSON.stringify(payload) }, "PROCESSED", null, now);
+        if (proposal.counterevidence && saved.proposalJson) {
+          arbitration = this.enqueueGoalArbitrationTx(goalCase, proposal.counterevidence, saved.proposalJson, now);
+        }
         return false;
       }
 
@@ -8041,6 +8162,246 @@ export class RouterService {
       return proposal.action === "rework";
     });
     if (needsSchedule) this.schedulePendingTasks();
+    if (arbitration) await this.evaluateGoalArbitration(arbitration);
+  }
+
+  private currentGoalArbitrationInput(
+    trigger: TaskTriggerRecord, arbitration: GoalArbitrationRecord, goalCase: GoalReviewCase, task: TaskRecord,
+  ): GoalArbitrationInput | null {
+    if (trigger.taskId !== goalCase.taskId || trigger.triggerId !== arbitration.triggerId ||
+        arbitration.caseId !== goalCase.triggerId || !this.goalReviewCaseIsCurrent(goalCase, task)) return null;
+    const saved = this.store.continuation?.getContinuationCall(goalCase.triggerId);
+    const decision = this.store.getDecisionByActionKey(`goal_owner_advice:${goalCase.triggerId}`);
+    if (saved?.state !== "returned" || saved.taskId !== goalCase.taskId || saved.attemptId !== goalCase.attemptId ||
+        saved.inputVersion !== goalCase.inputVersion || saved.snapshotSha256 !== goalCase.snapshotSha256 ||
+        !saved.proposalJson || crypto.createHash("sha256").update(saved.proposalJson).digest("hex") !== arbitration.ownerProposalDigest ||
+        decision?.reason !== "arbitration_pending" || decision.status !== "applied") return null;
+    const proposal = ContinuationProposalSchema.safeParse(safeParseJson(saved.proposalJson, null));
+    const evidence = this.goalCounterevidenceRecords(goalCase);
+    const references = arbitration.counterevidence.evidenceIds.flatMap((id) => {
+      const item = evidence.get(id);
+      return item ? [item] : [];
+    });
+    if (!proposal.success || !isDeepStrictEqual(proposal.data.counterevidence, arbitration.counterevidence) ||
+        references.length !== arbitration.counterevidence.evidenceIds.length) return null;
+
+    const opinion = z.object({
+      status: z.enum(["rejected", "needs_review"]),
+      summary: z.string().max(4000),
+      reasons: z.array(z.string().max(2000)).max(24),
+    }).safeParse(safeParseJson(goalCase.opinionJson, null));
+    // No result body, artifact links, sibling/parent context, or Worker credentials are sent.
+    if (!opinion.success) return null;
+    return Object.freeze({
+      caseId: goalCase.triggerId, taskId: goalCase.taskId, inputVersion: goalCase.inputVersion,
+      phase: goalCase.phase, attemptId: goalCase.attemptId, reviewBefore: goalCase.owner.reviewBefore,
+      verifierPrincipalId: goalCase.verifier.principalId, ownerPrincipalId: goalCase.owner.principalId,
+      originalOpinion: Object.freeze({ ...opinion.data, reasons: Object.freeze(opinion.data.reasons) }),
+      counterevidence: Object.freeze({ ...arbitration.counterevidence,
+        evidenceIds: Object.freeze([...arbitration.counterevidence.evidenceIds]), references: Object.freeze(references) }),
+    });
+  }
+
+  private goalHandoffDisputeDigest(
+    goalCase: GoalReviewCase, arbitration: GoalArbitrationRecord, verdict: GoalArbitrationVerdict,
+  ): string {
+    return crypto.createHash("sha256").update(JSON.stringify([
+      goalCase.triggerId, goalCase.snapshotSha256, goalCase.evidenceSha256, goalCase.opinionJson,
+      arbitration.triggerId, arbitration.ownerProposalDigest, verdict,
+    ])).digest("hex");
+  }
+
+  private recordGoalParentHandoffTx(
+    child: TaskRecord, goalCase: GoalReviewCase, arbitration: GoalArbitrationRecord, verdict: GoalArbitrationVerdict,
+  ): void {
+    const edge = goalCase.parentHandoffEdge;
+    if (verdict.disposition !== "unresolved" || !edge ||
+        !isDeepStrictEqual(edge, this.currentGoalParentHandoffEdge(child, goalCase.owner))) return;
+    const handoff: GoalParentHandoffRecord = {
+      edge, caseId: goalCase.triggerId, childTaskId: goalCase.taskId, childInputVersion: goalCase.inputVersion,
+      childPhase: goalCase.phase, attemptId: goalCase.attemptId, reason: "independent_dispute_unresolved",
+      impact: "local_goal_unresolved", evidenceIds: arbitration.counterevidence.evidenceIds,
+      reviewBefore: goalCase.owner.reviewBefore, arbitrationTriggerId: arbitration.triggerId,
+      disputeDigest: this.goalHandoffDisputeDigest(goalCase, arbitration, verdict),
+    };
+    this.store.goalOwners!.insertParentHandoff(handoff);
+  }
+
+  /** Pull-only read for the exact addressed parent; never a policy/work notification. */
+  describeGoalParentHandoffs(parentTaskId: string): { goalParentHandoffs?: GoalParentHandoffSummary[] } {
+    const store = this.store.goalOwners;
+    if (!store) return {};
+    return this.store.transaction(() => {
+      const parent = this.store.getTask(parentTaskId);
+      if (!parent || !store.getBinding(parent.taskId)?.handoffUnresolved) return {};
+      const inbox: GoalParentHandoffSummary[] = [];
+      for (const handoff of store.listParentHandoffs(parentTaskId, parent.inputVersion)) {
+        if (handoff.edge.parentTaskId !== parentTaskId || handoff.edge.parentInputVersion !== parent.inputVersion) continue;
+        const child = this.store.getTask(handoff.childTaskId);
+        const goalCase = store.getCase(handoff.caseId);
+        const arb = store.getArbitration(handoff.arbitrationTriggerId);
+        const trigger = arb && this.store.getTriggerById?.(arb.triggerId);
+        if (!child || !goalCase || !arb || !trigger || trigger.kind !== "goal_arbitration" || trigger.status !== "PROCESSED" ||
+            child.inputVersion !== handoff.childInputVersion || handoff.attemptId !== goalCase.attemptId ||
+            !isDeepStrictEqual(handoff.edge, goalCase.parentHandoffEdge) ||
+            !isDeepStrictEqual(handoff.edge, this.currentGoalParentHandoffEdge(child, goalCase.owner)) ||
+            !this.currentGoalArbiter(goalCase) || !this.currentGoalArbitrationInput(trigger, arb, goalCase, child)) continue;
+        const config = this.continuationConfig(child.taskId);
+        if (!config) continue;
+        const now = this.continuationNow(config.rootTaskId);
+        if (now >= Date.parse(goalCase.owner.reviewBefore) || now >= Date.parse(config.policy.decideBefore)) continue;
+        const audit = this.store.getDecisionByActionKey(`goal_arbitration_advice:${goalCase.triggerId}`);
+        const verdict = audit && GoalArbitrationVerdictSchema.safeParse(safeParseJson<{ verdict?: unknown }>(audit.payloadJson, {}).verdict);
+        if (!audit || audit.status !== "applied" || audit.triggerId !== trigger.triggerId ||
+            !verdict?.success || verdict.data.disposition !== "unresolved" ||
+            handoff.disputeDigest !== this.goalHandoffDisputeDigest(goalCase, arb, verdict.data)) continue;
+        inbox.push({
+          caseId: goalCase.triggerId, childTaskId: child.taskId, childInputVersion: child.inputVersion,
+          childPhase: goalCase.phase, attemptId: goalCase.attemptId, reason: "independent_dispute_unresolved",
+          impact: "local_goal_unresolved", evidenceIds: [...arb.counterevidence.evidenceIds],
+          reviewBefore: goalCase.owner.reviewBefore,
+        });
+      }
+      return inbox.length ? { goalParentHandoffs: inbox } : {};
+    });
+  }
+
+  private currentGoalArbiter(goalCase: GoalReviewCase) {
+    const binding = goalCase.owner.arbitration;
+    if (!binding || binding.requireWorkerPrincipal) return undefined;
+    const arbiter = this.plugins.getGoalArbiter(binding.arbiter);
+    const registration = arbiter && this.plugins.getTrustedArbiterRegistration(arbiter);
+    const principal = registration?.principal;
+    return principal && principal.principalId === binding.principalId && principal.revision === goalCase.owner.arbiterRevision &&
+      principal.principalId !== goalCase.owner.principalId && principal.principalId !== goalCase.verifier.principalId
+      ? registration : undefined;
+  }
+
+  private async evaluateGoalArbitration(trigger: TaskTriggerRecord): Promise<void> {
+    const goals = this.store.goalOwners;
+    const store = this.store.continuation;
+    if (!goals || !store) return;
+    const arbitration = goals.getArbitration(trigger.triggerId);
+    const goalCase = arbitration && goals.getCase(arbitration.caseId);
+    const binding = goalCase?.owner.arbitration;
+    const config = this.continuationConfig(trigger.taskId);
+    if (!goalCase || !binding || !config || !arbitration) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "stale_goal_arbitration", this.nowIso());
+      return;
+    }
+    const auditPolicy = { ...config.policy, executor: binding.arbiter };
+    const checkTx = () => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const task = this.store.getTask(trigger.taskId);
+      if (!task) return null;
+      const fail = (reason: string, callId?: string) => {
+        this.finishContinuationTrigger(trigger, task, auditPolicy, reason, callId);
+        return null;
+      };
+      const call = store.getContinuationCall(trigger.triggerId);
+      const now = this.continuationNow(config.rootTaskId);
+      const deadline = Math.min(Date.parse(config.policy.decideBefore), Date.parse(goalCase.owner.reviewBefore));
+      if (call?.state === "reconcile_pending") return fail("continuation_result_unknown");
+      if (call?.state === "reserved" && now >= call.expiresAtMs) {
+        store.markContinuationReconcilePending(trigger.triggerId);
+        return fail("continuation_result_unknown");
+      }
+      if (!isDeepStrictEqual(config, this.continuationConfig(task.taskId))) return fail("stale_goal_arbitration");
+      if (this.unresolvedContinuationAttempt(task)) return fail("continuation_worker_outcome_unknown");
+      if (now >= deadline) return fail("continuation_deadline");
+      const registration = this.currentGoalArbiter(goalCase);
+      if (!registration) return fail("arbiter_principal_unavailable");
+      const input = this.currentGoalArbitrationInput(trigger, arbitration, goalCase, task);
+      if (!input || (call && (call.taskId !== task.taskId || call.rootTaskId !== config.rootTaskId ||
+          call.attemptId !== goalCase.attemptId || call.inputVersion !== goalCase.inputVersion ||
+          call.snapshotSha256 !== goalCase.snapshotSha256))) return fail("stale_goal_arbitration");
+      const blocker = this.continuationGlobalBlocker(task, this.buildDecisionPolicyContext(trigger, task), null, now, true);
+      if (blocker) return fail(blocker);
+      const other = store.findUnresolvedContinuation(goalCase, trigger.triggerId);
+      if (other) return fail("continuation_result_unknown", other.triggerId);
+      return { task, call, input, invoker: registration.invoke, deadline, now, fail };
+    };
+    const prepared = store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state === "reserved") return null;
+      if (current.call?.state === "returned") return { cached: true as const };
+      if (current.call?.state === "rejected") return current.fail("invalid_goal_arbitration_verdict");
+      if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) {
+        return current.fail("continuation_budget_exhausted");
+      }
+      const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
+      store.reserveContinuationCall({
+        triggerId: trigger.triggerId, taskId: goalCase.taskId, rootTaskId: config.rootTaskId,
+        attemptId: goalCase.attemptId, inputVersion: goalCase.inputVersion, snapshotSha256: goalCase.snapshotSha256,
+        state: "reserved", proposalJson: null, expiresAtMs,
+      });
+      return { cached: false as const, timeoutMs: expiresAtMs - current.now };
+    });
+    if (!prepared) return;
+    if (!prepared.cached) {
+      // Re-read just before handing the bounded immutable input to the trusted callback.
+      const launch = store.transaction(checkTx);
+      if (!launch || launch.call?.state !== "reserved") {
+        // We did not invoke it. Close a known unexposed claim, without a quota refund.
+        store.transaction(() => {
+          if (!this.isContinuationTriggerPending(trigger.triggerId) && store.getContinuationCall(trigger.triggerId)?.state === "reserved") {
+            store.markContinuationRejected(trigger.triggerId);
+          }
+        });
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let raw: unknown;
+      try {
+        raw = await Promise.race([
+          Promise.resolve(launch.invoker(launch.input)),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("arbitration timed out")), prepared.timeoutMs);
+          }),
+        ]);
+      } catch {
+        store.transaction(() => {
+          const task = this.store.getTask(trigger.taskId);
+          if (!task || !this.isContinuationTriggerPending(trigger.triggerId)) return;
+          store.markContinuationReconcilePending(trigger.triggerId);
+          this.finishContinuationTrigger(trigger, task, auditPolicy, "continuation_result_unknown");
+        });
+        return;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const accepted = store.transaction(() => {
+        const current = checkTx();
+        if (!current || current.call?.state !== "reserved") {
+          // A reply really arrived but became stale; do not later mislabel it as unknown.
+          if (!this.isContinuationTriggerPending(trigger.triggerId) && store.getContinuationCall(trigger.triggerId)?.state === "reserved") {
+            store.markContinuationRejected(trigger.triggerId);
+          }
+          return false;
+        }
+        const outcome = GoalArbitrationVerdictSchema.safeParse(raw);
+        if (!outcome.success) {
+          store.markContinuationRejected(trigger.triggerId);
+          current.fail("invalid_goal_arbitration_verdict");
+          return false;
+        }
+        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(outcome.data));
+      });
+      if (!accepted) return;
+    }
+    store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state !== "returned") return;
+      const decision = GoalArbitrationVerdictSchema.safeParse(safeParseJson(current.call.proposalJson, null));
+      if (!decision.success) return current.fail("invalid_goal_arbitration_verdict");
+      this.recordDecisionAuditTx({
+        actionKey: `goal_arbitration_advice:${goalCase.triggerId}`, triggerId: trigger.triggerId,
+        taskId: goalCase.taskId, policyName: binding.arbiter, triggerKind: trigger.kind, inputVersion: goalCase.inputVersion,
+        proposedAction: "goal_arbitration_advice", status: "applied", reason: "advisory_only",
+        payloadJson: JSON.stringify({ caseId: goalCase.triggerId, verdict: decision.data }), error: null,
+      }, "PROCESSED", null, this.nowIso());
+      this.recordGoalParentHandoffTx(current.task, goalCase, arbitration, decision.data);
+    });
   }
 
   describeGoalOwner(taskId: string) {
@@ -8051,6 +8412,11 @@ export class RouterService {
     const applied = decision?.status === "applied" && decision.actionKey === `goal_owner_apply:${review?.triggerId}`;
     const advisory = decision && (applied || decision.proposedAction === "goal_owner_advice") ? JSON.parse(decision.payloadJson).advice : undefined;
     const task = this.store.getTask(taskId);
+    const arbitration = review && this.store.goalOwners?.getArbitrationForCase(review.triggerId);
+    const arbitrationDecision = arbitration && this.store.listDecisionsByTask(taskId).find((entry) => entry.triggerId === arbitration.triggerId);
+    const arbitrationCall = arbitration && this.store.continuation?.getContinuationCall(arbitration.triggerId);
+    const verdict = arbitrationDecision?.proposedAction === "goal_arbitration_advice"
+      ? safeParseJson<{ verdict?: GoalArbitrationVerdict }>(arbitrationDecision.payloadJson, {}).verdict : undefined;
     return { goalOwner: { principalId: owner.principalId, revision: owner.revision, reviewBefore: owner.reviewBefore,
       ...(review ? { latestCase: {
         caseId: review.triggerId, inputVersion: review.inputVersion, phase: review.phase, attemptId: review.attemptId,
@@ -8060,6 +8426,12 @@ export class RouterService {
             Date.parse(review.owner.reviewBefore),
         status: applied ? "advice_applied" : advisory ? "advisory_ready" : decision?.status ?? this.store.getTriggerById?.(review.triggerId)?.status,
         ...(advisory ? { advisory } : {}),
+        ...(arbitration ? { arbitration: {
+          status: verdict ? "advisory_ready" : arbitrationCall?.state === "reconcile_pending" ? "indeterminate" :
+            arbitrationDecision || this.store.getTriggerById?.(arbitration.triggerId)?.status === "PROCESSED" ? "rejected" : "pending",
+          ...(review.owner.arbitration ? { arbiterPrincipalId: review.owner.arbitration.principalId } : {}),
+          ...(verdict ? { verdict } : arbitrationDecision ? { reason: arbitrationDecision.reason } : {}),
+        } } : {}),
       } } : {}),
     } };
   }
@@ -8069,6 +8441,10 @@ export class RouterService {
   ): Promise<void> {
     if (trigger.kind === "goal_owner_review") {
       await this.evaluateGoalOwnerCase(trigger);
+      return;
+    }
+    if (trigger.kind === "goal_arbitration") {
+      await this.evaluateGoalArbitration(trigger);
       return;
     }
     const payload = safeParseJson<{
@@ -8588,7 +8964,7 @@ export class RouterService {
             ? preserveReservedChildContext(ctxObj, { ...ctxObj, ...proposal.nextPhase.contextPatch })
             : ctxObj;
 
-          const ownerAuthority = this.store.goalOwners?.getBinding(freshTask.taskId)?.applyAdvice
+          const ownerAuthority = this.needsGoalAuthorityRevision(freshTask.taskId)
             ? this.goalReviewAuthorityBinding(freshTask) : undefined;
           this.store.deleteTaskReworkBinding(freshTask.taskId);
           this.store.updateTask(freshTask.taskId, {

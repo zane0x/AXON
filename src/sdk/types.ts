@@ -130,6 +130,10 @@ export interface GoalOwnerBinding {
   reviewBefore: string;
   /** Exact pre-approved key on the target goal; omission keeps advice read-only. */
   applyAdvice?: { approvalKey: string; useChildApprovalGate?: boolean };
+  /** Opt-in trusted advisory arbitration of a fresh owner dispute. */
+  arbitration?: { arbiter: string; principalId: string; requireWorkerPrincipal?: boolean };
+  /** Enable separately opted-in direct child edges to hand unresolved arbitration to their immediate parent. */
+  handoffUnresolved?: boolean;
 }
 
 export interface ContinuationExecutorInput {
@@ -152,6 +156,8 @@ export interface ContinuationExecutorInput {
     readonly verifierPrincipalId: string;
     readonly evidenceSha256: string;
     readonly reviewBefore: string;
+    /** IDs from this attempt only; no artifact contents or cross-goal records. */
+    readonly counterevidenceRefs?: readonly string[];
   };
   readonly strategy?: {
     readonly selected: string;
@@ -166,9 +172,59 @@ export interface ContinuationExecutorInput {
   };
 }
 
-export type ContinuationProposal =
+export interface GoalCounterevidence {
+  readonly statement: string;
+  readonly evidenceIds: readonly string[];
+}
+
+export type ContinuationProposal = (
   | { action: "noop"; expectedInputVersion: number; reason: string }
-  | { action: "rework"; expectedInputVersion: number; reason: string; reworkInstructions: string; strategyId?: string };
+  | { action: "rework"; expectedInputVersion: number; reason: string; reworkInstructions: string; strategyId?: string }
+) & { /** Only trusted, arbitration-enabled owner review cases may submit this. */ counterevidence?: GoalCounterevidence };
+
+export interface GoalArbitrationInput {
+  readonly caseId: string;
+  readonly taskId: string;
+  readonly inputVersion: number;
+  readonly phase: string;
+  readonly attemptId: string;
+  readonly reviewBefore: string;
+  readonly verifierPrincipalId: string;
+  readonly ownerPrincipalId: string;
+  readonly originalOpinion: {
+    readonly status: "rejected" | "needs_review";
+    readonly summary: string;
+    readonly reasons: readonly string[];
+  };
+  readonly counterevidence: GoalCounterevidence & {
+    /** Only exact cited refs from this attempt, without source or artifact links. */
+    readonly references: readonly Readonly<Pick<EvidenceRef, "id" | "kind" | "excerpt">>[];
+  };
+}
+
+/** Minimal inspect-only summary for the actual immediate parent. */
+export interface GoalParentHandoffSummary {
+  readonly caseId: string;
+  readonly childTaskId: string;
+  readonly childInputVersion: number;
+  readonly childPhase: string;
+  readonly attemptId: string;
+  readonly reason: "independent_dispute_unresolved";
+  readonly impact: "local_goal_unresolved";
+  readonly evidenceIds: readonly string[];
+  readonly reviewBefore: string;
+}
+
+export interface GoalArbitrationVerdict {
+  readonly disposition: "uphold" | "suggest_local_follow_up" | "unresolved";
+  readonly reason: string;
+}
+
+/** A read-only adviser; cannot grant, approve, verify, schedule, or mutate anything. */
+export interface GoalArbiter {
+  readonly name: string;
+  decide(input: GoalArbitrationInput): GoalArbitrationVerdict | Promise<GoalArbitrationVerdict>;
+}
 
 /** Return a suggestion only; must not modify task, worker or external state. */
 export interface ContinuationExecutor {
@@ -371,6 +427,7 @@ export type DecisionTriggerKind =
   | "child_state_changed"
   | "worker_result"
   | "goal_owner_review"
+  | "goal_arbitration"
   | "external_event"
   | "timer_expired";
 
@@ -506,6 +563,8 @@ export interface ChildTaskSpec {
   approvalPrompt?: string;
   /** May only tighten the inherited owner's review lease, never supply an owner. */
   ownerReviewBefore?: string;
+  /** Request inspect-only handoff on just this admitted edge; requires the owning root capability. */
+  ownerHandoffToParent?: boolean;
   metadata?: ChildTaskMetadata;
   reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
@@ -575,6 +634,8 @@ export interface PluginContext {
   registerNotificationPolicy?(policy: NotificationPolicy): void;
   registerDecisionPolicy?(policy: DecisionPolicy): void;
   registerContinuationExecutor?(executor: ContinuationExecutor): void;
+  /** Only a host-principal installation may register an arbiter. */
+  registerGoalArbiter?(arbiter: GoalArbiter): void;
 }
 
 export interface AxonPlugin {

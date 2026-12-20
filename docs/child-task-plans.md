@@ -574,5 +574,77 @@ original result and evidence, bound principals, approved scope and deadline.
 A blocked unexposed reservation is retired without replaying the owner or
 refunding the round. Exposed execution remains governed by existing Worker
 reconciliation. The task view marks accepted actions as `advice_applied`.
-No external review label, arbitration, notification, or parent escalation is
-part of this application flow.
+No external review label, notification, or parent escalation is part of this
+application flow.
+
+### Advisory arbitration of an owner dispute
+
+At trusted admission, `goalOwner.arbitration: { arbiter, principalId }` can
+add a separately host-registered `GoalArbiter` using
+`registerGoalArbiter` and the same explicit principal/revision host mechanism.
+The Router pins this callback's role and revision and requires its
+administrative principal to differ from both owner and verifier. The binding
+inherits with the owner lease. Worker labels, process IDs, and a shared
+bearer token are not authenticated administrative principals. Deployments
+that require proof of independence from the producing Worker should set
+`requireWorkerPrincipal: true`; admission fails closed because this protocol
+does not yet bind a Worker to such a principal. These labels do not prove
+external organizations or human identities, and embedding hosts must not
+load arbitrary untrusted in-process modules.
+
+Only a current trusted owner response may add `counterevidence`, a bounded
+statement citing bounded IDs offered from the exact committed attempt. This
+creates one internal arbitration per case and **suppresses automatic
+application** of the contested proposal even when the goal permits applying
+ordinary undisputed advice. The arbiter receives a frozen view: the original
+committed opinion and only explicitly cited same-attempt IDs/kinds/excerpts,
+not artifact references, source locations, or other goals' context. Evidence
+text is untrusted data. An arbiter can advise `uphold`,
+`suggest_local_follow_up`, or `unresolved`; none executes work, approves,
+verifies, changes a grant or the original verifier opinion, or escalates to a
+parent. Inspect it at `goalOwner.latestCase.arbitration`.
+
+An invocation pre-debits the existing #81 tree-wide call budget and is
+limited by the same lease, current authority/approvals, and worker-recovery
+state. The certified exact saved outcome can be recovered without another
+call. An indeterminate invocation after a crash/timeout is not replayed.
+Stale evidence, owner/adjudicator revision changes, expired cases, and
+restored permissions cannot revive the prior arbitration.
+
+### Inspect-only handoff to the actual immediate parent
+
+A trusted initial goal can set `goalOwner.handoffUnresolved: true` only with
+its independent advisory arbitration bound. A trusted child plan then opts
+into each permitted edge with `ownerHandoffToParent: true`. That field never
+inherits to another edge, and the root's allowance alone does not enable a
+child edge. Only an exact independently arbitrated `unresolved` verdict
+qualifies; a timeout, unavailable identity, stale case, or other verdict
+never does.
+
+The Router captures the actual immediate slot and its parent generation
+when the child case is created, and rechecks both goals, edge and authority
+when it atomically records the verdict and one handoff. There is no new
+event-ingress route or privilege derived from names or supplied task IDs.
+The existing parent task GET exposes current handoffs under
+`goalParentHandoffs`: the exact child task/phase/version, case and attempt,
+an allowlisted reason and impact, opaque same-attempt evidence IDs, and
+the review deadline. It does not include either rationale, evidence source
+or excerpt, approval details, or evidence from another branch. This is a
+scoped *record*, not a new external authentication or per-goal API
+credential. Operators with the existing Router task-read access can still
+read task details across goals; the direct-parent view selects only its exact
+addressed child cases and does not create a new caller ACL. The Router rechecks
+the current edge, generation, principals, case, scope, and exclusive deadline
+each time the parent inspects it. A
+stale record remains in the durable audit but is no longer an active
+handoff. Inspection can advance the persisted deadline clock, not task
+state.
+
+The handoff does not reroute the child's dispute to the root, invoke a parent
+policy, queue work, amend permissions, verify, notify, or approve. Existing
+parent operators can inspect it and use their already-authorized procedures.
+A further handoff needs a separately permitted immediate edge **and the
+parent's own independently reviewed unresolved case**. A root with no parent
+keeps the same inspect-only arbitration status. Automatic parent-local
+processing and an explicitly configured, deduplicated root user-decision
+request are not part of this slice.

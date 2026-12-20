@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
+import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerCapabilities } from "../src/protocol/index.js";
 import {
   definePlugin, type ContinuationExecutor, type ContinuationExecutorInput, type ContinuationProposal,
-  type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
+  type GoalArbiter, type GoalArbitrationInput, type GoalArbitrationVerdict, type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
   type PluginContext, type VerificationDecision, type WorkPlugin,
 } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
@@ -13,6 +13,7 @@ const startTime = Date.parse("2026-03-01T00:00:00.000Z");
 const scope = { mode: "read_only", allowedResources: ["repo"], allowedActions: ["read"], forbiddenActions: ["write"] };
 const verifierPrincipal = { principalId: "verification-admin", revision: "v1" };
 const ownerPrincipal = { principalId: "owner-admin", revision: "v1" };
+const arbiterPrincipal = { principalId: "arbiter-admin", revision: "v1" };
 const caps: WorkerCapabilities = {
   runtime: "synthetic", resources: ["repo"], supportsAppendInput: true, supportsQuery: true,
   supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 10,
@@ -38,10 +39,14 @@ async function start(
     ownerRevision?: string;
     applyApprovalKey?: string;
     dispatchIntent?: () => string | undefined;
+    handoffUnresolved?: boolean;
+    handoffEdge?: boolean;
+    arbitration?: { decide?: GoalArbiter["decide"]; bindTo?: "owner" | "verifier"; requireWorkerPrincipal?: boolean; revision?: string };
   } = {},
 ) {
   const clock = opts.clock ?? { wall: startTime, mono: 0 };
   const calls: ContinuationExecutorInput[] = [];
+  const arbitrations: GoalArbitrationInput[] = [];
   const store = new SqliteStore(dbPath);
   const plugins = new PluginRegistry();
   const executor: ContinuationExecutor = {
@@ -51,6 +56,10 @@ async function start(
       return (opts.executor ?? advise)(input);
     },
   };
+  const arbiter: GoalArbiter = { name: "arbiter-label", decide(input) {
+    arbitrations.push(input);
+    return opts.arbitration?.decide?.(input) ?? { disposition: "suggest_local_follow_up", reason: "Independent suggestion" };
+  } };
   const verifier: WorkPlugin = {
     name: "verifier-label",
     childReviewSources: ["permitted-legacy-source"],
@@ -67,6 +76,13 @@ async function start(
         executor: "owner-label",
         principalId: opts.combinedPrincipal ? verifierPrincipal.principalId : ownerPrincipal.principalId,
         reviewBefore: new Date(startTime + 40_000).toISOString(),
+        ...(opts.handoffUnresolved ? { handoffUnresolved: true } : {}),
+        ...(opts.arbitration ? { arbitration: {
+          arbiter: "arbiter-label",
+          principalId: opts.arbitration.bindTo === "owner" ? ownerPrincipal.principalId :
+            opts.arbitration.bindTo === "verifier" ? verifierPrincipal.principalId : arbiterPrincipal.principalId,
+          requireWorkerPrincipal: opts.arbitration.requireWorkerPrincipal,
+        } } : {}),
         ...(opts.applyApprovalKey !== undefined ? { applyAdvice: { approvalKey: opts.applyApprovalKey, useChildApprovalGate: opts.childApproval } } : {}),
       },
     }),
@@ -78,13 +94,23 @@ async function start(
     register(ctx) {
       ctx.registerWorkPlugin(verifier);
       if (opts.combinedPrincipal) ctx.registerContinuationExecutor?.(executor);
+      if (opts.arbitration?.bindTo === "verifier") ctx.registerGoalArbiter?.(arbiter);
     },
   }), { goalPrincipal: verifierPrincipal });
   if (!opts.combinedPrincipal) {
     await plugins.use(definePlugin({
       name: "owner-module",
-      register: (ctx) => ctx.registerContinuationExecutor?.(executor),
+      register(ctx) {
+        ctx.registerContinuationExecutor?.(executor);
+        if (opts.arbitration?.bindTo === "owner") ctx.registerGoalArbiter?.(arbiter);
+      },
     }), { goalPrincipal: { ...ownerPrincipal, revision: opts.ownerRevision ?? ownerPrincipal.revision } });
+  }
+  if (opts.arbitration && !opts.arbitration.bindTo) {
+    await plugins.use(definePlugin({
+      name: "arbiter-module",
+      register: (ctx) => ctx.registerGoalArbiter?.(arbiter),
+    }), { goalPrincipal: { ...arbiterPrincipal, revision: opts.arbitration.revision ?? arbiterPrincipal.revision } });
   }
   await plugins.use(definePlugin({
     name: "planning-module",
@@ -95,6 +121,17 @@ async function start(
           const common = { expectedInputVersion: context.task.inputVersion, reason: "fixture" };
           const intent = context.trigger.kind === "user_directive" && opts.dispatchIntent?.();
           if (intent) return { ...common, action: "dispatch_phase", nextPhase: { phase: "inspect", goal: intent, deliverableSpec: { desired: intent } } };
+          if (context.trigger.kind === "task_created" && context.task.title === "handoff-tree") {
+            return { ...common, action: "dispatch_children", children: [{
+              key: "branch", title: "Immediate planning parent", goal: "Plan this branch", kind: "planning",
+              phase: "plan", authScope: scope, deliverableSpec: {}, ownerHandoffToParent: opts.handoffEdge,
+              children: ["designated", "sibling"].map((key) => ({
+                key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {},
+                ownerReviewBefore: new Date(startTime + (opts.childDeadlineMs ?? 20_000)).toISOString(),
+                ...(key === "designated" && opts.handoffEdge ? { ownerHandoffToParent: true } : {}),
+              })),
+            }] };
+          }
           if (context.trigger.kind !== "task_created" || context.task.title !== "children") {
             return { ...common, action: "noop" };
           }
@@ -135,7 +172,7 @@ async function start(
     };
   };
   return {
-    router, store, calls, verifier, executor, plugins, assignments, prepareResult,
+    router, store, calls, arbitrations, verifier, executor, arbiter, plugins, assignments, prepareResult,
     admit: async (title: string) => (await router.ingestEvent({
       source: "fixture", kind: "fixture.goal", payload: { title, goalOwner: "payload-spoof" },
     })).taskId!,
@@ -627,6 +664,274 @@ describe("trusted owner advice application", () => {
       expect(env.store.getTask(task)).toMatchObject({ status: "VERIFYING", inputVersion: 1 });
       expect(env.store.countAppliedReworks(task)).toBe(0);
       expect(env.calls).toHaveLength(1);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+});
+
+describe("trusted advisory goal arbitration", () => {
+  const dispute: ContinuationExecutor["decide"] = (input) => ({
+    action: "rework", expectedInputVersion: input.inputVersion, reason: "A review disagreement",
+    reworkInstructions: "Do not treat this advisory as a command",
+    counterevidence: { evidenceIds: ["evidence-1"], statement: "The sample qualifies the original finding" },
+  });
+
+  it.each(["owner", "verifier"] as const)("rejects an arbiter bound to the %s principal", async (bindTo) => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { arbitration: { bindTo }, executor: dispute });
+    try {
+      await expect(env.admit("principal-conflict")).rejects.toThrow("distinct host-registered arbiter principal");
+      expect(env.store.listTasks()).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("requires host registration, rejects callback aliasing and fails closed if authenticated producer identity is required", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { arbitration: { requireWorkerPrincipal: true } });
+    try {
+      await expect(env.plugins.use(definePlugin({
+        name: "raw", register: (ctx) => ctx.registerGoalArbiter?.({ name: "untrusted", decide: env.arbiter.decide }),
+      }))).rejects.toThrow("explicit host principal");
+      await expect(env.plugins.use(definePlugin({
+        name: "alias", register: (ctx) => ctx.registerGoalArbiter?.({ name: "other", decide: env.arbiter.decide }),
+      }), { goalPrincipal: { principalId: "different", revision: "v1" } })).rejects.toThrow("cannot be aliased");
+      await expect(env.admit("worker-principal")).rejects.toThrow("no authenticated Worker administrative principal");
+      expect(env.arbitrations).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("passes only frozen exact opinion and same-attempt references, never applying contested advice or duplicating calls", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { arbitration: {}, executor: dispute, applyApprovalKey: "approved" });
+    try {
+      const task = await env.admit("same-goal-arbitration");
+      await env.router.approveTask(task, { approvalKey: "approved" });
+      const result = await env.prepareResult((await env.assignments())[0]);
+      result.evidence.push({ id: "unused-evidence", kind: "sample", source: "outside the selected record", excerpt: "Must not reach the arbiter" });
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.arbitrations).toHaveLength(1);
+      const arb = env.arbitrations[0]!;
+      expect(Object.isFrozen(arb)).toBe(true);
+      expect(Object.isFrozen(arb.originalOpinion.reasons)).toBe(true);
+      expect(Object.isFrozen(arb.counterevidence.evidenceIds)).toBe(true);
+      expect(Object.isFrozen(arb.counterevidence.references[0])).toBe(true);
+      expect(arb.counterevidence.references).toEqual([{ id: "evidence-1", kind: "sample", excerpt: "Independent check input" }]);
+      expect(arb).toMatchObject({ taskId: task, attemptId: result.attemptId, originalOpinion: finding,
+        counterevidence: { evidenceIds: ["evidence-1"] } });
+      expect(Object.keys(arb).sort()).toEqual(["attemptId", "caseId", "counterevidence", "inputVersion",
+        "originalOpinion", "ownerPrincipalId", "phase", "reviewBefore", "taskId", "verifierPrincipalId"].sort());
+      expect(env.calls[0]?.goalReview?.counterevidenceRefs).toEqual(["evidence-1", "unused-evidence"]);
+      expect(env.store.continuation.countContinuationCalls(task)).toBe(2);
+      expect(env.store.countAppliedReworks(task)).toBe(0);
+      expect(env.store.getTask(task)).toMatchObject({ status: "VERIFYING", inputVersion: 1, approvedKeysJson: '["approved"]' });
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+      expect(JSON.parse(env.store.getAttempt(result.attemptId)!.verificationJson!)).toMatchObject(finding);
+      expect(env.router.describeGoalOwner(task).goalOwner?.latestCase?.arbitration).toMatchObject({
+        status: "advisory_ready", verdict: { disposition: "suggest_local_follow_up" },
+      });
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["quota", "unknown-reference", "invalid-verdict"] as const)("keeps %s from authorizing execution", async (failure) => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, {
+      arbitration: { decide: failure === "invalid-verdict"
+        ? () => ({ disposition: "approve", reason: "must never be accepted" } as unknown as GoalArbitrationVerdict) : undefined },
+      maxCalls: failure === "quota" ? 1 : 4,
+      executor: failure === "unknown-reference" ? (input) => ({
+        action: "noop", expectedInputVersion: input.inputVersion, reason: "invalid",
+        counterevidence: { evidenceIds: ["different-attempt"], statement: "Not part of this case" },
+      }) : dispute,
+    });
+    try {
+      const task = await env.admit("failure-mode");
+      await env.router.handleWorkerMessage("w", await env.prepareResult((await env.assignments())[0]));
+      expect(env.arbitrations).toHaveLength(failure === "invalid-verdict" ? 1 : 0);
+      expect(env.store.continuation.countContinuationCalls(task)).toBe(failure === "invalid-verdict" ? 2 : 1);
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+      expect(env.store.countAppliedReworks(task)).toBe(0);
+      const summary = env.router.describeGoalOwner(task).goalOwner?.latestCase?.arbitration;
+      if (failure === "unknown-reference") expect(summary).toBeUndefined();
+      else expect(summary?.status).toBe("rejected");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["fresh", "changed-principal", "expired-unknown", "stale-evidence", "restored-grant", "unknown-worker"] as const)(
+    "handles %s recovery without replaying the arbiter", async (mode) => {
+      const tmp = createTempDbPath();
+      const clock = { wall: startTime, mono: 0 };
+      let release!: (verdict: GoalArbitrationVerdict) => void;
+      const opts = { clock, executor: dispute, applyApprovalKey: "approved" };
+      const env = await start(tmp.dbPath, { ...opts,
+        arbitration: { decide: () => new Promise((resolve) => { release = resolve; }) } });
+      let restarted: Awaited<ReturnType<typeof start>> | undefined;
+      let work: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
+      const verdict: GoalArbitrationVerdict = { disposition: "uphold", reason: "Stored advisory only" };
+      try {
+        const task = await env.admit("recover-arbitration");
+        await env.router.approveTask(task, { approvalKey: "approved" });
+        const result = await env.prepareResult((await env.assignments())[0]);
+        work = env.router.handleWorkerMessage("w", result);
+        await waitUntil(() => !!release);
+        const review = env.store.goalOwners.getLatestCase(task)!;
+        const job = env.store.goalOwners.getArbitrationForCase(review.triggerId)!;
+        if (mode === "fresh" || mode === "changed-principal") {
+          expect(env.store.continuation.markContinuationReturned(job.triggerId, JSON.stringify(verdict))).toBe(true);
+        } else if (mode === "stale-evidence") {
+          env.store.updateAttempt(result.attemptId, { evidenceJson: '[{"id":"new-evidence"}]' });
+        } else if (mode === "restored-grant") {
+          env.router.revokePermission(task, { approvalKeys: ["approved"] });
+          await env.router.approveTask(task, { approvalKey: "approved" });
+        } else if (mode === "unknown-worker") {
+          env.store.updateAttempt(result.attemptId, { status: "UNKNOWN" });
+        }
+        restarted = await start(tmp.dbPath, { ...opts, arbitration: { revision: mode === "changed-principal" ? "v2" : "v1" } });
+        await restarted.router.startupRecovery();
+        if (mode === "expired-unknown") {
+          expect(restarted.store.continuation.getContinuationCall(job.triggerId)?.state).toBe("reserved");
+          expect(restarted.arbitrations).toHaveLength(0);
+          clock.mono += 30_000; clock.wall += 30_000;
+        }
+        await restarted.router.tickSupervisor();
+        release(verdict);
+        await work;
+        expect(restarted.arbitrations).toHaveLength(0);
+        expect(restarted.store.continuation.countContinuationCalls(task)).toBe(2);
+        expect(restarted.store.countAppliedReworks(task)).toBe(0);
+        const summary = restarted.router.describeGoalOwner(task).goalOwner?.latestCase?.arbitration;
+        expect(summary?.status).toBe(mode === "fresh" ? "advisory_ready" : mode === "expired-unknown" ? "indeterminate" : "rejected");
+        expect(summary?.verdict?.disposition).toBe(mode === "fresh" ? "uphold" : undefined);
+      } finally { release?.(verdict); await work; restarted?.close(); env.close(); tmp.cleanup(); }
+    },
+  );
+});
+
+describe("opt-in inspect-only direct parent goal handoff", () => {
+  const executor: ContinuationExecutor["decide"] = (input) => ({
+    action: "rework", expectedInputVersion: input.inputVersion, reason: "Sensitive owner rationale",
+    reworkInstructions: "Sensitive owner instruction",
+    counterevidence: { evidenceIds: ["evidence-1"], statement: "Sensitive owner dispute statement" },
+  });
+  const unresolved = { disposition: "unresolved", reason: "Sensitive independent arbitration rationale" } as const;
+  const base = { executor, arbitration: { decide: () => unresolved }, handoffUnresolved: true, handoffEdge: true };
+  async function tree(env: Awaited<ReturnType<typeof start>>) {
+    const root = await env.admit("handoff-tree");
+    const parent = env.store.listChildSlots(root, 1)[0]!.taskId;
+    const [leaf, sibling] = env.store.listChildSlots(parent, 1);
+    const assignment = (await env.assignments()).find((item) => item.packet.taskId === leaf.taskId)!;
+    const result = await env.prepareResult(assignment);
+    return { root, parent, child: leaf.taskId, sibling: sibling.taskId, result };
+  }
+
+  it("exposes only a safe exact summary on the real immediate parent GET, surviving duplicate and restart without other actions", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, base);
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    let server: HttpWsServer | undefined;
+    try {
+      const { root, parent, child, sibling, result } = await tree(env);
+      const pre = env.store.getTask(parent)!;
+      const notifyBefore = env.store.listNotificationsByTask(parent);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.store.goalOwners.listParentHandoffs(parent, 1)).toHaveLength(1);
+      restarted = await start(tmp.dbPath, base);
+      await restarted.router.startupRecovery();
+      server = new HttpWsServer({ router: restarted.router, host: "127.0.0.1", port: 0, authToken: "test-only" });
+      const address = await server.start();
+      const get = async (task: string) => {
+        const response = await fetch(`${address.url}/api/v1/tasks/${task}`, { headers: { authorization: "Bearer test-only" } });
+        expect(response.status).toBe(200);
+        return await response.json() as { goalParentHandoffs?: unknown };
+      };
+      expect((await get(parent)).goalParentHandoffs).toEqual([{
+        caseId: env.store.goalOwners.getLatestCase(child)!.triggerId, childTaskId: child, childInputVersion: 1, childPhase: "inspect",
+        attemptId: result.attemptId, reason: "independent_dispute_unresolved", impact: "local_goal_unresolved",
+        evidenceIds: ["evidence-1"], reviewBefore: new Date(startTime + 20_000).toISOString(),
+      }]);
+      expect((await get(root)).goalParentHandoffs).toBeUndefined();
+      expect((await get(sibling)).goalParentHandoffs).toBeUndefined();
+      expect((await get(child)).goalParentHandoffs).toBeUndefined();
+      expect(restarted.arbitrations).toHaveLength(0);
+      expect(restarted.store.continuation.countContinuationCalls(root)).toBe(2);
+      expect(restarted.store.getTask(parent)).toEqual(pre);
+      expect(restarted.store.listAttemptsByTask(parent)).toHaveLength(0);
+      expect(restarted.store.listNotificationsByTask(parent)).toEqual(notifyBefore);
+      expect(restarted.store.countAppliedReworks(child)).toBe(0);
+    } finally { if (server) await server.stop(); restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+
+  it("does not admit a handoff edge without the trusted owning goal's allowance", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...base, handoffUnresolved: false });
+    try {
+      const root = await env.admit("handoff-tree");
+      expect(env.store.listChildSlots(root, 1)).toHaveLength(0);
+      expect(env.store.listDecisionsByTask(root).some((entry) => entry.reason === "invalid_child_plan")).toBe(true);
+      expect(env.router.describeGoalParentHandoffs(root)).toEqual({});
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["unopted", "upheld", "unknown"] as const)("does not hand off an %s outcome", async (condition) => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...base, handoffEdge: condition !== "unopted",
+      arbitration: { decide: condition === "upheld" ? () => ({ disposition: "uphold", reason: "Settled" }) :
+        condition === "unknown" ? () => { throw new Error("Worker did not get an arbitration answer"); } : () => unresolved } });
+    try {
+      const { parent, child, result } = await tree(env);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.store.goalOwners.listParentHandoffs(parent, 1)).toHaveLength(0);
+      expect(env.router.describeGoalParentHandoffs(parent)).toEqual({});
+      expect(env.router.describeGoalOwner(child).goalOwner?.latestCase?.arbitration?.status)
+        .toBe(condition === "unknown" ? "indeterminate" : "advisory_ready");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["superseded-generation", "revoked-authority", "expired"] as const)(
+    "does not expose a recorded handoff to a %s parent", async (change) => {
+      const tmp = createTempDbPath();
+      const clock = { wall: startTime, mono: 0 };
+      const env = await start(tmp.dbPath, { ...base, clock });
+      try {
+        const { parent, result } = await tree(env);
+        await env.router.handleWorkerMessage("w", result);
+        expect(env.router.describeGoalParentHandoffs(parent).goalParentHandoffs).toHaveLength(1);
+        if (change === "superseded-generation") env.store.updateTask(parent, { inputVersion: 2 });
+        else if (change === "revoked-authority") env.router.revokePermission(parent, { actions: ["dispatch_children"] });
+        else { clock.mono += 20_000; clock.wall += 20_000; }
+        expect(env.router.describeGoalParentHandoffs(parent)).toEqual({});
+        expect(env.store.goalOwners.listParentHandoffs(parent, 1)).toHaveLength(1); // Immutable audit remains.
+      } finally { env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("does not record a handoff when the immediate parent is superseded during arbitration", async () => {
+    const tmp = createTempDbPath();
+    let release!: (outcome: GoalArbitrationVerdict) => void;
+    const env = await start(tmp.dbPath, { ...base, arbitration: { decide: () => new Promise((resolve) => { release = resolve; }) } });
+    let work: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
+    try {
+      const { parent, result } = await tree(env);
+      work = env.router.handleWorkerMessage("w", result);
+      await waitUntil(() => !!release);
+      env.store.updateTask(parent, { inputVersion: 2 });
+      release(unresolved);
+      await work;
+      expect(env.store.goalOwners.listParentHandoffs(parent, 1)).toHaveLength(0);
+      expect(env.store.goalOwners.listParentHandoffs(parent, 2)).toHaveLength(0);
+    } finally { release?.(unresolved); await work; env.close(); tmp.cleanup(); }
+  });
+
+  it("stays inspect-only at the root with no possible upstream edge", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, base);
+    try {
+      const root = await env.admit("root-dispute");
+      await env.router.handleWorkerMessage("w", await env.prepareResult((await env.assignments())[0]));
+      expect(env.router.describeGoalOwner(root).goalOwner?.latestCase?.arbitration?.verdict?.disposition).toBe("unresolved");
+      expect(env.router.describeGoalParentHandoffs(root)).toEqual({});
+      expect(env.store.listNotificationsByTask(root).filter((entry) => entry.kind === "needs_input")).toHaveLength(0);
+      expect(env.store.countAppliedReworks(root)).toBe(0);
     } finally { env.close(); tmp.cleanup(); }
   });
 });

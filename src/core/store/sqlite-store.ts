@@ -31,6 +31,8 @@ import type {
   ContinuationStore,
   GoalOwnerRecord,
   GoalOwnerStore,
+  GoalArbitrationRecord,
+  GoalParentHandoffRecord,
   GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
@@ -331,6 +333,24 @@ CREATE TABLE IF NOT EXISTS continuation_policies (
   policy_json TEXT NOT NULL,
   clock_ms REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS goal_arbitrations (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL UNIQUE REFERENCES goal_review_cases(trigger_id) ON DELETE CASCADE,
+  arbitration_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_parent_handoffs (
+  case_id TEXT PRIMARY KEY REFERENCES goal_review_cases(trigger_id) ON DELETE CASCADE,
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  parent_input_version INTEGER NOT NULL,
+  child_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  child_input_version INTEGER NOT NULL,
+  handoff_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_parent_handoffs_inbox
+  ON goal_parent_handoffs(parent_task_id, parent_input_version);
 
 CREATE TABLE IF NOT EXISTS continuation_calls (
   trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
@@ -1276,6 +1296,32 @@ export class SqliteStore implements Store {
       this.db.prepare("INSERT INTO goal_review_cases VALUES (?, ?, ?)")
         .run(reviewCase.triggerId, reviewCase.taskId, JSON.stringify(reviewCase));
     },
+    insertArbitration: (arbitration) => {
+      this.db.prepare("INSERT INTO goal_arbitrations VALUES (?, ?, ?)")
+        .run(arbitration.triggerId, arbitration.caseId, JSON.stringify(arbitration));
+    },
+    getArbitration: (triggerId) => {
+      const row = this.db.prepare("SELECT arbitration_json FROM goal_arbitrations WHERE trigger_id = ?")
+        .get(triggerId) as { arbitration_json: string } | undefined;
+      return row ? JSON.parse(row.arbitration_json) as GoalArbitrationRecord : undefined;
+    },
+    getArbitrationForCase: (caseId) => {
+      const row = this.db.prepare("SELECT arbitration_json FROM goal_arbitrations WHERE case_id = ?")
+        .get(caseId) as { arbitration_json: string } | undefined;
+      return row ? JSON.parse(row.arbitration_json) as GoalArbitrationRecord : undefined;
+    },
+    insertParentHandoff: (handoff) => {
+      this.db.prepare("INSERT INTO goal_parent_handoffs VALUES (?, ?, ?, ?, ?, ?)")
+        .run(handoff.caseId, handoff.edge.parentTaskId, handoff.edge.parentInputVersion,
+          handoff.childTaskId, handoff.childInputVersion, JSON.stringify(handoff));
+    },
+    listParentHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
+      SELECT handoff_json FROM goal_parent_handoffs h
+      JOIN tasks child ON child.task_id = h.child_task_id AND child.input_version = h.child_input_version
+      WHERE h.parent_task_id = ? AND h.parent_input_version = ?
+      ORDER BY h.rowid DESC LIMIT 128
+    `).all(parentTaskId, parentInputVersion) as { handoff_json: string }[])
+      .map((row) => JSON.parse(row.handoff_json) as GoalParentHandoffRecord),
     getCase: (triggerId) => {
       const row = this.db.prepare("SELECT case_json FROM goal_review_cases WHERE trigger_id = ?")
         .get(triggerId) as { case_json: string } | undefined;

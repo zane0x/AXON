@@ -5,6 +5,7 @@ import type {
   ContinuationExecutor,
   DecisionPolicy,
   DecisionPolicyContext,
+  GoalArbiter,
   InboundEvent,
   Notifier,
   NotificationDecisionContext,
@@ -26,6 +27,8 @@ export class PluginRegistry {
   private decisionPolicyNames = new Set<string>();
   private readonly notificationPolicies = new Map<string, NotificationPolicy>();
   private readonly continuationExecutors = new Map<string, ContinuationExecutor>();
+  private readonly arbiters = new Map<string, GoalArbiter>();
+  private readonly arbiterPrincipals = new WeakMap<GoalArbiter, { principal: TrustedGoalPrincipal; name: string; callback: GoalArbiter["decide"] }>();
   private readonly notifiers = new Map<string, Notifier>();
   private readonly trustedPrincipalIds = new Set<string>();
   private readonly trustedPlugins = new WeakSet<AxonPlugin>();
@@ -40,6 +43,7 @@ export class PluginRegistry {
     const principal = identity ? Object.freeze({ principalId: identity.principalId, revision: identity.revision }) : undefined;
     const trustedWork: WorkPlugin[] = [];
     const trustedExecutors: ContinuationExecutor[] = [];
+    const trustedArbiters: GoalArbiter[] = [];
     const pendingSources = new Map<string, SourceAdapter>();
     const pendingDecisions = new Map<string, DecisionPolicy>();
     const pendingNotifications = new Map<string, NotificationPolicy>();
@@ -89,6 +93,11 @@ export class PluginRegistry {
         if (this.continuationExecutors.has(executor.name)) throw new Error(`duplicate continuation executor '${executor.name}'`);
         this.continuationExecutors.set(executor.name, executor);
       },
+      registerGoalArbiter: (arbiter) => {
+        assertOpen();
+        if (!principal) throw new Error("goal arbiter requires an explicit host principal");
+        trustedArbiters.push(arbiter);
+      },
       registerDecisionPolicy: (dp) => {
         assertOpen();
         if (principal) { pendingDecisions.set(dp.name, dp); return; }
@@ -115,13 +124,17 @@ export class PluginRegistry {
       if (principal) {
         const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult }));
         const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
-        const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback)];
+        const arbiters = trustedArbiters.map((arbiter) => ({ arbiter, name: arbiter.name, callback: arbiter.decide }));
+        const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback),
+          ...arbiters.map((entry) => entry.callback)];
         if (new Set(callbacks).size !== callbacks.length ||
             callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
             new Set(verifiers.map((entry) => entry.name)).size !== verifiers.length ||
             new Set(executors.map((entry) => entry.name)).size !== executors.length ||
             verifiers.some((entry) => this.workPluginNames.has(entry.name)) ||
-            executors.some((entry) => this.continuationExecutors.has(entry.name))) {
+            executors.some((entry) => this.continuationExecutors.has(entry.name)) ||
+            new Set(arbiters.map((entry) => entry.name)).size !== arbiters.length ||
+            arbiters.some((entry) => this.arbiters.has(entry.name))) {
           throw new Error("trusted goal roles cannot be aliased, duplicated, or replace an existing registration");
         }
         const decisions = [...this.decisionPolicies];
@@ -142,6 +155,10 @@ export class PluginRegistry {
         for (const { executor, name, callback } of executors) {
           this.continuationExecutors.set(name, executor);
           this.executorPrincipals.set(executor, { principal, name, callback });
+        }
+        for (const { arbiter, name, callback } of arbiters) {
+          this.arbiters.set(name, arbiter);
+          this.arbiterPrincipals.set(arbiter, { principal, name, callback });
         }
         for (const cb of callbacks) this.trustedCallbacks.add(cb);
         for (const [name, source] of pendingSources) this.sources.set(name, source);
@@ -215,6 +232,18 @@ export class PluginRegistry {
   getTrustedOwnerPrincipal(executor: ContinuationExecutor): TrustedGoalPrincipal | undefined {
     const registered = this.executorPrincipals.get(executor);
     return registered?.name === executor.name && registered.callback === executor.decide ? registered.principal : undefined;
+  }
+
+  getGoalArbiter(name: string): GoalArbiter | undefined {
+    return this.arbiters.get(name);
+  }
+
+  getTrustedArbiterRegistration(arbiter: GoalArbiter): { principal: TrustedGoalPrincipal; invoke: GoalArbiter["decide"] } | undefined {
+    const registered = this.arbiterPrincipals.get(arbiter);
+    if (registered?.name === arbiter.name && registered.callback === arbiter.decide) {
+      return { principal: registered.principal, invoke: registered.callback.bind(arbiter) };
+    }
+    return undefined;
   }
 
   hasDecisionPolicies(): boolean {
