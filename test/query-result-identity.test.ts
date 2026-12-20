@@ -4,16 +4,19 @@ import { describe, expect, it } from "vitest";
 import {
   HttpWsServer,
   PluginRegistry,
+  RouterResultVerificationUnavailableError,
   RouterService,
   SqliteStore,
 } from "../src/core/index.js";
 import { PanicWorkPlugin } from "../src/plugins/panic/index.js";
 import type {
+  AttemptQueryMessage,
   AttemptQueryResponseMessage,
   AttemptResultMessage,
   AttemptResultPayload,
   RouterToWorkerMessage,
   WorkerToRouterMessage,
+  WorkerSyncResponse,
 } from "../src/protocol/index.js";
 import { definePlugin, type NotificationPayload } from "../src/sdk/index.js";
 import {
@@ -37,7 +40,10 @@ const makeProof = (label: string, inputVersion = 1, unresolved: string[] = []): 
   metadata: { fixture: label, inputVersion },
 });
 
-async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
+async function startHarness(dbPath: string, opts?: {
+  onVerify?: (signal?: AbortSignal) => void | Promise<void>;
+  workerResultVerificationTimeoutMs?: number;
+}) {
   const store = new SqliteStore(dbPath);
   const plugins = new PluginRegistry();
   const panic = new PanicWorkPlugin();
@@ -54,9 +60,9 @@ async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
           deriveGroupKey: panic.deriveGroupKey.bind(panic),
           createInitialPlan: panic.createInitialPlan.bind(panic),
           onEvent: panic.onEvent.bind(panic),
-          async verifyResult(vCtx, result, currentVersion) {
+          async verifyResult(vCtx, result, currentVersion, signal) {
             verifyCalls++;
-            opts?.onVerify?.();
+            if (opts?.onVerify) await opts.onVerify(signal);
             return panic.verifyResult(vCtx, result, currentVersion);
           },
         });
@@ -90,6 +96,7 @@ async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
     heartbeatIntervalMs: 60_000,
     heartbeatTimeoutMs: 60_000,
     reconcileTimeoutMs: 60_000,
+    workerResultVerificationTimeoutMs: opts?.workerResultVerificationTimeoutMs,
   });
   const server = new HttpWsServer({
     router,
@@ -99,15 +106,16 @@ async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
   });
   const addr = await server.start();
 
+  const postRawWorkerMsg = (msg: object) => fetch(`${addr.url}/api/v1/workers/w-id/messages`, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer id-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(msg),
+  });
   const postWorkerMsg = async (msg: object) => {
-    const res = await fetch(`${addr.url}/api/v1/workers/w-id/messages`, {
-      method: "POST",
-      headers: {
-        authorization: "Bearer id-token",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(msg),
-    });
+    const res = await postRawWorkerMsg(msg);
     expect(res.ok).toBe(true);
     return (await res.json()) as { stage: string; detail?: string; targetMessageId: string };
   };
@@ -120,6 +128,7 @@ async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
     notifications,
     getVerifyCalls: () => verifyCalls,
     postWorkerMsg,
+    postRawWorkerMsg,
     async close() {
       await server.stop();
       store.close();
@@ -128,6 +137,212 @@ async function startHarness(dbPath: string, opts?: { onVerify?: () => void }) {
 }
 
 describe("query recovery durable result identity (#65)", () => {
+  it("waits for a matching in-flight identity before deduplicating its replay", async () => {
+    const tmp = createTempDbPath();
+    let entered!: () => void;
+    let release!: () => void;
+    const verifierEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const verifierReleased = new Promise<void>((resolve) => { release = resolve; });
+    const env = await startHarness(tmp.dbPath, {
+      async onVerify() {
+        entered();
+        await verifierReleased;
+      },
+    });
+    const timestamp = new Date().toISOString();
+    try {
+      const capabilities = {
+        runtime: "fixture" as const, resources: [], supportsQuery: true, supportsCancel: false,
+        supportsResume: false, supportsAppendInput: false, inputAckGranularity: "received" as const, maxConcurrency: 1,
+      };
+      await env.router.registerWorker({
+        messageId: "register-inflight-result", timestamp, type: "worker.register", workerId: "w-id",
+        capabilities, activeExecutions: [],
+      });
+      const { taskId } = await env.router.ingestEvent({
+        source: "alertmanager", kind: "panic_alert",
+        payload: { service: "inflight-result", panicType: "panic", topFrame: "worker.go:10" },
+      });
+      const attemptId = env.store.getTask(taskId!)!.activeAttemptId!;
+      const assign = env.store.listMessagesByTask(taskId!).find((msg) => msg.msgType === "attempt.assign")!;
+      await env.router.handleWorkerMessage("w-id", {
+        messageId: "accept-inflight-result", type: "attempt.accept", timestamp,
+        taskId: taskId!, attemptId, inReplyTo: assign.messageId, accepted: true, executionHandle: "inflight",
+      });
+      const result: AttemptResultMessage = {
+        messageId: "inflight-result", timestamp, type: "attempt.result", taskId: taskId!, attemptId,
+        ...makeProof("inflight", 1, ["Needs review"]),
+      };
+
+      const first = env.router.handleWorkerMessage("w-id", result);
+      await verifierEntered;
+      const replay = env.router.handleWorkerMessage("w-id", result);
+      env.router.onWorkerDisconnect("w-id");
+      const sync = await fetch(`${env.addr.url}/api/v1/workers/w-id/sync`, {
+        method: "POST", headers: { authorization: "Bearer id-token", "content-type": "application/json" },
+        body: JSON.stringify({ capabilities }),
+      });
+      expect(sync.ok).toBe(true);
+      const query = ((await sync.json()) as WorkerSyncResponse).pendingMessages.find(
+        (msg): msg is AttemptQueryMessage => msg.type === "attempt.query" && msg.attemptId === attemptId,
+      )!;
+      const queryReplay = env.router.handleWorkerMessage("w-id", {
+        messageId: "query-alias-inflight-result", timestamp, type: "attempt.query_response",
+        attemptId, queryId: query.queryId, inReplyTo: query.messageId, querySupported: true,
+        found: true, state: "completed", resultMessageId: result.messageId, result: makeProof("inflight", 1, ["Needs review"]),
+      });
+      const verifiesWhileWaiting = env.getVerifyCalls();
+      release();
+
+      const acks = await Promise.all([first, replay, queryReplay]);
+      expect(verifiesWhileWaiting).toBe(1);
+      expect(env.getVerifyCalls()).toBe(1);
+      expect(acks.map((ack) => ack.stage)).toEqual(["processed", "duplicate", "duplicate"]);
+      expect(JSON.parse(env.store.getAttempt(attemptId)!.resultJson!).conclusion).toBe(result.conclusion);
+    } finally {
+      release();
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("does not ACK or commit a timed-out result and keeps the Worker outbox replayable", async () => {
+    const tmp = createTempDbPath();
+    let callbacks: WorkerExecutionCallbacks | undefined;
+    let release!: () => void;
+    let entered!: () => void;
+    let cancelled = false;
+    let attemptCount = 0;
+    const firstVerifier = new Promise<void>((resolve) => { release = resolve; });
+    const verifierEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const stateStore = new FileWorkerStateStore(path.join(tmp.dir, "retryable-result.json"));
+    const env = await startHarness(tmp.dbPath, {
+      workerResultVerificationTimeoutMs: 1_500,
+      async onVerify(signal) {
+        if (++attemptCount !== 1) return;
+        signal?.addEventListener("abort", () => { cancelled = true; }, { once: true });
+        entered();
+        await firstVerifier; // A non-cooperative verifier must never commit its late verdict.
+      },
+    });
+    const client = new WorkerClient({
+      workerId: "w-id", routerUrl: env.addr.url, authToken: "id-token", stateStore, autoReconnect: false,
+      adapter: {
+        capabilities: {
+          runtime: "fixture", resources: [], supportsQuery: false, supportsCancel: false,
+          supportsResume: false, supportsAppendInput: false, inputAckGranularity: "received", maxConcurrency: 1,
+        },
+        async startAttempt(_packet, cbs) {
+          callbacks = cbs;
+          return { accepted: true, executionHandle: "retryable-result" };
+        },
+      },
+    });
+    try {
+      await client.connect();
+      const { taskId } = await env.router.ingestEvent({
+        source: "alertmanager", kind: "panic_alert",
+        payload: { service: "retryable-result", panicType: "panic", topFrame: "worker.go:10" },
+      });
+      await waitUntil(() => !!callbacks && env.store.getTask(taskId!)?.status === "RUNNING");
+      const attemptId = env.store.getTask(taskId!)!.activeAttemptId!;
+      const proof = makeProof("retryable", 1, ["Needs review"]);
+      await callbacks!.deliverResult(proof);
+      await verifierEntered;
+      const saved = stateStore.load()!.outbox.find((msg) => msg.type === "attempt.result")!;
+
+      // Bound waiting replays. Overflow and timed-out requests are transient HTTP
+      // failures, not acknowledgements that would clear a durable envelope.
+      const waiters = Array.from({ length: 8 }, () =>
+        env.router.handleWorkerMessage("w-id", saved).then(() => null, (error: unknown) => error));
+      const overflow = await env.postRawWorkerMsg(saved);
+      expect(overflow.status).toBe(503);
+      expect(cancelled).toBe(false); // Capacity was enforced before the verifier's deadline.
+      await waitUntil(() => !client.isConnected());
+      const failures = await Promise.all(waiters);
+      expect(failures).toEqual(Array(8).fill(expect.any(RouterResultVerificationUnavailableError)));
+      expect(cancelled).toBe(true);
+      expect(attemptCount).toBe(1);
+      expect(stateStore.load()!.outbox.some((msg) => msg.messageId === saved.messageId)).toBe(true);
+      expect(env.store.getMessage(saved.messageId)).toBeUndefined();
+      expect(env.store.getAttempt(attemptId)!.resultJson).toBeNull();
+
+      release();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      expect(env.store.getAttempt(attemptId)!.resultJson).toBeNull();
+
+      await client.connect();
+      await waitUntil(() => env.store.getMessage(saved.messageId)?.deliveryState === "processed");
+      await waitUntil(() => !stateStore.load()!.outbox.some((msg) => msg.messageId === saved.messageId));
+      expect(attemptCount).toBe(2);
+      expect(JSON.parse(env.store.getAttempt(attemptId)!.resultJson!).conclusion).toBe(proof.conclusion);
+    } finally {
+      release();
+      await client.stop();
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("rejects an overdue verdict even when its resolution runs before the timer", async () => {
+    const tmp = createTempDbPath();
+    let elapsedMs = 0;
+    let cancelled = false;
+    let firstVerification = true;
+    const originalClock = Object.getOwnPropertyDescriptor(performance, "now");
+    const env = await startHarness(tmp.dbPath, {
+      workerResultVerificationTimeoutMs: 60_000,
+      onVerify(signal) {
+        if (!firstVerification) return;
+        firstVerification = false;
+        signal?.addEventListener("abort", () => { cancelled = true; }, { once: true });
+        // Simulate elapsed monotonic time while leaving the real JS timer pending.
+        elapsedMs += 60_001;
+      },
+    });
+    const timestamp = new Date().toISOString();
+    try {
+      await env.router.registerWorker({
+        messageId: "register-overdue-result", timestamp, type: "worker.register", workerId: "w-id",
+        capabilities: {
+          runtime: "fixture", resources: [], supportsQuery: false, supportsCancel: false,
+          supportsResume: false, supportsAppendInput: false, inputAckGranularity: "received", maxConcurrency: 1,
+        },
+        activeExecutions: [],
+      });
+      const { taskId } = await env.router.ingestEvent({
+        source: "alertmanager", kind: "panic_alert",
+        payload: { service: "overdue-result", panicType: "panic", topFrame: "worker.go:10" },
+      });
+      const attemptId = env.store.getTask(taskId!)!.activeAttemptId!;
+      const assign = env.store.listMessagesByTask(taskId!).find((msg) => msg.msgType === "attempt.assign")!;
+      await env.router.handleWorkerMessage("w-id", {
+        messageId: "accept-overdue-result", type: "attempt.accept", timestamp,
+        taskId: taskId!, attemptId, inReplyTo: assign.messageId, accepted: true, executionHandle: "overdue",
+      });
+      const result: AttemptResultMessage = {
+        messageId: "overdue-result", timestamp, type: "attempt.result", taskId: taskId!, attemptId,
+        ...makeProof("overdue", 1, ["Needs review"]),
+      };
+
+      Object.defineProperty(performance, "now", { value: () => elapsedMs, configurable: true });
+      const response = await env.postRawWorkerMsg(result);
+      expect(response.status).toBe(503);
+      expect(cancelled).toBe(true);
+      expect(env.store.getMessage(result.messageId)).toBeUndefined();
+      expect(env.store.getAttempt(attemptId)!.resultJson).toBeNull();
+
+      expect((await env.postWorkerMsg(result)).stage).toBe("processed");
+      expect(env.getVerifyCalls()).toBe(2);
+      expect(JSON.parse(env.store.getAttempt(attemptId)!.resultJson!).conclusion).toBe(result.conclusion);
+    } finally {
+      if (originalClock) Object.defineProperty(performance, "now", originalClock);
+      else Reflect.deleteProperty(performance, "now");
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
   it.each(["runtime_found", "outbox_fallback"] as const)(
     "primary regression (%s): query_response confirms first, drains pending outbox attempt.result, and deduplicates late replay",
     async (mode) => {

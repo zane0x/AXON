@@ -14,6 +14,7 @@ import type {
   NotificationKind,
   RequiredWorkerCapabilities,
   TaskReworkPolicy,
+  TaskContinuationPolicy,
   VerificationDecision,
 } from "../../sdk/index.js";
 
@@ -209,10 +210,35 @@ export interface ArtifactRecord {
   createdAt: string;
 }
 
-export type NotificationStatus = "pending" | "sent" | "failed";
+export type NotificationStatus = "pending" | "sent" | "failed" | "suppressed";
+
+export interface NotificationBinding {
+  inputVersion: number;
+  phase: string;
+}
+
+export interface NotificationIncident extends NotificationBinding {
+  incidentId: string;
+  taskId: string;
+  firstObservedAt: string;
+  diagnosticKeys: string[];
+}
+
+/** Optionally implemented by stores supporting Router-side notification decisions. */
+export interface NotificationIncidentStore {
+  hasActive(): boolean;
+  listActive(): NotificationIncident[];
+  getActive(taskId: string): NotificationIncident | undefined;
+  save(incident: NotificationIncident): void;
+  close(incidentId: string): void;
+  refreshPending(notificationId: string, summary: string, payloadJson: string, now: string): void;
+  deliveredTo(notificationId: string): readonly string[];
+  markDelivered(notificationId: string, notifier: string): void;
+}
 
 export interface NotificationRecord {
   notificationId: string;
+  binding?: NotificationBinding;
   idempotencyKey: string;
   taskId: string;
   attemptId: string | null;
@@ -359,7 +385,47 @@ export interface TaskReworkRebindRecord {
   reboundAt: string;
 }
 
+export interface ContinuationCallRecord {
+  triggerId: string;
+  taskId: string;
+  rootTaskId: string;
+  inputVersion: number;
+  attemptId: string;
+  snapshotSha256: string;
+  state: "reserved" | "returned" | "reconcile_pending" | "rejected";
+  proposalJson: string | null;
+  expiresAtMs: number;
+}
+
+export interface ContinuationProgressRecord {
+  selected: string;
+  tried: string[];
+  seenKeys: string[];
+  progressFingerprint: string;
+  stalledReworks: number;
+  waiting: boolean;
+}
+
+export interface ContinuationStore {
+  transaction<T>(fn: () => T): T;
+  setContinuationPolicy(taskId: string, policy: TaskContinuationPolicy): void;
+  getContinuationPolicy(taskId: string): TaskContinuationPolicy | undefined;
+  getContinuationClock(taskId: string): number;
+  observeContinuationClock(taskId: string, observedMs: number): void;
+  countContinuationCalls(rootTaskId: string, state?: ContinuationCallRecord["state"]): number;
+  getContinuationCall(triggerId: string): ContinuationCallRecord | undefined;
+  hasUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): boolean;
+  reserveContinuationCall(call: ContinuationCallRecord): void;
+  markContinuationReturned(triggerId: string, proposalJson: string): boolean;
+  markContinuationReconcilePending(triggerId: string): void;
+  markContinuationRejected(triggerId: string): void;
+  listExpiredContinuationReservations(nowMs: number): ContinuationCallRecord[];
+  getContinuationProgress(taskId: string): ContinuationProgressRecord | undefined;
+  putContinuationProgress(taskId: string, progress: ContinuationProgressRecord): void;
+}
+
 export interface Store {
+  readonly continuation?: ContinuationStore;
   transaction<T>(fn: () => T): T;
   close(): void;
 
@@ -505,6 +571,7 @@ export interface Store {
   listArtifactsByTask(taskId: string): ArtifactRecord[];
 
   // Notifications
+  readonly notificationIncidents?: NotificationIncidentStore;
   getNotificationByIdempotencyKey(
     idempotencyKey: string,
   ): NotificationRecord | undefined;

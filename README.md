@@ -220,3 +220,5 @@ Contributions are very welcome on any of the next building blocks:
 ## License
 
 AXON is open-source software licensed under the [MIT](./LICENSE) License.
+
+For optional notification aggregation and recovery updates, see [Actionable notification decisions](docs/notification-policy.md).

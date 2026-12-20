@@ -77,6 +77,63 @@ export interface TaskReworkBudgetView {
   readonly blockers: readonly string[];
 }
 
+export interface ContinuationStrategyPolicy {
+  initial: string;
+  allowed: readonly string[];
+  /** Accepted reworks allowed for a goal without a novel verified key. */
+  maxStalledReworks: number;
+}
+
+/** Stable semantic IDs assigned by the independent verifier, not by the executor. */
+export interface ContinuationProgressEvidence {
+  evidenceKeys?: readonly string[];
+  findingKeys?: readonly string[];
+}
+
+/** Root goal's shared budget for AXON-mediated autonomous continuation calls. */
+export interface TaskContinuationPolicy {
+  executor: string;
+  maxCalls: number;
+  /** Exclusive absolute RFC 3339 cutoff for both reserving and accepting a call. */
+  decideBefore: string;
+  strategy?: ContinuationStrategyPolicy;
+}
+
+export interface ContinuationExecutorInput {
+  readonly requestId: string;
+  readonly taskId: string;
+  readonly inputVersion: number;
+  readonly title: string;
+  readonly goal: string;
+  readonly phase: string;
+  readonly result: {
+    readonly attemptId: string;
+    readonly conclusion: string;
+    readonly status: "rejected" | "needs_review";
+    readonly reasons: readonly string[];
+  };
+  readonly allowedActions: readonly ("noop" | "rework")[];
+  readonly strategy?: {
+    readonly selected: string;
+    readonly tried: readonly string[];
+    readonly available: readonly string[];
+    readonly progressFingerprint: string;
+    readonly novelEvidenceCount: number;
+    readonly novelFindingCount: number;
+    readonly stalledReworks: number;
+  };
+}
+
+export type ContinuationProposal =
+  | { action: "noop"; expectedInputVersion: number; reason: string }
+  | { action: "rework"; expectedInputVersion: number; reason: string; reworkInstructions: string; strategyId?: string };
+
+/** Return a suggestion only; must not modify task, worker or external state. */
+export interface ContinuationExecutor {
+  readonly name: string;
+  decide(input: ContinuationExecutorInput): ContinuationProposal | Promise<ContinuationProposal>;
+}
+
 export interface TaskPlan {
   title: string;
   goal: string;
@@ -90,6 +147,7 @@ export interface TaskPlan {
   requiresVerification?: boolean;
   childPlanLimits?: ChildPlanLimits;
   reworkPolicy?: TaskReworkPolicy;
+  continuation?: TaskContinuationPolicy;
 }
 
 export interface WorkPluginAttemptView {
@@ -131,6 +189,7 @@ export interface VerificationDecision {
   status: "verified" | "needs_review" | "rejected" | "stale";
   summary: string;
   reasons: string[];
+  continuationProgress?: ContinuationProgressEvidence;
 }
 
 /**
@@ -159,6 +218,8 @@ export interface WorkPlugin {
     ctx: WorkPluginContext,
     result: AttemptResultPayload,
     taskInputVersion: number,
+    /** A worker-ingress verification may time out. Cancel outstanding checks when signaled. */
+    signal?: AbortSignal,
   ): VerificationDecision | Promise<VerificationDecision>;
 }
 
@@ -211,6 +272,46 @@ export interface NotificationPayload {
   kind: NotificationKind;
   summary: string;
   details?: Record<string, unknown>;
+  /** Actionable notifications share this correlation ID with their recovery update. */
+  attention?: {
+    incidentId: string;
+    stage: "escalated" | "updated" | "recovered";
+  };
+}
+
+export type NotificationSignalKind =
+  | "progress_stall"
+  | "unknown_execution"
+  | "failed_execution"
+  | "dispatch_blocked"
+  | "cancel_unsupported"
+  | "diagnostic";
+
+export interface NotificationSignal {
+  id: string;
+  kind: NotificationSignalKind;
+  summary: string;
+  observedAt: string;
+}
+
+export interface NotificationDecisionContext {
+  /** The current task/phase, not the snapshot that generated a diagnostic. */
+  task: { taskId: string; inputVersion: number; phase: string; status: string };
+  now: string;
+  firstObservedAt: string;
+  /** Only signals that are still relevant to the current task state. */
+  signals: readonly NotificationSignal[];
+}
+
+export type NotificationDecision =
+  | { action: "silent" | "aggregate" }
+  | { action: "escalate"; reason?: string; recommendation?: string; actions?: readonly string[] };
+
+/** Advisory only: this synchronous policy cannot authorize or execute recovery actions. */
+export interface NotificationPolicy {
+  readonly name: string;
+  matches?(context: NotificationDecisionContext): boolean;
+  decide(context: NotificationDecisionContext): NotificationDecision;
 }
 
 /**
@@ -425,7 +526,9 @@ export interface PluginContext {
   registerSource(source: SourceAdapter): void;
   registerWorkPlugin(plugin: WorkPlugin): void;
   registerNotifier(notifier: Notifier): void;
+  registerNotificationPolicy?(policy: NotificationPolicy): void;
   registerDecisionPolicy?(policy: DecisionPolicy): void;
+  registerContinuationExecutor?(executor: ContinuationExecutor): void;
 }
 
 export interface AxonPlugin {

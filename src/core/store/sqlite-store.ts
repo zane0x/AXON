@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { ChildPlanLimits, TaskReworkPolicy } from "../../sdk/index.js";
+import type { ChildPlanLimits, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
@@ -17,12 +17,18 @@ import type {
   DeliveredResultRecovery,
   MessageDeliveryState,
   MessageRecord,
+  NotificationBinding,
+  NotificationIncident,
+  NotificationIncidentStore,
   NotificationRecord,
   NotificationStatus,
   Store,
   SubscriptionRecord,
   TaskDecisionRecord,
   TaskDecisionStatus,
+  ContinuationCallRecord,
+  ContinuationProgressRecord,
+  ContinuationStore,
   TaskRecord,
   TaskReworkBinding,
   TaskReworkRebindRecord,
@@ -236,7 +242,23 @@ CREATE TABLE IF NOT EXISTS notifications (
   payload_json TEXT NOT NULL,
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  binding_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_pending
+  ON notifications(created_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS notification_delivery_receipts (
+  notification_id TEXT NOT NULL REFERENCES notifications(notification_id) ON DELETE CASCADE,
+  notifier TEXT NOT NULL,
+  PRIMARY KEY (notification_id, notifier)
+);
+
+CREATE TABLE IF NOT EXISTS notification_incidents (
+  incident_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE CASCADE,
+  record_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS task_triggers (
@@ -285,7 +307,38 @@ CREATE TABLE IF NOT EXISTS task_decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS continuation_policies (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  policy_json TEXT NOT NULL,
+  clock_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_calls (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  root_task_id TEXT NOT NULL REFERENCES continuation_policies(task_id) ON DELETE CASCADE,
+  input_version INTEGER NOT NULL,
+  attempt_id TEXT NOT NULL,
+  snapshot_sha256 TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('reserved', 'returned', 'reconcile_pending', 'rejected')),
+  proposal_json TEXT,
+  expires_at_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_progress (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  progress_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_budget ON continuation_calls(root_task_id);
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_expiry ON continuation_calls(state, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_snapshot ON continuation_calls(task_id, attempt_id, input_version, snapshot_sha256, state);
 `;
+
+const continuationColumns = `trigger_id AS triggerId, task_id AS taskId, root_task_id AS rootTaskId,
+  input_version AS inputVersion, attempt_id AS attemptId, snapshot_sha256 AS snapshotSha256,
+  state, proposal_json AS proposalJson, expires_at_ms AS expiresAtMs`;
 
 export class SqliteStore implements Store {
   private readonly db: Database.Database;
@@ -299,6 +352,10 @@ export class SqliteStore implements Store {
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("busy_timeout = 5000");
     this.db.exec(SCHEMA_SQL);
+    const notificationCols = this.db.prepare("PRAGMA table_info(notifications)").all() as Array<{ name: string }>;
+    if (!notificationCols.some((col) => col.name === "binding_json")) {
+      this.db.exec("ALTER TABLE notifications ADD COLUMN binding_json TEXT");
+    }
     const eventCols = this.db
       .prepare("PRAGMA table_info(events)")
       .all() as Array<{ name: string }>;
@@ -1082,6 +1139,39 @@ export class SqliteStore implements Store {
 
   // ── Notifications ──────────────────────────────────────────────────────────
 
+  readonly notificationIncidents: NotificationIncidentStore = {
+    hasActive: () => !!this.db.prepare("SELECT 1 FROM notification_incidents LIMIT 1").get(),
+    listActive: () =>
+      (this.db.prepare("SELECT record_json FROM notification_incidents ORDER BY rowid").all() as Array<{ record_json: string }>)
+        .map((row) => JSON.parse(row.record_json) as NotificationIncident),
+    getActive: (taskId) => {
+      const row = this.db.prepare("SELECT record_json FROM notification_incidents WHERE task_id = ?").get(taskId) as
+        { record_json: string } | undefined;
+      return row ? JSON.parse(row.record_json) as NotificationIncident : undefined;
+    },
+    save: (incident) => {
+      this.db.prepare(`
+        INSERT INTO notification_incidents (incident_id, task_id, record_json)
+        VALUES (?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET record_json = excluded.record_json
+      `).run(incident.incidentId, incident.taskId, JSON.stringify(incident));
+    },
+    refreshPending: (id, summary, payloadJson, now) => {
+      this.db.prepare(`
+        UPDATE notifications SET summary = ?, payload_json = ?, updated_at = ?
+        WHERE notification_id = ? AND status = 'pending'
+      `).run(summary, payloadJson, now, id);
+    },
+    deliveredTo: (id) => (this.db.prepare("SELECT notifier FROM notification_delivery_receipts WHERE notification_id = ?")
+      .all(id) as Array<{ notifier: string }>).map((row) => row.notifier),
+    markDelivered: (id, notifier) => {
+      this.db.prepare("INSERT OR IGNORE INTO notification_delivery_receipts (notification_id, notifier) VALUES (?, ?)")
+        .run(id, notifier);
+    },
+    close: (incidentId) => {
+      this.db.prepare("DELETE FROM notification_incidents WHERE incident_id = ?").run(incidentId);
+    },
+  };
+
   getNotificationByIdempotencyKey(
     idempotencyKey: string,
   ): NotificationRecord | undefined {
@@ -1096,8 +1186,8 @@ export class SqliteStore implements Store {
       .prepare(
         `INSERT OR IGNORE INTO notifications (
           notification_id, idempotency_key, task_id, attempt_id,
-          kind, summary, payload_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          kind, summary, payload_json, status, created_at, updated_at, binding_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         r.notificationId,
@@ -1110,6 +1200,7 @@ export class SqliteStore implements Store {
         r.status,
         r.createdAt,
         r.updatedAt,
+        r.binding ? JSON.stringify(r.binding) : null,
       );
   }
 
@@ -1142,6 +1233,71 @@ export class SqliteStore implements Store {
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapNotification);
   }
+
+  readonly continuation: ContinuationStore = {
+    transaction: (fn) => this.db.transaction(fn).immediate(),
+    setContinuationPolicy: (taskId, policy: TaskContinuationPolicy) => {
+      this.db.prepare("INSERT INTO continuation_policies VALUES (?, ?, 0)").run(taskId, JSON.stringify(policy));
+    },
+    getContinuationPolicy: (taskId) => {
+      const row = this.db.prepare("SELECT policy_json FROM continuation_policies WHERE task_id = ?")
+        .get(taskId) as { policy_json: string } | undefined;
+      return row ? JSON.parse(row.policy_json) as TaskContinuationPolicy : undefined;
+    },
+    getContinuationClock: (taskId) =>
+      (this.db.prepare("SELECT clock_ms FROM continuation_policies WHERE task_id = ?")
+        .get(taskId) as { clock_ms: number } | undefined)?.clock_ms ?? 0,
+    observeContinuationClock: (taskId, observedMs) => {
+      this.db.prepare("UPDATE continuation_policies SET clock_ms = max(clock_ms, ?) WHERE task_id = ?")
+        .run(observedMs, taskId);
+    },
+    countContinuationCalls: (rootTaskId, state) =>
+      (this.db.prepare("SELECT count(*) AS n FROM continuation_calls WHERE root_task_id = ?" + (state ? " AND state = ?" : ""))
+        .get(...(state ? [rootTaskId, state] : [rootTaskId])) as { n: number }).n,
+    getContinuationCall: (triggerId) =>
+      this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE trigger_id = ?")
+        .get(triggerId) as ContinuationCallRecord | undefined,
+    hasUnresolvedContinuation: (snapshot) => Boolean(this.db.prepare(`
+      SELECT 1 FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
+        AND input_version = @inputVersion AND snapshot_sha256 = @snapshotSha256
+        AND (state IN ('reserved', 'reconcile_pending') OR
+          (state = 'returned' AND EXISTS (
+            SELECT 1 FROM task_triggers AS t WHERE t.trigger_id = continuation_calls.trigger_id AND t.status = 'PENDING'
+          ))) LIMIT 1
+    `).get(snapshot)),
+    reserveContinuationCall: (call) => {
+      this.db.prepare(`INSERT INTO continuation_calls (
+        trigger_id, task_id, root_task_id, input_version, attempt_id, snapshot_sha256,
+        state, proposal_json, expires_at_ms
+      ) VALUES (@triggerId, @taskId, @rootTaskId, @inputVersion, @attemptId, @snapshotSha256,
+        @state, @proposalJson, @expiresAtMs)`).run(call);
+    },
+    markContinuationReturned: (triggerId, proposalJson) =>
+      this.db.prepare("UPDATE continuation_calls SET state = 'returned', proposal_json = ? WHERE trigger_id = ? AND state = 'reserved'")
+        .run(proposalJson, triggerId).changes === 1,
+    markContinuationReconcilePending: (triggerId) => {
+      this.db.prepare("UPDATE continuation_calls SET state = 'reconcile_pending' WHERE trigger_id = ? AND state = 'reserved'")
+        .run(triggerId);
+    },
+    markContinuationRejected: (triggerId) => {
+      this.db.prepare("UPDATE continuation_calls SET state = 'rejected' WHERE trigger_id = ? AND state = 'reserved'")
+        .run(triggerId);
+    },
+    listExpiredContinuationReservations: (nowMs) =>
+      this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE state = 'reserved' AND expires_at_ms <= ?")
+        .all(nowMs) as ContinuationCallRecord[],
+    getContinuationProgress: (taskId) => {
+      const row = this.db.prepare("SELECT progress_json FROM continuation_progress WHERE task_id = ?")
+        .get(taskId) as { progress_json: string } | undefined;
+      return row ? JSON.parse(row.progress_json) as ContinuationProgressRecord : undefined;
+    },
+    putContinuationProgress: (taskId, progress) => {
+      this.db.prepare(`
+        INSERT INTO continuation_progress (task_id, progress_json) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET progress_json = excluded.progress_json
+      `).run(taskId, JSON.stringify(progress));
+    },
+  };
 
   // ── Decision Triggers, Timers & Audit ──────────────────────────────────────
 
@@ -1416,6 +1572,7 @@ function mapWorker(row: Record<string, unknown>): WorkerRecord {
 function mapNotification(row: Record<string, unknown>): NotificationRecord {
   return {
     notificationId: String(row.notification_id),
+    ...(row.binding_json == null ? {} : { binding: JSON.parse(String(row.binding_json)) as NotificationBinding }),
     idempotencyKey: String(row.idempotency_key),
     taskId: String(row.task_id),
     attemptId: row.attempt_id == null ? null : String(row.attempt_id),

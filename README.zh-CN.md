@@ -220,3 +220,5 @@ await client.connect();
 ## 开源协议
 
 AXON 基于 [MIT](./LICENSE) 协议开源。
+
+如需启用通知聚合、持久化去重与恢复更新，请参阅[通知决策指南](docs/notification-policy.md)。

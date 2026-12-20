@@ -49,6 +49,8 @@ import {
 } from "../../protocol/index.js";
 import type {
   ChildPlanLimits,
+  ContinuationExecutorInput,
+  TaskContinuationPolicy,
   ChildDispatchOrderContext,
   DeliveredResultBinding,
   ChildTaskMetadata,
@@ -72,6 +74,8 @@ import type {
   AttemptRecord,
   AttemptStatus,
   ChildDispatchChoice,
+  ContinuationCallRecord,
+  ContinuationProgressRecord,
   ChildPlanStartGrant,
   DeliveredResultRecovery,
   ChildPlanSource,
@@ -90,7 +94,11 @@ import type {
   TaskTriggerRecord,
 } from "../store/types.js";
 
+import { attentionDeliverability, prepareNotificationAttention } from "./notification-attention.js";
+
 import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
+
+import { applyStrategy, ContinuationStrategySchema, hasNewVerifiedProgress, observeStrategy, StrategyIdSchema } from "./continuation-strategy.js";
 
 /** A dependency bound at plan admission to one node generation. It releases
  * only while that exact node and ancestor chain are still current. */
@@ -212,9 +220,40 @@ export class RouterConflictError extends Error {
   }
 }
 
+/** Retryable result-verification pressure. Do not acknowledge an uncommitted result. */
+export class RouterResultVerificationUnavailableError extends Error {
+  constructor() {
+    super("result verification temporarily unavailable");
+    this.name = "RouterResultVerificationUnavailableError";
+  }
+}
+
+interface WorkerResultGate {
+  readonly done: Promise<void>;
+  waiters: number;
+  retryableFailure?: RouterResultVerificationUnavailableError;
+}
+
+const maxWorkerResultWaiters = 8;
+
 export interface WorkerTransport {
   send(workerId: string, message: RouterToWorkerMessage): boolean;
 }
+
+const ContinuationPolicySchema = z.object({
+  executor: z.string().min(1).max(128),
+  maxCalls: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  decideBefore: z.string().datetime({ offset: true })
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid continuation cutoff")
+    .transform((value) => new Date(value).toISOString()),
+  strategy: ContinuationStrategySchema.optional(),
+}).strict();
+
+const ContinuationProposalSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("noop"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000) }).strict(),
+  z.object({ action: z.literal("rework"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000),
+    reworkInstructions: z.string().min(1).max(8000), strategyId: StrategyIdSchema.optional() }).strict(),
+]);
 
 export interface RouterServiceOptions {
   store: Store;
@@ -225,8 +264,10 @@ export interface RouterServiceOptions {
   progressStallTimeoutMs?: number;
   reconcileTimeoutMs?: number;
   decisionTimeoutMs?: number;
+  workerResultVerificationTimeoutMs?: number;
   serverInstanceId?: string;
   now?: () => Date;
+  continuationMonotonicNow?: () => number;
 }
 
 export interface IngestEventResult {
@@ -363,17 +404,21 @@ export class RouterService {
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly dynamicNowMs: () => number;
+  private readonly continuationMonotonicNow: () => number;
+  private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
     version: number; expiresAt: number; resources: Set<string>;
   }>();
   private readonly inFlightEvents = new Map<string, Promise<IngestEventResult>>();
+  private readonly workerResultGates = new Map<string, WorkerResultGate>();
+  private readonly workerResultVerificationTimeoutMs: number;
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
   private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
-  private readonly sendingChildReviewNotices = new Set<string>();
+  private readonly sendingGuardedNotices = new Set<string>();
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -384,8 +429,15 @@ export class RouterService {
     this.progressStallTimeoutMs = opts.progressStallTimeoutMs ?? 60000;
     this.reconcileTimeoutMs = opts.reconcileTimeoutMs ?? 30000;
     this.decisionTimeoutMs = opts.decisionTimeoutMs ?? 5000;
+    const resultTimeout = opts.workerResultVerificationTimeoutMs ?? 60_000;
+    if (!Number.isFinite(resultTimeout) || resultTimeout < 1 || resultTimeout > 2_147_483_647) {
+      throw new RangeError("workerResultVerificationTimeoutMs must be between 1 and 2147483647");
+    }
+    this.workerResultVerificationTimeoutMs = resultTimeout;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
+    this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
+    this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
     // Use a monotonic clock in production: NTP adjustments cannot revive leases.
     this.dynamicNowMs = opts.now ? () => this.nowFn().getTime() : () => performance.now();
   }
@@ -1220,6 +1272,10 @@ export class RouterService {
 
       if (plan.childPlanLimits !== undefined) {
         this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
+      }
+      if (plan.continuation !== undefined) {
+        if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
+        this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
       }
       if (plan.reworkPolicy !== undefined) {
         this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
@@ -2816,6 +2872,7 @@ export class RouterService {
       targetMessageId: msg.messageId, stage, ...(detail ? { detail } : {}),
     });
     const query = msg.type === "attempt.query_response" ? msg : null;
+    const canonicalResultId = query ? query.resultMessageId : msg.messageId;
     const settleQueryTx = () => {
       if (!query) return;
       const row = this.store.getMessage(query.inReplyTo);
@@ -2848,7 +2905,6 @@ export class RouterService {
         return { ack: ack("rejected", detail) };
       }
 
-      const canonicalResultId = query ? query.resultMessageId : msg.messageId;
       const alreadyRecorded =
         this.classifyByResultIdentityTx(
           workerId,
@@ -2873,31 +2929,42 @@ export class RouterService {
       return { att, task };
     };
 
-    const pre = this.store.transaction(readResultTargetTx);
-    if (pre.ack) return pre.ack;
-    const decision = await this.evaluateVerification(pre.task, payload);
+    // The Worker can replay a pending query response before the first async verifier
+    // commits. Serialize only reports that claim the same result identity. A
+    // distinct result (including a legacy query without a canonical ID) keeps
+    // the existing race semantics; the transaction still rechecks durable state.
+    const gateKey = JSON.stringify([workerId, msg.attemptId, canonicalResultId ?? msg.messageId]);
+    const committed = await this.withWorkerResultGate(gateKey, async () => {
+      const pre = this.store.transaction(readResultTargetTx);
+      if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
+      const { verdict: decision, assertBeforeDeadline } = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
 
-    const committed = this.store.transaction(() => {
-      // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
-      const current = readResultTargetTx();
-      if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
-      const { att, task } = current;
-      this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
-      if (query) {
-        settleQueryTx();
-        this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
-      }
-      const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
-      const updatedTask = this.store.getTask(task.taskId)!;
-      const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
-        ? this.enqueueTriggerTx(
-          task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
-          payload.conclusion, {
-            attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
-            verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
-          }, now,
-        ) : null;
-      return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+      return this.store.transaction(() => {
+        // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
+        const current = readResultTargetTx();
+        if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
+        assertBeforeDeadline();
+        const { att, task } = current;
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
+        if (query) {
+          settleQueryTx();
+          this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
+        }
+        const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
+        const updatedTask = this.store.getTask(task.taskId)!;
+        const continuationSource = this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
+          ? this.continuationSource(updatedTask) : null;
+        const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
+          ? this.enqueueTriggerTx(
+            task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
+            payload.conclusion, {
+              attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
+              verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
+              ...(continuationSource ? { continuationSnapshotSha256: continuationSource.snapshotSha256 } : {}),
+            }, now,
+          ) : null;
+        return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+      });
     });
 
     if (committed.ack.stage !== "processed") return committed.ack;
@@ -2907,9 +2974,73 @@ export class RouterService {
     return committed.ack;
   }
 
+  private async withWorkerResultGate<T>(key: string, process: () => Promise<T>): Promise<T> {
+    while (true) {
+      const current = this.workerResultGates.get(key);
+      if (!current) break;
+      if (current.waiters >= maxWorkerResultWaiters) throw new RouterResultVerificationUnavailableError();
+      current.waiters++;
+      try {
+        await current.done;
+      } finally {
+        current.waiters--;
+      }
+      // The caller should retry on a fresh transport delivery rather than starting
+      // a fresh verification for every replay that was queued behind a timeout.
+      if (current.retryableFailure) throw current.retryableFailure;
+    }
+
+    let release!: () => void;
+    const gate: WorkerResultGate = { done: new Promise<void>((resolve) => { release = resolve; }), waiters: 0 };
+    this.workerResultGates.set(key, gate);
+    try {
+      return await process();
+    } catch (error) {
+      if (error instanceof RouterResultVerificationUnavailableError) gate.retryableFailure = error;
+      throw error;
+    } finally {
+      this.workerResultGates.delete(key);
+      release();
+    }
+  }
+
+  private async verifyWorkerResultWithinDeadline(task: TaskRecord, payload: AttemptResultPayload) {
+    const controller = new AbortController();
+    const startedAt = performance.now();
+    const assertBeforeDeadline = () => {
+      if (performance.now() - startedAt >= this.workerResultVerificationTimeoutMs) {
+        controller.abort();
+        throw new RouterResultVerificationUnavailableError();
+      }
+    };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          reject(new RouterResultVerificationUnavailableError());
+          controller.abort();
+        }, this.workerResultVerificationTimeoutMs);
+      });
+      // Only the winning verdict returns to the commit path. A plugin ignoring
+      // cancellation can settle late, but its verdict will never be used.
+      const verdict = await Promise.race([deadline, this.evaluateVerification(task, payload, controller.signal)]);
+      // Verifier resolution can run ahead of an overdue timer after an event-loop
+      // stall. Reject by elapsed monotonic time even if the timer did not fire.
+      assertBeforeDeadline();
+      return { verdict, assertBeforeDeadline };
+    } catch (error) {
+      // A late verifier exception is also transient, not a terminal rejection.
+      assertBeforeDeadline();
+      throw error;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  }
+
   private async evaluateVerification(
     task: TaskRecord,
     result: AttemptResultPayload,
+    signal?: AbortSignal,
   ): Promise<VerificationDecision> {
     // Hard stale-input gate enforced by Router regardless of plugin implementation
     if (result.inputVersion < task.inputVersion) {
@@ -2942,7 +3073,7 @@ export class RouterService {
     }
 
     const ctx = this.buildWorkPluginContext(task);
-    const decision = await plugin.verifyResult(ctx, result, task.inputVersion);
+    const decision = await plugin.verifyResult(ctx, result, task.inputVersion, signal);
     if (result.inputVersion < task.inputVersion && decision.status === "verified") {
       return {
         status: "stale",
@@ -4199,6 +4330,12 @@ export class RouterService {
         };
       }
 
+      const rootContinuation = !slot ? this.continuationConfig(taskId) : undefined;
+      const strategy = rootContinuation?.policy.strategy;
+      if (strategy && (att.resultJson !== pre.att.resultJson || att.verificationJson !== pre.att.verificationJson)) {
+        throw new RouterConflictError("continuation source changed during independent reverification");
+      }
+      const previousSource = strategy ? this.continuationSource(task) : null;
       this.store.updateAttempt(att.attemptId, {
         verificationJson: JSON.stringify(decision),
         updatedAt: now,
@@ -4239,17 +4376,46 @@ export class RouterService {
         now,
       );
 
+      const updatedTask = this.store.getTask(taskId)!;
+      let continuationTrigger: TaskTriggerRecord | null = null;
+      if (strategy) {
+        const currentSource = this.continuationSource(updatedTask);
+        const previousVerification = safeParseJson<VerificationDecision | null>(att.verificationJson, null);
+        if (currentSource && currentSource.attemptId === att.attemptId &&
+            currentSource.snapshotSha256 !== previousSource?.snapshotSha256 &&
+            hasNewVerifiedProgress(previousVerification?.continuationProgress, decision.continuationProgress)) {
+          const observation = observeStrategy(strategy, this.store.continuation!.getContinuationProgress(taskId), decision.continuationProgress);
+          if (observation.novel) {
+            // The new independent evidence and its exact guarded trigger are
+            // committed together. No legacy or child reverification is rerouted.
+            continuationTrigger = this.enqueueTriggerTx(
+              taskId, "worker_result",
+              `continuation_reverify:${att.attemptId}:${currentSource.inputVersion}:${currentSource.snapshotSha256}`,
+              decision.summary,
+              {
+                attemptId: att.attemptId, inputVersion: currentSource.inputVersion,
+                continuationSnapshotSha256: currentSource.snapshotSha256,
+              },
+              now,
+            );
+          }
+        }
+      }
+
       return {
-        task: this.store.getTask(taskId)!,
+        task: updatedTask,
         attempt: this.store.getAttempt(att.attemptId)!,
         decision,
         idempotent: false,
+        continuationTrigger,
       };
     });
 
+    const { continuationTrigger, ...outcome } = committed;
+    if (continuationTrigger) await this.evaluateAndApplyTrigger(continuationTrigger);
     if (this.store.getChildSlot(taskId)) this.schedulePendingTasks();
     await this.flushPendingNotifications();
-    return committed;
+    return continuationTrigger ? { ...outcome, task: this.store.getTask(taskId) ?? outcome.task } : outcome;
   }
 
   // ── Scheduler & Supervisor ─────────────────────────────────────────────────
@@ -5455,6 +5621,19 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      const continuationStore = this.store.continuation;
+      for (const call of continuationStore?.listExpiredContinuationReservations(this.continuationNow()) ?? []) {
+        const task = this.store.getTask(call.taskId);
+        const trigger = this.store.getTriggerById
+          ? this.store.getTriggerById(call.triggerId)
+          : this.store.listPendingTriggers().find((pending) => pending.triggerId === call.triggerId);
+        const config = task && this.continuationConfig(task.taskId);
+        this.continuationNow(call.rootTaskId);
+        continuationStore!.markContinuationReconcilePending(call.triggerId);
+        if (task && trigger && config && this.isContinuationTriggerPending(trigger.triggerId)) {
+          this.finishContinuationTrigger(trigger, task, config.policy, "continuation_result_unknown");
+        }
+      }
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
       const active = this.store.listAttemptsByStatuses([
@@ -5744,8 +5923,11 @@ export class RouterService {
           parentInputVersion: slot.parentInputVersion, childKey: slot.childKey,
         } }
       : payload;
+    const task = this.store.notificationIncidents && this.plugins.hasNotificationPolicies() &&
+      payload.kind !== "needs_input" && payload.kind !== "result_ready" ? this.store.getTask(payload.taskId) : undefined;
     this.store.insertNotification({
       notificationId: newId("ntf"),
+      ...(task ? { binding: { inputVersion: task.inputVersion, phase: task.phase } } : {}),
       idempotencyKey: payload.idempotencyKey,
       taskId: payload.taskId,
       attemptId: payload.attemptId ?? null,
@@ -5760,40 +5942,65 @@ export class RouterService {
 
   async flushPendingNotifications(): Promise<void> {
     if (this.plugins.hasDecisionPolicies()) await this.drainChildLifecycle();
-    const pending = this.store.listPendingNotifications();
+    let pending = this.store.listPendingNotifications();
+    if (this.store.notificationIncidents &&
+        (pending.some((row) => row.binding) || this.store.notificationIncidents.hasActive())) {
+      prepareNotificationAttention(this.store, this.plugins, this.nowIso(), this.sendingGuardedNotices);
+      pending = this.store.listPendingNotifications();
+    }
     if (pending.length === 0) return;
     const notifiers = this.plugins.listNotifiers();
     for (const row of pending) {
+      if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
-      if (childReview && (this.sendingChildReviewNotices.has(row.notificationId) ||
+      const guarded = childReview || !!payload.attention;
+      if (guarded && (this.sendingGuardedNotices.has(row.notificationId) ||
           this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
-      if (childReview) this.sendingChildReviewNotices.add(row.notificationId);
+      if (guarded) this.sendingGuardedNotices.add(row.notificationId);
       try {
         if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
           this.store.updateNotificationStatus(row.notificationId, "failed", this.nowIso());
           continue;
         }
+        const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        if (eligibility !== "send") {
+          if (eligibility === "expired") this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
+          continue;
+        }
         if (!notifiers.length) continue;
         let anyFailed = false;
         let stale = false;
+        const receipts = payload.attention ? this.store.notificationIncidents : undefined;
+        const delivered = receipts?.deliveredTo(row.notificationId) ?? [];
+        const recipients = payload.attention && payload.attention.stage !== "escalated" ? payload.details?.deliveredTo : undefined;
         for (const n of notifiers) {
+          if (delivered.includes(n.name) || (Array.isArray(recipients) && !recipients.includes(n.name))) continue;
           // A prior notifier may have awaited while the child changed or permission was revoked.
           if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
             stale = true;
             break;
           }
+          const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+          if (eligibility !== "send") {
+            anyFailed = true;
+            break;
+          }
           try {
             await n.notify(payload);
+            receipts?.markDelivered(row.notificationId, n.name);
           } catch {
             anyFailed = true;
           }
         }
-        if (stale || !anyFailed) {
+        const finalReceipts = Array.isArray(recipients) ? receipts?.deliveredTo(row.notificationId) : undefined;
+        const deliveredToExpectedAudience = !Array.isArray(recipients) ||
+          recipients.every((name) => finalReceipts?.includes(String(name)));
+        if (stale || (!anyFailed && deliveredToExpectedAudience)) {
           this.store.updateNotificationStatus(row.notificationId, stale ? "failed" : "sent", this.nowIso());
         }
       } finally {
-        if (childReview) this.sendingChildReviewNotices.delete(row.notificationId);
+        if (guarded) this.sendingGuardedNotices.delete(row.notificationId);
       }
     }
   }
@@ -6893,7 +7100,9 @@ export class RouterService {
     now: string,
     childReview = false,
   ): TaskTriggerRecord | null {
-    if (!childReview && (!this.plugins.hasDecisionPolicies() ||
+    const continuationTrigger = kind === "worker_result" && !this.store.getChildSlot(taskId) &&
+      this.continuationConfig(taskId) !== undefined;
+    if (!childReview && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
         (this.store.getChildSlot(taskId) && !this.isPlanningNode(taskId)))) {
       return null;
     }
@@ -7155,11 +7364,193 @@ export class RouterService {
     );
   }
 
+  describeTaskContinuation(taskId: string) {
+    const config = this.continuationConfig(taskId);
+    if (!config) return {};
+    const { rootTaskId, policy } = config;
+    const used = this.store.continuation!.countContinuationCalls(rootTaskId);
+    const progress = policy.strategy ? this.store.continuation!.getContinuationProgress(taskId) : undefined;
+    return { continuationBudget: {
+      rootTaskId, used, remaining: Math.max(0, policy.maxCalls - used), decideBefore: policy.decideBefore,
+      reconcilePending: this.store.continuation!.countContinuationCalls(rootTaskId, "reconcile_pending"),
+      ...(policy.strategy ? { strategy: {
+        selected: progress?.selected ?? policy.strategy.initial,
+        tried: progress?.tried ?? [],
+        stalledReworks: progress?.stalledReworks ?? 0,
+        maxStalledReworks: policy.strategy.maxStalledReworks,
+        waiting: progress?.waiting ?? false,
+        progressFingerprint: progress?.progressFingerprint ?? null,
+      } } : {}),
+    } };
+  }
+
+  private continuationConfig(taskId: string): { rootTaskId: string; policy: TaskContinuationPolicy } | undefined {
+    if (!this.store.continuation) return undefined;
+    const rootTaskId = this.childSlotChain(taskId).at(-1)?.parentTaskId ?? taskId;
+    const policy = this.store.continuation.getContinuationPolicy(rootTaskId);
+    return policy ? { rootTaskId, policy } : undefined;
+  }
+
+  /** Call inside a transaction when a root clock observation must be durable. */
+  private continuationNow(rootTaskId?: string): number {
+    const monoMs = this.continuationMonotonicNow();
+    const projected = this.continuationClockBase.wallMs + Math.max(0, monoMs - this.continuationClockBase.monoMs);
+    const wallMs = this.nowFn().getTime();
+    const savedMs = rootTaskId ? this.store.continuation?.getContinuationClock(rootTaskId) ?? 0 : 0;
+    const current = Math.max(projected, wallMs, savedMs);
+    if (current > projected) this.continuationClockBase = { wallMs: current, monoMs };
+    if (rootTaskId) this.store.continuation?.observeContinuationClock(rootTaskId, current);
+    return current;
+  }
+
+  private isContinuationTriggerPending(triggerId: string): boolean {
+    return this.store.getTriggerById
+      ? this.store.getTriggerById(triggerId)?.status === "PENDING"
+      : this.store.listPendingTriggers().some((pending) => pending.triggerId === triggerId);
+  }
+
+  private finishContinuationTrigger(trigger: TaskTriggerRecord, task: TaskRecord, policy: TaskContinuationPolicy, reason: string): void {
+    this.recordDecisionAuditTx({
+      actionKey: null, triggerId: trigger.triggerId, taskId: task.taskId, policyName: policy.executor,
+      triggerKind: trigger.kind, inputVersion: task.inputVersion, proposedAction: "noop", status: "rejected",
+      reason, payloadJson: "{}", error: null,
+    }, "PROCESSED", null, this.nowIso());
+  }
+
+  private continuationSource(task: TaskRecord): ChildPlanSource | null {
+    if (task.status !== "VERIFYING" || task.activeAttemptId) return null;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return null;
+    if (this.store.listAttemptsByTask(task.taskId).some(({ status }) =>
+      status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED")) return null;
+    const snapshot = this.currentChildPlanSource(task);
+    if (!snapshot) return null;
+    const attempt = this.store.getAttempt(snapshot.attemptId);
+    const verification = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
+    return verification?.status === "rejected" || verification?.status === "needs_review" ? snapshot : null;
+  }
+
+  private async evaluateContinuation(
+    trigger: TaskTriggerRecord,
+    inputTask: TaskRecord,
+    sourceTrigger: ChildPlanSource | null,
+    reviewSource: string | null,
+    config: { rootTaskId: string; policy: TaskContinuationPolicy },
+  ): Promise<{ proposal: unknown; call: ContinuationCallRecord } | null> {
+    const store = this.store.continuation!;
+    const { rootTaskId, policy } = config;
+    const executor = this.plugins.getContinuationExecutor(policy.executor);
+    const prepared = store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const task = this.store.getTask(inputTask.taskId);
+      const call = store.getContinuationCall(trigger.triggerId);
+      const now = this.continuationNow(rootTaskId);
+      const currentConfig = task && this.continuationConfig(task.taskId);
+      if (!task || !currentConfig || currentConfig.rootTaskId !== rootTaskId ||
+          !isDeepStrictEqual(currentConfig.policy, policy)) return null;
+      const reject = (reason: string) => {
+        this.finishContinuationTrigger(trigger, task, policy, reason);
+        return null;
+      };
+      if (call?.state === "reconcile_pending") return reject("continuation_result_unknown");
+      if (call?.state === "rejected") return reject("invalid_continuation_proposal");
+      if (call?.state === "reserved") {
+        if (now < call.expiresAtMs) return null;
+        store.markContinuationReconcilePending(trigger.triggerId);
+        return reject("continuation_result_unknown");
+      }
+      const snapshot = this.continuationSource(task);
+      if (!snapshot || !sourceTrigger || snapshot.attemptId !== sourceTrigger.attemptId ||
+          snapshot.inputVersion !== sourceTrigger.inputVersion ||
+          snapshot.snapshotSha256 !== sourceTrigger.snapshotSha256) {
+        return reject("stale_continuation_source");
+      }
+      const deadline = Date.parse(policy.decideBefore);
+      if (now >= deadline) return reject("continuation_deadline");
+      if (call?.state === "returned") return { call, cached: true as const };
+      if (!executor) return reject("continuation_executor_missing");
+      const freshContext = this.buildDecisionPolicyContext(trigger, task);
+      const reworkAllowed = reviewSource === null ? freshContext.allowedActions.includes("rework") :
+        this.childReviewReworkBlockers(task, reviewSource).length === 0;
+      if (!reworkAllowed || freshContext.task.pendingApproval ||
+          freshContext.task.revokedActions.includes("dispatch_phase")) return reject("continuation_not_authorized");
+      if (store.hasUnresolvedContinuation({ ...snapshot, taskId: task.taskId })) return reject("continuation_result_unknown");
+      if (store.countContinuationCalls(rootTaskId) >= policy.maxCalls) return reject("continuation_budget_exhausted");
+      const result = freshContext.latestResult;
+      const status = result?.verification?.status;
+      if (!result || result.attemptId !== snapshot.attemptId || (status !== "rejected" && status !== "needs_review")) {
+        return reject("stale_continuation_source");
+      }
+      const strategy = policy.strategy && observeStrategy(
+        policy.strategy, store.getContinuationProgress(task.taskId), result.verification?.continuationProgress,
+      );
+      if (strategy?.blocked) return reject(strategy.blocked);
+      const request: ContinuationExecutorInput = Object.freeze({
+        requestId: trigger.triggerId, taskId: task.taskId, inputVersion: task.inputVersion,
+        title: task.title, goal: task.goal, phase: task.phase,
+        result: Object.freeze({
+          attemptId: snapshot.attemptId, conclusion: result.payload.conclusion, status,
+          reasons: Object.freeze([...result.verification!.reasons]),
+        }),
+        allowedActions: Object.freeze([
+          ...(freshContext.allowedActions.includes("noop") ? ["noop" as const] : []), "rework" as const,
+        ]),
+        ...(strategy?.view ? { strategy: strategy.view } : {}),
+      });
+      const reserved: ContinuationCallRecord = {
+        triggerId: trigger.triggerId, taskId: task.taskId, rootTaskId, inputVersion: snapshot.inputVersion,
+        attemptId: snapshot.attemptId, snapshotSha256: snapshot.snapshotSha256,
+        state: "reserved", proposalJson: null,
+        expiresAtMs: Math.min(deadline, now + this.decisionTimeoutMs),
+      };
+      store.reserveContinuationCall(reserved);
+      return { call: reserved, request, timeoutMs: reserved.expiresAtMs - now, cached: false as const };
+    });
+    if (!prepared) return null;
+    if (prepared.cached) return { proposal: JSON.parse(prepared.call.proposalJson!), call: prepared.call };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let raw: unknown;
+    try {
+      raw = await Promise.race([
+        Promise.resolve().then(() => executor!.decide(prepared.request)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), prepared.timeoutMs);
+        }),
+      ]);
+    } catch {
+      store.transaction(() => {
+        if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+        this.continuationNow(rootTaskId);
+        store.markContinuationReconcilePending(trigger.triggerId);
+        this.finishContinuationTrigger(trigger, inputTask, policy, "continuation_result_unknown");
+      });
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const parsed = ContinuationProposalSchema.safeParse(raw);
+    return store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const now = this.continuationNow(rootTaskId);
+      if (now >= prepared.call.expiresAtMs || !parsed.success) {
+        const reason = now >= prepared.call.expiresAtMs ? "continuation_deadline" : "invalid_continuation_proposal";
+        store.markContinuationRejected(trigger.triggerId);
+        this.finishContinuationTrigger(trigger, inputTask, policy, reason);
+        return null;
+      }
+      if (!store.markContinuationReturned(trigger.triggerId, JSON.stringify(parsed.data))) return null;
+      return { proposal: parsed.data, call: prepared.call };
+    });
+  }
+
   private async evaluateAndApplyTrigger(
     trigger: TaskTriggerRecord,
   ): Promise<void> {
     const payload = safeParseJson<{
-      parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string;
+      parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string; inputVersion?: number;
+      continuationSnapshotSha256?: string;
       childObserverGuard?: string; snapshot?: ChildReviewSnapshot; source?: string; eventId?: string;
     }>(trigger.payloadJson, {});
     const isChildReview = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix) === true;
@@ -7219,7 +7610,15 @@ export class RouterService {
       return;
     }
     const allowedObserverActions = observer ? [...ctx.allowedActions] : null;
-    const policy = this.plugins.matchDecisionPolicy(ctx);
+    const continuation = (isChildReview || (trigger.kind === "worker_result" && !this.store.getChildSlot(initialTask.taskId)))
+      ? this.continuationConfig(initialTask.taskId) : undefined;
+    if (!continuation && trigger.dedupKey?.startsWith("continuation_reverify:")) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "continuation_not_enabled", this.nowIso());
+      return;
+    }
+    const policy = continuation
+      ? { name: continuation.policy.executor, decide: null }
+      : this.plugins.matchDecisionPolicy(ctx);
     if (!policy) {
       if (isChildReview) {
         this.recordDecisionAuditTx({
@@ -7239,46 +7638,58 @@ export class RouterService {
     }
 
     let rawProposal: unknown;
-    let timerHandle: ReturnType<typeof setTimeout> | undefined;
-    try {
-      rawProposal = await Promise.race([
-        Promise.resolve(policy.decide(ctx)),
-        new Promise<never>((_, reject) => {
-          timerHandle = setTimeout(() => {
-            reject(
-              new Error(
-                `decision policy '${policy.name}' timed out after ${this.decisionTimeoutMs}ms`,
-              ),
-            );
-          }, this.decisionTimeoutMs);
-        }),
-      ]);
-    } catch (err) {
-      const now = this.nowIso();
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.store.transaction(() => {
-        this.recordDecisionAuditTx(
-          {
-            actionKey: null,
-            triggerId: trigger.triggerId,
-            taskId: initialTask.taskId,
-            policyName: policy.name,
-            triggerKind: trigger.kind,
-            inputVersion: initialTask.inputVersion,
-            proposedAction: "unknown",
-            status: "failed",
-            reason: "policy_error_or_timeout",
-            payloadJson: "{}",
-            error: errMsg,
-          },
-          "FAILED",
-          errMsg,
-          now,
-        );
-      });
-      return;
-    } finally {
-      if (timerHandle) clearTimeout(timerHandle);
+    let continuationCall: ContinuationCallRecord | undefined;
+    if (continuation) {
+      const result = isChildReview && reviewSnapshot?.success ? reviewSnapshot.data :
+        (typeof payload.attemptId === "string" && typeof payload.inputVersion === "number" &&
+          typeof payload.continuationSnapshotSha256 === "string"
+          ? { attemptId: payload.attemptId, inputVersion: payload.inputVersion, snapshotSha256: payload.continuationSnapshotSha256 } : null);
+      const outcome = await this.evaluateContinuation(trigger, initialTask, result, isChildReview ? reviewSource : null, continuation);
+      if (!outcome) return;
+      rawProposal = outcome.proposal;
+      continuationCall = outcome.call;
+    } else {
+      let timerHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        rawProposal = await Promise.race([
+          Promise.resolve(policy.decide!(ctx)),
+          new Promise<never>((_, reject) => {
+            timerHandle = setTimeout(() => {
+              reject(
+                new Error(
+                  `decision policy '${policy.name}' timed out after ${this.decisionTimeoutMs}ms`,
+                ),
+              );
+            }, this.decisionTimeoutMs);
+          }),
+        ]);
+      } catch (err) {
+        const now = this.nowIso();
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.store.transaction(() => {
+          this.recordDecisionAuditTx(
+            {
+              actionKey: null,
+              triggerId: trigger.triggerId,
+              taskId: initialTask.taskId,
+              policyName: policy.name,
+              triggerKind: trigger.kind,
+              inputVersion: initialTask.inputVersion,
+              proposedAction: "unknown",
+              status: "failed",
+              reason: "policy_error_or_timeout",
+              payloadJson: "{}",
+              error: errMsg,
+            },
+            "FAILED",
+            errMsg,
+            now,
+          );
+        });
+        return;
+      } finally {
+        if (timerHandle) clearTimeout(timerHandle);
+      }
     }
 
     const parsed = DecisionProposalSchema.safeParse(rawProposal);
@@ -7316,11 +7727,13 @@ export class RouterService {
     }
 
     const proposal: DecisionProposal = parsed.data;
+    const continuationProposal = continuationCall ? ContinuationProposalSchema.safeParse(rawProposal) : undefined;
     const reviewNoticeKey = isChildReview && proposal.action === "notify" && reviewSnapshot?.success
       ? `${childReviewNoticePrefix}${initialTask.taskId}:${reviewSnapshot.data.attemptId}:${reviewSnapshot.data.snapshotSha256}`
       : null;
     const budgetedRework = proposal.action === "rework" && this.taskHasReworkBudget(initialTask.taskId);
-    const actionKey = reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
+    const actionKey = continuationCall ? `continuation:${continuationCall.triggerId}` :
+      reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
       ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
       : budgetedRework ? `budgeted-rework:${initialTask.taskId}:${trigger.triggerId}` : null);
 
@@ -7333,6 +7746,42 @@ export class RouterService {
         if (!stillPending) return { outcome: "done" as const, needSchedule: false };
       }
       const freshTask = this.store.getTask(trigger.taskId);
+      let strategyUpdate: ContinuationProgressRecord | undefined;
+      if (continuationCall && continuation) {
+        if (!this.isContinuationTriggerPending(trigger.triggerId)) return { outcome: "done" as const, needSchedule: false };
+        const current = freshTask && this.continuationSource(freshTask);
+        const config = freshTask && this.continuationConfig(freshTask.taskId);
+        const row = this.store.continuation!.getContinuationCall(trigger.triggerId);
+        const nowMs = this.continuationNow(continuation.rootTaskId);
+        const currentContext = freshTask && this.buildDecisionPolicyContext(trigger, freshTask);
+        if (!freshTask || !config || !current || !currentContext || currentContext.task.pendingApproval ||
+            currentContext.task.revokedActions.includes("dispatch_phase") || row?.state !== "returned" ||
+            config.rootTaskId !== continuationCall.rootTaskId || !isDeepStrictEqual(config.policy, continuation.policy) ||
+            nowMs >= Date.parse(config.policy.decideBefore) || current.inputVersion !== continuationCall.inputVersion ||
+            current.attemptId !== continuationCall.attemptId || current.snapshotSha256 !== continuationCall.snapshotSha256) {
+          this.finishContinuationTrigger(trigger, freshTask ?? initialTask, continuation.policy, "stale_continuation_proposal");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        if (!continuationProposal?.success) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, "invalid_continuation_proposal");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        if (config.policy.strategy) {
+          const observation = observeStrategy(
+            config.policy.strategy, this.store.continuation!.getContinuationProgress(freshTask.taskId),
+            currentContext.latestResult?.verification?.continuationProgress,
+          );
+          const updated = observation.blocked !== undefined ? null : applyStrategy(observation, continuationProposal.data);
+          if (!updated) {
+            this.finishContinuationTrigger(trigger, freshTask, config.policy, observation.blocked ?? "continuation_strategy_not_allowed");
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          strategyUpdate = updated;
+        } else if (continuationProposal.data.action === "rework" && continuationProposal.data.strategyId !== undefined) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, "continuation_strategy_not_enabled");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+      }
       const latestAttempts = this.store.listAttemptsByTask(trigger.taskId);
       const latestAttempt =
         latestAttempts.length > 0
@@ -7660,6 +8109,7 @@ export class RouterService {
             instructions: proposal.reworkInstructions,
             reason: proposal.reason,
             at: now,
+            ...(strategyUpdate ? { strategyId: strategyUpdate.selected } : {}),
           });
           this.store.updateTask(freshTask.taskId, {
             contextJson: JSON.stringify({
@@ -7772,6 +8222,7 @@ export class RouterService {
         }
       }
 
+      if (strategyUpdate) this.store.continuation!.putContinuationProgress(freshTask.taskId, strategyUpdate);
       this.recordDecisionAuditTx(
         {
           actionKey,
@@ -7783,7 +8234,11 @@ export class RouterService {
           proposedAction: proposal.action,
           status: "applied",
           reason: proposal.reason,
-          payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload, blockers: reviewBlockers } : proposal),
+          payloadJson: JSON.stringify({
+            ...proposal,
+            ...(isChildReview ? { review: payload, blockers: reviewBlockers } : {}),
+            ...(strategyUpdate ? { strategyId: strategyUpdate.selected, progressFingerprint: strategyUpdate.progressFingerprint } : {}),
+          }),
           error: null,
         },
         "PROCESSED",

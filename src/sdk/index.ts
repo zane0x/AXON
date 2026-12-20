@@ -1,4 +1,5 @@
 export * from "./types.js";
+export { createActionableNotificationPolicy } from "./notification-policy.js";
 import type { AxonPlugin } from "./types.js";
 
 /**
