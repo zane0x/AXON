@@ -15,6 +15,12 @@ import type {
   RequiredWorkerCapabilities,
   TaskReworkPolicy,
   TaskContinuationPolicy,
+  TrustedGoalPrincipal,
+  GoalOwnerBinding,
+  GoalCounterevidence,
+  GoalParentHandoffSummary,
+  GoalParentNativeHandoffSummary,
+  GoalParentNativeReviewInput,
   ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
@@ -416,7 +422,7 @@ export interface ContinuationStore {
   observeContinuationClock(taskId: string, observedMs: number): void;
   countContinuationCalls(rootTaskId: string, state?: ContinuationCallRecord["state"]): number;
   getContinuationCall(triggerId: string): ContinuationCallRecord | undefined;
-  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): ContinuationCallRecord | undefined;
+  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">, exceptTriggerId?: string): ContinuationCallRecord | undefined;
   reserveContinuationCall(call: ContinuationCallRecord): void;
   markContinuationReturned(triggerId: string, proposalJson: string): boolean;
   markContinuationReconcilePending(triggerId: string): void;
@@ -429,8 +435,140 @@ export interface ContinuationStore {
   clearContinuationRecovery(taskId: string): void;
 }
 
+export interface GoalOwnerRecord extends GoalOwnerBinding {
+  revision: string;
+  verifierPrincipalId: string;
+  verifierRevision: string;
+  arbiterRevision?: string;
+  handoffToParent?: true;
+  parentDecisionRevision?: string;
+  rootDecisionNotifierRevision?: string;
+  parentNativeRevision?: string;
+  parentNativeApprovalKey?: string;
+  parentNativeConfiguredStartCap?: number;
+}
+
+export interface GoalReviewCase {
+  triggerId: string;
+  taskId: string;
+  inputVersion: number;
+  phase: string;
+  attemptId: string;
+  /** Exact authoritative result and verification from the committed attempt. */
+  snapshotSha256: string;
+  evidenceSha256: string;
+  /** Original verifier opinion is captured before later reverification can replace it. */
+  opinionJson: string;
+  authorityBinding: string;
+  verifier: TrustedGoalPrincipal;
+  owner: GoalOwnerRecord;
+  parentHandoffEdge?: GoalParentHandoffEdge;
+}
+
+export interface GoalArbitrationRecord {
+  triggerId: string;
+  caseId: string;
+  ownerProposalDigest: string;
+  counterevidence: GoalCounterevidence;
+}
+
+export interface GoalParentHandoffEdge {
+  parentTaskId: string;
+  parentInputVersion: number;
+  childKey: string;
+  parentAuthority: string;
+}
+
+export interface GoalParentHandoffRecord extends GoalParentHandoffSummary {
+  edge: GoalParentHandoffEdge;
+  arbitrationTriggerId: string;
+  disputeDigest: string;
+}
+
+export interface GoalParentDecisionJob {
+  triggerId: string;
+  caseId: string;
+  parentTaskId: string;
+  parentInputVersion: number;
+  disputeDigest: string;
+}
+
+export interface GoalRootNativeDecisionJob {
+  triggerId: string;
+  assessmentId: string;
+  rootTaskId: string;
+  rootInputVersion: number;
+  rootAuthority: string;
+  receiptDigest: string;
+}
+
+export type GoalRootDecisionNoticeSource =
+  | { kind: "root_arbitration"; caseId: string }
+  | { kind: "root_parent_decision"; caseId: string }
+  | { kind: "root_native_decision"; assessmentId: string };
+
+export interface GoalRootDecisionNotice {
+  key: string;
+  rootTaskId: string;
+  inputVersion: number;
+  rootAuthority: string;
+  source: GoalRootDecisionNoticeSource;
+  sourceDigest: string;
+  state: "ready" | "claimed" | "delivered" | "suppressed" | "indeterminate";
+}
+
+export interface GoalParentNativeAssessment {
+  triggerId: string;
+  sourceParentTaskId: string;
+  sourceParentInputVersion: number;
+  sourceParentPhase: string;
+  sourceParentAuthority: string;
+  localDecisionTriggerId: string; // Correlation only, never sent to the parent-native verifier.
+  localCaseId: string; // Correlation only, not parent evidence or attempt identity.
+  parentOwnFactDigest: string;
+  stop: GoalParentNativeReviewInput["stop"];
+  edge: GoalParentHandoffEdge;
+  reviewBefore: string;
+}
+
+export interface GoalParentNativeHandoffRecord extends GoalParentNativeHandoffSummary {
+  edge: GoalParentHandoffEdge;
+  factDigest: string;
+}
+
+export interface GoalOwnerStore {
+  authorityRevision(taskId: string): number;
+  advanceAuthorityRevision(taskId: string): void;
+  setBinding(taskId: string, owner: GoalOwnerRecord): void;
+  getBinding(taskId: string): GoalOwnerRecord | undefined;
+  insertCase(reviewCase: GoalReviewCase): void;
+  insertArbitration(arbitration: GoalArbitrationRecord): void;
+  getArbitration(triggerId: string): GoalArbitrationRecord | undefined;
+  getArbitrationForCase(caseId: string): GoalArbitrationRecord | undefined;
+  insertParentHandoff(handoff: GoalParentHandoffRecord): void;
+  getParentHandoff(caseId: string): GoalParentHandoffRecord | undefined;
+  insertParentDecision(job: GoalParentDecisionJob): void;
+  getParentDecision(triggerId: string): GoalParentDecisionJob | undefined;
+  getParentDecisionForCase(caseId: string): GoalParentDecisionJob | undefined;
+  insertParentNativeAssessment(record: GoalParentNativeAssessment): void;
+  getParentNativeAssessment(triggerId: string): GoalParentNativeAssessment | undefined;
+  insertParentNativeHandoff(record: GoalParentNativeHandoffRecord): void;
+  getParentNativeHandoff(assessmentId: string): GoalParentNativeHandoffRecord | undefined;
+  insertRootNativeDecision(job: GoalRootNativeDecisionJob): void;
+  getRootNativeDecision(triggerId: string): GoalRootNativeDecisionJob | undefined;
+  getRootNativeDecisionForAssessment(assessmentId: string): GoalRootNativeDecisionJob | undefined;
+  listParentNativeHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentNativeHandoffRecord[];
+  insertRootDecisionNotice(notice: GoalRootDecisionNotice): void;
+  getRootDecisionNotice(key: string): GoalRootDecisionNotice | undefined;
+  advanceRootDecisionNotice(key: string, expected: GoalRootDecisionNotice["state"], next: GoalRootDecisionNotice["state"]): boolean;
+  listParentHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentHandoffRecord[];
+  getCase(triggerId: string): GoalReviewCase | undefined;
+  getLatestCase(taskId: string): GoalReviewCase | undefined;
+}
+
 export interface Store {
   readonly continuation?: ContinuationStore;
+  readonly goalOwners?: GoalOwnerStore;
   transaction<T>(fn: () => T): T;
   close(): void;
 

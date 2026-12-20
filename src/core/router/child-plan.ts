@@ -10,6 +10,10 @@ const dependencyRef = z.string().regex(
   /^([a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}(\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})*|task:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$/,
 );
 
+export const OwnerReviewDeadlineSchema = z.string().datetime({ offset: true })
+  .refine((value) => Number.isFinite(Date.parse(value)), "invalid goal-owner review cutoff")
+  .transform((value) => new Date(value).toISOString());
+
 export const ChildPlanLimitsSchema = z.object({
   maxConcurrent: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   maxStarts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -43,6 +47,9 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
   authScope: AuthScopeSchema,
   deliverableSpec: DeliverableSpecSchema,
   approvalPrompt: z.string().min(1).max(2000).optional(),
+  ownerReviewBefore: OwnerReviewDeadlineSchema.optional(),
+  ownerHandoffToParent: z.boolean().optional(),
+  ownerParentStopHandoff: z.boolean().optional(),
   metadata: ChildTaskMetadataSchema.optional(),
   reworkPolicy: TaskReworkPolicySchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),

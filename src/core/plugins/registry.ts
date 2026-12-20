@@ -5,6 +5,9 @@ import type {
   ContinuationExecutor,
   DecisionPolicy,
   DecisionPolicyContext,
+  GoalArbiter,
+  GoalParentDecisionHandler,
+  GoalParentNativeVerifier,
   InboundEvent,
   Notifier,
   NotificationDecisionContext,
@@ -12,6 +15,7 @@ import type {
   PluginContext,
   SourceAdapter,
   WorkPlugin,
+  TrustedGoalPrincipal,
 } from "../../sdk/index.js";
 
 /**
@@ -21,31 +25,125 @@ export class PluginRegistry {
   private readonly sources = new Map<string, SourceAdapter>();
   private readonly workPlugins: WorkPlugin[] = [];
   private readonly workPluginNames = new Set<string>();
-  private readonly decisionPolicies: DecisionPolicy[] = [];
-  private readonly decisionPolicyNames = new Set<string>();
+  private decisionPolicies: DecisionPolicy[] = [];
+  private decisionPolicyNames = new Set<string>();
   private readonly notificationPolicies = new Map<string, NotificationPolicy>();
   private readonly continuationExecutors = new Map<string, ContinuationExecutor>();
+  private readonly parentHandlers = new Map<string, GoalParentDecisionHandler>();
+  private readonly parentHandlerPrincipals = new WeakMap<GoalParentDecisionHandler, {
+    principal: TrustedGoalPrincipal; name: string; callback: GoalParentDecisionHandler["decide"];
+    nativeCallback?: GoalParentDecisionHandler["decideNativeRoot"];
+  }>();
+  private readonly arbiters = new Map<string, GoalArbiter>();
+  private readonly arbiterPrincipals = new WeakMap<GoalArbiter, { principal: TrustedGoalPrincipal; name: string; callback: GoalArbiter["decide"] }>();
+  private readonly parentNativeVerifiers = new Map<string, GoalParentNativeVerifier>();
+  private readonly parentNativePrincipals = new WeakMap<GoalParentNativeVerifier, {
+    principal: TrustedGoalPrincipal; name: string; callback: GoalParentNativeVerifier["verify"];
+  }>();
+  private readonly goalDecisionNotifiers = new Map<string, Notifier>();
+  private readonly goalDecisionNotifierPrincipals = new WeakMap<Notifier, {
+    principal: TrustedGoalPrincipal; name: string; callback: Notifier["notify"];
+  }>();
   private readonly notifiers = new Map<string, Notifier>();
+  private readonly trustedPrincipalIds = new Set<string>();
+  private readonly trustedPlugins = new WeakSet<AxonPlugin>();
+  private readonly loadedPlugins = new WeakSet<AxonPlugin>();
+  private readonly trustedCallbacks = new WeakSet<Function>();
+  private readonly verifierPrincipals = new WeakMap<WorkPlugin, { principal: TrustedGoalPrincipal; name: string; callback: WorkPlugin["verifyResult"] }>();
+  private readonly executorPrincipals = new WeakMap<ContinuationExecutor, { principal: TrustedGoalPrincipal; name: string; callback: ContinuationExecutor["decide"] }>();
 
-  async use(plugin: AxonPlugin): Promise<void> {
+  /** The embedding host assigns a stable administrative principal. Plugin manifests/aliases do not. */
+  async use(plugin: AxonPlugin, options?: { goalPrincipal?: TrustedGoalPrincipal }): Promise<void> {
+    const identity = options?.goalPrincipal;
+    const principal = identity ? Object.freeze({ principalId: identity.principalId, revision: identity.revision }) : undefined;
+    // Once a protected route exists, stage legacy installs too: a later alias
+    // in the same install must not leave an earlier public registration live.
+    const stageLegacy = !principal && this.goalDecisionNotifiers.size > 0;
+    const staged = !!principal || stageLegacy;
+    const trustedWork: WorkPlugin[] = [];
+    const legacyWork: WorkPlugin[] = [];
+    const legacyExecutors = new Map<string, ContinuationExecutor>();
+    const trustedExecutors: ContinuationExecutor[] = [];
+    const trustedArbiters: GoalArbiter[] = [];
+    const trustedParentHandlers: GoalParentDecisionHandler[] = [];
+    const trustedGoalNotifiers: Notifier[] = [];
+    const trustedParentNative: GoalParentNativeVerifier[] = [];
+    const pendingSources = new Map<string, SourceAdapter>();
+    const pendingDecisions = new Map<string, DecisionPolicy>();
+    const pendingNotifications = new Map<string, NotificationPolicy>();
+    const pendingNotifiers = new Map<string, Notifier>();
+    const stagedGenericNotifiers: Array<{ name: string; notifier: Notifier; callback: Notifier["notify"] }> = [];
+    let registrationOpen = true;
+    const assertOpen = () => {
+      if (staged && !registrationOpen) throw new Error("trusted plugin registration context is closed");
+    };
+    if (this.trustedPlugins.has(plugin)) throw new Error("trusted goal plugin cannot be re-registered");
+    if (principal) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(principal.principalId) ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(principal.revision)) {
+        throw new Error("invalid trusted goal principal id or revision");
+      }
+      if (this.loadedPlugins.has(plugin) || this.trustedPrincipalIds.has(principal.principalId)) {
+        throw new Error("duplicate trusted goal principal or plugin registration");
+      }
+      this.trustedPrincipalIds.add(principal.principalId);
+      this.trustedPlugins.add(plugin);
+    } else {
+      // A concurrently running (or partially failed) legacy load cannot be
+      // promoted to a second, trusted interpretation of the same object.
+      this.loadedPlugins.add(plugin);
+    }
     const ctx: PluginContext = {
       registerSource: (source) => {
-        this.sources.set(source.name, source);
+        assertOpen();
+        (staged ? pendingSources : this.sources).set(source.name, source);
       },
       registerWorkPlugin: (wp) => {
+        assertOpen();
+        if (principal) { trustedWork.push(wp); return; }
+        if (stageLegacy) { legacyWork.push(wp); return; }
         if (this.workPluginNames.has(wp.name)) {
           const idx = this.workPlugins.findIndex((p) => p.name === wp.name);
-          if (idx >= 0) this.workPlugins[idx] = wp;
+          if (idx >= 0) {
+            if (this.verifierPrincipals.has(this.workPlugins[idx])) throw new Error("trusted verifier cannot be replaced");
+            this.workPlugins[idx] = wp;
+          }
         } else {
           this.workPluginNames.add(wp.name);
           this.workPlugins.push(wp);
         }
       },
       registerContinuationExecutor: (executor) => {
-        if (this.continuationExecutors.has(executor.name)) throw new Error(`duplicate continuation executor '${executor.name}'`);
-        this.continuationExecutors.set(executor.name, executor);
+        assertOpen();
+        if (principal) { trustedExecutors.push(executor); return; }
+        if (this.continuationExecutors.has(executor.name) || legacyExecutors.has(executor.name)) {
+          throw new Error(`duplicate continuation executor '${executor.name}'`);
+        }
+        (stageLegacy ? legacyExecutors : this.continuationExecutors).set(executor.name, executor);
+      },
+      registerGoalArbiter: (arbiter) => {
+        assertOpen();
+        if (!principal) throw new Error("goal arbiter requires an explicit host principal");
+        trustedArbiters.push(arbiter);
+      },
+      registerGoalParentDecisionHandler: (handler) => {
+        assertOpen();
+        if (!principal) throw new Error("goal parent decision handler requires an explicit host principal");
+        trustedParentHandlers.push(handler);
+      },
+      registerGoalDecisionNotifier: (notifier) => {
+        assertOpen();
+        if (!principal) throw new Error("protected goal decision notifier requires an explicit host principal");
+        trustedGoalNotifiers.push(notifier);
+      },
+      registerGoalParentNativeVerifier: (verifier) => {
+        assertOpen();
+        if (!principal) throw new Error("parent-native verification requires an explicit host principal");
+        trustedParentNative.push(verifier);
       },
       registerDecisionPolicy: (dp) => {
+        assertOpen();
+        if (staged) { pendingDecisions.set(dp.name, dp); return; }
         if (this.decisionPolicyNames.has(dp.name)) {
           const idx = this.decisionPolicies.findIndex((p) => p.name === dp.name);
           if (idx >= 0) this.decisionPolicies[idx] = dp;
@@ -55,15 +153,148 @@ export class PluginRegistry {
         }
       },
       registerNotificationPolicy: (policy) => {
-        this.notificationPolicies.set(policy.name, policy);
+        assertOpen();
+        (staged ? pendingNotifications : this.notificationPolicies).set(policy.name, policy);
       },
       registerNotifier: (notifier) => {
-        this.notifiers.set(notifier.name, notifier);
+        assertOpen();
+        const name = notifier.name;
+        const callback = notifier.notify;
+        if (this.goalNotifierConflictsWithGeneric(name, notifier, callback)) {
+          throw new Error("protected goal notifier cannot alias a generic notifier");
+        }
+        if (staged) stagedGenericNotifiers.push({ name, notifier, callback });
+        (staged ? pendingNotifiers : this.notifiers).set(name, notifier);
       },
     };
-    await plugin.register(ctx);
+    try {
+      await plugin.register(ctx);
+      registrationOpen = false;
+      if (principal) {
+        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult }));
+        const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
+        const arbiters = trustedArbiters.map((arbiter) => ({ arbiter, name: arbiter.name, callback: arbiter.decide }));
+        const parentHandlers = trustedParentHandlers.map((handler) => ({
+          handler, name: handler.name, callback: handler.decide, nativeCallback: handler.decideNativeRoot,
+        }));
+        const goalNotifiers = trustedGoalNotifiers.map((notifier) => ({ notifier, name: notifier.name, callback: notifier.notify }));
+        const genericStage = [...stagedGenericNotifiers,
+          ...stagedGenericNotifiers.map(({ name, notifier }) => ({ name, notifier, callback: notifier.notify }))];
+        const generic = [...genericStage,
+          ...[...this.notifiers].map(([name, notifier]) => ({ name, notifier, callback: notifier.notify }))];
+        if (genericStage.some(({ name, notifier, callback }) =>
+          this.goalNotifierConflictsWithGeneric(name, notifier, callback)) ||
+          goalNotifiers.some((candidate) => generic.some(({ name, notifier, callback }) =>
+            candidate.name === name || candidate.name === notifier.name ||
+            candidate.notifier === notifier || candidate.callback === callback))) {
+          throw new Error("protected goal notifier cannot alias a generic notifier");
+        }
+
+        const parentNative = trustedParentNative.map((verifier) => ({ verifier, name: verifier.name, callback: verifier.verify }));
+        const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback),
+          ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
+          ...parentHandlers.flatMap((entry) => entry.nativeCallback === undefined ? [] : [entry.nativeCallback]),
+          ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback)];
+        if (new Set(callbacks).size !== callbacks.length ||
+            callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
+            new Set(verifiers.map((entry) => entry.name)).size !== verifiers.length ||
+            new Set(executors.map((entry) => entry.name)).size !== executors.length ||
+            verifiers.some((entry) => this.workPluginNames.has(entry.name)) ||
+            executors.some((entry) => this.continuationExecutors.has(entry.name)) ||
+            new Set(arbiters.map((entry) => entry.name)).size !== arbiters.length ||
+            arbiters.some((entry) => this.arbiters.has(entry.name)) ||
+            new Set(parentHandlers.map((entry) => entry.name)).size !== parentHandlers.length ||
+            parentHandlers.some((entry) => this.parentHandlers.has(entry.name)) ||
+            new Set(goalNotifiers.map((entry) => entry.name)).size !== goalNotifiers.length ||
+            goalNotifiers.some((entry) => this.goalDecisionNotifiers.has(entry.name)) ||
+            new Set(parentNative.map((entry) => entry.name)).size !== parentNative.length ||
+            parentNative.some((entry) => this.parentNativeVerifiers.has(entry.name))) {
+          throw new Error("trusted goal roles cannot be aliased, duplicated, or replace an existing registration");
+        }
+        const decisions = [...this.decisionPolicies];
+        const decisionNames = new Set(this.decisionPolicyNames);
+        for (const [name, policy] of pendingDecisions) {
+          const index = decisions.findIndex((entry) => entry.name === name);
+          if (index < 0) decisions.push(policy);
+          else decisions[index] = policy;
+          decisionNames.add(name);
+        }
+
+        // Commit every staged registration together after all plugin code and validation.
+        for (const { wp, name, callback } of verifiers) {
+          this.workPlugins.push(wp);
+          this.workPluginNames.add(name);
+          this.verifierPrincipals.set(wp, { principal, name, callback });
+        }
+        for (const { executor, name, callback } of executors) {
+          this.continuationExecutors.set(name, executor);
+          this.executorPrincipals.set(executor, { principal, name, callback });
+        }
+        for (const { arbiter, name, callback } of arbiters) {
+          this.arbiters.set(name, arbiter);
+          this.arbiterPrincipals.set(arbiter, { principal, name, callback });
+        }
+        for (const { handler, name, callback, nativeCallback } of parentHandlers) {
+          this.parentHandlers.set(name, handler);
+          this.parentHandlerPrincipals.set(handler, { principal, name, callback, nativeCallback });
+        }
+        for (const { notifier, name, callback } of goalNotifiers) {
+          this.goalDecisionNotifiers.set(name, notifier);
+          this.goalDecisionNotifierPrincipals.set(notifier, { principal, name, callback });
+        }
+        for (const { verifier, name, callback } of parentNative) {
+          this.parentNativeVerifiers.set(name, verifier);
+          this.parentNativePrincipals.set(verifier, { principal, name, callback });
+        }
+        for (const cb of callbacks) this.trustedCallbacks.add(cb);
+        for (const [name, source] of pendingSources) this.sources.set(name, source);
+        for (const [name, policy] of pendingNotifications) this.notificationPolicies.set(name, policy);
+        for (const [name, notifier] of pendingNotifiers) this.notifiers.set(name, notifier);
+        if (pendingDecisions.size) {
+          this.decisionPolicies = decisions;
+          this.decisionPolicyNames = decisionNames;
+        }
+      }
+      if (stageLegacy) {
+        if (stagedGenericNotifiers.some(({ name, notifier, callback }) =>
+          this.goalNotifierConflictsWithGeneric(name, notifier, callback) ||
+          this.goalNotifierConflictsWithGeneric(notifier.name, notifier, notifier.notify))) {
+          throw new Error("protected goal notifier cannot alias a generic notifier");
+        }
+        const work = legacyWork.map((plugin) => ({ name: plugin.name, plugin }));
+        if (work.some(({ name }) => this.workPlugins.some((plugin) => plugin.name === name && this.verifierPrincipals.has(plugin)))) {
+          throw new Error("trusted verifier cannot be replaced");
+        }
+        if ([...legacyExecutors.keys()].some((name) => this.continuationExecutors.has(name))) {
+          throw new Error("duplicate continuation executor");
+        }
+        for (const { name, plugin } of work) {
+          const index = this.workPlugins.findIndex((entry) => entry.name === name);
+          if (index >= 0) this.workPlugins[index] = plugin;
+          else { this.workPlugins.push(plugin); this.workPluginNames.add(name); }
+        }
+        for (const [name, executor] of legacyExecutors) this.continuationExecutors.set(name, executor);
+        for (const [name, source] of pendingSources) this.sources.set(name, source);
+        for (const [name, policy] of pendingNotifications) this.notificationPolicies.set(name, policy);
+        for (const [name, notifier] of pendingNotifiers) this.notifiers.set(name, notifier);
+        for (const [name, policy] of pendingDecisions) {
+          const index = this.decisionPolicies.findIndex((item) => item.name === name);
+          if (index >= 0) this.decisionPolicies[index] = policy;
+          else { this.decisionPolicies.push(policy); this.decisionPolicyNames.add(name); }
+        }
+      }
+      this.loadedPlugins.add(plugin);
+    } catch (err) {
+      registrationOpen = false;
+      if (principal) {
+        this.trustedPlugins.delete(plugin);
+        this.trustedPrincipalIds.delete(principal.principalId);
+      }
+      throw err;
+    }
   }
 
+  /** Legacy file loading is intentionally unprivileged for goal ownership. */
   async loadFromPaths(pluginPaths: string[]): Promise<void> {
     for (const rawPath of pluginPaths) {
       const resolved = rawPath.startsWith(".") || rawPath.startsWith("/")
@@ -105,6 +336,74 @@ export class PluginRegistry {
 
   getContinuationExecutor(name: string): ContinuationExecutor | undefined {
     return this.continuationExecutors.get(name);
+  }
+
+  getTrustedVerifierPrincipal(plugin: WorkPlugin): TrustedGoalPrincipal | undefined {
+    const registered = this.verifierPrincipals.get(plugin);
+    return registered?.name === plugin.name && registered.callback === plugin.verifyResult ? registered.principal : undefined;
+  }
+
+  getTrustedOwnerPrincipal(executor: ContinuationExecutor): TrustedGoalPrincipal | undefined {
+    const registered = this.executorPrincipals.get(executor);
+    return registered?.name === executor.name && registered.callback === executor.decide ? registered.principal : undefined;
+  }
+
+  getGoalArbiter(name: string): GoalArbiter | undefined {
+    return this.arbiters.get(name);
+  }
+
+  getTrustedArbiterRegistration(arbiter: GoalArbiter): { principal: TrustedGoalPrincipal; invoke: GoalArbiter["decide"] } | undefined {
+    const registered = this.arbiterPrincipals.get(arbiter);
+    if (registered?.name === arbiter.name && registered.callback === arbiter.decide) {
+      return { principal: registered.principal, invoke: registered.callback.bind(arbiter) };
+    }
+    return undefined;
+  }
+
+  getTrustedParentDecisionHandler(name: string):
+      { principal: TrustedGoalPrincipal; invoke: GoalParentDecisionHandler["decide"];
+        invokeNativeRoot?: GoalParentDecisionHandler["decideNativeRoot"] } | undefined {
+    const handler = this.parentHandlers.get(name);
+    const registered = handler && this.parentHandlerPrincipals.get(handler);
+    if (handler && registered?.name === handler.name && registered.callback === handler.decide) {
+      return { principal: registered.principal, invoke: registered.callback.bind(handler),
+        ...(registered.nativeCallback && registered.nativeCallback === handler.decideNativeRoot
+          ? { invokeNativeRoot: registered.nativeCallback.bind(handler) } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  private goalNotifierConflictsWithGeneric(name: string, notifier: Notifier, callback: Notifier["notify"]): boolean {
+    return this.goalDecisionNotifiers.has(name) || [...this.goalDecisionNotifiers.values()].some((protectedRoute) =>
+      protectedRoute === notifier || this.goalDecisionNotifierPrincipals.get(protectedRoute)?.callback === callback);
+  }
+
+  /** Capture the actual generic callback immediately before dispatch; a changed alias cannot enter fan-out. */
+  getGenericNotifierInvoker(notifier: Notifier): Notifier["notify"] | undefined {
+    const name = notifier.name;
+    const callback = notifier.notify;
+    return this.goalNotifierConflictsWithGeneric(name, notifier, callback) ? undefined : callback.bind(notifier);
+  }
+
+  getTrustedGoalDecisionNotifier(name: string):
+      { principal: TrustedGoalPrincipal; invoke: Notifier["notify"] } | undefined {
+    const notifier = this.goalDecisionNotifiers.get(name);
+    const registered = notifier && this.goalDecisionNotifierPrincipals.get(notifier);
+    if (notifier && registered?.name === notifier.name && registered.callback === notifier.notify) {
+      return { principal: registered.principal, invoke: registered.callback.bind(notifier) };
+    }
+    return undefined;
+  }
+
+  getTrustedParentNativeVerifier(name: string):
+      { principal: TrustedGoalPrincipal; invoke: GoalParentNativeVerifier["verify"] } | undefined {
+    const verifier = this.parentNativeVerifiers.get(name);
+    const registered = verifier && this.parentNativePrincipals.get(verifier);
+    if (verifier && registered?.name === verifier.name && registered.callback === verifier.verify) {
+      return { principal: registered.principal, invoke: registered.callback.bind(verifier) };
+    }
+    return undefined;
   }
 
   hasDecisionPolicies(): boolean {

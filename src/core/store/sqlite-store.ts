@@ -29,6 +29,16 @@ import type {
   ContinuationCallRecord,
   ContinuationProgressRecord,
   ContinuationStore,
+  GoalOwnerRecord,
+  GoalOwnerStore,
+  GoalArbitrationRecord,
+  GoalParentHandoffRecord,
+  GoalParentDecisionJob,
+  GoalRootDecisionNotice,
+  GoalParentNativeAssessment,
+  GoalParentNativeHandoffRecord,
+  GoalRootNativeDecisionJob,
+  GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
   TaskReworkRebindRecord,
@@ -308,10 +318,76 @@ CREATE TABLE IF NOT EXISTS task_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
 
+CREATE TABLE IF NOT EXISTS goal_owner_authority (
+  task_id TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_owner_bindings (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  binding_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_review_cases (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  case_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_review_cases_task ON goal_review_cases(task_id);
+
 CREATE TABLE IF NOT EXISTS continuation_policies (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
   policy_json TEXT NOT NULL,
   clock_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_arbitrations (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL UNIQUE REFERENCES goal_review_cases(trigger_id) ON DELETE CASCADE,
+  arbitration_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_parent_handoffs (
+  case_id TEXT PRIMARY KEY REFERENCES goal_review_cases(trigger_id) ON DELETE CASCADE,
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  parent_input_version INTEGER NOT NULL,
+  child_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  child_input_version INTEGER NOT NULL,
+  handoff_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_parent_handoffs_inbox
+  ON goal_parent_handoffs(parent_task_id, parent_input_version);
+
+CREATE TABLE IF NOT EXISTS goal_parent_local_jobs (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL UNIQUE REFERENCES goal_parent_handoffs(case_id) ON DELETE CASCADE,
+  job_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_parent_native_assessments (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  assessment_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_parent_native_handoffs (
+  assessment_id TEXT PRIMARY KEY REFERENCES goal_parent_native_assessments(trigger_id) ON DELETE CASCADE,
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  parent_input_version INTEGER NOT NULL,
+  handoff_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_parent_native_handoffs_inbox
+  ON goal_parent_native_handoffs(parent_task_id, parent_input_version);
+
+CREATE TABLE IF NOT EXISTS goal_root_native_local_jobs (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  assessment_id TEXT NOT NULL UNIQUE REFERENCES goal_parent_native_handoffs(assessment_id) ON DELETE CASCADE,
+  job_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_root_decision_notices (
+  notice_key TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  notice_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS continuation_calls (
@@ -1224,7 +1300,10 @@ export class SqliteStore implements Store {
   listPendingNotifications(): NotificationRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_at ASC",
+        `SELECT * FROM notifications n WHERE n.status = 'pending'
+          AND NOT EXISTS (SELECT 1 FROM goal_root_decision_notices g
+            WHERE g.notice_key = n.idempotency_key AND g.state <> 'ready')
+          ORDER BY n.created_at ASC`,
       )
       .all() as Record<string, unknown>[];
     return rows.map(mapNotification);
@@ -1238,6 +1317,131 @@ export class SqliteStore implements Store {
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapNotification);
   }
+
+  readonly goalOwners: GoalOwnerStore = {
+    authorityRevision: (taskId) => (this.db.prepare("SELECT revision FROM goal_owner_authority WHERE task_id = ?")
+      .get(taskId) as { revision: number } | undefined)?.revision ?? 0,
+    advanceAuthorityRevision: (taskId) => {
+      this.db.prepare(`INSERT INTO goal_owner_authority (task_id, revision) VALUES (?, 1)
+        ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1`).run(taskId);
+    },
+    setBinding: (taskId, owner) => {
+      this.db.prepare("INSERT INTO goal_owner_bindings VALUES (?, ?)").run(taskId, JSON.stringify(owner));
+    },
+    getBinding: (taskId) => {
+      const row = this.db.prepare("SELECT binding_json FROM goal_owner_bindings WHERE task_id = ?")
+        .get(taskId) as { binding_json: string } | undefined;
+      return row ? JSON.parse(row.binding_json) as GoalOwnerRecord : undefined;
+    },
+    insertCase: (reviewCase) => {
+      this.db.prepare("INSERT INTO goal_review_cases VALUES (?, ?, ?)")
+        .run(reviewCase.triggerId, reviewCase.taskId, JSON.stringify(reviewCase));
+    },
+    insertArbitration: (arbitration) => {
+      this.db.prepare("INSERT INTO goal_arbitrations VALUES (?, ?, ?)")
+        .run(arbitration.triggerId, arbitration.caseId, JSON.stringify(arbitration));
+    },
+    getArbitration: (triggerId) => {
+      const row = this.db.prepare("SELECT arbitration_json FROM goal_arbitrations WHERE trigger_id = ?")
+        .get(triggerId) as { arbitration_json: string } | undefined;
+      return row ? JSON.parse(row.arbitration_json) as GoalArbitrationRecord : undefined;
+    },
+    getArbitrationForCase: (caseId) => {
+      const row = this.db.prepare("SELECT arbitration_json FROM goal_arbitrations WHERE case_id = ?")
+        .get(caseId) as { arbitration_json: string } | undefined;
+      return row ? JSON.parse(row.arbitration_json) as GoalArbitrationRecord : undefined;
+    },
+    insertParentHandoff: (handoff) => {
+      this.db.prepare("INSERT INTO goal_parent_handoffs VALUES (?, ?, ?, ?, ?, ?)")
+        .run(handoff.caseId, handoff.edge.parentTaskId, handoff.edge.parentInputVersion,
+          handoff.childTaskId, handoff.childInputVersion, JSON.stringify(handoff));
+    },
+    getParentHandoff: (caseId) => {
+      const row = this.db.prepare("SELECT handoff_json FROM goal_parent_handoffs WHERE case_id = ?")
+        .get(caseId) as { handoff_json: string } | undefined;
+      return row ? JSON.parse(row.handoff_json) as GoalParentHandoffRecord : undefined;
+    },
+    insertParentDecision: (job) => {
+      this.db.prepare("INSERT INTO goal_parent_local_jobs VALUES (?, ?, ?)")
+        .run(job.triggerId, job.caseId, JSON.stringify(job));
+    },
+    getParentDecision: (triggerId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_parent_local_jobs WHERE trigger_id = ?")
+        .get(triggerId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalParentDecisionJob : undefined;
+    },
+    getParentDecisionForCase: (caseId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_parent_local_jobs WHERE case_id = ?")
+        .get(caseId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalParentDecisionJob : undefined;
+    },
+    insertParentNativeAssessment: (record) => {
+      this.db.prepare("INSERT INTO goal_parent_native_assessments VALUES (?, ?)")
+        .run(record.triggerId, JSON.stringify(record));
+    },
+    getParentNativeAssessment: (triggerId) => {
+      const row = this.db.prepare("SELECT assessment_json FROM goal_parent_native_assessments WHERE trigger_id = ?")
+        .get(triggerId) as { assessment_json: string } | undefined;
+      return row ? JSON.parse(row.assessment_json) as GoalParentNativeAssessment : undefined;
+    },
+    insertParentNativeHandoff: (record) => {
+      this.db.prepare("INSERT INTO goal_parent_native_handoffs VALUES (?, ?, ?, ?)")
+        .run(record.assessmentId, record.edge.parentTaskId, record.edge.parentInputVersion, JSON.stringify(record));
+    },
+    getParentNativeHandoff: (assessmentId) => {
+      const row = this.db.prepare("SELECT handoff_json FROM goal_parent_native_handoffs WHERE assessment_id = ?")
+        .get(assessmentId) as { handoff_json: string } | undefined;
+      return row ? JSON.parse(row.handoff_json) as GoalParentNativeHandoffRecord : undefined;
+    },
+    insertRootNativeDecision: (job) => {
+      this.db.prepare("INSERT INTO goal_root_native_local_jobs VALUES (?, ?, ?)")
+        .run(job.triggerId, job.assessmentId, JSON.stringify(job));
+    },
+    getRootNativeDecision: (triggerId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_root_native_local_jobs WHERE trigger_id = ?")
+        .get(triggerId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalRootNativeDecisionJob : undefined;
+    },
+    getRootNativeDecisionForAssessment: (assessmentId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_root_native_local_jobs WHERE assessment_id = ?")
+        .get(assessmentId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalRootNativeDecisionJob : undefined;
+    },
+    listParentNativeHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
+      SELECT handoff_json FROM goal_parent_native_handoffs WHERE parent_task_id = ? AND parent_input_version = ?
+      ORDER BY rowid DESC LIMIT 128
+    `).all(parentTaskId, parentInputVersion) as { handoff_json: string }[])
+      .map((row) => JSON.parse(row.handoff_json) as GoalParentNativeHandoffRecord),
+    insertRootDecisionNotice: (notice) => {
+      this.db.prepare("INSERT INTO goal_root_decision_notices VALUES (?, ?, ?)")
+        .run(notice.key, notice.state, JSON.stringify(notice));
+    },
+    getRootDecisionNotice: (key) => {
+      const row = this.db.prepare("SELECT state, notice_json FROM goal_root_decision_notices WHERE notice_key = ?")
+        .get(key) as { state: GoalRootDecisionNotice["state"]; notice_json: string } | undefined;
+      return row ? { ...JSON.parse(row.notice_json) as GoalRootDecisionNotice, state: row.state } : undefined;
+    },
+    advanceRootDecisionNotice: (key, expected, next) => this.db.prepare(
+      "UPDATE goal_root_decision_notices SET state = ? WHERE notice_key = ? AND state = ?",
+    ).run(next, key, expected).changes === 1,
+    listParentHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
+      SELECT handoff_json FROM goal_parent_handoffs h
+      JOIN tasks child ON child.task_id = h.child_task_id AND child.input_version = h.child_input_version
+      WHERE h.parent_task_id = ? AND h.parent_input_version = ?
+      ORDER BY h.rowid DESC LIMIT 128
+    `).all(parentTaskId, parentInputVersion) as { handoff_json: string }[])
+      .map((row) => JSON.parse(row.handoff_json) as GoalParentHandoffRecord),
+    getCase: (triggerId) => {
+      const row = this.db.prepare("SELECT case_json FROM goal_review_cases WHERE trigger_id = ?")
+        .get(triggerId) as { case_json: string } | undefined;
+      return row ? JSON.parse(row.case_json) as GoalReviewCase : undefined;
+    },
+    getLatestCase: (taskId) => {
+      const row = this.db.prepare("SELECT case_json FROM goal_review_cases WHERE task_id = ? ORDER BY rowid DESC LIMIT 1")
+        .get(taskId) as { case_json: string } | undefined;
+      return row ? JSON.parse(row.case_json) as GoalReviewCase : undefined;
+    },
+  };
 
   readonly continuation: ContinuationStore = {
     transaction: (fn) => this.db.transaction(fn).immediate(),
@@ -1262,14 +1466,15 @@ export class SqliteStore implements Store {
     getContinuationCall: (triggerId) =>
       this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE trigger_id = ?")
         .get(triggerId) as ContinuationCallRecord | undefined,
-    findUnresolvedContinuation: (snapshot) => this.db.prepare(`
+    findUnresolvedContinuation: (snapshot, exceptTriggerId) => this.db.prepare(`
       SELECT ${continuationColumns} FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
         AND input_version = @inputVersion AND snapshot_sha256 = @snapshotSha256
+        AND (@exceptTriggerId IS NULL OR trigger_id <> @exceptTriggerId)
         AND (state IN ('reserved', 'reconcile_pending') OR
           (state = 'returned' AND EXISTS (
             SELECT 1 FROM task_triggers AS t WHERE t.trigger_id = continuation_calls.trigger_id AND t.status = 'PENDING'
           ))) LIMIT 1
-    `).get(snapshot) as ContinuationCallRecord | undefined,
+    `).get({ ...snapshot, exceptTriggerId: exceptTriggerId ?? null }) as ContinuationCallRecord | undefined,
     reserveContinuationCall: (call) => {
       this.db.prepare(`INSERT INTO continuation_calls (
         trigger_id, task_id, root_task_id, input_version, attempt_id, snapshot_sha256,

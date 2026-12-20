@@ -514,3 +514,273 @@ Only a currently applicable recovery is surfaced. It is replaced by a later
 authoritative disposition, and accepted rework clears it. This path creates
 no user notification, parent/owner arbitration, additional permission, or
 quota expansion.
+
+## Opt-in owner review advice
+
+An embedding Router host may register a verifier module and an owner executor
+module with separate explicit `PluginRegistry.use(plugin, { goalPrincipal:
+{ principalId, revision } })` assignments. The host supplies a stable
+administrative identity and pins its revision; neither plugin display names
+nor data on an incoming event or Worker result can supply this identity.
+The legacy plugin loader never assigns one. Trusted names and exact callbacks
+cannot be silently replaced or registered under another trusted alias. A
+rejected host-principal install publishes none of its staged registrations;
+its callback cannot replace existing sources, policies, or notifiers on error.
+
+A trusted WorkPlugin may opt its initial TaskPlan into an immutable
+`goalOwner: { executor, principalId, reviewBefore }` alongside the existing
+continuation policy. Its executor must be the budgeted host-registered owner
+and differ in principal from the host-registered WorkPlugin verifier. Child
+plans inherit the binding; an optional child `ownerReviewBefore` may only
+tighten the lease. Scope and native child-plan limits still apply. There is
+no new identity or approval endpoint. The host must configure actual
+independent administrative roles. Distinct names, shared bearer access,
+Worker IDs, or this in-process facility do **not** prove independent external
+people or organizations. Do not load untrusted in-process code.
+
+When ordinary Worker result ingestion commits a rejected/needs-review
+verdict from the bound verifier, the Router may record an internal goal
+review case and wake only that goal's bound executor. The immutable case
+retains the original opinion, exact attempt/result/evidence fingerprint,
+goal, input version, phase, authority/ancestor generation, principal pair
+and exclusive lease. Only a committed matching callback mints a case.
+Legacy `axon.child_review` source labels cannot wake owner-bound goals.
+Explicit re-verification and other recovery paths do not mint owner cases
+in this initial slice; unbound goals continue their current behavior.
+
+A wake uses the existing durable root invocation budget, snapshot checks
+and no-blind-replay recovery. Unknown Worker outcomes, approval stops,
+expired leases, changed authority/evidence, and changed host registration
+fail closed. A saved owned proposal can recover without another invocation.
+The default result is **advice only**, visible under the owning task's
+`goalOwner.latestCase`. It does not queue Worker work or consume a rework.
+
+Trusted admission can explicitly set `goalOwner.applyAdvice: { approvalKey }`.
+The exact nonblank key must already be approved on the reviewed goal when the
+case is captured and remain valid. Children are advisory-only unless the
+trusted root also sets `useChildApprovalGate: true`, in which case each reviewed
+child must have and approve its own Router-generated child gate; the parent's
+key never counts. The child prompt should communicate that it also allows
+bounded rework. Grants, scope, and ordinary ancestor controls are never changed by the
+owner. Missing or mismatched grants stop the action, and new approval doesn't
+revive a previously captured case.
+
+Only the Router can apply the saved proposal. It atomically consumes the case
+and either queues same-goal, same-phase rework under the unchanged scope or
+records a no-op wait. Rework spends one existing round and advances the goal's
+input version; it cannot verify the deliverable or rewrite the original
+opinion. Before Worker handoff the Router still checks the exact authority,
+original result and evidence, bound principals, approved scope and deadline.
+A blocked unexposed reservation is retired without replaying the owner or
+refunding the round. Exposed execution remains governed by existing Worker
+reconciliation. The task view marks accepted actions as `advice_applied`.
+No external review label, notification, or parent escalation is part of this
+application flow.
+
+### Advisory arbitration of an owner dispute
+
+At trusted admission, `goalOwner.arbitration: { arbiter, principalId }` can
+add a separately host-registered `GoalArbiter` using
+`registerGoalArbiter` and the same explicit principal/revision host mechanism.
+The Router pins this callback's role and revision and requires its
+administrative principal to differ from both owner and verifier. The binding
+inherits with the owner lease. Worker labels, process IDs, and a shared
+bearer token are not authenticated administrative principals. Deployments
+that require proof of independence from the producing Worker should set
+`requireWorkerPrincipal: true`; admission fails closed because this protocol
+does not yet bind a Worker to such a principal. These labels do not prove
+external organizations or human identities, and embedding hosts must not
+load arbitrary untrusted in-process modules.
+
+Only a current trusted owner response may add `counterevidence`, a bounded
+statement citing bounded IDs offered from the exact committed attempt. This
+creates one internal arbitration per case and **suppresses automatic
+application** of the contested proposal even when the goal permits applying
+ordinary undisputed advice. The arbiter receives a frozen view: the original
+committed opinion and only explicitly cited same-attempt IDs/kinds/excerpts,
+not artifact references, source locations, or other goals' context. Evidence
+text is untrusted data. An arbiter can advise `uphold`,
+`suggest_local_follow_up`, or `unresolved`; none executes work, approves,
+verifies, changes a grant or the original verifier opinion, or escalates to a
+parent. Inspect it at `goalOwner.latestCase.arbitration`.
+
+An invocation pre-debits the existing #81 tree-wide call budget and is
+limited by the same lease, current authority/approvals, and worker-recovery
+state. The certified exact saved outcome can be recovered without another
+call. An indeterminate invocation after a crash/timeout is not replayed.
+Stale evidence, owner/adjudicator revision changes, expired cases, and
+restored permissions cannot revive the prior arbitration.
+
+### Inspect-only handoff to the actual immediate parent
+
+A trusted initial goal can set `goalOwner.handoffUnresolved: true` only with
+its independent advisory arbitration bound. A trusted child plan then opts
+into each permitted edge with `ownerHandoffToParent: true`. That field never
+inherits to another edge, and the root's allowance alone does not enable a
+child edge. Only an exact independently arbitrated `unresolved` verdict
+qualifies; a timeout, unavailable identity, stale case, or other verdict
+never does.
+
+The Router captures the actual immediate slot and its parent generation
+when the child case is created, and rechecks both goals, edge and authority
+when it atomically records the verdict and one handoff. There is no new
+event-ingress route or privilege derived from names or supplied task IDs.
+The existing parent task GET exposes current handoffs under
+`goalParentHandoffs`: the exact child task/phase/version, case and attempt,
+an allowlisted reason and impact, opaque same-attempt evidence IDs, and
+the review deadline. It does not include either rationale, evidence source
+or excerpt, approval details, or evidence from another branch. This is a
+scoped *record*, not a new external authentication or per-goal API
+credential. Operators with the existing Router task-read access can still
+read task details across goals; the direct-parent view selects only its exact
+addressed child cases and does not create a new caller ACL. The Router rechecks
+the current edge, generation, principals, case, scope, and exclusive deadline
+each time the parent inspects it. A
+stale record remains in the durable audit but is no longer an active
+handoff. Inspection can advance the persisted deadline clock, not task
+state.
+
+The handoff does not reroute the child's dispute to the root, invoke a parent
+policy, queue work, amend permissions, verify, notify, or approve. Existing
+parent operators can inspect it and use their already-authorized procedures.
+A further handoff needs a separately permitted immediate edge **and the
+parent's own independently reviewed unresolved case**. A root with no parent
+keeps the same inspect-only arbitration status. Automatic parent-local
+processing and an explicitly configured, deduplicated root user-decision
+request are not part of this slice.
+
+### Optional parent-local decision
+
+The trusted owning plan can bind an independent
+`goalOwner.parentDecision: { handler, principalId, approvalKey }` registered
+using `registerGoalParentDecisionHandler` under a distinct host principal.
+The addressed root must already hold its exact named approval; a nested
+parent must explicitly be enabled by `useChildApprovalGate: true` and hold
+its own Router-generated planning approval. A child's approval, evidence
+or output never counts as its parent's grant or verdict.
+
+A single current direct handoff can invoke this read-only handler only once,
+under the same persisted tree decision allowance, exact parent generation
+and authority, and original lease. It receives only the minimal frozen
+inbox item and the addressed parent's current ID/generation/phase. It can
+record `acknowledge`, `await_local_follow_up`, or `unresolved`. The parent
+can inspect the durable local outcome in `goalParentHandoffs`; expired or
+superseded cases are no longer active. Crash/timeout state is not replayed.
+These outcomes are parent-local decisions, not permission, Worker instructions,
+independent parent evidence, or an automatic next-hop escalation. A next
+hop still requires the parent's own independently reviewed case and a
+separately authorized exact direct edge.
+
+### Optional protected root decision request
+
+An owning root may explicitly configure `goalOwner.rootDecisionNotice:
+{ notifier, principalId, approvalKey }` with independently bound arbitration.
+The root itself must already hold the exact named approval. The embedding host
+registers one approved destination adapter through
+`registerGoalDecisionNotifier` with a distinct host principal and revision.
+This registration is not part of generic notifier fan-out. Direct name,
+notifier-object and callback aliases to generic notifiers are rejected,
+including one install containing both registrations. Independently wrapped
+callbacks can still point to the same external endpoint; administrative
+configuration must keep those routes separate. The Router cannot prove
+endpoint independence from callback identity.
+
+The true root alone can queue one `needs_input` notification per root input
+generation, after its own current unresolved arbitration or its own current,
+unresolved local decision on an addressed direct handoff. A nested parent's
+local result is not promoted. The notification includes a fixed summary and
+typed reason/impact, not any owner/Worker text, evidence, child IDs, grants,
+or arbitrary destination. The existing outbox rechecks exact root and case
+authority, the current grant, deadline, and pinned notifier at enqueue and
+immediately before it hands off to the adapter.
+
+The protected claim is a durable **at-most-once invocation**, not a guarantee
+of delivery. A crash after the claim may lose the notice; the generic pending
+scan excludes claimed work, and inspection reports delivery unconfirmed.
+An ambiguous error or capped wait reports indeterminate and is not retried.
+A notifier that has already been invoked might still deliver later; the
+Router cannot retract an exposed external invocation. No generic notifier
+retry rule is changed. Unconfigured roots remain inspect-only.
+
+This sends an attention request only. No user-reply endpoint, new grant,
+verification, relay, or automatic action is added. The shared Router auth
+cannot authenticate an exact decision reply tied to this specific case:
+until a separately authorized exact reply/decision path exists, use existing
+manual operator procedures, and do not infer approval from a notification
+or a reply elsewhere.
+
+### Optional independently reviewed parent-native one-hop stop
+
+A trusted owning plan can add a separately host-bound
+`goalOwner.parentNativeReview: { verifier, principalId }`, distinct from
+the owner, original verifier, arbiter, parent-local handler and protected
+notifier. To enable a particular next hop, the nested planning goal's own
+admitted outgoing edge must explicitly set `ownerParentStopHandoff: true`,
+`ownerHandoffToParent: true`, an approval prompt, and its own finite positive
+`childPlanLimits.maxStarts`. The Router's existing generated approval for
+that exact planning slot explicitly describes this added purpose. It must
+already be approved, still current, and contain the targeted parent's own
+authorization. The root allowance, an inherited cap, a previous generic
+approval, or a descendant's grant alone is not sufficient.
+
+The only eligible fact is **that planning goal's own configured start cap
+is exhausted by settled, durably exposed terminal starts**. A pending
+reservation, transient concurrency pressure or someone else's cap does
+not qualify. A genuine already-recorded parent-local unresolved decision
+can wake the review when an authoritative immediate-child terminal result
+makes that parent fact conclusive; if the result settles first, the local
+decision's own commit can wake it instead. This does not bypass any #81
+gate, scan ancestors or add a poller. Unsupported, ineligible, non-result
+and late facts stay local.
+
+No Worker result is fabricated for a planning node. The distinct native
+verifier receives immutable parent ID/version/phase and bounded aggregate
+facts about its own stop. It does not see the original child inbox ID,
+opinion, instructions, evidence, details of the settled starts or sibling
+data. It can only confirm, not confirm, or mark that fact indeterminate.
+The same root-wide durable ledger and exclusive lease apply. Approval,
+slot/gen, current admitted plan, cap, durable grants, authority and exact
+provenance are rechecked before the callback and before committing a note.
+Known stale uninvoked claims do not replay; unknown exposed claims also do
+not replay.
+
+A confirmed current fact yields at most one inspect-only
+`goalParentNativeHandoffs` entry to the planning goal's actual immediate
+parent. This view is separate from the Worker-origin inbox and contains
+only the native assessment reference, source planning task/version/phase,
+typed reason/impact, and deadline. It neither queues a recipient handler nor
+forwards the original case. It cannot dispatch, grant, approve, notify the
+root/user, or relay farther on its own. It does not change existing Router
+caller ACLs. An exact user reply API and generalized recursive escalation
+are not included.
+
+### Optional root-local decision on a directly addressed native note
+
+A root can additionally set `goalOwner.parentDecision.acceptNativeAtRoot:
+true` and bind `decideNativeRoot` on the same trusted parent-local handler.
+Its typed input is the addressed root's ID/generation/phase and the minimum
+current confirmed native note. The ordinary parent callback and its
+Worker-origin handoff input are unchanged. The Router pins both callback
+identities under the same authorized host registration; it never falls back
+from a missing or changed native callback to the ordinary handler.
+
+This applies only if the note's real immediate recipient is the actual tree
+root and the root's own named parent-decision approval is still valid when
+the independently verified native note commits. A note that arrived while
+the root was ineligible stays inspect-only; adding a grant later or returning
+the root to an eligible state does not retroactively schedule its callback.
+It reserves at most one
+root-native local call per note under the same durable tree budget and lease.
+The root decision and notice paths both recheck the native planning fact,
+original authorization/generations, actual direct edge, registered roles,
+exact root authority and deadline. Exposed unknown calls never replay.
+A nested recipient retains the pull-only view; neither a local root decision
+nor a native note can cause another hop or execute work.
+
+Only the root's own current `unresolved` outcome can qualify for the
+already guarded `rootDecisionNotice` (which has separate explicit opt-in and
+authorization); acknowledgement/wait alone does not send. That request
+is still one per root input generation and uses the pinned notifier and
+final live delivery fence above. It contains no sender/child proof,
+instructions, or evidence. There is no reply-to-authorization endpoint,
+permission gain, generalized relay, or change to the existing caller ACL.
