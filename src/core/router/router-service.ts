@@ -90,6 +90,8 @@ import type {
   TaskTriggerRecord,
 } from "../store/types.js";
 
+import { attentionDeliverability, prepareNotificationAttention } from "./notification-attention.js";
+
 import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
 
 /** A dependency bound at plan admission to one node generation. It releases
@@ -373,7 +375,7 @@ export class RouterService {
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
   private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
-  private readonly sendingChildReviewNotices = new Set<string>();
+  private readonly sendingGuardedNotices = new Set<string>();
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -5731,8 +5733,11 @@ export class RouterService {
           parentInputVersion: slot.parentInputVersion, childKey: slot.childKey,
         } }
       : payload;
+    const task = this.store.notificationIncidents && this.plugins.hasNotificationPolicies() &&
+      payload.kind !== "needs_input" && payload.kind !== "result_ready" ? this.store.getTask(payload.taskId) : undefined;
     this.store.insertNotification({
       notificationId: newId("ntf"),
+      ...(task ? { binding: { inputVersion: task.inputVersion, phase: task.phase } } : {}),
       idempotencyKey: payload.idempotencyKey,
       taskId: payload.taskId,
       attemptId: payload.attemptId ?? null,
@@ -5747,40 +5752,65 @@ export class RouterService {
 
   async flushPendingNotifications(): Promise<void> {
     if (this.plugins.hasDecisionPolicies()) await this.drainChildLifecycle();
-    const pending = this.store.listPendingNotifications();
+    let pending = this.store.listPendingNotifications();
+    if (this.store.notificationIncidents &&
+        (pending.some((row) => row.binding) || this.store.notificationIncidents.hasActive())) {
+      prepareNotificationAttention(this.store, this.plugins, this.nowIso(), this.sendingGuardedNotices);
+      pending = this.store.listPendingNotifications();
+    }
     if (pending.length === 0) return;
     const notifiers = this.plugins.listNotifiers();
     for (const row of pending) {
+      if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
-      if (childReview && (this.sendingChildReviewNotices.has(row.notificationId) ||
+      const guarded = childReview || !!payload.attention;
+      if (guarded && (this.sendingGuardedNotices.has(row.notificationId) ||
           this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
-      if (childReview) this.sendingChildReviewNotices.add(row.notificationId);
+      if (guarded) this.sendingGuardedNotices.add(row.notificationId);
       try {
         if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
           this.store.updateNotificationStatus(row.notificationId, "failed", this.nowIso());
           continue;
         }
+        const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        if (eligibility !== "send") {
+          if (eligibility === "expired") this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
+          continue;
+        }
         if (!notifiers.length) continue;
         let anyFailed = false;
         let stale = false;
+        const receipts = payload.attention ? this.store.notificationIncidents : undefined;
+        const delivered = receipts?.deliveredTo(row.notificationId) ?? [];
+        const recipients = payload.attention && payload.attention.stage !== "escalated" ? payload.details?.deliveredTo : undefined;
         for (const n of notifiers) {
+          if (delivered.includes(n.name) || (Array.isArray(recipients) && !recipients.includes(n.name))) continue;
           // A prior notifier may have awaited while the child changed or permission was revoked.
           if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
             stale = true;
             break;
           }
+          const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+          if (eligibility !== "send") {
+            anyFailed = true;
+            break;
+          }
           try {
             await n.notify(payload);
+            receipts?.markDelivered(row.notificationId, n.name);
           } catch {
             anyFailed = true;
           }
         }
-        if (stale || !anyFailed) {
+        const finalReceipts = Array.isArray(recipients) ? receipts?.deliveredTo(row.notificationId) : undefined;
+        const deliveredToExpectedAudience = !Array.isArray(recipients) ||
+          recipients.every((name) => finalReceipts?.includes(String(name)));
+        if (stale || (!anyFailed && deliveredToExpectedAudience)) {
           this.store.updateNotificationStatus(row.notificationId, stale ? "failed" : "sent", this.nowIso());
         }
       } finally {
-        if (childReview) this.sendingChildReviewNotices.delete(row.notificationId);
+        if (guarded) this.sendingGuardedNotices.delete(row.notificationId);
       }
     }
   }

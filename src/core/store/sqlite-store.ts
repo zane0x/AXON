@@ -17,6 +17,9 @@ import type {
   DeliveredResultRecovery,
   MessageDeliveryState,
   MessageRecord,
+  NotificationBinding,
+  NotificationIncident,
+  NotificationIncidentStore,
   NotificationRecord,
   NotificationStatus,
   Store,
@@ -236,7 +239,23 @@ CREATE TABLE IF NOT EXISTS notifications (
   payload_json TEXT NOT NULL,
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  binding_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_pending
+  ON notifications(created_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS notification_delivery_receipts (
+  notification_id TEXT NOT NULL REFERENCES notifications(notification_id) ON DELETE CASCADE,
+  notifier TEXT NOT NULL,
+  PRIMARY KEY (notification_id, notifier)
+);
+
+CREATE TABLE IF NOT EXISTS notification_incidents (
+  incident_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE CASCADE,
+  record_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS task_triggers (
@@ -299,6 +318,10 @@ export class SqliteStore implements Store {
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("busy_timeout = 5000");
     this.db.exec(SCHEMA_SQL);
+    const notificationCols = this.db.prepare("PRAGMA table_info(notifications)").all() as Array<{ name: string }>;
+    if (!notificationCols.some((col) => col.name === "binding_json")) {
+      this.db.exec("ALTER TABLE notifications ADD COLUMN binding_json TEXT");
+    }
     const eventCols = this.db
       .prepare("PRAGMA table_info(events)")
       .all() as Array<{ name: string }>;
@@ -1082,6 +1105,39 @@ export class SqliteStore implements Store {
 
   // ── Notifications ──────────────────────────────────────────────────────────
 
+  readonly notificationIncidents: NotificationIncidentStore = {
+    hasActive: () => !!this.db.prepare("SELECT 1 FROM notification_incidents LIMIT 1").get(),
+    listActive: () =>
+      (this.db.prepare("SELECT record_json FROM notification_incidents ORDER BY rowid").all() as Array<{ record_json: string }>)
+        .map((row) => JSON.parse(row.record_json) as NotificationIncident),
+    getActive: (taskId) => {
+      const row = this.db.prepare("SELECT record_json FROM notification_incidents WHERE task_id = ?").get(taskId) as
+        { record_json: string } | undefined;
+      return row ? JSON.parse(row.record_json) as NotificationIncident : undefined;
+    },
+    save: (incident) => {
+      this.db.prepare(`
+        INSERT INTO notification_incidents (incident_id, task_id, record_json)
+        VALUES (?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET record_json = excluded.record_json
+      `).run(incident.incidentId, incident.taskId, JSON.stringify(incident));
+    },
+    refreshPending: (id, summary, payloadJson, now) => {
+      this.db.prepare(`
+        UPDATE notifications SET summary = ?, payload_json = ?, updated_at = ?
+        WHERE notification_id = ? AND status = 'pending'
+      `).run(summary, payloadJson, now, id);
+    },
+    deliveredTo: (id) => (this.db.prepare("SELECT notifier FROM notification_delivery_receipts WHERE notification_id = ?")
+      .all(id) as Array<{ notifier: string }>).map((row) => row.notifier),
+    markDelivered: (id, notifier) => {
+      this.db.prepare("INSERT OR IGNORE INTO notification_delivery_receipts (notification_id, notifier) VALUES (?, ?)")
+        .run(id, notifier);
+    },
+    close: (incidentId) => {
+      this.db.prepare("DELETE FROM notification_incidents WHERE incident_id = ?").run(incidentId);
+    },
+  };
+
   getNotificationByIdempotencyKey(
     idempotencyKey: string,
   ): NotificationRecord | undefined {
@@ -1096,8 +1152,8 @@ export class SqliteStore implements Store {
       .prepare(
         `INSERT OR IGNORE INTO notifications (
           notification_id, idempotency_key, task_id, attempt_id,
-          kind, summary, payload_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          kind, summary, payload_json, status, created_at, updated_at, binding_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         r.notificationId,
@@ -1110,6 +1166,7 @@ export class SqliteStore implements Store {
         r.status,
         r.createdAt,
         r.updatedAt,
+        r.binding ? JSON.stringify(r.binding) : null,
       );
   }
 
@@ -1402,6 +1459,7 @@ function mapWorker(row: Record<string, unknown>): WorkerRecord {
 function mapNotification(row: Record<string, unknown>): NotificationRecord {
   return {
     notificationId: String(row.notification_id),
+    ...(row.binding_json == null ? {} : { binding: JSON.parse(String(row.binding_json)) as NotificationBinding }),
     idempotencyKey: String(row.idempotency_key),
     taskId: String(row.task_id),
     attemptId: row.attempt_id == null ? null : String(row.attempt_id),

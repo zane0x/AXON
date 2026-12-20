@@ -209,10 +209,35 @@ export interface ArtifactRecord {
   createdAt: string;
 }
 
-export type NotificationStatus = "pending" | "sent" | "failed";
+export type NotificationStatus = "pending" | "sent" | "failed" | "suppressed";
+
+export interface NotificationBinding {
+  inputVersion: number;
+  phase: string;
+}
+
+export interface NotificationIncident extends NotificationBinding {
+  incidentId: string;
+  taskId: string;
+  firstObservedAt: string;
+  diagnosticKeys: string[];
+}
+
+/** Optionally implemented by stores supporting Router-side notification decisions. */
+export interface NotificationIncidentStore {
+  hasActive(): boolean;
+  listActive(): NotificationIncident[];
+  getActive(taskId: string): NotificationIncident | undefined;
+  save(incident: NotificationIncident): void;
+  close(incidentId: string): void;
+  refreshPending(notificationId: string, summary: string, payloadJson: string, now: string): void;
+  deliveredTo(notificationId: string): readonly string[];
+  markDelivered(notificationId: string, notifier: string): void;
+}
 
 export interface NotificationRecord {
   notificationId: string;
+  binding?: NotificationBinding;
   idempotencyKey: string;
   taskId: string;
   attemptId: string | null;
@@ -505,6 +530,7 @@ export interface Store {
   listArtifactsByTask(taskId: string): ArtifactRecord[];
 
   // Notifications
+  readonly notificationIncidents?: NotificationIncidentStore;
   getNotificationByIdempotencyKey(
     idempotencyKey: string,
   ): NotificationRecord | undefined;

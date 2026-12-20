@@ -200,6 +200,46 @@ export interface NotificationPayload {
   kind: NotificationKind;
   summary: string;
   details?: Record<string, unknown>;
+  /** Actionable notifications share this correlation ID with their recovery update. */
+  attention?: {
+    incidentId: string;
+    stage: "escalated" | "updated" | "recovered";
+  };
+}
+
+export type NotificationSignalKind =
+  | "progress_stall"
+  | "unknown_execution"
+  | "failed_execution"
+  | "dispatch_blocked"
+  | "cancel_unsupported"
+  | "diagnostic";
+
+export interface NotificationSignal {
+  id: string;
+  kind: NotificationSignalKind;
+  summary: string;
+  observedAt: string;
+}
+
+export interface NotificationDecisionContext {
+  /** The current task/phase, not the snapshot that generated a diagnostic. */
+  task: { taskId: string; inputVersion: number; phase: string; status: string };
+  now: string;
+  firstObservedAt: string;
+  /** Only signals that are still relevant to the current task state. */
+  signals: readonly NotificationSignal[];
+}
+
+export type NotificationDecision =
+  | { action: "silent" | "aggregate" }
+  | { action: "escalate"; reason?: string; recommendation?: string; actions?: readonly string[] };
+
+/** Advisory only: this synchronous policy cannot authorize or execute recovery actions. */
+export interface NotificationPolicy {
+  readonly name: string;
+  matches?(context: NotificationDecisionContext): boolean;
+  decide(context: NotificationDecisionContext): NotificationDecision;
 }
 
 /**
@@ -413,6 +453,7 @@ export interface PluginContext {
   registerSource(source: SourceAdapter): void;
   registerWorkPlugin(plugin: WorkPlugin): void;
   registerNotifier(notifier: Notifier): void;
+  registerNotificationPolicy?(policy: NotificationPolicy): void;
   registerDecisionPolicy?(policy: DecisionPolicy): void;
 }
 
