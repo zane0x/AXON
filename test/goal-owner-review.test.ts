@@ -34,7 +34,10 @@ async function start(
     noVerification?: boolean;
     maxCalls?: number;
     childDeadlineMs?: number;
+    childApproval?: boolean;
     ownerRevision?: string;
+    applyApprovalKey?: string;
+    dispatchIntent?: () => string | undefined;
   } = {},
 ) {
   const clock = opts.clock ?? { wall: startTime, mono: 0 };
@@ -59,10 +62,12 @@ async function start(
       ...(opts.noVerification ? { requiresVerification: false } : {}),
       context: { unrelatedOwnerInput: "should not be exposed" }, deliverableSpec: {},
       continuation: { executor: "owner-label", maxCalls: opts.maxCalls ?? 4, decideBefore: new Date(startTime + 60_000).toISOString() },
+      ...(opts.applyApprovalKey !== undefined ? { reworkPolicy: { affinity: "none" as const, maxReworks: 1 } } : {}),
       goalOwner: {
         executor: "owner-label",
         principalId: opts.combinedPrincipal ? verifierPrincipal.principalId : ownerPrincipal.principalId,
         reviewBefore: new Date(startTime + 40_000).toISOString(),
+        ...(opts.applyApprovalKey !== undefined ? { applyAdvice: { approvalKey: opts.applyApprovalKey, useChildApprovalGate: opts.childApproval } } : {}),
       },
     }),
     verifyResult: opts.verify ?? (() => finding),
@@ -88,12 +93,15 @@ async function start(
         name: "legacy-planner",
         decide(context) {
           const common = { expectedInputVersion: context.task.inputVersion, reason: "fixture" };
+          const intent = context.trigger.kind === "user_directive" && opts.dispatchIntent?.();
+          if (intent) return { ...common, action: "dispatch_phase", nextPhase: { phase: "inspect", goal: intent, deliverableSpec: { desired: intent } } };
           if (context.trigger.kind !== "task_created" || context.task.title !== "children") {
             return { ...common, action: "noop" };
           }
           return { ...common, action: "dispatch_children", children: ["child-a", "child-b"].map((key) => ({
             key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {},
             ownerReviewBefore: new Date(startTime + (opts.childDeadlineMs ?? 20_000)).toISOString(),
+            ...(opts.childApproval ? { approvalPrompt: "Approve this child’s bounded work and rework" } : {}),
           })) };
         },
       });
@@ -311,17 +319,18 @@ describe("host-trusted goal review cases (#83 foundation)", () => {
     } finally { env.close(); tmp.cleanup(); }
   });
 
-  it.each(["evidence", "review_expiry", "new_grant"] as const)(
+  it.each(["evidence", "review_expiry", "new_grant", "restored_grant"] as const)(
     "rejects an in-flight owner's proposal when %s changes", async (change) => {
       const tmp = createTempDbPath();
       const clock = { wall: startTime, mono: 0 };
       let resume!: (value: ContinuationProposal) => void;
       const env = await start(tmp.dbPath, {
-        clock, executor: () => new Promise((done) => { resume = done; }),
+        clock, applyApprovalKey: "owner-rework", executor: () => new Promise((done) => { resume = done; }),
       });
       let pending: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
       try {
         const task = await env.admit("root-lease");
+        await env.router.approveTask(task, { approvalKey: "owner-rework" });
         const msg = await env.prepareResult((await env.assignments())[0]);
         pending = env.router.handleWorkerMessage("w", msg);
         await waitUntil(() => !!resume);
@@ -330,6 +339,9 @@ describe("host-trusted goal review cases (#83 foundation)", () => {
         } else if (change === "review_expiry") {
           clock.wall += 40_001;
           clock.mono += 40_001;
+        } else if (change === "restored_grant") {
+          env.router.revokePermission(task, { approvalKeys: ["owner-rework"] });
+          await env.router.approveTask(task, { approvalKey: "owner-rework" });
         } else {
           env.store.updateTask(task, { approvedKeysJson: '["new-operator-grant"]' });
         }
@@ -339,6 +351,7 @@ describe("host-trusted goal review cases (#83 foundation)", () => {
         expect(env.router.describeGoalOwner(task).goalOwner?.latestCase?.current).toBe(false);
         expect(env.store.continuation.countContinuationCalls(task)).toBe(1);
         expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+        expect(env.store.countAppliedReworks(task)).toBe(0);
       } finally {
         resume?.({ action: "noop", reason: "done", expectedInputVersion: 1 });
         await pending;
@@ -397,5 +410,223 @@ describe("host-trusted goal review cases (#83 foundation)", () => {
       env.close();
       tmp.cleanup();
     }
+  });
+});
+
+describe("trusted owner advice application", () => {
+  const approvalKey = "owner-rework";
+  it.each([undefined, "other"] as const)("fails closed without the exact per-target grant (%s)", async (grant) => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey });
+    try {
+      const task = await env.admit("guarded-approval");
+      if (grant) await env.router.approveTask(task, { approvalKey: grant });
+      const result = await env.prepareResult((await env.assignments())[0]);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.calls).toHaveLength(0);
+      expect(env.store.countAppliedReworks(task)).toBe(0);
+      expect(env.store.getTask(task)).toMatchObject({ status: "VERIFYING", inputVersion: 1 });
+      expect(env.store.continuation.getContinuationRecovery(task)?.action.kind).toBe("review_existing_permissions");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("does not admit a blank application key", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: " " });
+    try {
+      await expect(env.admit("bad-key")).rejects.toThrow("approval key must be nonblank");
+      expect(env.store.listTasks()).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("debits one same-goal rework without changing scope or the independent finding", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey });
+    try {
+      const task = await env.admit("rework-once");
+      await env.router.approveTask(task, { approvalKey });
+      const original = (await env.assignments())[0];
+      const result = await env.prepareResult(original);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.handleWorkerMessage("w", result);
+      const next = (await env.assignments()).find((assignment) => assignment.packet.attemptId !== original.packet.attemptId)!;
+      expect(next.packet).toMatchObject({ taskId: task, inputVersion: 2, authScope: original.packet.authScope, phase: original.packet.phase });
+      expect(next.packet.context).not.toHaveProperty("childReviewRework");
+      expect(next.packet.context).not.toHaveProperty("evidence");
+      expect(JSON.parse(env.store.getAttempt(result.attemptId)!.verificationJson!)).toMatchObject(finding);
+      expect(env.router.describeGoalOwner(task).goalOwner?.latestCase?.status).toBe("advice_applied");
+      await env.router.handleWorkerMessage("w", await env.prepareResult(next));
+      expect(env.store.countAppliedReworks(task)).toBe(1);
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(2);
+      expect(env.calls).toHaveLength(1);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["revoke", "expire"] as const)("does not expose a persisted reservation after %s", async (change) => {
+    const tmp = createTempDbPath();
+    const clock = { wall: startTime, mono: 0 };
+    const opts = { applyApprovalKey: approvalKey, clock };
+    const env = await start(tmp.dbPath, opts);
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      const task = await env.admit("restart-handoff");
+      await env.router.approveTask(task, { approvalKey });
+      const original = (await env.assignments())[0];
+      await env.router.handleWorkerMessage("w", await env.prepareResult(original));
+      const queued = env.store.listAttemptsByTask(task).find((attempt) => attempt.attemptId !== original.packet.attemptId)!;
+      expect(env.store.getChildDispatchExposure(queued.attemptId)).toBe(false);
+      if (change === "revoke") {
+        env.router.revokePermission(task, { approvalKeys: [approvalKey] });
+        await env.router.approveTask(task, { approvalKey }); // Revocation cannot renew a captured application.
+      } else { clock.wall += 40_000; clock.mono += 40_000; }
+      restarted = await start(tmp.dbPath, opts);
+      await restarted.router.startupRecovery();
+      expect(await restarted.assignments()).toHaveLength(0);
+      expect(restarted.store.getAttempt(queued.attemptId)?.status).toBe("CANCELLED");
+      expect(restarted.store.countAppliedReworks(task)).toBe(1);
+      expect(restarted.store.continuation.countContinuationCalls(task)).toBe(1);
+      expect(restarted.calls).toHaveLength(0);
+    } finally { restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+
+  it("will not hand off stale original instructions on a newer goal input", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey });
+    try {
+      const task = await env.admit("superseded-queue");
+      await env.router.approveTask(task, { approvalKey });
+      const original = (await env.assignments())[0];
+      await env.router.handleWorkerMessage("w", await env.prepareResult(original));
+      const queued = env.store.listAttemptsByTask(task).find((attempt) => attempt.attemptId !== original.packet.attemptId)!;
+      expect(env.store.getChildDispatchExposure(queued.attemptId)).toBe(false);
+      env.store.updateTask(task, { inputVersion: 3 });
+      const sent = await env.assignments();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].packet.inputVersion).toBe(3);
+      expect(sent[0].packet.context).not.toHaveProperty("reworkInstructions");
+      expect(sent[0].packet.context.reworkHistory).toEqual([]);
+      expect(env.store.getTask(task)?.contextJson).toContain("Inspect another public sample");
+      expect(env.store.getAttempt(queued.attemptId)?.status).toBe("CANCELLED");
+      expect(env.store.countAppliedReworks(task)).toBe(1);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("only applies to the exact approved child and leaves a sibling untouched", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey, childApproval: true });
+    try {
+      const parent = await env.admit("children");
+      await env.router.approveTask(parent, { approvalKey });
+      const [a, b] = env.store.listChildSlots(parent, 1);
+      await env.router.approveTask(a.taskId, { approvalKey: a.approvalKey! });
+      const first = await env.assignments();
+      expect(first.map((item) => item.packet.taskId)).toEqual([a.taskId]);
+      await env.router.handleWorkerMessage("w", await env.prepareResult(first[0]));
+      const second = (await env.assignments()).find((item) => item.packet.attemptId !== first[0].packet.attemptId);
+      expect(second?.packet).toMatchObject({ taskId: a.taskId, inputVersion: 2, authScope: first[0].packet.authScope });
+      expect(env.store.countAppliedReworks(parent)).toBe(0);
+      expect(env.store.countAppliedReworks(a.taskId)).toBe(1);
+      expect(env.store.listAttemptsByTask(b.taskId)).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("never revives queued advice after authorized same-phase intent changes and restoration", async () => {
+    const tmp = createTempDbPath();
+    let intent: string | undefined;
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey, dispatchIntent: () => intent });
+    try {
+      const task = await env.admit("original-intent");
+      await env.router.approveTask(task, { approvalKey });
+      const result = await env.prepareResult((await env.assignments())[0]);
+      env.store.upsertWorker({ ...env.store.getWorker("w")!, online: false });
+      await env.router.handleWorkerMessage("w", result);
+      const queued = env.store.getTask(task)!;
+      expect(queued).toMatchObject({ inputVersion: 2, status: "OPEN", phase: "inspect" });
+      intent = "changed-intent";
+      await env.router.approveTask(task, { approvalKey });
+      expect(env.store.getTask(task)?.goal).toBe("changed-intent");
+      intent = "original-intent";
+      await env.router.approveTask(task, { approvalKey });
+      // Restore the exact original deliverable too so only the durable monotonic revision differs.
+      env.store.updateTask(task, { deliverableSpecJson: queued.deliverableSpecJson });
+      expect(env.store.getTask(task)).toMatchObject({ inputVersion: 2, phase: "inspect", goal: queued.goal,
+        deliverableSpecJson: queued.deliverableSpecJson, authScopeJson: queued.authScopeJson });
+      expect(await env.assignments()).toHaveLength(0);
+      expect(env.store.countAppliedReworks(task)).toBe(1);
+      expect(env.store.continuation.getContinuationRecovery(task)?.action.kind).toBe("review_existing_permissions");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("does not advance a reserved owner attempt before durable handoff", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey });
+    try {
+      const taskId = await env.admit("worker-message-order");
+      await env.router.approveTask(taskId, { approvalKey });
+      const first = (await env.assignments())[0];
+      const result = await env.prepareResult(first);
+      await env.router.handleWorkerMessage("w", result);
+      const reserved = env.store.listAttemptsByTask(taskId).find((attempt) => attempt.attemptId !== first.packet.attemptId)!;
+      const { attemptId, dispatchedInputVersion: inputVersion } = reserved;
+      const assign = env.store.listMessagesByTask(taskId).find((row) => row.attemptId === attemptId && row.msgType === "attempt.assign")!;
+      expect(env.store.getChildDispatchExposure(attemptId)).toBe(false);
+      const early = [
+        { ...envelope(), type: "attempt.accept" as const, taskId, attemptId, accepted: true, inReplyTo: assign.messageId },
+        { ...envelope(), type: "attempt.status" as const, taskId, attemptId, kind: "progress" as const, summary: "Early" },
+        { ...result, ...envelope(), attemptId, inputVersion },
+      ];
+      for (const message of early) {
+        expect(await env.router.handleWorkerMessage("w", message)).toMatchObject({ stage: "rejected" });
+      }
+      expect(env.store.getAttempt(attemptId)).toMatchObject({ status: "DISPATCHING", acceptedInputVersion: 0, resultJson: null, verificationJson: null });
+      expect(env.store.getMessage(assign.messageId)?.deliveryState).toBe("pending");
+      expect(await env.assignments()).toEqual([expect.objectContaining({ packet: expect.objectContaining({ attemptId }) })]);
+      expect(env.store.getChildDispatchExposure(attemptId)).toBe(true);
+      for (const message of early) {
+        expect(await env.router.handleWorkerMessage("w", message)).toMatchObject({ stage: "processed" });
+      }
+      expect(env.store.getAttempt(attemptId)?.status).toBe("COMPLETED");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("applies a recovered proposal without calling the owner again", async () => {
+    const tmp = createTempDbPath();
+    let release!: (value: ContinuationProposal) => void;
+    const opts = { applyApprovalKey: approvalKey };
+    const env = await start(tmp.dbPath, { ...opts, executor: () => new Promise((done) => { release = done; }) });
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    let work: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
+    try {
+      const task = await env.admit("cached-apply");
+      await env.router.approveTask(task, { approvalKey });
+      work = env.router.handleWorkerMessage("w", await env.prepareResult((await env.assignments())[0]));
+      await waitUntil(() => !!release);
+      const proposal: ContinuationProposal = { action: "rework", expectedInputVersion: 1, reason: "saved", reworkInstructions: "Inspect a synthetic sample" };
+      expect(env.store.continuation.markContinuationReturned(env.store.goalOwners.getLatestCase(task)!.triggerId, JSON.stringify(proposal))).toBe(true);
+      restarted = await start(tmp.dbPath, opts);
+      await restarted.router.startupRecovery();
+      release(proposal);
+      await work;
+      expect(restarted.calls).toHaveLength(0);
+      expect(restarted.store.countAppliedReworks(task)).toBe(1);
+      expect(restarted.store.getTask(task)?.inputVersion).toBe(2);
+    } finally { release?.({ action: "noop", reason: "cleanup", expectedInputVersion: 1 }); await work; restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+
+  it("records an applied no-op as wait without self-renewal", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { applyApprovalKey: approvalKey,
+      executor: (input) => ({ action: "noop", reason: "Wait", expectedInputVersion: input.inputVersion }) });
+    try {
+      const task = await env.admit("stop");
+      await env.router.approveTask(task, { approvalKey });
+      const result = await env.prepareResult((await env.assignments())[0]);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.tickSupervisor();
+      expect(env.store.continuation.getContinuationRecovery(task)?.action).toMatchObject({ kind: "await_verified_progress", reason: "explicit_wait" });
+      expect(env.store.getTask(task)).toMatchObject({ status: "VERIFYING", inputVersion: 1 });
+      expect(env.store.countAppliedReworks(task)).toBe(0);
+      expect(env.calls).toHaveLength(1);
+    } finally { env.close(); tmp.cleanup(); }
   });
 });

@@ -128,6 +128,8 @@ export interface GoalOwnerBinding {
   principalId: string;
   /** Exclusive RFC 3339 deadline for the inherited review lease. */
   reviewBefore: string;
+  /** Exact pre-approved key on the target goal; omission keeps advice read-only. */
+  applyAdvice?: { approvalKey: string; useChildApprovalGate?: boolean };
 }
 
 export interface ContinuationExecutorInput {

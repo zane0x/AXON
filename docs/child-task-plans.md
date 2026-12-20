@@ -552,8 +552,27 @@ A wake uses the existing durable root invocation budget, snapshot checks
 and no-blind-replay recovery. Unknown Worker outcomes, approval stops,
 expired leases, changed authority/evidence, and changed host registration
 fail closed. A saved owned proposal can recover without another invocation.
-The result is **advice only**, visible under the owning task's
-`goalOwner.latestCase`. A rework suggestion does not open or authorize a
-Worker attempt, spend a rework round, approve anything, or verify a
-deliverable. Applying advice, arbitration, notifications, and handing
-unresolved disputes upward are deliberately out of scope.
+The default result is **advice only**, visible under the owning task's
+`goalOwner.latestCase`. It does not queue Worker work or consume a rework.
+
+Trusted admission can explicitly set `goalOwner.applyAdvice: { approvalKey }`.
+The exact nonblank key must already be approved on the reviewed goal when the
+case is captured and remain valid. Children are advisory-only unless the
+trusted root also sets `useChildApprovalGate: true`, in which case each reviewed
+child must have and approve its own Router-generated child gate; the parent's
+key never counts. The child prompt should communicate that it also allows
+bounded rework. Grants, scope, and ordinary ancestor controls are never changed by the
+owner. Missing or mismatched grants stop the action, and new approval doesn't
+revive a previously captured case.
+
+Only the Router can apply the saved proposal. It atomically consumes the case
+and either queues same-goal, same-phase rework under the unchanged scope or
+records a no-op wait. Rework spends one existing round and advances the goal's
+input version; it cannot verify the deliverable or rewrite the original
+opinion. Before Worker handoff the Router still checks the exact authority,
+original result and evidence, bound principals, approved scope and deadline.
+A blocked unexposed reservation is retired without replaying the owner or
+refunding the round. Exposed execution remains governed by existing Worker
+reconciliation. The task view marks accepted actions as `advice_applied`.
+No external review label, arbitration, notification, or parent escalation is
+part of this application flow.

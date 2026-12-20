@@ -311,6 +311,10 @@ CREATE TABLE IF NOT EXISTS task_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
 
+CREATE TABLE IF NOT EXISTS goal_owner_authority (
+  task_id TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS goal_owner_bindings (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
   binding_json TEXT NOT NULL
@@ -1254,6 +1258,12 @@ export class SqliteStore implements Store {
   }
 
   readonly goalOwners: GoalOwnerStore = {
+    authorityRevision: (taskId) => (this.db.prepare("SELECT revision FROM goal_owner_authority WHERE task_id = ?")
+      .get(taskId) as { revision: number } | undefined)?.revision ?? 0,
+    advanceAuthorityRevision: (taskId) => {
+      this.db.prepare(`INSERT INTO goal_owner_authority (task_id, revision) VALUES (?, 1)
+        ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1`).run(taskId);
+    },
     setBinding: (taskId, owner) => {
       this.db.prepare("INSERT INTO goal_owner_bindings VALUES (?, ?)").run(taskId, JSON.stringify(owner));
     },
@@ -1301,14 +1311,15 @@ export class SqliteStore implements Store {
     getContinuationCall: (triggerId) =>
       this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE trigger_id = ?")
         .get(triggerId) as ContinuationCallRecord | undefined,
-    findUnresolvedContinuation: (snapshot) => this.db.prepare(`
+    findUnresolvedContinuation: (snapshot, exceptTriggerId) => this.db.prepare(`
       SELECT ${continuationColumns} FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
         AND input_version = @inputVersion AND snapshot_sha256 = @snapshotSha256
+        AND (@exceptTriggerId IS NULL OR trigger_id <> @exceptTriggerId)
         AND (state IN ('reserved', 'reconcile_pending') OR
           (state = 'returned' AND EXISTS (
             SELECT 1 FROM task_triggers AS t WHERE t.trigger_id = continuation_calls.trigger_id AND t.status = 'PENDING'
           ))) LIMIT 1
-    `).get(snapshot) as ContinuationCallRecord | undefined,
+    `).get({ ...snapshot, exceptTriggerId: exceptTriggerId ?? null }) as ContinuationCallRecord | undefined,
     reserveContinuationCall: (call) => {
       this.db.prepare(`INSERT INTO continuation_calls (
         trigger_id, task_id, root_task_id, input_version, attempt_id, snapshot_sha256,

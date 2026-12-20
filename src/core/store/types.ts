@@ -418,7 +418,7 @@ export interface ContinuationStore {
   observeContinuationClock(taskId: string, observedMs: number): void;
   countContinuationCalls(rootTaskId: string, state?: ContinuationCallRecord["state"]): number;
   getContinuationCall(triggerId: string): ContinuationCallRecord | undefined;
-  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): ContinuationCallRecord | undefined;
+  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">, exceptTriggerId?: string): ContinuationCallRecord | undefined;
   reserveContinuationCall(call: ContinuationCallRecord): void;
   markContinuationReturned(triggerId: string, proposalJson: string): boolean;
   markContinuationReconcilePending(triggerId: string): void;
@@ -454,6 +454,8 @@ export interface GoalReviewCase {
 }
 
 export interface GoalOwnerStore {
+  authorityRevision(taskId: string): number;
+  advanceAuthorityRevision(taskId: string): void;
   setBinding(taskId: string, owner: GoalOwnerRecord): void;
   getBinding(taskId: string): GoalOwnerRecord | undefined;
   insertCase(reviewCase: GoalReviewCase): void;

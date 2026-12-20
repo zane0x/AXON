@@ -257,6 +257,10 @@ const GoalOwnerBindingSchema = z.object({
   executor: z.string().min(1).max(128),
   principalId: z.string().min(1).max(128),
   reviewBefore: OwnerReviewDeadlineSchema,
+  applyAdvice: z.object({
+    approvalKey: z.string().min(1).max(128).refine((key) => key.trim() === key, "approval key must be nonblank and exact"),
+    useChildApprovalGate: z.boolean().optional(),
+  }).strict().optional(),
 }).strict();
 
 const ContinuationProposalSchema = z.discriminatedUnion("action", [
@@ -1454,8 +1458,10 @@ export class RouterService {
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
         if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot))) continue;
+        const target = this.store.getTask(row.taskId);
+        if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
-            !this.canDeliverChildAssignment(row.taskId) ||
+            !this.canDeliverChildAssignment(row.taskId, assign.packet) ||
             !this.canDeliverPinnedReworkAssignment(msg.workerId, assign.packet) ||
             !this.workerCanExposeChildDispatch(msg.workerId, row.taskId)) continue;
         this.store.setChildDispatchExposure(row.attemptId, true);
@@ -1542,7 +1548,7 @@ export class RouterService {
           const att = this.store.getAttempt(row.attemptId);
           if (
             !att ||
-            !this.canDeliverChildAssignment(att.taskId) ||
+            !this.canDeliverChildAssignment(att.taskId, assign.packet) ||
             !this.canDeliverPinnedReworkAssignment(workerId, assign.packet) ||
             att.status !== "DISPATCHING" ||
             queryPendingAttempts.has(att.attemptId)
@@ -1550,7 +1556,8 @@ export class RouterService {
             continue;
           }
           const slot = this.store.getChildSlot(att.taskId);
-          if (slot && this.childPlanStartBefore(slot)) {
+          const target = this.store.getTask(att.taskId);
+          if ((slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion))) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
             continue;
@@ -1599,7 +1606,7 @@ export class RouterService {
           const unexposed = this.store.getChildDispatchExposure(att.attemptId) === false;
           const assignPacket = (JSON.parse(row.payloadJson) as AttemptAssignMessage).packet;
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
-              !this.canDeliverChildAssignment(att.taskId) ||
+              !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
           if (unexposed) this.store.setChildDispatchExposure(att.attemptId, true);
           if (row.deliveryState === "pending") {
@@ -1750,6 +1757,7 @@ export class RouterService {
     const outboundToPush: RouterToWorkerMessage[] = [];
 
     for (const att of activeAttempts) {
+      if (this.ownerReworkUnexposed(att)) continue;
       if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE") {
         continue;
       }
@@ -1924,6 +1932,15 @@ export class RouterService {
         };
       }
 
+      if (msg.type === "message.ack") {
+        const target = this.store.getMessage(msg.targetMessageId);
+        const attempt = target?.attemptId && this.store.getAttempt(target.attemptId);
+        if (target?.direction === "outbound" && target.msgType === "attempt.assign" &&
+            target.workerId === workerId && attempt && this.ownerReworkUnexposed(attempt)) {
+          return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+            targetMessageId: msg.messageId, stage: "rejected", detail: "owner rework was not handed off" };
+        }
+      }
       const attemptId =
         "attemptId" in msg ? msg.attemptId : undefined;
       const msgTaskId: string | null =
@@ -1969,6 +1986,10 @@ export class RouterService {
             stage: "rejected",
             detail: "attempt belongs to another worker",
           };
+        }
+        if (this.ownerReworkUnexposed(att)) {
+          return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+            targetMessageId: msg.messageId, stage: "rejected", detail: "owner rework was not handed off" };
         }
         taskId = att.taskId;
         const terminalAttempt = this.toRouterTerminalAttempt(att, workerId, msgTaskId);
@@ -2937,6 +2958,8 @@ export class RouterService {
           msg.attemptId, msg, "rejected", detail, now);
         return { ack: ack("rejected", detail) };
       }
+
+      if (this.ownerReworkUnexposed(att)) return { ack: ack("rejected", "owner rework was not handed off") };
 
       const alreadyRecorded =
         this.classifyByResultIdentityTx(
@@ -4649,7 +4672,10 @@ export class RouterService {
           throw new Error("child may only tighten the inherited goal-owner review deadline");
         }
         const owner = parentOwner && { ...parentOwner, ...(before ? { reviewBefore: before } : {}) };
-        if (owner) effectiveOwners.set(node.path, owner);
+        if (owner) {
+          if (!owner.applyAdvice?.useChildApprovalGate) delete owner.applyAdvice;
+          effectiveOwners.set(node.path, owner);
+        }
         for (const ref of node.dependsOn) {
           if (ref.startsWith("task:")) this.validateExternalDependency(parent, ref);
         }
@@ -4930,10 +4956,77 @@ export class RouterService {
     return !!caps && alreadyExposed < caps.maxConcurrency;
   }
 
-  private canDeliverChildAssignment(taskId: string): boolean {
+  private queuedOwnerRework(task: TaskRecord, inputVersion = task.inputVersion): TaskDecisionRecord | undefined {
+    if (!this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice) return undefined;
+    return this.store.listDecisionsByTask(task.taskId).find((entry) => entry.status === "applied" &&
+      entry.proposedAction === "rework" && entry.triggerKind === "goal_owner_review" &&
+      entry.inputVersion + 1 === inputVersion && entry.actionKey === `goal_owner_apply:${entry.triggerId}`);
+  }
+
+  private ownerReworkUnexposed(attempt: AttemptRecord): boolean {
+    if (this.store.getChildDispatchExposure(attempt.attemptId) === true) return false;
+    const task = this.store.getTask(attempt.taskId);
+    return !!task && !!this.queuedOwnerRework(task, attempt.dispatchedInputVersion);
+  }
+
+  private ownerReworkDispatchBlocker(task: TaskRecord, applied: TaskDecisionRecord): string | undefined {
+    const lease = this.store.goalOwners?.getCase(applied.triggerId);
+    const { dispatch } = safeParseJson<{ dispatch?: { authority: string; before: number } }>(applied.payloadJson, {});
+    const config = this.continuationConfig(task.taskId);
+    const recovery = this.store.continuation?.getContinuationRecovery(task.taskId);
+    if (recovery?.triggerId === applied.triggerId && recovery.inputVersion === task.inputVersion) {
+      if (recovery.action.kind === "review_existing_permissions") return "continuation_not_authorized";
+      if (recovery.action.kind === "review_goal" && recovery.action.reason === "deadline") return "continuation_deadline";
+    }
+    if (!dispatch || !config || !lease?.owner.applyAdvice ||
+        !isDeepStrictEqual(this.store.goalOwners?.getBinding(task.taskId), lease.owner) ||
+        dispatch.authority !== this.goalReviewAuthorityBinding(task) ||
+        !this.dynamicDispatchAuthorized(task)) return "continuation_not_authorized";
+    const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    const executor = this.plugins.getContinuationExecutor(lease.owner.executor);
+    const verifier = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+    const owner = executor && this.plugins.getTrustedOwnerPrincipal(executor);
+    const result = this.store.getAttempt(lease.attemptId);
+    if (!isDeepStrictEqual(verifier, lease.verifier) || owner?.principalId !== lease.owner.principalId ||
+        owner?.revision !== lease.owner.revision || !result || result.taskId !== task.taskId ||
+        crypto.createHash("sha256").update(JSON.stringify([result.resultJson, result.verificationJson])).digest("hex") !== lease.snapshotSha256 ||
+        crypto.createHash("sha256").update(result.evidenceJson).digest("hex") !== lease.evidenceSha256) return "continuation_not_authorized";
+    return this.continuationNow(config.rootTaskId) >= dispatch.before ? "continuation_deadline" : undefined;
+  }
+
+  private blockQueuedOwnerReworkTx(task: TaskRecord, applied: TaskDecisionRecord, reason: string, now: string): void {
+    const recovery = this.continuationRecoveryAction(task, reason, applied.triggerId);
+    if (recovery && this.store.continuation?.getContinuationRecovery(task.taskId)?.triggerId !== applied.triggerId) {
+      this.recordContinuationRecovery(task, recovery, now, applied.triggerId);
+    }
+  }
+
+  private retireBlockedOwnerReworkReservationsTx(now: string): void {
+    for (const attempt of this.store.listAttemptsByStatuses(["DISPATCHING"])) {
+      if (this.store.getChildDispatchExposure(attempt.attemptId) !== false) continue;
+      const task = this.store.getTask(attempt.taskId);
+      if (!task || task.activeAttemptId !== attempt.attemptId) continue;
+      const rework = this.queuedOwnerRework(task, attempt.dispatchedInputVersion);
+      const reason = rework && this.ownerReworkDispatchBlocker(task, rework);
+      if (!rework || !reason) continue;
+      this.blockQueuedOwnerReworkTx(task, rework, reason, now);
+      this.store.updateAttempt(attempt.attemptId, { status: "CANCELLED", error: reason, updatedAt: now });
+      for (const message of this.store.listPendingOutboundMessages(attempt.workerId)) {
+        if (message.msgType === "attempt.assign" && message.attemptId === attempt.attemptId) {
+          this.store.updateMessageDelivery(message.messageId, "rejected", reason, now);
+        }
+      }
+      this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+    }
+  }
+
+  private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
+    const task = this.store.getTask(taskId);
+    const rework = task && this.queuedOwnerRework(task, packet?.inputVersion);
+    if (task && rework && ((packet && (task.inputVersion !== packet.inputVersion ||
+        task.activeAttemptId !== packet.attemptId)) || this.ownerReworkDispatchBlocker(task, rework))) return false;
     const slot = this.store.getChildSlot(taskId);
     if (!slot) return true;
-    const task = this.store.getTask(taskId);
     return !!task && task.status !== "CANCELLED" && this.childBlockers(task, slot).length === 0 &&
       !this.childStartWindowClosed(this.childPlanStartBefore(slot));
   }
@@ -5399,7 +5492,7 @@ export class RouterService {
     for (const task of openTasks) {
       const slot = this.store.getChildSlot(task.taskId);
       if (!slot || this.isPlanningNode(task.taskId) || !this.plugins.getWorkPlugin(task.pluginName)?.rankReadyChildren ||
-          this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length ||
+          this.queuedOwnerRework(task) || this.childBlockers(task, slot).length || this.childPlanNewDispatchBlockers(slot).length ||
           this.pinnedReworkBlocked(task)) continue;
       // Only replace these same-plan ready positions, never positions owned by other plans or ordinary tasks.
       let group = byParent.get(slot.parentTaskId);
@@ -5485,6 +5578,7 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      this.retireBlockedOwnerReworkReservationsTx(now);
       this.retireStaleDynamicReservationsTx(now);
       this.retireStalePinnedReservationsTx(now);
       this.completeVerifiedParentsTx(now);
@@ -5519,6 +5613,12 @@ export class RouterService {
         const task = pick?.task ?? queued;
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
         if (this.isPlanningNode(task.taskId)) continue; // planning nodes never reach a Worker
+        const ownerRework = this.queuedOwnerRework(task);
+        const ownerBlocker = ownerRework && this.ownerReworkDispatchBlocker(task, ownerRework);
+        if (ownerRework && ownerBlocker) {
+          this.blockQueuedOwnerReworkTx(task, ownerRework, ownerBlocker, now);
+          continue;
+        }
         const slot = this.store.getChildSlot(task.taskId);
         const requiredDynamic = this.requiredDynamicResources(task);
         if (requiredDynamic.length && !this.dynamicDispatchAuthorized(task)) continue;
@@ -5572,13 +5672,28 @@ export class RouterService {
         }
 
         const attemptId = newId("att");
+        const dispatchContext = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+        if (this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice) {
+          const staleOwner = this.store.listDecisionsByTask(task.taskId).filter((entry) =>
+            entry.status === "applied" && entry.proposedAction === "rework" &&
+            entry.inputVersion + 1 < task.inputVersion && entry.actionKey === `goal_owner_apply:${entry.triggerId}`);
+          const staleCases = new Set(staleOwner.map((entry) => entry.triggerId));
+          if (!ownerRework && staleOwner.some((entry) =>
+            safeParseJson<{ advice?: { reworkInstructions?: string } }>(entry.payloadJson, {}).advice?.reworkInstructions ===
+              dispatchContext.reworkInstructions)) delete dispatchContext.reworkInstructions;
+          if (staleCases.size && Array.isArray(dispatchContext.reworkHistory)) {
+            dispatchContext.reworkHistory = dispatchContext.reworkHistory.filter((item: unknown) =>
+              !(item && typeof item === "object" && "ownerCaseId" in item &&
+                typeof item.ownerCaseId === "string" && staleCases.has(item.ownerCaseId)));
+          }
+        }
         const packet: TaskPacket = {
           taskId: task.taskId,
           attemptId,
           inputVersion: task.inputVersion,
           phase: task.phase,
           goal: task.goal,
-          context: safeParseJson<Record<string, unknown>>(task.contextJson, {}),
+          context: dispatchContext,
           authScope: safeParseJson(task.authScopeJson, {
             mode: "read_only",
             allowedResources: [],
@@ -5632,7 +5747,8 @@ export class RouterService {
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (requiredDynamic.length || binding?.mode === "pinned" || (control && (control.limits.maxConcurrent !== undefined ||
+        if (requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
+            (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
           this.store.recordChildDispatch(attemptId);
         }
@@ -5682,6 +5798,7 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      this.retireBlockedOwnerReworkReservationsTx(now);
       const continuationStore = this.store.continuation;
       for (const call of continuationStore?.listExpiredContinuationReservations(this.continuationNow()) ?? []) {
         const task = this.store.getTask(call.taskId);
@@ -5862,7 +5979,7 @@ export class RouterService {
   ): boolean {
     if (!this.transport) return false;
     if (msg.type === "attempt.assign") {
-      if (!this.canDeliverChildAssignment(msg.packet.taskId)) return false;
+      if (!this.canDeliverChildAssignment(msg.packet.taskId, msg.packet)) return false;
       if (!this.canDeliverPinnedReworkAssignment(workerId, msg.packet)) return false;
       const required = msg.packet.requiredDynamicResources ?? [];
       if (required.length) {
@@ -6170,6 +6287,11 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (this.store.goalOwners?.getBinding(taskId)?.applyAdvice &&
+          (JSON.stringify(approvedKeys) !== task.approvedKeysJson || nextGateJson !== task.approvalGateJson ||
+            (req.grantActions?.length ?? 0) > 0)) {
+        this.store.goalOwners.advanceAuthorityRevision(taskId);
+      }
       if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       const trigger = this.enqueueTriggerTx(
         taskId,
@@ -6265,6 +6387,20 @@ export class RouterService {
         updatedAt: now,
       });
 
+      if (this.store.goalOwners?.getBinding(taskId)?.applyAdvice &&
+          (JSON.stringify(revokedActions) !== task.revokedActionsJson || JSON.stringify(filteredKeys) !== task.approvedKeysJson)) {
+        this.store.goalOwners.advanceAuthorityRevision(taskId);
+        const targets = [taskId, ...this.descendantChildSlots(taskId, task.inputVersion).map((slot) => slot.taskId)];
+        for (const target of targets) {
+          const current = this.store.getTask(target);
+          const queued = current && this.queuedOwnerRework(current);
+          if (!current || !queued || (current.activeAttemptId &&
+              this.store.getChildDispatchExposure(current.activeAttemptId) !== false)) continue;
+          const blocker = this.ownerReworkDispatchBlocker(current, queued);
+          if (blocker) this.blockQueuedOwnerReworkTx(current, queued, blocker, now);
+        }
+        this.retireBlockedOwnerReworkReservationsTx(now);
+      }
       if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       return {
         task: this.store.getTask(taskId)!,
@@ -7504,12 +7640,13 @@ export class RouterService {
     if (saved.action.kind === "inspect_indeterminate_call" &&
         !this.isCurrentIndeterminateCall(task, saved.action.triggerId)) return undefined;
     if (saved.action.kind === "review_existing_permissions" && saved.triggerId) {
+      if (this.queuedOwnerRework(task)?.triggerId === saved.triggerId) return saved;
       const trigger = this.store.getTriggerById?.(saved.triggerId);
       if (trigger) {
         const review = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix);
         const payload = review ? safeParseJson<{ source?: string }>(trigger.payloadJson, {}) : undefined;
         if (this.continuationGlobalBlocker(task, this.buildDecisionPolicyContext(trigger, task),
-            review ? payload?.source ?? "" : null, this.nowFn().getTime()) !== "continuation_not_authorized") return undefined;
+            review ? payload?.source ?? "" : null, this.nowFn().getTime(), trigger.kind === "goal_owner_review") !== "continuation_not_authorized") return undefined;
       }
     }
     return saved;
@@ -7567,6 +7704,13 @@ export class RouterService {
     if ((rework?.reworkBefore !== undefined && now >= Date.parse(rework.reworkBefore)) ||
         (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot), now))) return "continuation_deadline";
     if (rework?.remaining === 0) return "continuation_budget_exhausted";
+    const application = ownerCase && this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice;
+    const exactApproval = application && (slot ? application.useChildApprovalGate && slot.approvalKey : application.approvalKey);
+    if (application && (!exactApproval || !safeParseJson<string[]>(task.approvedKeysJson, []).includes(exactApproval) ||
+        this.childSlotChain(task.taskId).some((link) => {
+          const ancestor = this.store.getTask(link.parentTaskId);
+          return !ancestor || this.childReviewPermissionBlockers(task, ancestor).length > 0;
+        }))) return "continuation_not_authorized";
     const ownerChild = ownerCase && slot;
     const reviewBlockers = ownerChild ? [
       ...this.childBlockers(task, slot),
@@ -7737,6 +7881,8 @@ export class RouterService {
     return crypto.createHash("sha256").update(JSON.stringify(nodes.map((node) => node && [
       node.taskId, node.inputVersion, node.phase, node.authScopeJson, node.requiredResourcesJson,
       node.requiredCapabilitiesJson, node.approvalGateJson, node.approvedKeysJson, node.revokedActionsJson,
+      ...(this.store.goalOwners?.getBinding(node.taskId)?.applyAdvice ?
+        [node.title, node.goal, node.deliverableSpecJson, this.store.goalOwners.authorityRevision(node.taskId)] : []),
     ]))).digest("hex");
   }
 
@@ -7783,6 +7929,34 @@ export class RouterService {
     return trigger;
   }
 
+  private queueReworkTx(
+    task: TaskRecord, instructions: string, reason: string, now: string,
+    opts: { strategy?: ContinuationProgressRecord; prior?: AttemptRecord; advanceInput: boolean; ownerCaseId?: string;
+      review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
+  ): void {
+    const context = safeParseJson<Record<string, unknown>>(task.contextJson, {});
+    const history = Array.isArray(context.reworkHistory) ? [...context.reworkHistory] : [];
+    history.push({ instructions, reason, at: now, ...(opts.strategy ? { strategyId: opts.strategy.selected } : {}),
+      ...(opts.ownerCaseId ? { ownerCaseId: opts.ownerCaseId } : {}) });
+    const inputVersion = task.inputVersion + (opts.advanceInput ? 1 : 0);
+    this.store.updateTask(task.taskId, {
+      contextJson: JSON.stringify({ ...context, reworkInstructions: instructions, reworkHistory: history,
+        ...(opts.review ? { childReviewRework: opts.review } : {}) }),
+      ...(opts.advanceInput ? { inputVersion } : {}), status: "OPEN", updatedAt: now,
+    });
+    if (!opts.prior) {
+      this.store.deleteTaskReworkBinding(task.taskId);
+      return;
+    }
+    const updated = this.store.getTask(task.taskId)!;
+    this.store.upsertTaskReworkBinding(task.taskId, {
+      inputVersion, phase: task.phase, priorAttemptId: opts.prior.attemptId,
+      targetWorkerId: opts.prior.workerId, priorInputVersion: opts.prior.dispatchedInputVersion,
+      authScopeSha256: this.taskAuthScopeSha256(updated), inputConstraintsSha256: this.taskInputConstraintsSha256(updated),
+      mode: "pinned", createdAt: now, updatedAt: now,
+    });
+  }
+
   private async evaluateGoalOwnerCase(trigger: TaskTriggerRecord): Promise<void> {
     const goalCase = this.store.goalOwners?.getCase(trigger.triggerId);
     const task = this.store.getTask(trigger.taskId);
@@ -7795,44 +7969,78 @@ export class RouterService {
     const outcome = await this.evaluateContinuation(trigger, task, goalCase, null, config, goalCase);
     if (!outcome) return;
     const parsed = ContinuationProposalSchema.safeParse(outcome.proposal);
-    this.store.continuation!.transaction(() => {
-      if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+    const needsSchedule = this.store.continuation!.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return false;
       const current = this.store.getTask(trigger.taskId);
-      const savedCall = this.store.continuation!.getContinuationCall(trigger.triggerId);
-      if (!current || !this.goalReviewCaseIsCurrent(goalCase, current) || !parsed.success ||
-          savedCall?.state !== "returned" || parsed.data.expectedInputVersion !== current.inputVersion) {
-        this.finishContinuationTrigger(trigger, current ?? task, config.policy, "stale_goal_owner_case");
-        return;
-      }
+      const saved = this.store.continuation!.getContinuationCall(trigger.triggerId);
+      const reject = (why: string, callId?: string) => {
+        this.finishContinuationTrigger(trigger, current ?? task, config.policy, why, callId);
+        return false;
+      };
+      if (current && this.unresolvedContinuationAttempt(current)) return reject("continuation_worker_outcome_unknown");
+      if (!current || !isDeepStrictEqual(this.continuationConfig(current.taskId), config) ||
+          !this.goalReviewCaseIsCurrent(goalCase, current) || !parsed.success ||
+          saved?.state !== "returned" || saved.taskId !== current.taskId || saved.rootTaskId !== config.rootTaskId ||
+          saved.inputVersion !== goalCase.inputVersion || saved.attemptId !== goalCase.attemptId ||
+          saved.snapshotSha256 !== goalCase.snapshotSha256 ||
+          !isDeepStrictEqual(safeParseJson(saved.proposalJson, null), parsed.data) ||
+          parsed.data.expectedInputVersion !== current.inputVersion) return reject("stale_goal_owner_case");
+      const proposal = parsed.data;
       const nowMs = this.continuationNow(config.rootTaskId);
       const deadline = Math.min(Date.parse(config.policy.decideBefore), Date.parse(goalCase.owner.reviewBefore));
+      const context = this.buildDecisionPolicyContext(trigger, current);
       const reason = nowMs >= deadline ? "continuation_deadline" :
-        this.continuationGlobalBlocker(current, this.buildDecisionPolicyContext(trigger, current), null, nowMs, true);
-      if (reason) {
-        this.finishContinuationTrigger(trigger, current, config.policy, reason);
-        return;
+        this.continuationGlobalBlocker(current, context, null, nowMs, true);
+      if (reason) return reject(reason);
+      const strategy = config.policy.strategy && observeStrategy(config.policy.strategy,
+        this.store.continuation!.getContinuationProgress(current.taskId), context.latestResult?.verification?.continuationProgress);
+      if (proposal.action === "rework" && proposal.strategyId !== undefined &&
+          !strategy?.view?.available.includes(proposal.strategyId)) return reject("continuation_strategy_not_allowed");
+
+      const now = this.nowIso();
+      const audit = { triggerId: trigger.triggerId, taskId: current.taskId, inputVersion: current.inputVersion,
+        policyName: goalCase.owner.executor, triggerKind: trigger.kind, status: "applied" as const, error: null };
+      const payload = { caseId: trigger.triggerId, advice: proposal };
+      if (!goalCase.owner.applyAdvice) {
+        this.recordDecisionAuditTx({ ...audit, actionKey: `goal_owner_advice:${trigger.triggerId}`,
+          proposedAction: "goal_owner_advice", reason: "advisory_only", payloadJson: JSON.stringify(payload) },
+          "PROCESSED", null, now);
+        return false;
       }
-      if (parsed.data.action === "rework" && parsed.data.strategyId !== undefined) {
-        const policy = config.policy.strategy;
-        const result = this.store.getAttempt(goalCase.attemptId);
-        const verification = safeParseJson<VerificationDecision | null>(result?.verificationJson, null);
-        const strategy = policy && observeStrategy(policy, this.store.continuation!.getContinuationProgress(current.taskId),
-          verification?.continuationProgress);
-        if (!strategy?.view?.available.includes(parsed.data.strategyId)) {
-          this.finishContinuationTrigger(trigger, current, config.policy, "continuation_strategy_not_allowed");
-          return;
-        }
+
+      const unresolved = this.store.continuation!.findUnresolvedContinuation(goalCase, trigger.triggerId);
+      if (unresolved) return reject("continuation_result_unknown", unresolved.triggerId);
+      if (this.store.continuation!.countContinuationCalls(config.rootTaskId) > config.policy.maxCalls) {
+        return reject("continuation_budget_exhausted");
       }
-      // Deliberately advisory: never enter the source-label child rework path,
-      // grant approval, change strategy state, or enqueue Worker work.
-      this.recordDecisionAuditTx({
-        actionKey: `goal_owner_advice:${trigger.triggerId}`, triggerId: trigger.triggerId,
-        taskId: current.taskId, policyName: goalCase.owner.executor,
-        triggerKind: trigger.kind, inputVersion: current.inputVersion, proposedAction: "goal_owner_advice",
-        status: "applied", reason: "advisory_only", payloadJson: JSON.stringify({ caseId: trigger.triggerId, advice: parsed.data }),
-        error: null,
-      }, "PROCESSED", null, this.nowIso());
+      const actionKey = `goal_owner_apply:${trigger.triggerId}`;
+      if (this.store.getDecisionByActionKey(actionKey)) return reject("stale_goal_owner_case");
+      const strategyUpdate = strategy && (strategy.blocked === undefined ? applyStrategy(strategy, proposal) : null);
+      if (strategy && !strategyUpdate) return reject(strategy.blocked ?? "continuation_strategy_not_allowed");
+      let dispatch: { authority: string; before: number } | undefined;
+      if (proposal.action === "rework") {
+        const affinity = this.taskReworkPolicy(current.taskId).affinity;
+        const prior = affinity === "same_worker" ? this.resolveTrustedPriorAttemptForReworkTx(
+          current, this.store.listAttemptsByTask(current.taskId), goalCase.attemptId) : undefined;
+        if (affinity === "same_worker" && !prior) return reject("missing_prior_attempt");
+        this.queueReworkTx(current, proposal.reworkInstructions, proposal.reason, now,
+          { strategy: strategyUpdate ?? undefined, prior, advanceInput: true, ownerCaseId: trigger.triggerId });
+        const bound = this.store.getTask(current.taskId)!;
+        const slot = this.store.getChildSlot(bound.taskId);
+        const reworkBefore = this.taskReworkPolicy(bound.taskId).reworkBefore;
+        const startsBefore = slot && this.childPlanStartBefore(slot);
+        dispatch = { authority: this.goalReviewAuthorityBinding(bound), before: Math.min(deadline,
+          reworkBefore ? Date.parse(reworkBefore) : Infinity, startsBefore ? Date.parse(startsBefore) : Infinity) };
+        this.store.continuation!.clearContinuationRecovery(current.taskId);
+      } else {
+        this.recordContinuationRecovery(current, { kind: "await_verified_progress", reason: "explicit_wait" }, now, trigger.triggerId);
+      }
+      if (strategyUpdate) this.store.continuation!.putContinuationProgress(current.taskId, strategyUpdate);
+      this.recordDecisionAuditTx({ ...audit, actionKey, proposedAction: proposal.action, reason: proposal.reason,
+        payloadJson: JSON.stringify({ ...payload, dispatch }) }, "PROCESSED", null, now);
+      return proposal.action === "rework";
     });
+    if (needsSchedule) this.schedulePendingTasks();
   }
 
   describeGoalOwner(taskId: string) {
@@ -7840,7 +8048,8 @@ export class RouterService {
     if (!owner) return {};
     const review = this.store.goalOwners?.getLatestCase(taskId);
     const decision = review && this.store.listDecisionsByTask(taskId).find((d) => d.triggerId === review.triggerId);
-    const advisory = decision?.proposedAction === "goal_owner_advice" ? JSON.parse(decision.payloadJson).advice : undefined;
+    const applied = decision?.status === "applied" && decision.actionKey === `goal_owner_apply:${review?.triggerId}`;
+    const advisory = decision && (applied || decision.proposedAction === "goal_owner_advice") ? JSON.parse(decision.payloadJson).advice : undefined;
     const task = this.store.getTask(taskId);
     return { goalOwner: { principalId: owner.principalId, revision: owner.revision, reviewBefore: owner.reviewBefore,
       ...(review ? { latestCase: {
@@ -7849,7 +8058,7 @@ export class RouterService {
         current: !!task && this.goalReviewCaseIsCurrent(review, task) &&
           Math.max(this.continuationNow(), this.store.continuation?.getContinuationClock(this.continuationConfig(taskId)?.rootTaskId ?? taskId) ?? 0) <
             Date.parse(review.owner.reviewBefore),
-        status: advisory ? "advisory_ready" : decision?.status ?? this.store.getTriggerById?.(review.triggerId)?.status,
+        status: applied ? "advice_applied" : advisory ? "advisory_ready" : decision?.status ?? this.store.getTriggerById?.(review.triggerId)?.status,
         ...(advisory ? { advisory } : {}),
       } } : {}),
     } };
@@ -8379,6 +8588,8 @@ export class RouterService {
             ? preserveReservedChildContext(ctxObj, { ...ctxObj, ...proposal.nextPhase.contextPatch })
             : ctxObj;
 
+          const ownerAuthority = this.store.goalOwners?.getBinding(freshTask.taskId)?.applyAdvice
+            ? this.goalReviewAuthorityBinding(freshTask) : undefined;
           this.store.deleteTaskReworkBinding(freshTask.taskId);
           this.store.updateTask(freshTask.taskId, {
             phase: proposal.nextPhase.phase,
@@ -8397,6 +8608,10 @@ export class RouterService {
             status: "OPEN",
             updatedAt: now,
           });
+          const updated = ownerAuthority && this.store.getTask(freshTask.taskId);
+          if (updated && ownerAuthority !== this.goalReviewAuthorityBinding(updated)) {
+            this.store.goalOwners!.advanceAuthorityRevision(freshTask.taskId);
+          }
           needSchedule = true;
           break;
         }
@@ -8425,49 +8640,10 @@ export class RouterService {
             );
             return { outcome: "done" as const, needSchedule: false };
           }
-          const ctxObj = safeParseJson<Record<string, unknown>>(
-            freshTask.contextJson,
-            {},
-          );
-          const history = Array.isArray(ctxObj.reworkHistory)
-            ? [...(ctxObj.reworkHistory as unknown[])]
-            : [];
-          history.push({
-            instructions: proposal.reworkInstructions,
-            reason: proposal.reason,
-            at: now,
-            ...(strategyUpdate ? { strategyId: strategyUpdate.selected } : {}),
+          this.queueReworkTx(freshTask, proposal.reworkInstructions, proposal.reason, now, {
+            strategy: strategyUpdate, prior: priorAttempt, advanceInput: isChildReview,
+            ...(isChildReview ? { review: { source: reviewSource, eventId: payload.eventId, snapshot: reviewSnapshot?.data } } : {}),
           });
-          this.store.updateTask(freshTask.taskId, {
-            contextJson: JSON.stringify({
-              ...ctxObj,
-              reworkInstructions: proposal.reworkInstructions,
-              reworkHistory: history,
-              ...(isChildReview ? {
-                childReviewRework: { source: reviewSource, eventId: payload.eventId, snapshot: reviewSnapshot?.data },
-              } : {}),
-            }),
-            ...(isChildReview ? { inputVersion: freshTask.inputVersion + 1 } : {}),
-            status: "OPEN",
-            updatedAt: now,
-          });
-          if (reworkPolicy.affinity === "same_worker" && priorAttempt) {
-            const updatedForBinding = this.store.getTask(freshTask.taskId)!;
-            this.store.upsertTaskReworkBinding(freshTask.taskId, {
-              inputVersion: updatedForBinding.inputVersion,
-              phase: updatedForBinding.phase,
-              priorAttemptId: priorAttempt.attemptId,
-              targetWorkerId: priorAttempt.workerId,
-              priorInputVersion: priorAttempt.dispatchedInputVersion,
-              authScopeSha256: this.taskAuthScopeSha256(updatedForBinding),
-              inputConstraintsSha256: this.taskInputConstraintsSha256(updatedForBinding),
-              mode: "pinned",
-              createdAt: now,
-              updatedAt: now,
-            });
-          } else {
-            this.store.deleteTaskReworkBinding(freshTask.taskId);
-          }
           needSchedule = true;
           break;
         }
