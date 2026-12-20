@@ -97,7 +97,7 @@ export function mergedVersionPr(pr, repo, versionCommit, version) {
     sha.test(pr.head.sha) && positiveId(pr.user?.id);
 }
 
-export function approvalCandidates(pr, reviews) {
+function decisiveReviews(pr, reviews) {
   // GitHub returns reviews chronologically. Only the last decisive review per
   // reviewer counts; a later comment alone is not a withdrawal.
   const decisive = new Map();
@@ -109,7 +109,15 @@ export function approvalCandidates(pr, reviews) {
       decisive.set(review.user.id, review);
     }
   }
-  const decisions = [...decisive.values()];
+  return [...decisive.values()];
+}
+
+export function blockingFormalReview(pr, reviews) {
+  return decisiveReviews(pr, reviews).some((review) => review.state === "CHANGES_REQUESTED");
+}
+
+export function approvalCandidates(pr, reviews) {
+  const decisions = decisiveReviews(pr, reviews);
   if (decisions.some((review) => review.state === "CHANGES_REQUESTED")) return [];
   return decisions.filter((review) => review.state === "APPROVED" && review.commit_id === pr.head.sha).map((review) => review.user);
 }

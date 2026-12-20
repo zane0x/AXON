@@ -1,7 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import {
-  approvalCandidates, check, isBootstrap, latestAllows, mergedVersionPr,
+  appPinPath, configuredAppPin, fetchExactAppProof, fetchTrustedAppActivation, fetchTrustedAppProtection, reviewCandidate,
+} from "./app-review.mjs";
+import {
+  approvalCandidates, blockingFormalReview, check, isBootstrap, latestAllows, mergedVersionPr,
   positiveId, qualifyingVerifyJob, repoName, reviewerPermission, sha, trustedCi, validPackage, verifiedPublication, versionOnly,
 } from "./policy.mjs";
 
@@ -88,22 +92,27 @@ async function checkedRequiredSteps(run) {
   check(qualifyingVerifyJob(run, jobs), "trusted CI verify job did not successfully run all release checks");
 }
 
-async function readVersionPr({ metadata, commit, version, bootstrap }) {
+async function readVersionPr({ metadata, commit, parent, version, bootstrap }) {
   const pulls = (await pages("/commits/" + commit + "/pulls"))
     .filter((p) => p.merge_commit_sha === commit && p.base?.repo?.id === metadata.id);
   check(pulls.length === 1 && positiveId(pulls[0].number), "expected exactly one associated version PR");
   const pr = await api("/pulls/" + pulls[0].number);
   check(mergedVersionPr(pr, metadata, commit, version), "associated PR is not the merged same-repo version PR");
-  if (bootstrap) check(pr.number === bootstrap.versionPr, "invalid bootstrap version PR");
-  else {
-    let approved = false;
-    for (const user of approvalCandidates(pr, await pages("/pulls/" + pr.number + "/reviews"))) {
-      const role = await api("/collaborators/" + encodeURIComponent(user.login) + "/permission", { missing: true });
-      if (reviewerPermission(user, role)) { approved = true; break; }
-    }
-    check(approved, "version PR requires a current-head formal review by a trusted nonauthor with write access");
+  if (bootstrap) {
+    check(pr.number === bootstrap.versionPr, "invalid bootstrap version PR");
+    return { number: pr.number };
   }
-  return pr.number;
+  const reviews = await pages("/pulls/" + pr.number + "/reviews");
+  for (const user of approvalCandidates(pr, reviews)) {
+    const role = await api("/collaborators/" + encodeURIComponent(user.login) + "/permission", { missing: true });
+    if (reviewerPermission(user, role)) return { number: pr.number };
+  }
+  check(!blockingFormalReview(pr, reviews), "a blocking formal review cannot be overridden by an App check");
+  // Only read the file from the trusted predecessor of the version-only merge.
+  const pin = configuredAppPin(JSON.parse(git("show", parent + ":" + appPinPath)), metadata.id);
+  check(pin, "version PR requires a current-head formal review by a trusted nonauthor with write access");
+  const activation = await fetchTrustedAppActivation(api, pin, { repo, mainSha: parent, versionPrNumber: pr.number });
+  return { number: pr.number, appCandidate: reviewCandidate(pr, pin, commit, activation) };
 }
 
 async function validate() {
@@ -152,7 +161,7 @@ async function validate() {
     previousTag = config.previousTag;
     bootstrap = config;
   }
-  const pr = await readVersionPr({ metadata, commit: versionCommit, version: pkg.version, bootstrap });
+  const pr = await readVersionPr({ metadata, commit: versionCommit, parent, version: pkg.version, bootstrap });
   const already = await api("/releases/tags/" + encodeURIComponent(tag), { missing: true });
   if (already) {
     const tagged = (await ref("tags", tag))?.object;
@@ -165,12 +174,43 @@ async function validate() {
   const tree = git("rev-parse", head + "^{tree}").trim();
   check(sha.test(tree) && (await api("/git/commits/" + head)).tree?.sha === tree &&
     await mainIs(head), "release tree or main changed during validation");
-  output("eligible", "true");
+  if (pr.appCandidate) {
+    output("app_needed", "true");
+    output("app_candidate", JSON.stringify(pr.appCandidate));
+  } else output("eligible", "true");
   output("head", head);
   output("tree", tree);
   output("version", pkg.version);
   output("previous", previousTag);
-  output("version_pr", pr);
+  output("version_pr", pr.number);
+}
+
+async function validateApp() {
+  const { RELEASE_HEAD: head, RELEASE_TREE: tree, RELEASE_VERSION: version, RELEASE_VERSION_PR: pr,
+    APP_CANDIDATE: raw } = process.env;
+  check(sha.test(head ?? "") && sha.test(tree ?? "") && positiveId(Number(pr)), "missing validated App candidate");
+  const metadata = await api("");
+  check(repoIs(metadata) && await mainIs(head) && git("rev-parse", "HEAD").trim() === head &&
+    git("rev-parse", head + "^{tree}").trim() === tree &&
+    (await api("/git/commits/" + head)).tree?.sha === tree, "validated App candidate is no longer current main");
+  const parents = parentsAt(head);
+  check(parents.length === 1 && sha.test(parents[0]), "App gate accepts one-parent version commits only");
+  const parent = parents[0], pkg = pkgAt(head);
+  check(pkg.version === version && versionOnly(filesBetween(parent, head), pkgAt(parent), pkg, repo),
+    "App gate is restricted to the validated version-only commit");
+  const pin = configuredAppPin(JSON.parse(git("show", parent + ":" + appPinPath)), metadata.id);
+  check(pin, "trusted App gate is not enabled");
+  await fetchTrustedAppProtection(api, pin, repo);
+  const candidate = JSON.parse(raw);
+  check(candidate.number === Number(pr) && positiveId(candidate.id) && positiveId(candidate.authorId) &&
+    sha.test(candidate.head) && sha.test(candidate.activationCommit) && candidate.activationCommit !== head &&
+    candidate.head !== head && candidate.head !== parent &&
+    candidate.headRef === "release/v" + version, "App check must match the distinct exact version PR head");
+  const proof = await fetchExactAppProof(api, pin, candidate);
+  const finalProof = await fetchExactAppProof(api, pin, candidate);
+  await fetchTrustedAppProtection(api, pin, repo);
+  check(isDeepStrictEqual(proof, finalProof) && await mainIs(head), "App proof changed during validation");
+  output("eligible", "true");
 }
 
 async function publish() {
@@ -193,5 +233,6 @@ async function publish() {
 }
 
 if (process.argv[2] === "validate") await validate();
+else if (process.argv[2] === "validate-app") await validateApp();
 else if (process.argv[2] === "publish") await publish();
-else throw new Error("expected validate or publish");
+else throw new Error("expected validate, validate-app or publish");

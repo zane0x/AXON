@@ -26,6 +26,8 @@ jobs:
       pull-requests: read
     outputs:
       eligible: ${{ steps.plan.outputs.eligible }}
+      app_needed: ${{ steps.plan.outputs.app_needed }}
+      app_candidate: ${{ steps.plan.outputs.app_candidate }}
       head: ${{ steps.plan.outputs.head }}
       tree: ${{ steps.plan.outputs.tree }}
       version: ${{ steps.plan.outputs.version }}
@@ -54,7 +56,7 @@ jobs:
           persist-credentials: false
       - name: Verify release safety controls offline
         if: steps.current.outputs.match == 'true'
-        run: node --test .github/alpha-release/policy.test.mjs
+        run: node --test .github/alpha-release/policy.test.mjs .github/alpha-release/app-review.test.mjs
       - id: plan
         name: Verify CI provenance and version intent
         if: steps.current.outputs.match == 'true'
@@ -63,9 +65,42 @@ jobs:
           CI_HEAD: ${{ github.event.workflow_run.head_sha }}
         run: node .github/alpha-release/run.mjs validate
 
-  prerelease:
-    if: needs.validate.outputs.eligible == 'true'
+  validate_app:
+    if: needs.validate.outputs.app_needed == 'true'
     needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: read
+    outputs:
+      eligible: ${{ steps.app.outputs.eligible }}
+    steps:
+      - name: Check out only the prevalidated trusted main SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ needs.validate.outputs.head }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: app
+        name: Verify exact independent App proof without publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_HEAD: ${{ needs.validate.outputs.head }}
+          RELEASE_TREE: ${{ needs.validate.outputs.tree }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_VERSION_PR: ${{ needs.validate.outputs.version_pr }}
+          APP_CANDIDATE: ${{ needs.validate.outputs.app_candidate }}
+        run: node .github/alpha-release/run.mjs validate-app
+
+  prerelease:
+    if: >-
+      ${{ !cancelled() && needs.validate.result == 'success' &&
+        (needs.validate.outputs.eligible == 'true' ||
+          (needs.validate.outputs.app_needed == 'true' && needs.validate_app.result == 'success' &&
+           needs.validate_app.outputs.eligible == 'true')) }}
+    needs: [validate, validate_app]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:

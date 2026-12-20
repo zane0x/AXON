@@ -1,0 +1,113 @@
+name: AXON version-only review
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open version PR number (dry run only)
+        required: true
+        type: string
+      ci_run:
+        description: Exact successful CI run ID
+        required: true
+        type: string
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'zane0x/AXON' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'pull_request' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         startsWith(github.event.workflow_run.head_branch, 'release/v')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      candidate: ${{ steps.validate.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: validate
+        env:
+          GITHUB_TOKEN: ${{ github.event_name != 'workflow_dispatch' && github.token || '' }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && 'dry-run' || 'validate' }}
+        run: node .github/alpha-release/version-review-run.mjs "$MODE"
+
+  preflight:
+    if: github.event_name == 'workflow_run' && vars.ENABLE_AXON_VERSION_CHECK == 'true' && needs.validate.outputs.candidate != ''
+    needs: [validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      app_id: ${{ steps.preflight.outputs.app_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENABLE_AXON_VERSION_CHECK: ${{ vars.ENABLE_AXON_VERSION_CHECK }}
+          VALIDATED_CANDIDATE: ${{ needs.validate.outputs.candidate }}
+        run: node .github/alpha-release/version-review-run.mjs preflight
+
+  publish:
+    if: github.event_name == 'workflow_run' && vars.ENABLE_AXON_VERSION_CHECK == 'true' && needs.preflight.outputs.app_id != ''
+    needs: [validate, preflight]
+    concurrency:
+      group: axon-protected-version-only-checks
+      cancel-in-progress: false
+    environment: axon-version-review-publisher
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: recheck
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENABLE_AXON_VERSION_CHECK: ${{ vars.ENABLE_AXON_VERSION_CHECK }}
+          VALIDATED_CANDIDATE: ${{ needs.validate.outputs.candidate }}
+        run: node .github/alpha-release/version-review-run.mjs preflight
+      - id: app
+        if: steps.recheck.outputs.app_id != '' && steps.recheck.outputs.app_id == needs.preflight.outputs.app_id
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ steps.recheck.outputs.app_id }}
+          private-key: ${{ secrets.AXON_VERSION_CHECK_APP_PRIVATE_KEY }}
+          owner: zane0x
+          repositories: AXON
+          permission-checks: write
+      - if: steps.app.outputs.token != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENABLE_AXON_VERSION_CHECK: ${{ vars.ENABLE_AXON_VERSION_CHECK }}
+          VALIDATED_CANDIDATE: ${{ needs.validate.outputs.candidate }}
+          VALIDATED_APP_ID: ${{ steps.recheck.outputs.app_id }}
+          AXON_CHECK_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          AXON_CHECK_TOKEN: ${{ steps.app.outputs.token }}
+        run: node .github/alpha-release/version-review-run.mjs publish
