@@ -476,3 +476,41 @@ arming a timer. The overall root call allowance, deadline, independent
 verification, approvals, and unknown-execution reconciliation still apply.
 Without the optional strategy configuration, the prior continuation
 behavior is unchanged.
+
+### Local rounds and recovery advice
+
+Optionally set a positive `strategy.maxLocalReworks` to cap the accepted rework rounds
+for each allowed strategy **within each goal's verified-progress window**.
+Omitting it keeps the earlier behavior. This cap is distinct from the total
+`reworkPolicy.maxReworks`, the root tree's `continuation.maxCalls` and
+deadline, and the goal's `maxStalledReworks`. A stall bound that has already
+run out remains a stop, not permission to try another strategy.
+
+For example, give `collect` and `cross-check` a local cap of one each and
+set a higher total limit. If one `collect` round is insufficient and the
+total limits and approvals permit more work, the executor receives
+`available: ["cross-check"]`. It can suggest an explicit switch with
+read-only rework instructions to supplement evidence, or return a no-op to
+wait. Returning rework without an explicit eligible strategy does not
+switch automatically. When neither is eligible, no extra call is reserved.
+A switch and its existing rework action debit the existing total and one
+local round atomically. Verified new evidence can reset the local counters;
+attempt replay, restarts, and switching never do, and no action refunds
+total rounds or calls.
+
+Task inspection exposes local counters in `continuationBudget.strategy`
+and, when work stops or waits, a structured `continuationBudget.recovery`.
+This is durable, inspectable advice, not an auto-dispatched action or alert:
+
+| Recovery action | Meaning |
+| --- | --- |
+| `await_verified_progress` | Explicit no-op, stall, or no eligible strategy. For a root, genuinely new independent evidence can wake via existing reverification; a child still uses accepted independent review. No retry timer is created. |
+| `review_goal` | A total budget or deadline has stopped this goal. Review whether to leave it stopped or authorize separate work. No limit is raised in place. |
+| `reconcile_worker_execution` | Inspect the referenced attempt through the existing worker query/evidence reconciliation path; do not launch a replacement blindly. |
+| `inspect_indeterminate_call` | The referenced executor invocation is unresolved; inspecting it does not repeat it or mark it complete. |
+| `review_existing_permissions` | Check the existing approval or permission gate; the continuation executor cannot authorize or change it. |
+
+Only a currently applicable recovery is surfaced. It is replaced by a later
+authoritative disposition, and accepted rework clears it. This path creates
+no user notification, parent/owner arbitration, additional permission, or
+quota expansion.

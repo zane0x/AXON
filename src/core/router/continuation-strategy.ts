@@ -8,6 +8,7 @@ export const ContinuationStrategySchema = z.object({
   initial: StrategyIdSchema,
   allowed: z.array(StrategyIdSchema).min(1).max(16),
   maxStalledReworks: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  maxLocalReworks: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
 }).strict().refine(
   ({ initial, allowed }) => allowed.includes(initial) && new Set(allowed).size === allowed.length,
   "allowed strategies must be unique and include the initial strategy",
@@ -75,15 +76,23 @@ export function observeStrategy(
 
   const selected = previous?.selected ?? policy.initial;
   const tried = novel ? [] : previous?.tried ?? [];
-  const available = policy.allowed.filter((id) => id === selected || !tried.includes(id));
+  const { maxLocalReworks } = policy;
+  const localReworks = maxLocalReworks === undefined ? undefined :
+    Object.fromEntries(policy.allowed.map((id) => [id, novel ? 0 : previous?.localReworks?.[id] ?? 0]));
+  const available = policy.allowed.filter((id) =>
+    (id === selected || !tried.includes(id)) &&
+    (maxLocalReworks === undefined || (localReworks?.[id] ?? 0) < maxLocalReworks));
+  if (available.length === 0) return { blocked: "continuation_no_alternative" };
   return {
     novel,
     state: {
       selected, tried, seenKeys: [...seen], progressFingerprint, stalledReworks, waiting: false,
+      ...(localReworks === undefined ? {} : { localReworks }),
     },
     view: Object.freeze({
       selected, tried: Object.freeze([...tried]), available: Object.freeze(available), progressFingerprint,
       novelEvidenceCount, novelFindingCount, stalledReworks,
+      ...(localReworks === undefined ? {} : { maxLocalReworks, localReworks: Object.freeze({ ...localReworks }) }),
     }),
   };
 }
@@ -102,5 +111,8 @@ export function applyStrategy(
     selected,
     tried: [...new Set([...state.tried, selected])],
     stalledReworks: state.stalledReworks + (observation.novel ? 0 : 1),
+    ...(state.localReworks === undefined ? {} : {
+      localReworks: { ...state.localReworks, [selected]: (state.localReworks[selected] ?? 0) + 1 },
+    }),
   };
 }

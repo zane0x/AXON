@@ -82,6 +82,23 @@ export interface ContinuationStrategyPolicy {
   allowed: readonly string[];
   /** Accepted reworks allowed for a goal without a novel verified key. */
   maxStalledReworks: number;
+  /** Accepted local rounds per allowlisted strategy and verified-progress window. Omit to disable. */
+  maxLocalReworks?: number;
+}
+
+/** Inspectable recovery advice, not an authorization, automatic notification, or operator action. */
+export type ContinuationRecoveryAction =
+  | { kind: "await_verified_progress"; reason: "explicit_wait" | "stalled" | "no_alternative" }
+  | { kind: "review_goal"; reason: "deadline" | "global_budget" }
+  | { kind: "reconcile_worker_execution"; reason: "worker_outcome_unknown"; attemptId: string }
+  | { kind: "inspect_indeterminate_call"; reason: "executor_outcome_unknown"; triggerId: string }
+  | { kind: "review_existing_permissions"; reason: "permission" };
+
+export interface ContinuationRecovery {
+  readonly action: ContinuationRecoveryAction;
+  readonly inputVersion: number;
+  readonly observedAt: string;
+  readonly triggerId?: string;
 }
 
 /** Stable semantic IDs assigned by the independent verifier, not by the executor. */
@@ -121,6 +138,8 @@ export interface ContinuationExecutorInput {
     readonly novelEvidenceCount: number;
     readonly novelFindingCount: number;
     readonly stalledReworks: number;
+    readonly maxLocalReworks?: number;
+    readonly localReworks?: Readonly<Record<string, number>>;
   };
 }
 

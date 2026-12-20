@@ -4,7 +4,7 @@ import { PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js
 import type { AttemptAssignMessage, WorkerCapabilities } from "../src/protocol/index.js";
 import {
   definePlugin, type ContinuationExecutor, type ContinuationExecutorInput, type ContinuationProgressEvidence,
-  type ContinuationProposal, type ContinuationStrategyPolicy,
+  type ContinuationProposal, type ContinuationStrategyPolicy, type TaskReworkPolicy,
 } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
@@ -21,6 +21,7 @@ async function start(
   opts: {
     clock?: { wall: number; mono: number }; deadline?: number; maxCalls?: number;
     strategy?: ContinuationStrategyPolicy;
+    reworkPolicy?: TaskReworkPolicy;
     verifiedProgress?: (conclusion: string) => ContinuationProgressEvidence | undefined;
   } = {},
 ) {
@@ -40,6 +41,7 @@ async function start(
           title: String(event.payload.title), goal: "Read and collect evidence", phase: "analysis",
           authScope: scope, context: { privateExample: "not passed to continuation executor" }, deliverableSpec: {},
           requiredResources: ["repo"],
+          ...(opts.reworkPolicy ? { reworkPolicy: opts.reworkPolicy } : {}),
           continuation: {
             executor: "fixture", maxCalls: opts.maxCalls ?? 1,
             decideBefore: new Date(opts.deadline ?? origin + 60_000).toISOString(),
@@ -264,6 +266,11 @@ describe("durable continuation call budget", () => {
       expect(restarted.store.getTriggerById(trigger.triggerId)?.status).toBe("PROCESSED");
       expect(restarted.store.listDecisionsByTask(task).at(-1)).toMatchObject(state === "returned"
         ? { status: "applied", proposedAction: "noop" } : { reason: "continuation_result_unknown" });
+      if (state === "reserved") {
+        expect(restarted.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual({
+          kind: "inspect_indeterminate_call", reason: "executor_outcome_unknown", triggerId: trigger.triggerId,
+        });
+      }
     } finally {
       resolve?.(noop(1));
       await original;
@@ -295,7 +302,10 @@ describe("durable continuation call budget", () => {
       env.router.revokePermission(revoked, { actions: ["dispatch_phase"], reason: "operator stopped execution" });
       resolve({ action: "rework", reason: "retry", expectedInputVersion: 1, reworkInstructions: "do not apply" });
       await pending;
-      expect(env.store.listDecisionsByTask(revoked).at(-1)?.reason).toBe("stale_continuation_proposal");
+      expect(env.store.listDecisionsByTask(revoked).at(-1)?.reason).toBe("continuation_not_authorized");
+      expect(env.router.describeTaskContinuation(revoked).continuationBudget?.recovery?.action).toEqual({
+        kind: "review_existing_permissions", reason: "permission",
+      });
       expect(env.store.listAttemptsByTask(revoked)).toHaveLength(1);
       expect(env.store.getTask(revoked)?.status).toBe("VERIFYING");
     } finally {
@@ -333,6 +343,9 @@ describe("durable continuation call budget", () => {
       if (block === "deadline") {
         // Persisted observed expiry must survive a fresh process whose wall
         // and monotonic clocks both start below the earlier high-water mark.
+        expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual({
+          kind: "review_goal", reason: "deadline",
+        });
         const decision = env.store.listDecisionsByTask(task).find((x) => x.triggerKind === "worker_result")!;
         const prior = env.store.getTriggerById(decision.triggerId)!;
         let invoked = 0;
@@ -421,6 +434,9 @@ describe("opt-in continuation strategy and progress", () => {
       await env.finish(second, "An unrelated new phrasing, but no independent proof");
       expect(calls).toBe(1);
       expect(env.store.listDecisionsByTask(task).at(-1)?.reason).toBe("continuation_no_progress");
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual({
+        kind: "await_verified_progress", reason: "stalled",
+      });
       expect(env.store.continuation.countContinuationCalls(task)).toBe(1);
       expect(env.store.listPendingTriggers()).toHaveLength(0);
       expect((await env.assignments()).filter((m) => ![first.packet.attemptId, second.packet.attemptId].includes(m.packet.attemptId)))
@@ -453,6 +469,9 @@ describe("opt-in continuation strategy and progress", () => {
       };
       await review("first");
       expect(env.store.continuation.getContinuationProgress(child.taskId)?.waiting).toBe(true);
+      expect(env.router.describeTaskContinuation(child.taskId).continuationBudget?.recovery?.action).toEqual({
+        kind: "await_verified_progress", reason: "explicit_wait",
+      });
       env.close();
       env = await start(tmp.dbPath, executor, opts);
       await env.router.startupRecovery();
@@ -575,6 +594,165 @@ describe("opt-in continuation strategy and progress", () => {
       expect(env.store.listDecisionsByTask(task).at(-1)?.reason).toBe("continuation_strategy_not_enabled");
       expect(env.store.continuation.getContinuationProgress(task)).toBeUndefined();
       expect(env.store.getTask(task)?.status).toBe("VERIFYING");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+});
+
+describe("separate local strategy rounds and durable recovery", () => {
+  const bounded = { ...twoStrategies, maxLocalReworks: 1 };
+  async function nextRound(env: Awaited<ReturnType<typeof start>>, taskId: string, used: Set<string>) {
+    const msg = (await env.assignments()).find((x) => x.packet.taskId === taskId && !used.has(x.packet.attemptId))!;
+    used.add(msg.packet.attemptId);
+    env.clock.wall += 10;
+    env.clock.mono += 10;
+    await env.finish(msg);
+  }
+
+  it("switches after the local ceiling, leaves totals intact and records no-alternative advice across restart", async () => {
+    const tmp = createTempDbPath();
+    const inputs: ContinuationExecutorInput[] = [];
+    const executor: ContinuationExecutor["decide"] = (input) => {
+      inputs.push(input);
+      const nextStrategy = input.strategy!.available[0];
+      return rework(input.inputVersion, nextStrategy);
+    };
+    const opts = {
+      strategy: bounded, maxCalls: 5, reworkPolicy: { affinity: "none", maxReworks: 3 } as const,
+      verifiedProgress: () => ({ evidenceKeys: ["stable:proof"] }),
+    };
+    let env = await start(tmp.dbPath, executor, opts);
+    try {
+      const task = await env.admit("local-ceiling");
+      const used = new Set<string>();
+      for (let i = 0; i < 3; i++) await nextRound(env, task, used);
+
+      expect(inputs.map((input) => input.strategy?.available)).toEqual([["collect", "cross-check"], ["cross-check"]]);
+      expect(inputs[1].strategy?.localReworks).toEqual({ collect: 1, "cross-check": 0 });
+      expect(env.store.continuation.getContinuationProgress(task)).toMatchObject({
+        selected: "cross-check", localReworks: { collect: 1, "cross-check": 1 },
+      });
+      expect(env.router.describeTaskRework(task).reworkBudget).toMatchObject({ used: 2, remaining: 1 });
+      expect(env.router.describeTaskContinuation(task).continuationBudget).toMatchObject({ used: 2, remaining: 3 });
+      expect(env.store.listDecisionsByTask(task).at(-1)?.reason).toBe("continuation_no_alternative");
+      expect(env.store.listNotificationsByTask(task).some((notice) => notice.kind === "needs_input")).toBe(false);
+      expect(env.store.listPendingTriggers()).toHaveLength(0);
+
+      env.close();
+      env = await start(tmp.dbPath, executor, opts);
+      await env.router.startupRecovery();
+      expect(inputs).toHaveLength(2);
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual({
+        kind: "await_verified_progress", reason: "no_alternative",
+      });
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("never switches to an available strategy after the total cap", async () => {
+    const tmp = createTempDbPath();
+    let calls = 0;
+    const env = await start(tmp.dbPath, (input) => {
+      calls++;
+      return rework(input.inputVersion, input.strategy?.available[0]);
+    }, {
+      strategy: bounded, maxCalls: 5, reworkPolicy: { affinity: "none", maxReworks: 1 },
+      verifiedProgress: () => ({ evidenceKeys: ["proof:still-one"] }),
+    });
+    try {
+      const task = await env.admit("global-ceiling");
+      const used = new Set<string>();
+      for (let i = 0; i < 2; i++) await nextRound(env, task, used);
+      expect(calls).toBe(1);
+      expect(env.router.describeTaskRework(task).reworkBudget).toMatchObject({ used: 1, remaining: 0 });
+      expect(env.store.continuation.getContinuationProgress(task)?.localReworks).toEqual({ collect: 1, "cross-check": 0 });
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual({
+        kind: "review_goal", reason: "global_budget",
+      });
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("opens a new local window only on verified progress, without refunding total rounds or calls", async () => {
+    const tmp = createTempDbPath();
+    const inputs: ContinuationExecutorInput[] = [];
+    let evidence = ["proof:first"];
+    const env = await start(tmp.dbPath, (input) => {
+      inputs.push(input);
+      return rework(input.inputVersion, "collect");
+    }, {
+      strategy: bounded, maxCalls: 4, reworkPolicy: { affinity: "none", maxReworks: 3 },
+      verifiedProgress: () => ({ evidenceKeys: evidence }),
+    });
+    try {
+      const task = await env.admit("new-window");
+      const used = new Set<string>();
+      await nextRound(env, task, used);
+      evidence = ["proof:first", "proof:independently-new"];
+      await nextRound(env, task, used);
+      expect(inputs.map((input) => input.strategy?.localReworks)).toEqual([
+        { collect: 0, "cross-check": 0 }, { collect: 0, "cross-check": 0 },
+      ]);
+      expect(env.store.continuation.getContinuationProgress(task)?.localReworks).toEqual({ collect: 1, "cross-check": 0 });
+      expect(env.router.describeTaskRework(task).reworkBudget).toMatchObject({ used: 2, remaining: 1 });
+      expect(env.store.continuation.countContinuationCalls(task)).toBe(2);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("does not apply a cached exhausted strategy implicitly or debit local/global rework twice", async () => {
+    const tmp = createTempDbPath();
+    const opts = { strategy: bounded, maxCalls: 4, reworkPolicy: { affinity: "none", maxReworks: 3 } as const };
+    let calls = 0;
+    let resolve!: (proposal: ContinuationProposal) => void;
+    const env = await start(tmp.dbPath, (input) => ++calls === 1 ?
+      rework(input.inputVersion, "collect") : new Promise((done) => { resolve = done; }), opts);
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    let pending: ReturnType<typeof nextRound> | undefined;
+    try {
+      const task = await env.admit("stale-cached-switch");
+      const used = new Set<string>();
+      await nextRound(env, task, used);
+      pending = nextRound(env, task, used);
+      await waitUntil(() => !!resolve);
+      const active = env.store.listPendingTriggers().find((trigger) => trigger.taskId === task)!;
+      env.store.continuation.markContinuationReturned(active.triggerId, JSON.stringify(rework(1)));
+      let repeat = 0;
+      restarted = await start(tmp.dbPath, () => { repeat++; return noop(1); }, opts);
+      await restarted.router.startupRecovery();
+      expect(restarted.store.listDecisionsByTask(task).find((d) => d.triggerId === active.triggerId)?.reason)
+        .toBe("continuation_strategy_not_allowed");
+      expect(restarted.store.continuation.countContinuationCalls(task)).toBe(2);
+      expect(restarted.router.describeTaskRework(task).reworkBudget).toMatchObject({ used: 1 });
+      expect(restarted.store.continuation.getContinuationProgress(task)?.localReworks).toEqual({ collect: 1, "cross-check": 0 });
+      expect(repeat).toBe(0);
+    } finally {
+      resolve?.(noop(1));
+      await pending;
+      restarted?.close();
+      env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("records worker reconciliation advice across restarts without issuing a new attempt", async () => {
+    const tmp = createTempDbPath();
+    let calls = 0;
+    const executor: ContinuationExecutor["decide"] = () => { calls++; return noop(1); };
+    let env = await start(tmp.dbPath, executor, { strategy: bounded });
+    try {
+      const task = await env.admit("worker-unknown");
+      const assignment = (await env.assignments())[0];
+      env.router.onWorkerDisconnect("w");
+      const action = { kind: "reconcile_worker_execution", reason: "worker_outcome_unknown", attemptId: assignment.packet.attemptId };
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual(action);
+      env.close();
+      env = await start(tmp.dbPath, executor, { strategy: bounded });
+      await env.router.startupRecovery();
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery?.action).toEqual(action);
+      await env.router.reconcileAttemptWithEvidence(task, {
+        attemptId: assignment.packet.attemptId, outcome: "running",
+        executionHandle: "fixture-confirmed-existing-execution",
+      });
+      expect(env.router.describeTaskContinuation(task).continuationBudget?.recovery).toBeUndefined();
+      expect(calls).toBe(0);
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
     } finally { env.close(); tmp.cleanup(); }
   });
 });

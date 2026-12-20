@@ -50,6 +50,7 @@ import {
 import type {
   ChildPlanLimits,
   ContinuationExecutorInput,
+  ContinuationRecoveryAction,
   TaskContinuationPolicy,
   ChildDispatchOrderContext,
   DeliveredResultBinding,
@@ -507,6 +508,7 @@ export class RouterService {
             status: "NEEDS_RECONCILE",
             updatedAt: now,
           });
+          this.recordContinuationWorkerRecovery(task, att.attemptId, now);
         }
       }
       return {
@@ -559,6 +561,7 @@ export class RouterService {
               status: "NEEDS_RECONCILE",
               updatedAt: now,
             });
+            this.recordContinuationWorkerRecovery(task, att.attemptId, now);
           }
         }
       }
@@ -5660,6 +5663,8 @@ export class RouterService {
               status: "NEEDS_RECONCILE",
               updatedAt: now,
             });
+            const task = this.store.getTask(att.taskId);
+            if (task?.activeAttemptId === att.attemptId) this.recordContinuationWorkerRecovery(task, att.attemptId, now);
             const queryMsg: AttemptQueryMessage = {
               messageId: newId("msg"),
               timestamp: now,
@@ -5898,6 +5903,7 @@ export class RouterService {
         status: "UNKNOWN",
         updatedAt: now,
       });
+      this.recordContinuationWorkerRecovery(task, att.attemptId, now);
     }
     this.insertNotificationTx(
       {
@@ -7370,9 +7376,11 @@ export class RouterService {
     const { rootTaskId, policy } = config;
     const used = this.store.continuation!.countContinuationCalls(rootTaskId);
     const progress = policy.strategy ? this.store.continuation!.getContinuationProgress(taskId) : undefined;
+    const recovery = this.currentContinuationRecovery(taskId);
     return { continuationBudget: {
       rootTaskId, used, remaining: Math.max(0, policy.maxCalls - used), decideBefore: policy.decideBefore,
       reconcilePending: this.store.continuation!.countContinuationCalls(rootTaskId, "reconcile_pending"),
+      ...(recovery ? { recovery } : {}),
       ...(policy.strategy ? { strategy: {
         selected: progress?.selected ?? policy.strategy.initial,
         tried: progress?.tried ?? [],
@@ -7380,6 +7388,10 @@ export class RouterService {
         maxStalledReworks: policy.strategy.maxStalledReworks,
         waiting: progress?.waiting ?? false,
         progressFingerprint: progress?.progressFingerprint ?? null,
+        ...(policy.strategy.maxLocalReworks === undefined ? {} : {
+          maxLocalReworks: policy.strategy.maxLocalReworks,
+          localReworks: progress?.localReworks ?? {},
+        }),
       } } : {}),
     } };
   }
@@ -7409,20 +7421,122 @@ export class RouterService {
       : this.store.listPendingTriggers().some((pending) => pending.triggerId === triggerId);
   }
 
-  private finishContinuationTrigger(trigger: TaskTriggerRecord, task: TaskRecord, policy: TaskContinuationPolicy, reason: string): void {
+  private continuationWorkerOutcomeUnresolved(status: AttemptStatus): boolean {
+    return status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED";
+  }
+
+  private unresolvedContinuationAttempt(task: TaskRecord): AttemptRecord | undefined {
+    const active = task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined;
+    return active && this.continuationWorkerOutcomeUnresolved(active.status) ? active :
+      this.store.listAttemptsByTask(task.taskId).find(({ status }) => this.continuationWorkerOutcomeUnresolved(status));
+  }
+
+  private currentContinuationRecovery(taskId: string) {
+    const task = this.store.getTask(taskId);
+    const saved = this.store.continuation?.getContinuationRecovery(taskId);
+    if (!task || !saved || saved.inputVersion !== task.inputVersion ||
+        task.status === "CANCELLED" || task.status === "COMPLETED") return undefined;
+    const slot = this.store.getChildSlot(taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return undefined;
+    if (saved.action.kind === "reconcile_worker_execution") {
+      const att = this.store.getAttempt(saved.action.attemptId);
+      if (!att || att.taskId !== taskId || !this.continuationWorkerOutcomeUnresolved(att.status)) return undefined;
+    }
+    if (saved.action.kind === "inspect_indeterminate_call" &&
+        !this.isCurrentIndeterminateCall(task, saved.action.triggerId)) return undefined;
+    if (saved.action.kind === "review_existing_permissions" && saved.triggerId) {
+      const trigger = this.store.getTriggerById?.(saved.triggerId);
+      if (trigger) {
+        const review = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix);
+        const payload = review ? safeParseJson<{ source?: string }>(trigger.payloadJson, {}) : undefined;
+        if (this.continuationGlobalBlocker(task, this.buildDecisionPolicyContext(trigger, task),
+            review ? payload?.source ?? "" : null, this.nowFn().getTime()) !== "continuation_not_authorized") return undefined;
+      }
+    }
+    return saved;
+  }
+
+  private isCurrentIndeterminateCall(task: TaskRecord, triggerId: string): boolean {
+    const call = this.store.continuation?.getContinuationCall(triggerId);
+    if (!call || (call.state !== "reserved" && call.state !== "reconcile_pending") || call.taskId !== task.taskId) return false;
+    const source = this.continuationSource(task);
+    return !!source && call.inputVersion === source.inputVersion &&
+      call.attemptId === source.attemptId && call.snapshotSha256 === source.snapshotSha256;
+  }
+
+  private recordContinuationRecovery(
+    task: TaskRecord, action: ContinuationRecoveryAction, observedAt: string, triggerId?: string,
+  ): void {
+    const current = this.store.getTask(task.taskId);
+    if (!current || current.inputVersion !== task.inputVersion || current.status === "CANCELLED" ||
+        current.status === "COMPLETED") return;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return;
+    if (action.kind === "inspect_indeterminate_call" &&
+        !this.isCurrentIndeterminateCall(current, action.triggerId)) return;
+    this.store.continuation?.putContinuationRecovery(task.taskId, {
+      action, observedAt, inputVersion: task.inputVersion, ...(triggerId ? { triggerId } : {}),
+    });
+  }
+
+  private recordContinuationWorkerRecovery(task: TaskRecord, attemptId: string, now: string): void {
+    if (!this.continuationConfig(task.taskId)) return;
+    this.recordContinuationRecovery(task, { kind: "reconcile_worker_execution", reason: "worker_outcome_unknown", attemptId }, now);
+  }
+
+  private continuationRecoveryAction(task: TaskRecord, reason: string, callId: string): ContinuationRecoveryAction | undefined {
+    switch (reason) {
+      case "continuation_waiting_for_progress": return { kind: "await_verified_progress", reason: "explicit_wait" };
+      case "continuation_no_progress": return { kind: "await_verified_progress", reason: "stalled" };
+      case "continuation_no_alternative": return { kind: "await_verified_progress", reason: "no_alternative" };
+      case "continuation_deadline": return { kind: "review_goal", reason: "deadline" };
+      case "continuation_budget_exhausted": return { kind: "review_goal", reason: "global_budget" };
+      case "continuation_not_authorized": return { kind: "review_existing_permissions", reason: "permission" };
+      case "continuation_result_unknown": return { kind: "inspect_indeterminate_call", reason: "executor_outcome_unknown", triggerId: callId };
+      case "continuation_worker_outcome_unknown": {
+        const attempt = this.unresolvedContinuationAttempt(task);
+        return attempt && { kind: "reconcile_worker_execution", reason: "worker_outcome_unknown", attemptId: attempt.attemptId };
+      }
+    }
+  }
+
+  private continuationGlobalBlocker(
+    task: TaskRecord, context: DecisionPolicyContext, reviewSource: string | null, now: number,
+  ): string | undefined {
+    const rework = this.describeReworkBudget(task);
+    const slot = this.store.getChildSlot(task.taskId);
+    if ((rework?.reworkBefore !== undefined && now >= Date.parse(rework.reworkBefore)) ||
+        (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot), now))) return "continuation_deadline";
+    if (rework?.remaining === 0) return "continuation_budget_exhausted";
+    const reviewBlockers = reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
+    if (reviewBlockers.includes("start_budget_exhausted")) return "continuation_budget_exhausted";
+    if (context.task.pendingApproval || context.task.revokedActions.some((a) => a === "dispatch_phase" || a === "rework") ||
+        reviewBlockers.some((reason) => [
+          "rework_revoked", "dispatch_revoked", "approval_required", "parent_approval_required",
+          "rework_approval_required", "parent_rework_approval_required", "authorization_no_longer_within_parent",
+        ].includes(reason))) return "continuation_not_authorized";
+    const reworkAllowed = reviewSource === null ? context.allowedActions.includes("rework") : reviewBlockers.length === 0;
+    return reworkAllowed ? undefined : "continuation_rework_ineligible";
+  }
+
+  private finishContinuationTrigger(
+    trigger: TaskTriggerRecord, task: TaskRecord, policy: TaskContinuationPolicy, reason: string, callId = trigger.triggerId,
+  ): void {
+    const now = this.nowIso();
+    const recovery = this.continuationRecoveryAction(task, reason, callId);
+    if (recovery) this.recordContinuationRecovery(task, recovery, now, trigger.triggerId);
     this.recordDecisionAuditTx({
       actionKey: null, triggerId: trigger.triggerId, taskId: task.taskId, policyName: policy.executor,
       triggerKind: trigger.kind, inputVersion: task.inputVersion, proposedAction: "noop", status: "rejected",
-      reason, payloadJson: "{}", error: null,
-    }, "PROCESSED", null, this.nowIso());
+      reason, payloadJson: JSON.stringify(recovery ? { recovery } : {}), error: null,
+    }, "PROCESSED", null, now);
   }
 
   private continuationSource(task: TaskRecord): ChildPlanSource | null {
     if (task.status !== "VERIFYING" || task.activeAttemptId) return null;
     const slot = this.store.getChildSlot(task.taskId);
     if (slot && !this.childParentIsCurrent(slot)) return null;
-    if (this.store.listAttemptsByTask(task.taskId).some(({ status }) =>
-      status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED")) return null;
+    if (this.unresolvedContinuationAttempt(task)) return null;
     const snapshot = this.currentChildPlanSource(task);
     if (!snapshot) return null;
     const attempt = this.store.getAttempt(snapshot.attemptId);
@@ -7448,8 +7562,8 @@ export class RouterService {
       const currentConfig = task && this.continuationConfig(task.taskId);
       if (!task || !currentConfig || currentConfig.rootTaskId !== rootTaskId ||
           !isDeepStrictEqual(currentConfig.policy, policy)) return null;
-      const reject = (reason: string) => {
-        this.finishContinuationTrigger(trigger, task, policy, reason);
+      const reject = (reason: string, callId?: string) => {
+        this.finishContinuationTrigger(trigger, task, policy, reason, callId);
         return null;
       };
       if (call?.state === "reconcile_pending") return reject("continuation_result_unknown");
@@ -7459,6 +7573,7 @@ export class RouterService {
         store.markContinuationReconcilePending(trigger.triggerId);
         return reject("continuation_result_unknown");
       }
+      if (this.unresolvedContinuationAttempt(task)) return reject("continuation_worker_outcome_unknown");
       const snapshot = this.continuationSource(task);
       if (!snapshot || !sourceTrigger || snapshot.attemptId !== sourceTrigger.attemptId ||
           snapshot.inputVersion !== sourceTrigger.inputVersion ||
@@ -7470,11 +7585,10 @@ export class RouterService {
       if (call?.state === "returned") return { call, cached: true as const };
       if (!executor) return reject("continuation_executor_missing");
       const freshContext = this.buildDecisionPolicyContext(trigger, task);
-      const reworkAllowed = reviewSource === null ? freshContext.allowedActions.includes("rework") :
-        this.childReviewReworkBlockers(task, reviewSource).length === 0;
-      if (!reworkAllowed || freshContext.task.pendingApproval ||
-          freshContext.task.revokedActions.includes("dispatch_phase")) return reject("continuation_not_authorized");
-      if (store.hasUnresolvedContinuation({ ...snapshot, taskId: task.taskId })) return reject("continuation_result_unknown");
+      const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now);
+      if (globalBlocker) return reject(globalBlocker);
+      const unresolved = store.findUnresolvedContinuation({ ...snapshot, taskId: task.taskId });
+      if (unresolved) return reject("continuation_result_unknown", unresolved.triggerId);
       if (store.countContinuationCalls(rootTaskId) >= policy.maxCalls) return reject("continuation_budget_exhausted");
       const result = freshContext.latestResult;
       const status = result?.verification?.status;
@@ -7749,17 +7863,26 @@ export class RouterService {
       let strategyUpdate: ContinuationProgressRecord | undefined;
       if (continuationCall && continuation) {
         if (!this.isContinuationTriggerPending(trigger.triggerId)) return { outcome: "done" as const, needSchedule: false };
+        if (freshTask && this.unresolvedContinuationAttempt(freshTask)) {
+          this.finishContinuationTrigger(trigger, freshTask, continuation.policy, "continuation_worker_outcome_unknown");
+          return { outcome: "done" as const, needSchedule: false };
+        }
         const current = freshTask && this.continuationSource(freshTask);
         const config = freshTask && this.continuationConfig(freshTask.taskId);
         const row = this.store.continuation!.getContinuationCall(trigger.triggerId);
         const nowMs = this.continuationNow(continuation.rootTaskId);
         const currentContext = freshTask && this.buildDecisionPolicyContext(trigger, freshTask);
-        if (!freshTask || !config || !current || !currentContext || currentContext.task.pendingApproval ||
-            currentContext.task.revokedActions.includes("dispatch_phase") || row?.state !== "returned" ||
+        if (!freshTask || !config || !current || !currentContext || row?.state !== "returned" ||
             config.rootTaskId !== continuationCall.rootTaskId || !isDeepStrictEqual(config.policy, continuation.policy) ||
-            nowMs >= Date.parse(config.policy.decideBefore) || current.inputVersion !== continuationCall.inputVersion ||
+            current.inputVersion !== continuationCall.inputVersion ||
             current.attemptId !== continuationCall.attemptId || current.snapshotSha256 !== continuationCall.snapshotSha256) {
           this.finishContinuationTrigger(trigger, freshTask ?? initialTask, continuation.policy, "stale_continuation_proposal");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        const globalBlocker = nowMs >= Date.parse(config.policy.decideBefore) ? "continuation_deadline" :
+          this.continuationGlobalBlocker(freshTask, currentContext, isChildReview ? reviewSource : null, nowMs);
+        if (globalBlocker) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, globalBlocker);
           return { outcome: "done" as const, needSchedule: false };
         }
         if (!continuationProposal?.success) {
@@ -8223,6 +8346,10 @@ export class RouterService {
       }
 
       if (strategyUpdate) this.store.continuation!.putContinuationProgress(freshTask.taskId, strategyUpdate);
+      if (continuationCall && proposal.action === "rework") this.store.continuation!.clearContinuationRecovery(freshTask.taskId);
+      if (continuationCall && strategyUpdate?.waiting) {
+        this.recordContinuationRecovery(freshTask, { kind: "await_verified_progress", reason: "explicit_wait" }, now, trigger.triggerId);
+      }
       this.recordDecisionAuditTx(
         {
           actionKey,

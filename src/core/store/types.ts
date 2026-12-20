@@ -15,6 +15,7 @@ import type {
   RequiredWorkerCapabilities,
   TaskReworkPolicy,
   TaskContinuationPolicy,
+  ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
 
@@ -404,6 +405,7 @@ export interface ContinuationProgressRecord {
   progressFingerprint: string;
   stalledReworks: number;
   waiting: boolean;
+  localReworks?: Record<string, number>;
 }
 
 export interface ContinuationStore {
@@ -414,7 +416,7 @@ export interface ContinuationStore {
   observeContinuationClock(taskId: string, observedMs: number): void;
   countContinuationCalls(rootTaskId: string, state?: ContinuationCallRecord["state"]): number;
   getContinuationCall(triggerId: string): ContinuationCallRecord | undefined;
-  hasUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): boolean;
+  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): ContinuationCallRecord | undefined;
   reserveContinuationCall(call: ContinuationCallRecord): void;
   markContinuationReturned(triggerId: string, proposalJson: string): boolean;
   markContinuationReconcilePending(triggerId: string): void;
@@ -422,6 +424,9 @@ export interface ContinuationStore {
   listExpiredContinuationReservations(nowMs: number): ContinuationCallRecord[];
   getContinuationProgress(taskId: string): ContinuationProgressRecord | undefined;
   putContinuationProgress(taskId: string, progress: ContinuationProgressRecord): void;
+  getContinuationRecovery(taskId: string): ContinuationRecovery | undefined;
+  putContinuationRecovery(taskId: string, recovery: ContinuationRecovery): void;
+  clearContinuationRecovery(taskId: string): void;
 }
 
 export interface Store {

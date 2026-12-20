@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { ChildPlanLimits, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
+import type { ChildPlanLimits, ContinuationRecovery, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
@@ -324,6 +324,11 @@ CREATE TABLE IF NOT EXISTS continuation_calls (
   state TEXT NOT NULL CHECK (state IN ('reserved', 'returned', 'reconcile_pending', 'rejected')),
   proposal_json TEXT,
   expires_at_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_recovery (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  recovery_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS continuation_progress (
@@ -1257,14 +1262,14 @@ export class SqliteStore implements Store {
     getContinuationCall: (triggerId) =>
       this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE trigger_id = ?")
         .get(triggerId) as ContinuationCallRecord | undefined,
-    hasUnresolvedContinuation: (snapshot) => Boolean(this.db.prepare(`
-      SELECT 1 FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
+    findUnresolvedContinuation: (snapshot) => this.db.prepare(`
+      SELECT ${continuationColumns} FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
         AND input_version = @inputVersion AND snapshot_sha256 = @snapshotSha256
         AND (state IN ('reserved', 'reconcile_pending') OR
           (state = 'returned' AND EXISTS (
             SELECT 1 FROM task_triggers AS t WHERE t.trigger_id = continuation_calls.trigger_id AND t.status = 'PENDING'
           ))) LIMIT 1
-    `).get(snapshot)),
+    `).get(snapshot) as ContinuationCallRecord | undefined,
     reserveContinuationCall: (call) => {
       this.db.prepare(`INSERT INTO continuation_calls (
         trigger_id, task_id, root_task_id, input_version, attempt_id, snapshot_sha256,
@@ -1296,6 +1301,20 @@ export class SqliteStore implements Store {
         INSERT INTO continuation_progress (task_id, progress_json) VALUES (?, ?)
         ON CONFLICT(task_id) DO UPDATE SET progress_json = excluded.progress_json
       `).run(taskId, JSON.stringify(progress));
+    },
+    getContinuationRecovery: (taskId) => {
+      const row = this.db.prepare("SELECT recovery_json FROM continuation_recovery WHERE task_id = ?")
+        .get(taskId) as { recovery_json: string } | undefined;
+      return row ? JSON.parse(row.recovery_json) as ContinuationRecovery : undefined;
+    },
+    putContinuationRecovery: (taskId, recovery) => {
+      this.db.prepare(`
+        INSERT INTO continuation_recovery (task_id, recovery_json) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET recovery_json = excluded.recovery_json
+      `).run(taskId, JSON.stringify(recovery));
+    },
+    clearContinuationRecovery: (taskId) => {
+      this.db.prepare("DELETE FROM continuation_recovery WHERE task_id = ?").run(taskId);
     },
   };
 
