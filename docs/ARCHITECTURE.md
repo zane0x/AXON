@@ -67,6 +67,8 @@ Inbound Sources (Alert / IM / iCafe / CLI)
    - Workers that declare `supportsAppendInput: false` never appear as delivered; Router persists the input on the Task and explicitly reports `unsupported`.
    - Cancel transitions to `CANCEL_REQUESTED` first and only reaches `CANCELLED` upon `cancel_confirmed`.
    - Heartbeat updates `lastHeartbeatAt` only; meaningful checkpoints/evidence update `lastProgressAt`.
+   - Worker result replay and query recovery share in-flight verification only when they carry the same result ID for the same Worker and Attempt. Durable state still determines whether a replay is processed, duplicate, or conflicting.
+   - Each in-flight result identity permits up to eight waiting replays. Worker-ingress verification defaults to a 60-second deadline (`RouterServiceOptions.workerResultVerificationTimeoutMs`). The verifier receives an optional abort signal; late verdicts are never committed. Overload or deadline returns HTTP 503 or closes the Worker WebSocket without an acknowledgement, so the original outbox entry can be replayed.
 
 ---
 
