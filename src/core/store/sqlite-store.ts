@@ -29,6 +29,9 @@ import type {
   ContinuationCallRecord,
   ContinuationProgressRecord,
   ContinuationStore,
+  GoalOwnerRecord,
+  GoalOwnerStore,
+  GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
   TaskReworkRebindRecord,
@@ -307,6 +310,17 @@ CREATE TABLE IF NOT EXISTS task_decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS goal_owner_bindings (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  binding_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_review_cases (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  case_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_review_cases_task ON goal_review_cases(task_id);
 
 CREATE TABLE IF NOT EXISTS continuation_policies (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
@@ -1238,6 +1252,31 @@ export class SqliteStore implements Store {
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapNotification);
   }
+
+  readonly goalOwners: GoalOwnerStore = {
+    setBinding: (taskId, owner) => {
+      this.db.prepare("INSERT INTO goal_owner_bindings VALUES (?, ?)").run(taskId, JSON.stringify(owner));
+    },
+    getBinding: (taskId) => {
+      const row = this.db.prepare("SELECT binding_json FROM goal_owner_bindings WHERE task_id = ?")
+        .get(taskId) as { binding_json: string } | undefined;
+      return row ? JSON.parse(row.binding_json) as GoalOwnerRecord : undefined;
+    },
+    insertCase: (reviewCase) => {
+      this.db.prepare("INSERT INTO goal_review_cases VALUES (?, ?, ?)")
+        .run(reviewCase.triggerId, reviewCase.taskId, JSON.stringify(reviewCase));
+    },
+    getCase: (triggerId) => {
+      const row = this.db.prepare("SELECT case_json FROM goal_review_cases WHERE trigger_id = ?")
+        .get(triggerId) as { case_json: string } | undefined;
+      return row ? JSON.parse(row.case_json) as GoalReviewCase : undefined;
+    },
+    getLatestCase: (taskId) => {
+      const row = this.db.prepare("SELECT case_json FROM goal_review_cases WHERE task_id = ? ORDER BY rowid DESC LIMIT 1")
+        .get(taskId) as { case_json: string } | undefined;
+      return row ? JSON.parse(row.case_json) as GoalReviewCase : undefined;
+    },
+  };
 
   readonly continuation: ContinuationStore = {
     transaction: (fn) => this.db.transaction(fn).immediate(),

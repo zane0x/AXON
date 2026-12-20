@@ -12,6 +12,7 @@ import type {
   PluginContext,
   SourceAdapter,
   WorkPlugin,
+  TrustedGoalPrincipal,
 } from "../../sdk/index.js";
 
 /**
@@ -21,31 +22,76 @@ export class PluginRegistry {
   private readonly sources = new Map<string, SourceAdapter>();
   private readonly workPlugins: WorkPlugin[] = [];
   private readonly workPluginNames = new Set<string>();
-  private readonly decisionPolicies: DecisionPolicy[] = [];
-  private readonly decisionPolicyNames = new Set<string>();
+  private decisionPolicies: DecisionPolicy[] = [];
+  private decisionPolicyNames = new Set<string>();
   private readonly notificationPolicies = new Map<string, NotificationPolicy>();
   private readonly continuationExecutors = new Map<string, ContinuationExecutor>();
   private readonly notifiers = new Map<string, Notifier>();
+  private readonly trustedPrincipalIds = new Set<string>();
+  private readonly trustedPlugins = new WeakSet<AxonPlugin>();
+  private readonly loadedPlugins = new WeakSet<AxonPlugin>();
+  private readonly trustedCallbacks = new WeakSet<Function>();
+  private readonly verifierPrincipals = new WeakMap<WorkPlugin, { principal: TrustedGoalPrincipal; name: string; callback: WorkPlugin["verifyResult"] }>();
+  private readonly executorPrincipals = new WeakMap<ContinuationExecutor, { principal: TrustedGoalPrincipal; name: string; callback: ContinuationExecutor["decide"] }>();
 
-  async use(plugin: AxonPlugin): Promise<void> {
+  /** The embedding host assigns a stable administrative principal. Plugin manifests/aliases do not. */
+  async use(plugin: AxonPlugin, options?: { goalPrincipal?: TrustedGoalPrincipal }): Promise<void> {
+    const identity = options?.goalPrincipal;
+    const principal = identity ? Object.freeze({ principalId: identity.principalId, revision: identity.revision }) : undefined;
+    const trustedWork: WorkPlugin[] = [];
+    const trustedExecutors: ContinuationExecutor[] = [];
+    const pendingSources = new Map<string, SourceAdapter>();
+    const pendingDecisions = new Map<string, DecisionPolicy>();
+    const pendingNotifications = new Map<string, NotificationPolicy>();
+    const pendingNotifiers = new Map<string, Notifier>();
+    let registrationOpen = true;
+    const assertOpen = () => {
+      if (principal && !registrationOpen) throw new Error("trusted plugin registration context is closed");
+    };
+    if (this.trustedPlugins.has(plugin)) throw new Error("trusted goal plugin cannot be re-registered");
+    if (principal) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(principal.principalId) ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(principal.revision)) {
+        throw new Error("invalid trusted goal principal id or revision");
+      }
+      if (this.loadedPlugins.has(plugin) || this.trustedPrincipalIds.has(principal.principalId)) {
+        throw new Error("duplicate trusted goal principal or plugin registration");
+      }
+      this.trustedPrincipalIds.add(principal.principalId);
+      this.trustedPlugins.add(plugin);
+    } else {
+      // A concurrently running (or partially failed) legacy load cannot be
+      // promoted to a second, trusted interpretation of the same object.
+      this.loadedPlugins.add(plugin);
+    }
     const ctx: PluginContext = {
       registerSource: (source) => {
-        this.sources.set(source.name, source);
+        assertOpen();
+        (principal ? pendingSources : this.sources).set(source.name, source);
       },
       registerWorkPlugin: (wp) => {
+        assertOpen();
+        if (principal) { trustedWork.push(wp); return; }
         if (this.workPluginNames.has(wp.name)) {
           const idx = this.workPlugins.findIndex((p) => p.name === wp.name);
-          if (idx >= 0) this.workPlugins[idx] = wp;
+          if (idx >= 0) {
+            if (this.verifierPrincipals.has(this.workPlugins[idx])) throw new Error("trusted verifier cannot be replaced");
+            this.workPlugins[idx] = wp;
+          }
         } else {
           this.workPluginNames.add(wp.name);
           this.workPlugins.push(wp);
         }
       },
       registerContinuationExecutor: (executor) => {
+        assertOpen();
+        if (principal) { trustedExecutors.push(executor); return; }
         if (this.continuationExecutors.has(executor.name)) throw new Error(`duplicate continuation executor '${executor.name}'`);
         this.continuationExecutors.set(executor.name, executor);
       },
       registerDecisionPolicy: (dp) => {
+        assertOpen();
+        if (principal) { pendingDecisions.set(dp.name, dp); return; }
         if (this.decisionPolicyNames.has(dp.name)) {
           const idx = this.decisionPolicies.findIndex((p) => p.name === dp.name);
           if (idx >= 0) this.decisionPolicies[idx] = dp;
@@ -55,15 +101,69 @@ export class PluginRegistry {
         }
       },
       registerNotificationPolicy: (policy) => {
-        this.notificationPolicies.set(policy.name, policy);
+        assertOpen();
+        (principal ? pendingNotifications : this.notificationPolicies).set(policy.name, policy);
       },
       registerNotifier: (notifier) => {
-        this.notifiers.set(notifier.name, notifier);
+        assertOpen();
+        (principal ? pendingNotifiers : this.notifiers).set(notifier.name, notifier);
       },
     };
-    await plugin.register(ctx);
+    try {
+      await plugin.register(ctx);
+      registrationOpen = false;
+      if (principal) {
+        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult }));
+        const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
+        const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback)];
+        if (new Set(callbacks).size !== callbacks.length ||
+            callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
+            new Set(verifiers.map((entry) => entry.name)).size !== verifiers.length ||
+            new Set(executors.map((entry) => entry.name)).size !== executors.length ||
+            verifiers.some((entry) => this.workPluginNames.has(entry.name)) ||
+            executors.some((entry) => this.continuationExecutors.has(entry.name))) {
+          throw new Error("trusted goal roles cannot be aliased, duplicated, or replace an existing registration");
+        }
+        const decisions = [...this.decisionPolicies];
+        const decisionNames = new Set(this.decisionPolicyNames);
+        for (const [name, policy] of pendingDecisions) {
+          const index = decisions.findIndex((entry) => entry.name === name);
+          if (index < 0) decisions.push(policy);
+          else decisions[index] = policy;
+          decisionNames.add(name);
+        }
+
+        // Commit every staged registration together after all plugin code and validation.
+        for (const { wp, name, callback } of verifiers) {
+          this.workPlugins.push(wp);
+          this.workPluginNames.add(name);
+          this.verifierPrincipals.set(wp, { principal, name, callback });
+        }
+        for (const { executor, name, callback } of executors) {
+          this.continuationExecutors.set(name, executor);
+          this.executorPrincipals.set(executor, { principal, name, callback });
+        }
+        for (const cb of callbacks) this.trustedCallbacks.add(cb);
+        for (const [name, source] of pendingSources) this.sources.set(name, source);
+        for (const [name, policy] of pendingNotifications) this.notificationPolicies.set(name, policy);
+        for (const [name, notifier] of pendingNotifiers) this.notifiers.set(name, notifier);
+        if (pendingDecisions.size) {
+          this.decisionPolicies = decisions;
+          this.decisionPolicyNames = decisionNames;
+        }
+      }
+      this.loadedPlugins.add(plugin);
+    } catch (err) {
+      registrationOpen = false;
+      if (principal) {
+        this.trustedPlugins.delete(plugin);
+        this.trustedPrincipalIds.delete(principal.principalId);
+      }
+      throw err;
+    }
   }
 
+  /** Legacy file loading is intentionally unprivileged for goal ownership. */
   async loadFromPaths(pluginPaths: string[]): Promise<void> {
     for (const rawPath of pluginPaths) {
       const resolved = rawPath.startsWith(".") || rawPath.startsWith("/")
@@ -105,6 +205,16 @@ export class PluginRegistry {
 
   getContinuationExecutor(name: string): ContinuationExecutor | undefined {
     return this.continuationExecutors.get(name);
+  }
+
+  getTrustedVerifierPrincipal(plugin: WorkPlugin): TrustedGoalPrincipal | undefined {
+    const registered = this.verifierPrincipals.get(plugin);
+    return registered?.name === plugin.name && registered.callback === plugin.verifyResult ? registered.principal : undefined;
+  }
+
+  getTrustedOwnerPrincipal(executor: ContinuationExecutor): TrustedGoalPrincipal | undefined {
+    const registered = this.executorPrincipals.get(executor);
+    return registered?.name === executor.name && registered.callback === executor.decide ? registered.principal : undefined;
   }
 
   hasDecisionPolicies(): boolean {

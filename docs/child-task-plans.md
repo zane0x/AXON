@@ -514,3 +514,46 @@ Only a currently applicable recovery is surfaced. It is replaced by a later
 authoritative disposition, and accepted rework clears it. This path creates
 no user notification, parent/owner arbitration, additional permission, or
 quota expansion.
+
+## Opt-in owner review advice
+
+An embedding Router host may register a verifier module and an owner executor
+module with separate explicit `PluginRegistry.use(plugin, { goalPrincipal:
+{ principalId, revision } })` assignments. The host supplies a stable
+administrative identity and pins its revision; neither plugin display names
+nor data on an incoming event or Worker result can supply this identity.
+The legacy plugin loader never assigns one. Trusted names and exact callbacks
+cannot be silently replaced or registered under another trusted alias. A
+rejected host-principal install publishes none of its staged registrations;
+its callback cannot replace existing sources, policies, or notifiers on error.
+
+A trusted WorkPlugin may opt its initial TaskPlan into an immutable
+`goalOwner: { executor, principalId, reviewBefore }` alongside the existing
+continuation policy. Its executor must be the budgeted host-registered owner
+and differ in principal from the host-registered WorkPlugin verifier. Child
+plans inherit the binding; an optional child `ownerReviewBefore` may only
+tighten the lease. Scope and native child-plan limits still apply. There is
+no new identity or approval endpoint. The host must configure actual
+independent administrative roles. Distinct names, shared bearer access,
+Worker IDs, or this in-process facility do **not** prove independent external
+people or organizations. Do not load untrusted in-process code.
+
+When ordinary Worker result ingestion commits a rejected/needs-review
+verdict from the bound verifier, the Router may record an internal goal
+review case and wake only that goal's bound executor. The immutable case
+retains the original opinion, exact attempt/result/evidence fingerprint,
+goal, input version, phase, authority/ancestor generation, principal pair
+and exclusive lease. Only a committed matching callback mints a case.
+Legacy `axon.child_review` source labels cannot wake owner-bound goals.
+Explicit re-verification and other recovery paths do not mint owner cases
+in this initial slice; unbound goals continue their current behavior.
+
+A wake uses the existing durable root invocation budget, snapshot checks
+and no-blind-replay recovery. Unknown Worker outcomes, approval stops,
+expired leases, changed authority/evidence, and changed host registration
+fail closed. A saved owned proposal can recover without another invocation.
+The result is **advice only**, visible under the owning task's
+`goalOwner.latestCase`. A rework suggestion does not open or authorize a
+Worker attempt, spend a rework round, approve anything, or verify a
+deliverable. Applying advice, arbitration, notifications, and handing
+unresolved disputes upward are deliberately out of scope.

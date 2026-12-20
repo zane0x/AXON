@@ -52,6 +52,7 @@ import type {
   ContinuationExecutorInput,
   ContinuationRecoveryAction,
   TaskContinuationPolicy,
+  TrustedGoalPrincipal,
   ChildDispatchOrderContext,
   DeliveredResultBinding,
   ChildTaskMetadata,
@@ -83,6 +84,8 @@ import type {
   ChildSlotRecord,
   EventRecord,
   EventRoutingStatus,
+  GoalOwnerRecord,
+  GoalReviewCase,
   MessageDeliveryState,
   MessageRecord,
   PendingInputRequest,
@@ -97,7 +100,7 @@ import type {
 
 import { attentionDeliverability, prepareNotificationAttention } from "./notification-attention.js";
 
-import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
+import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, OwnerReviewDeadlineSchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
 
 import { applyStrategy, ContinuationStrategySchema, hasNewVerifiedProgress, observeStrategy, StrategyIdSchema } from "./continuation-strategy.js";
 
@@ -248,6 +251,12 @@ const ContinuationPolicySchema = z.object({
     .refine((value) => Number.isFinite(Date.parse(value)), "invalid continuation cutoff")
     .transform((value) => new Date(value).toISOString()),
   strategy: ContinuationStrategySchema.optional(),
+}).strict();
+
+const GoalOwnerBindingSchema = z.object({
+  executor: z.string().min(1).max(128),
+  principalId: z.string().min(1).max(128),
+  reviewBefore: OwnerReviewDeadlineSchema,
 }).strict();
 
 const ContinuationProposalSchema = z.discriminatedUnion("action", [
@@ -685,6 +694,7 @@ export class RouterService {
     const plugin = task ? this.plugins.getWorkPlugin(task.pluginName) : undefined;
     const parsed = ChildReviewSnapshotSchema.safeParse(event.payload);
     let reason = !task ? "child_not_found"
+      : this.store.goalOwners?.getBinding(task.taskId) ? "owner_review_requires_trusted_case"
       : !plugin?.onEvent || !plugin.childReviewSources?.includes(event.source) ? "child_review_not_enabled"
       : !parsed.success ? "invalid_child_review_snapshot"
       : !this.matchesChildReview(task, parsed.data) ? "stale_child_review" : undefined;
@@ -1282,6 +1292,26 @@ export class RouterService {
       }
       if (plan.reworkPolicy !== undefined) {
         this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
+      }
+      if (plan.goalOwner !== undefined) {
+        if (!this.store.goalOwners || !plan.continuation || !initialRequiresVerification) {
+          throw new Error("goal ownership requires a durable continuation budget, owner store, and independent verification");
+        }
+        const owner = GoalOwnerBindingSchema.parse(plan.goalOwner);
+        const evaluator = this.plugins.getContinuationExecutor(owner.executor);
+        const ownerPrincipal = evaluator && this.plugins.getTrustedOwnerPrincipal(evaluator);
+        const verifierPrincipal = this.plugins.getTrustedVerifierPrincipal(plugin);
+        if (!ownerPrincipal || ownerPrincipal.principalId !== owner.principalId || !verifierPrincipal ||
+            verifierPrincipal.principalId === owner.principalId || owner.executor !== plan.continuation.executor) {
+          throw new Error("goal ownership requires distinct host-registered verifier and matching budgeted owner principals");
+        }
+        if (Date.parse(owner.reviewBefore) > Date.parse(plan.continuation.decideBefore)) {
+          throw new Error("goal owner review deadline exceeds continuation budget");
+        }
+        this.store.goalOwners.setBinding(candidateTaskId, {
+          ...owner, revision: ownerPrincipal.revision,
+          verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
+        });
       }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
@@ -2940,7 +2970,9 @@ export class RouterService {
     const committed = await this.withWorkerResultGate(gateKey, async () => {
       const pre = this.store.transaction(readResultTargetTx);
       if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
-      const { verdict: decision, assertBeforeDeadline } = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
+      const ownerAuthority = this.store.goalOwners?.getBinding(pre.task.taskId)
+        ? this.goalReviewAuthorityBinding(pre.task) : undefined;
+      const { verdict: decision, assertBeforeDeadline, verifier } = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
 
       return this.store.transaction(() => {
         // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
@@ -2955,9 +2987,13 @@ export class RouterService {
         }
         const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
         const updatedTask = this.store.getTask(task.taskId)!;
-        const continuationSource = this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
+        const owner = this.store.goalOwners?.getBinding(task.taskId);
+        const continuationSource = !owner && this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
           ? this.continuationSource(updatedTask) : null;
-        const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
+        const trigger = owner
+          ? ownerAuthority === this.goalReviewAuthorityBinding(updatedTask)
+            ? this.enqueueGoalOwnerCaseTx(updatedTask, att.attemptId, owner, verifier, now) : null
+          : updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
           ? this.enqueueTriggerTx(
             task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
             payload.conclusion, {
@@ -3026,11 +3062,13 @@ export class RouterService {
       });
       // Only the winning verdict returns to the commit path. A plugin ignoring
       // cancellation can settle late, but its verdict will never be used.
-      const verdict = await Promise.race([deadline, this.evaluateVerification(task, payload, controller.signal)]);
+      let verifier: TrustedGoalPrincipal | undefined;
+      const verdict = await Promise.race([deadline, this.evaluateVerification(task, payload, controller.signal,
+        (origin) => { verifier = origin; })]);
       // Verifier resolution can run ahead of an overdue timer after an event-loop
       // stall. Reject by elapsed monotonic time even if the timer did not fire.
       assertBeforeDeadline();
-      return { verdict, assertBeforeDeadline };
+      return { verdict, assertBeforeDeadline, verifier };
     } catch (error) {
       // A late verifier exception is also transient, not a terminal rejection.
       assertBeforeDeadline();
@@ -3044,6 +3082,7 @@ export class RouterService {
     task: TaskRecord,
     result: AttemptResultPayload,
     signal?: AbortSignal,
+    captureVerifier?: (origin: TrustedGoalPrincipal) => void,
   ): Promise<VerificationDecision> {
     // Hard stale-input gate enforced by Router regardless of plugin implementation
     if (result.inputVersion < task.inputVersion) {
@@ -3057,6 +3096,12 @@ export class RouterService {
     }
 
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
+    const owner = this.store.goalOwners?.getBinding(task.taskId);
+    const registered = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+    if (owner && (!registered || registered.principalId !== owner.verifierPrincipalId ||
+        registered.revision !== owner.verifierRevision)) {
+      return { status: "needs_review", summary: "The bound trusted verifier is unavailable", reasons: ["missing_bound_goal_verifier"] };
+    }
     if (!plugin && this.store.getChildSlot(task.taskId)) {
       return {
         status: "needs_review",
@@ -3077,6 +3122,9 @@ export class RouterService {
 
     const ctx = this.buildWorkPluginContext(task);
     const decision = await plugin.verifyResult(ctx, result, task.inputVersion, signal);
+    if (owner && this.plugins.getTrustedVerifierPrincipal(plugin) !== registered) {
+      return { status: "needs_review", summary: "The bound verification registration changed", reasons: ["stale_goal_verifier"] };
+    }
     if (result.inputVersion < task.inputVersion && decision.status === "verified") {
       return {
         status: "stale",
@@ -3084,6 +3132,7 @@ export class RouterService {
         reasons: ["stale_input_version"],
       };
     }
+    if (registered && this.plugins.getTrustedVerifierPrincipal(plugin) === registered) captureVerifier?.(registered);
     return decision;
   }
 
@@ -4333,7 +4382,7 @@ export class RouterService {
         };
       }
 
-      const rootContinuation = !slot ? this.continuationConfig(taskId) : undefined;
+      const rootContinuation = !slot && !this.store.goalOwners?.getBinding(taskId) ? this.continuationConfig(taskId) : undefined;
       const strategy = rootContinuation?.policy.strategy;
       if (strategy && (att.resultJson !== pre.att.resultJson || att.verificationJson !== pre.att.verificationJson)) {
         throw new RouterConflictError("continuation source changed during independent reverification");
@@ -4592,19 +4641,26 @@ export class RouterService {
     // must resolve inside this project. Admission runs in a savepoint, so a
     // rejection never leaves half a tree.
     const effectiveLimits = new Map<string, ChildPlanLimits>();
-    const validateLevel = (nodes: NormalizedChildTaskSpec[], ceiling: ChildPlanLimits) => {
+    const effectiveOwners = new Map<string, GoalOwnerRecord>();
+    const validateLevel = (nodes: NormalizedChildTaskSpec[], ceiling: ChildPlanLimits, parentOwner?: GoalOwnerRecord) => {
       for (const node of nodes) {
+        const before = node.ownerReviewBefore;
+        if (before && (!parentOwner || Date.parse(before) > Date.parse(parentOwner.reviewBefore))) {
+          throw new Error("child may only tighten the inherited goal-owner review deadline");
+        }
+        const owner = parentOwner && { ...parentOwner, ...(before ? { reviewBefore: before } : {}) };
+        if (owner) effectiveOwners.set(node.path, owner);
         for (const ref of node.dependsOn) {
           if (ref.startsWith("task:")) this.validateExternalDependency(parent, ref);
         }
         if (node.kind === "planning") {
           const effective = childPlanLimits(ceiling, node.childPlanLimits ?? {});
           effectiveLimits.set(node.path, effective);
-          if (node.children) validateLevel(node.children, effective);
+          if (node.children) validateLevel(node.children, effective, owner);
         }
       }
     };
-    validateLevel(plan, limits);
+    validateLevel(plan, limits, this.store.goalOwners?.getBinding(parent.taskId));
 
     interface CreatedNode {
       spec: NormalizedChildTaskSpec;
@@ -4666,6 +4722,8 @@ export class RouterService {
           } satisfies TaskApprovalGate) : null,
           approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
         });
+        const owner = effectiveOwners.get(child.path);
+        if (owner) this.store.goalOwners!.setBinding(taskId, owner);
         const effectiveReworkPolicy = (() => {
           const policy = child.reworkPolicy ?? parentPolicy;
           if (!policy) return undefined;
@@ -4895,10 +4953,10 @@ export class RouterService {
       current.attemptId === snapshot.attemptId && current.snapshotSha256 === snapshot.snapshotSha256;
   }
 
-  private childReviewPermissionBlockers(task: TaskRecord, parent: TaskRecord, source: string): string[] {
+  private childReviewPermissionBlockers(task: TaskRecord, parent: TaskRecord, source?: string): string[] {
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
     const blockers: string[] = [];
-    if (!plugin?.onEvent || !plugin.childReviewSources?.includes(source)) blockers.push("child_review_not_enabled");
+    if (source !== undefined && (!plugin?.onEvent || !plugin.childReviewSources?.includes(source))) blockers.push("child_review_not_enabled");
     for (const record of [task, parent]) {
       if (safeParseJson<DecisionActionKind[]>(record.revokedActionsJson, []).includes("rework")) blockers.push("rework_revoked");
       const gate = safeParseJson<TaskApprovalGate | null>(record.approvalGateJson, null);
@@ -7178,6 +7236,7 @@ export class RouterService {
   }
 
   private taskRequiresVerification(task: TaskRecord): boolean {
+    if (this.store.goalOwners?.getBinding(task.taskId)) return true;
     const ctxObj = safeParseJson<Record<string, unknown>>(task.contextJson, {});
     if (typeof ctxObj.__requiresVerification === "boolean") {
       return ctxObj.__requiresVerification;
@@ -7501,21 +7560,27 @@ export class RouterService {
   }
 
   private continuationGlobalBlocker(
-    task: TaskRecord, context: DecisionPolicyContext, reviewSource: string | null, now: number,
+    task: TaskRecord, context: DecisionPolicyContext, reviewSource: string | null, now: number, ownerCase = false,
   ): string | undefined {
     const rework = this.describeReworkBudget(task);
     const slot = this.store.getChildSlot(task.taskId);
     if ((rework?.reworkBefore !== undefined && now >= Date.parse(rework.reworkBefore)) ||
         (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot), now))) return "continuation_deadline";
     if (rework?.remaining === 0) return "continuation_budget_exhausted";
-    const reviewBlockers = reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
+    const ownerChild = ownerCase && slot;
+    const reviewBlockers = ownerChild ? [
+      ...this.childBlockers(task, slot),
+      ...this.childReviewPermissionBlockers(task, this.store.getTask(slot.parentTaskId)!),
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
+    ] : reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
     if (reviewBlockers.includes("start_budget_exhausted")) return "continuation_budget_exhausted";
     if (context.task.pendingApproval || context.task.revokedActions.some((a) => a === "dispatch_phase" || a === "rework") ||
         reviewBlockers.some((reason) => [
           "rework_revoked", "dispatch_revoked", "approval_required", "parent_approval_required",
           "rework_approval_required", "parent_rework_approval_required", "authorization_no_longer_within_parent",
         ].includes(reason))) return "continuation_not_authorized";
-    const reworkAllowed = reviewSource === null ? context.allowedActions.includes("rework") : reviewBlockers.length === 0;
+    const reworkAllowed = ownerChild || reviewSource !== null
+      ? reviewBlockers.length === 0 : context.allowedActions.includes("rework");
     return reworkAllowed ? undefined : "continuation_rework_ineligible";
   }
 
@@ -7550,6 +7615,7 @@ export class RouterService {
     sourceTrigger: ChildPlanSource | null,
     reviewSource: string | null,
     config: { rootTaskId: string; policy: TaskContinuationPolicy },
+    goalCase?: GoalReviewCase,
   ): Promise<{ proposal: unknown; call: ContinuationCallRecord } | null> {
     const store = this.store.continuation!;
     const { rootTaskId, policy } = config;
@@ -7574,18 +7640,19 @@ export class RouterService {
         return reject("continuation_result_unknown");
       }
       if (this.unresolvedContinuationAttempt(task)) return reject("continuation_worker_outcome_unknown");
+      if (goalCase && !this.goalReviewCaseIsCurrent(goalCase, task)) return reject("stale_goal_owner_case");
       const snapshot = this.continuationSource(task);
       if (!snapshot || !sourceTrigger || snapshot.attemptId !== sourceTrigger.attemptId ||
           snapshot.inputVersion !== sourceTrigger.inputVersion ||
           snapshot.snapshotSha256 !== sourceTrigger.snapshotSha256) {
         return reject("stale_continuation_source");
       }
-      const deadline = Date.parse(policy.decideBefore);
+      const deadline = Math.min(Date.parse(policy.decideBefore), goalCase ? Date.parse(goalCase.owner.reviewBefore) : Infinity);
       if (now >= deadline) return reject("continuation_deadline");
       if (call?.state === "returned") return { call, cached: true as const };
       if (!executor) return reject("continuation_executor_missing");
       const freshContext = this.buildDecisionPolicyContext(trigger, task);
-      const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now);
+      const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now, goalCase !== undefined);
       if (globalBlocker) return reject(globalBlocker);
       const unresolved = store.findUnresolvedContinuation({ ...snapshot, taskId: task.taskId });
       if (unresolved) return reject("continuation_result_unknown", unresolved.triggerId);
@@ -7610,6 +7677,10 @@ export class RouterService {
           ...(freshContext.allowedActions.includes("noop") ? ["noop" as const] : []), "rework" as const,
         ]),
         ...(strategy?.view ? { strategy: strategy.view } : {}),
+        ...(goalCase ? { goalReview: Object.freeze({
+          caseId: goalCase.triggerId, verifierPrincipalId: goalCase.verifier.principalId,
+          evidenceSha256: goalCase.evidenceSha256, reviewBefore: goalCase.owner.reviewBefore,
+        }) } : {}),
       });
       const reserved: ContinuationCallRecord = {
         triggerId: trigger.triggerId, taskId: task.taskId, rootTaskId, inputVersion: snapshot.inputVersion,
@@ -7618,7 +7689,8 @@ export class RouterService {
         expiresAtMs: Math.min(deadline, now + this.decisionTimeoutMs),
       };
       store.reserveContinuationCall(reserved);
-      return { call: reserved, request, timeoutMs: reserved.expiresAtMs - now, cached: false as const };
+      return { call: reserved, request, invoke: executor.decide.bind(executor),
+        timeoutMs: reserved.expiresAtMs - now, cached: false as const };
     });
     if (!prepared) return null;
     if (prepared.cached) return { proposal: JSON.parse(prepared.call.proposalJson!), call: prepared.call };
@@ -7627,7 +7699,7 @@ export class RouterService {
     let raw: unknown;
     try {
       raw = await Promise.race([
-        Promise.resolve().then(() => executor!.decide(prepared.request)),
+        Promise.resolve().then(() => prepared.invoke(prepared.request)),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("continuation invocation timed out")), prepared.timeoutMs);
         }),
@@ -7659,15 +7731,147 @@ export class RouterService {
     });
   }
 
+  /** Current authority from the durable task and its admitted generation, never a review payload. */
+  private goalReviewAuthorityBinding(task: TaskRecord): string {
+    const nodes = [task, ...this.childSlotChain(task.taskId).map((slot) => this.store.getTask(slot.parentTaskId))];
+    return crypto.createHash("sha256").update(JSON.stringify(nodes.map((node) => node && [
+      node.taskId, node.inputVersion, node.phase, node.authScopeJson, node.requiredResourcesJson,
+      node.requiredCapabilitiesJson, node.approvalGateJson, node.approvedKeysJson, node.revokedActionsJson,
+    ]))).digest("hex");
+  }
+
+  private goalReviewCaseIsCurrent(goalCase: GoalReviewCase, task: TaskRecord): boolean {
+    const owner = this.store.goalOwners?.getBinding(task.taskId);
+    const config = this.continuationConfig(task.taskId);
+    if (!owner || !config || config.policy.executor !== owner.executor || task.taskId !== goalCase.taskId ||
+        !isDeepStrictEqual(owner, goalCase.owner) || task.inputVersion !== goalCase.inputVersion ||
+        task.phase !== goalCase.phase || this.goalReviewAuthorityBinding(task) !== goalCase.authorityBinding) return false;
+    const verifier = this.plugins.getWorkPlugin(task.pluginName);
+    const decisionExecutor = this.plugins.getContinuationExecutor(owner.executor);
+    const currentVerifier = verifier && this.plugins.getTrustedVerifierPrincipal(verifier);
+    const currentOwner = decisionExecutor && this.plugins.getTrustedOwnerPrincipal(decisionExecutor);
+    if (!currentVerifier || !currentOwner || currentVerifier.principalId === currentOwner.principalId ||
+        !isDeepStrictEqual(currentVerifier, goalCase.verifier) ||
+        currentOwner.principalId !== owner.principalId || currentOwner.revision !== owner.revision) return false;
+    const current = this.continuationSource(task);
+    const attempt = current && this.store.getAttempt(current.attemptId);
+    return !!attempt && attempt.phase === goalCase.phase && current.attemptId === goalCase.attemptId &&
+      current.inputVersion === goalCase.inputVersion && current.snapshotSha256 === goalCase.snapshotSha256 && attempt.verificationJson === goalCase.opinionJson &&
+      crypto.createHash("sha256").update(attempt.evidenceJson).digest("hex") === goalCase.evidenceSha256;
+  }
+
+  private enqueueGoalOwnerCaseTx(
+    task: TaskRecord, attemptId: string, owner: GoalOwnerRecord, verifier: TrustedGoalPrincipal | undefined, now: string,
+  ): TaskTriggerRecord | null {
+    if (!verifier || verifier.principalId === owner.principalId || verifier.principalId !== owner.verifierPrincipalId ||
+        verifier.revision !== owner.verifierRevision) return null;
+    const snapshot = this.continuationSource(task);
+    const attempt = snapshot && this.store.getAttempt(snapshot.attemptId);
+    if (!snapshot || !attempt?.verificationJson || attempt.attemptId !== attemptId || attempt.phase !== task.phase) return null;
+    const proof = {
+      taskId: task.taskId, inputVersion: task.inputVersion, phase: task.phase, attemptId,
+      snapshotSha256: snapshot.snapshotSha256,
+      evidenceSha256: crypto.createHash("sha256").update(attempt.evidenceJson).digest("hex"),
+      opinionJson: attempt.verificationJson, authorityBinding: this.goalReviewAuthorityBinding(task), verifier, owner,
+    };
+    if (!this.goalReviewCaseIsCurrent({ ...proof, triggerId: "" }, task)) return null;
+    const caseDigest = crypto.createHash("sha256").update(JSON.stringify(proof)).digest("hex");
+    const trigger = this.enqueueTriggerTx(
+      task.taskId, "goal_owner_review", `goal_owner_review:${caseDigest}`, "Independent review requires attention", {}, now, true,
+    );
+    if (trigger) this.store.goalOwners!.insertCase({ ...proof, triggerId: trigger.triggerId });
+    return trigger;
+  }
+
+  private async evaluateGoalOwnerCase(trigger: TaskTriggerRecord): Promise<void> {
+    const goalCase = this.store.goalOwners?.getCase(trigger.triggerId);
+    const task = this.store.getTask(trigger.taskId);
+    const config = task && this.continuationConfig(task.taskId);
+    if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+    if (!goalCase || !task || !config || !this.goalReviewCaseIsCurrent(goalCase, task)) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "stale_goal_owner_case", this.nowIso());
+      return;
+    }
+    const outcome = await this.evaluateContinuation(trigger, task, goalCase, null, config, goalCase);
+    if (!outcome) return;
+    const parsed = ContinuationProposalSchema.safeParse(outcome.proposal);
+    this.store.continuation!.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+      const current = this.store.getTask(trigger.taskId);
+      const savedCall = this.store.continuation!.getContinuationCall(trigger.triggerId);
+      if (!current || !this.goalReviewCaseIsCurrent(goalCase, current) || !parsed.success ||
+          savedCall?.state !== "returned" || parsed.data.expectedInputVersion !== current.inputVersion) {
+        this.finishContinuationTrigger(trigger, current ?? task, config.policy, "stale_goal_owner_case");
+        return;
+      }
+      const nowMs = this.continuationNow(config.rootTaskId);
+      const deadline = Math.min(Date.parse(config.policy.decideBefore), Date.parse(goalCase.owner.reviewBefore));
+      const reason = nowMs >= deadline ? "continuation_deadline" :
+        this.continuationGlobalBlocker(current, this.buildDecisionPolicyContext(trigger, current), null, nowMs, true);
+      if (reason) {
+        this.finishContinuationTrigger(trigger, current, config.policy, reason);
+        return;
+      }
+      if (parsed.data.action === "rework" && parsed.data.strategyId !== undefined) {
+        const policy = config.policy.strategy;
+        const result = this.store.getAttempt(goalCase.attemptId);
+        const verification = safeParseJson<VerificationDecision | null>(result?.verificationJson, null);
+        const strategy = policy && observeStrategy(policy, this.store.continuation!.getContinuationProgress(current.taskId),
+          verification?.continuationProgress);
+        if (!strategy?.view?.available.includes(parsed.data.strategyId)) {
+          this.finishContinuationTrigger(trigger, current, config.policy, "continuation_strategy_not_allowed");
+          return;
+        }
+      }
+      // Deliberately advisory: never enter the source-label child rework path,
+      // grant approval, change strategy state, or enqueue Worker work.
+      this.recordDecisionAuditTx({
+        actionKey: `goal_owner_advice:${trigger.triggerId}`, triggerId: trigger.triggerId,
+        taskId: current.taskId, policyName: goalCase.owner.executor,
+        triggerKind: trigger.kind, inputVersion: current.inputVersion, proposedAction: "goal_owner_advice",
+        status: "applied", reason: "advisory_only", payloadJson: JSON.stringify({ caseId: trigger.triggerId, advice: parsed.data }),
+        error: null,
+      }, "PROCESSED", null, this.nowIso());
+    });
+  }
+
+  describeGoalOwner(taskId: string) {
+    const owner = this.store.goalOwners?.getBinding(taskId);
+    if (!owner) return {};
+    const review = this.store.goalOwners?.getLatestCase(taskId);
+    const decision = review && this.store.listDecisionsByTask(taskId).find((d) => d.triggerId === review.triggerId);
+    const advisory = decision?.proposedAction === "goal_owner_advice" ? JSON.parse(decision.payloadJson).advice : undefined;
+    const task = this.store.getTask(taskId);
+    return { goalOwner: { principalId: owner.principalId, revision: owner.revision, reviewBefore: owner.reviewBefore,
+      ...(review ? { latestCase: {
+        caseId: review.triggerId, inputVersion: review.inputVersion, phase: review.phase, attemptId: review.attemptId,
+        verifierPrincipalId: review.verifier.principalId, reviewBefore: review.owner.reviewBefore,
+        current: !!task && this.goalReviewCaseIsCurrent(review, task) &&
+          Math.max(this.continuationNow(), this.store.continuation?.getContinuationClock(this.continuationConfig(taskId)?.rootTaskId ?? taskId) ?? 0) <
+            Date.parse(review.owner.reviewBefore),
+        status: advisory ? "advisory_ready" : decision?.status ?? this.store.getTriggerById?.(review.triggerId)?.status,
+        ...(advisory ? { advisory } : {}),
+      } } : {}),
+    } };
+  }
+
   private async evaluateAndApplyTrigger(
     trigger: TaskTriggerRecord,
   ): Promise<void> {
+    if (trigger.kind === "goal_owner_review") {
+      await this.evaluateGoalOwnerCase(trigger);
+      return;
+    }
     const payload = safeParseJson<{
       parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string; inputVersion?: number;
       continuationSnapshotSha256?: string;
       childObserverGuard?: string; snapshot?: ChildReviewSnapshot; source?: string; eventId?: string;
     }>(trigger.payloadJson, {});
     const isChildReview = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix) === true;
+    if ((isChildReview || trigger.kind === "worker_result") && this.store.goalOwners?.getBinding(trigger.taskId)) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "owner_review_requires_trusted_case", this.nowIso());
+      return;
+    }
     const isChildEvent = trigger.kind === "child_state_changed";
     const isChildTimer = trigger.kind === "timer_expired" && typeof payload.childObserverGuard === "string";
     const observer = isChildEvent || isChildTimer;

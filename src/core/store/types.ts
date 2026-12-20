@@ -15,6 +15,8 @@ import type {
   RequiredWorkerCapabilities,
   TaskReworkPolicy,
   TaskContinuationPolicy,
+  TrustedGoalPrincipal,
+  GoalOwnerBinding,
   ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
@@ -429,8 +431,39 @@ export interface ContinuationStore {
   clearContinuationRecovery(taskId: string): void;
 }
 
+export interface GoalOwnerRecord extends GoalOwnerBinding {
+  revision: string;
+  verifierPrincipalId: string;
+  verifierRevision: string;
+}
+
+export interface GoalReviewCase {
+  triggerId: string;
+  taskId: string;
+  inputVersion: number;
+  phase: string;
+  attemptId: string;
+  /** Exact authoritative result and verification from the committed attempt. */
+  snapshotSha256: string;
+  evidenceSha256: string;
+  /** Original verifier opinion is captured before later reverification can replace it. */
+  opinionJson: string;
+  authorityBinding: string;
+  verifier: TrustedGoalPrincipal;
+  owner: GoalOwnerRecord;
+}
+
+export interface GoalOwnerStore {
+  setBinding(taskId: string, owner: GoalOwnerRecord): void;
+  getBinding(taskId: string): GoalOwnerRecord | undefined;
+  insertCase(reviewCase: GoalReviewCase): void;
+  getCase(triggerId: string): GoalReviewCase | undefined;
+  getLatestCase(taskId: string): GoalReviewCase | undefined;
+}
+
 export interface Store {
   readonly continuation?: ContinuationStore;
+  readonly goalOwners?: GoalOwnerStore;
   transaction<T>(fn: () => T): T;
   close(): void;
 

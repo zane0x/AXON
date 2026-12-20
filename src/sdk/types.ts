@@ -116,6 +116,20 @@ export interface TaskContinuationPolicy {
   strategy?: ContinuationStrategyPolicy;
 }
 
+/** Stable administrative identity assigned by the trusted embedding Router host. */
+export interface TrustedGoalPrincipal {
+  principalId: string;
+  revision: string;
+}
+
+/** Immutable admission-time binding; the host registration, not this name, supplies authority. */
+export interface GoalOwnerBinding {
+  executor: string;
+  principalId: string;
+  /** Exclusive RFC 3339 deadline for the inherited review lease. */
+  reviewBefore: string;
+}
+
 export interface ContinuationExecutorInput {
   readonly requestId: string;
   readonly taskId: string;
@@ -130,6 +144,13 @@ export interface ContinuationExecutorInput {
     readonly reasons: readonly string[];
   };
   readonly allowedActions: readonly ("noop" | "rework")[];
+  /** Internal snapshot binding, never populated from external review event labels. */
+  readonly goalReview?: {
+    readonly caseId: string;
+    readonly verifierPrincipalId: string;
+    readonly evidenceSha256: string;
+    readonly reviewBefore: string;
+  };
   readonly strategy?: {
     readonly selected: string;
     readonly tried: readonly string[];
@@ -167,6 +188,7 @@ export interface TaskPlan {
   childPlanLimits?: ChildPlanLimits;
   reworkPolicy?: TaskReworkPolicy;
   continuation?: TaskContinuationPolicy;
+  goalOwner?: GoalOwnerBinding;
 }
 
 export interface WorkPluginAttemptView {
@@ -346,6 +368,7 @@ export type DecisionTriggerKind =
   | "user_directive"
   | "child_state_changed"
   | "worker_result"
+  | "goal_owner_review"
   | "external_event"
   | "timer_expired";
 
@@ -479,6 +502,8 @@ export interface ChildTaskSpec {
   authScope: AuthScope;
   deliverableSpec: DeliverableSpec;
   approvalPrompt?: string;
+  /** May only tighten the inherited owner's review lease, never supply an owner. */
+  ownerReviewBefore?: string;
   metadata?: ChildTaskMetadata;
   reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
