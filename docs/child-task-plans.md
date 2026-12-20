@@ -708,3 +708,48 @@ cannot authenticate an exact decision reply tied to this specific case:
 until a separately authorized exact reply/decision path exists, use existing
 manual operator procedures, and do not infer approval from a notification
 or a reply elsewhere.
+
+### Optional independently reviewed parent-native one-hop stop
+
+A trusted owning plan can add a separately host-bound
+`goalOwner.parentNativeReview: { verifier, principalId }`, distinct from
+the owner, original verifier, arbiter, parent-local handler and protected
+notifier. To enable a particular next hop, the nested planning goal's own
+admitted outgoing edge must explicitly set `ownerParentStopHandoff: true`,
+`ownerHandoffToParent: true`, an approval prompt, and its own finite positive
+`childPlanLimits.maxStarts`. The Router's existing generated approval for
+that exact planning slot explicitly describes this added purpose. It must
+already be approved, still current, and contain the targeted parent's own
+authorization. The root allowance, an inherited cap, a previous generic
+approval, or a descendant's grant alone is not sufficient.
+
+The only eligible fact is **that planning goal's own configured start cap
+is exhausted by settled, durably exposed terminal starts**. A pending
+reservation, transient concurrency pressure or someone else's cap does
+not qualify. A genuine already-recorded parent-local unresolved decision
+can wake the review when an authoritative immediate-child terminal result
+makes that parent fact conclusive; if the result settles first, the local
+decision's own commit can wake it instead. This does not bypass any #81
+gate, scan ancestors or add a poller. Unsupported, ineligible, non-result
+and late facts stay local.
+
+No Worker result is fabricated for a planning node. The distinct native
+verifier receives immutable parent ID/version/phase and bounded aggregate
+facts about its own stop. It does not see the original child inbox ID,
+opinion, instructions, evidence, details of the settled starts or sibling
+data. It can only confirm, not confirm, or mark that fact indeterminate.
+The same root-wide durable ledger and exclusive lease apply. Approval,
+slot/gen, current admitted plan, cap, durable grants, authority and exact
+provenance are rechecked before the callback and before committing a note.
+Known stale uninvoked claims do not replay; unknown exposed claims also do
+not replay.
+
+A confirmed current fact yields at most one inspect-only
+`goalParentNativeHandoffs` entry to the planning goal's actual immediate
+parent. This view is separate from the Worker-origin inbox and contains
+only the native assessment reference, source planning task/version/phase,
+typed reason/impact, and deadline. It neither queues a recipient handler nor
+forwards the original case. It cannot dispatch, grant, approve, notify the
+root/user, or relay farther on its own. It does not change existing Router
+caller ACLs. An exact user reply API and generalized recursive escalation
+are not included.

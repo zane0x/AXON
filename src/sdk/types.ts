@@ -138,6 +138,8 @@ export interface GoalOwnerBinding {
   parentDecision?: { handler: string; principalId: string; approvalKey: string; useChildApprovalGate?: boolean };
   /** Root only: opt in to one guarded decision request via a single pinned protected notifier. */
   rootDecisionNotice?: { notifier: string; principalId: string; approvalKey: string };
+  /** Independently review a parent's own configured start-cap stop, on a separately approved outgoing edge. */
+  parentNativeReview?: { verifier: string; principalId: string };
 }
 
 export interface ContinuationExecutorInput {
@@ -234,6 +236,35 @@ export type GoalParentLocalDecision = {
 export interface GoalParentDecisionHandler {
   readonly name: string;
   decide(input: GoalParentDecisionInput): GoalParentLocalDecision | Promise<GoalParentLocalDecision>;
+}
+
+export interface GoalParentNativeReviewInput {
+  readonly assessmentId: string;
+  readonly parentTaskId: string;
+  readonly parentInputVersion: number;
+  readonly parentPhase: string;
+  readonly stop: {
+    readonly kind: "own_child_plan_start_budget_exhausted";
+    readonly maxStarts: number;
+    readonly settledExposedStarts: number;
+  };
+}
+
+export type GoalParentNativeReviewVerdict = { readonly outcome: "confirmed" | "not_confirmed" | "indeterminate" };
+
+export interface GoalParentNativeVerifier {
+  readonly name: string;
+  verify(input: GoalParentNativeReviewInput): GoalParentNativeReviewVerdict | Promise<GoalParentNativeReviewVerdict>;
+}
+
+export interface GoalParentNativeHandoffSummary {
+  readonly assessmentId: string;
+  readonly sourceParentTaskId: string;
+  readonly sourceParentInputVersion: number;
+  readonly sourceParentPhase: string;
+  readonly reason: "own_child_plan_start_budget_exhausted";
+  readonly impact: "planning_parent_requires_review";
+  readonly reviewBefore: string;
 }
 
 export interface GoalArbitrationVerdict {
@@ -450,6 +481,7 @@ export type DecisionTriggerKind =
   | "goal_owner_review"
   | "goal_arbitration"
   | "goal_parent_local_decision"
+  | "goal_parent_native_review"
   | "external_event"
   | "timer_expired";
 
@@ -587,6 +619,8 @@ export interface ChildTaskSpec {
   ownerReviewBefore?: string;
   /** Request inspect-only handoff on just this admitted edge; requires the owning root capability. */
   ownerHandoffToParent?: boolean;
+  /** Planning edge only: explicitly approve review of an exhausted local start cap and one next-parent note. */
+  ownerParentStopHandoff?: boolean;
   metadata?: ChildTaskMetadata;
   reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
@@ -661,6 +695,7 @@ export interface PluginContext {
   registerGoalParentDecisionHandler?(handler: GoalParentDecisionHandler): void;
   /** Explicit host-principal adapter, never part of generic notifier fan-out. */
   registerGoalDecisionNotifier?(notifier: Notifier): void;
+  registerGoalParentNativeVerifier?(verifier: GoalParentNativeVerifier): void;
 }
 
 export interface AxonPlugin {

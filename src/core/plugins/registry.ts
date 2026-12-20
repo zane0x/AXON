@@ -7,6 +7,7 @@ import type {
   DecisionPolicyContext,
   GoalArbiter,
   GoalParentDecisionHandler,
+  GoalParentNativeVerifier,
   InboundEvent,
   Notifier,
   NotificationDecisionContext,
@@ -34,6 +35,10 @@ export class PluginRegistry {
   }>();
   private readonly arbiters = new Map<string, GoalArbiter>();
   private readonly arbiterPrincipals = new WeakMap<GoalArbiter, { principal: TrustedGoalPrincipal; name: string; callback: GoalArbiter["decide"] }>();
+  private readonly parentNativeVerifiers = new Map<string, GoalParentNativeVerifier>();
+  private readonly parentNativePrincipals = new WeakMap<GoalParentNativeVerifier, {
+    principal: TrustedGoalPrincipal; name: string; callback: GoalParentNativeVerifier["verify"];
+  }>();
   private readonly goalDecisionNotifiers = new Map<string, Notifier>();
   private readonly goalDecisionNotifierPrincipals = new WeakMap<Notifier, {
     principal: TrustedGoalPrincipal; name: string; callback: Notifier["notify"];
@@ -61,6 +66,7 @@ export class PluginRegistry {
     const trustedArbiters: GoalArbiter[] = [];
     const trustedParentHandlers: GoalParentDecisionHandler[] = [];
     const trustedGoalNotifiers: Notifier[] = [];
+    const trustedParentNative: GoalParentNativeVerifier[] = [];
     const pendingSources = new Map<string, SourceAdapter>();
     const pendingDecisions = new Map<string, DecisionPolicy>();
     const pendingNotifications = new Map<string, NotificationPolicy>();
@@ -129,6 +135,11 @@ export class PluginRegistry {
         if (!principal) throw new Error("protected goal decision notifier requires an explicit host principal");
         trustedGoalNotifiers.push(notifier);
       },
+      registerGoalParentNativeVerifier: (verifier) => {
+        assertOpen();
+        if (!principal) throw new Error("parent-native verification requires an explicit host principal");
+        trustedParentNative.push(verifier);
+      },
       registerDecisionPolicy: (dp) => {
         assertOpen();
         if (staged) { pendingDecisions.set(dp.name, dp); return; }
@@ -176,9 +187,10 @@ export class PluginRegistry {
           throw new Error("protected goal notifier cannot alias a generic notifier");
         }
 
+        const parentNative = trustedParentNative.map((verifier) => ({ verifier, name: verifier.name, callback: verifier.verify }));
         const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback),
           ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
-          ...goalNotifiers.map((entry) => entry.callback)];
+          ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback)];
         if (new Set(callbacks).size !== callbacks.length ||
             callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
             new Set(verifiers.map((entry) => entry.name)).size !== verifiers.length ||
@@ -190,7 +202,9 @@ export class PluginRegistry {
             new Set(parentHandlers.map((entry) => entry.name)).size !== parentHandlers.length ||
             parentHandlers.some((entry) => this.parentHandlers.has(entry.name)) ||
             new Set(goalNotifiers.map((entry) => entry.name)).size !== goalNotifiers.length ||
-            goalNotifiers.some((entry) => this.goalDecisionNotifiers.has(entry.name))) {
+            goalNotifiers.some((entry) => this.goalDecisionNotifiers.has(entry.name)) ||
+            new Set(parentNative.map((entry) => entry.name)).size !== parentNative.length ||
+            parentNative.some((entry) => this.parentNativeVerifiers.has(entry.name))) {
           throw new Error("trusted goal roles cannot be aliased, duplicated, or replace an existing registration");
         }
         const decisions = [...this.decisionPolicies];
@@ -223,6 +237,10 @@ export class PluginRegistry {
         for (const { notifier, name, callback } of goalNotifiers) {
           this.goalDecisionNotifiers.set(name, notifier);
           this.goalDecisionNotifierPrincipals.set(notifier, { principal, name, callback });
+        }
+        for (const { verifier, name, callback } of parentNative) {
+          this.parentNativeVerifiers.set(name, verifier);
+          this.parentNativePrincipals.set(verifier, { principal, name, callback });
         }
         for (const cb of callbacks) this.trustedCallbacks.add(cb);
         for (const [name, source] of pendingSources) this.sources.set(name, source);
@@ -366,6 +384,16 @@ export class PluginRegistry {
     const registered = notifier && this.goalDecisionNotifierPrincipals.get(notifier);
     if (notifier && registered?.name === notifier.name && registered.callback === notifier.notify) {
       return { principal: registered.principal, invoke: registered.callback.bind(notifier) };
+    }
+    return undefined;
+  }
+
+  getTrustedParentNativeVerifier(name: string):
+      { principal: TrustedGoalPrincipal; invoke: GoalParentNativeVerifier["verify"] } | undefined {
+    const verifier = this.parentNativeVerifiers.get(name);
+    const registered = verifier && this.parentNativePrincipals.get(verifier);
+    if (verifier && registered?.name === verifier.name && registered.callback === verifier.verify) {
+      return { principal: registered.principal, invoke: registered.callback.bind(verifier) };
     }
     return undefined;
   }

@@ -74,6 +74,8 @@ import type {
   GoalParentHandoffSummary,
   GoalParentDecisionInput,
   GoalParentLocalDecision,
+  GoalParentNativeReviewInput,
+  GoalParentNativeHandoffSummary,
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
@@ -96,6 +98,7 @@ import type {
   GoalParentHandoffEdge,
   GoalParentHandoffRecord,
   GoalParentDecisionJob,
+  GoalParentNativeAssessment,
   GoalRootDecisionNotice,
   GoalRootDecisionNoticeSource,
   NotificationRecord,
@@ -292,6 +295,8 @@ const GoalOwnerBindingSchema = z.object({
     principalId: z.string().min(1).max(128),
     approvalKey: z.string().min(1).max(128).refine((value) => value.trim() === value),
   }).strict().optional(),
+  parentNativeReview: z.object({ verifier: z.string().min(1).max(128),
+    principalId: z.string().min(1).max(128) }).strict().optional(),
 }).strict();
 
 const GoalCounterevidenceSchema = z.object({
@@ -302,6 +307,10 @@ const GoalCounterevidenceSchema = z.object({
 const GoalArbitrationVerdictSchema = z.object({
   disposition: z.enum(["uphold", "suggest_local_follow_up", "unresolved"]),
   reason: z.string().min(1).max(1200).refine((value) => !!value.trim()),
+}).strict();
+
+const GoalParentNativeVerdictSchema = z.object({
+  outcome: z.enum(["confirmed", "not_confirmed", "indeterminate"]),
 }).strict();
 
 const GoalParentLocalDecisionSchema = z.object({
@@ -1399,12 +1408,27 @@ export class RouterService {
           }
           rootDecisionNotifierRevision = principal.revision;
         }
+        let parentNativeRevision: string | undefined;
+        if (owner.parentNativeReview) {
+          if (!owner.parentDecision?.useChildApprovalGate || !owner.handoffUnresolved || !owner.arbitration) {
+            throw new Error("parent-native review requires explicitly approved parent-local decisions and handoff");
+          }
+          const registration = this.plugins.getTrustedParentNativeVerifier(owner.parentNativeReview.verifier);
+          const principal = registration?.principal;
+          if (!principal || principal.principalId !== owner.parentNativeReview.principalId ||
+              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
+                owner.parentDecision.principalId, owner.rootDecisionNotice?.principalId].includes(principal.principalId)) {
+            throw new Error("parent-native review requires a separate host verifier principal");
+          }
+          parentNativeRevision = principal.revision;
+        }
         this.store.goalOwners.setBinding(candidateTaskId, {
           ...owner, revision: ownerPrincipal.revision,
           verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
           ...(arbiterRevision ? { arbiterRevision } : {}),
           ...(parentDecisionRevision ? { parentDecisionRevision } : {}),
           ...(rootDecisionNotifierRevision ? { rootDecisionNotifierRevision } : {}),
+          ...(parentNativeRevision ? { parentNativeRevision } : {}),
         });
       }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
@@ -3115,12 +3139,14 @@ export class RouterService {
               ...(continuationSource ? { continuationSnapshotSha256: continuationSource.snapshotSha256 } : {}),
             }, now,
           ) : null;
-        return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+        const nativeWake = this.enqueueParentNativeAfterTerminalTx(task.taskId, att.attemptId);
+        return { ack: ack("processed"), trigger, nativeWake, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
       });
     });
 
     if (committed.ack.stage !== "processed") return committed.ack;
     if (committed.trigger) await this.evaluateAndApplyTrigger(committed.trigger);
+    if ("nativeWake" in committed && committed.nativeWake) await this.evaluateGoalParentNativeReview(committed.nativeWake);
     if (committed.schedule) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return committed.ack;
@@ -4764,8 +4790,15 @@ export class RouterService {
         if (node.ownerHandoffToParent && (!parentOwner?.handoffUnresolved || !parentOwner.arbitration)) {
           throw new Error("child handoff requires the trusted owning goal's arbitration and handoff opt-in");
         }
+        if (node.ownerParentStopHandoff && (node.kind !== "planning" || !node.ownerHandoffToParent ||
+            !node.approvalPrompt || node.approvalPrompt.length > 1800 || !node.childPlanLimits?.maxStarts ||
+            !parentOwner?.parentNativeReview || !parentOwner.parentNativeRevision || !parentOwner.parentDecision?.useChildApprovalGate)) {
+          throw new Error("parent-native handoff requires an explicit own start cap, approved planning edge and trusted verifier");
+        }
         const owner = parentOwner && { ...parentOwner, ...(before ? { reviewBefore: before } : {}) };
         if (owner) {
+          delete owner.parentNativeApprovalKey;
+          delete owner.parentNativeConfiguredStartCap;
           if (!owner.applyAdvice?.useChildApprovalGate) delete owner.applyAdvice;
           delete owner.rootDecisionNotice;
           delete owner.rootDecisionNotifierRevision;
@@ -4840,13 +4873,17 @@ export class RouterService {
           deliverableSpecJson: JSON.stringify(child.deliverableSpec),
           activeAttemptId: null, pendingInputRequestJson: null,
           approvalGateJson: approvalKey ? JSON.stringify({
-            key: approvalKey, prompt: child.approvalPrompt!,
+            key: approvalKey, prompt: child.ownerParentStopHandoff
+              ? this.parentNativeApprovalPrompt(child.approvalPrompt!) : child.approvalPrompt!,
             requiredForActions: [child.kind === "planning" ? "dispatch_children" : "dispatch_phase"],
           } satisfies TaskApprovalGate) : null,
           approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
         });
         const owner = effectiveOwners.get(child.path);
-        if (owner) this.store.goalOwners!.setBinding(taskId, owner);
+        if (owner) this.store.goalOwners!.setBinding(taskId, {
+          ...owner, ...(child.ownerParentStopHandoff && approvalKey && child.childPlanLimits?.maxStarts
+            ? { parentNativeApprovalKey: approvalKey, parentNativeConfiguredStartCap: child.childPlanLimits.maxStarts } : {}),
+        });
         const effectiveReworkPolicy = (() => {
           const policy = child.reworkPolicy ?? parentPolicy;
           if (!policy) return undefined;
@@ -4922,7 +4959,8 @@ export class RouterService {
       });
       if (node.approvalKey) this.insertNotificationTx({
         idempotencyKey: `child_approval:${node.taskId}`, taskId: node.taskId, kind: "needs_input",
-        summary: node.spec.approvalPrompt!,
+        summary: node.spec.ownerParentStopHandoff
+          ? this.parentNativeApprovalPrompt(node.spec.approvalPrompt!) : node.spec.approvalPrompt!,
         details: {
           parentTaskId: node.parentTaskId, parentInputVersion: node.parentInputVersion,
           childKey: node.spec.key, approvalKey: node.approvalKey,
@@ -5906,6 +5944,11 @@ export class RouterService {
         this.continuationNow(call.rootTaskId);
         continuationStore!.markContinuationReconcilePending(call.triggerId);
         if (task && trigger && config && this.isContinuationTriggerPending(trigger.triggerId)) {
+          const native = trigger.kind === "goal_parent_native_review" && this.store.goalOwners?.getParentNativeAssessment(trigger.triggerId);
+          if (native) {
+            this.finishParentNativeTx(trigger, native, "parent_native_result_unknown");
+            continue;
+          }
           const local = trigger.kind === "goal_parent_local_decision" && this.store.goalOwners?.getParentDecision(trigger.triggerId);
           if (local) {
             this.finishGoalParentDecisionTx(trigger, local, "parent_local_result_unknown");
@@ -8194,6 +8237,10 @@ export class RouterService {
       crypto.createHash("sha256").update(attempt.evidenceJson).digest("hex") === goalCase.evidenceSha256;
   }
 
+  private parentNativeApprovalPrompt(prompt: string): string {
+    return `${prompt} This also permits independent review of this planning goal’s exhausted start cap and one read-only note to its actual parent.`;
+  }
+
   private currentGoalParentHandoffEdge(child: TaskRecord, owner: GoalOwnerRecord): GoalParentHandoffEdge | null {
     if (!owner.handoffUnresolved || !owner.handoffToParent || !owner.arbitration) return null;
     const slot = this.store.getChildSlot(child.taskId);
@@ -8630,9 +8677,9 @@ export class RouterService {
       });
       if (!accepted) return;
     }
-    store.transaction(() => {
+    const native = store.transaction(() => {
       const current = checkTx();
-      if (!current || current.call?.state !== "returned") return;
+      if (!current || current.call?.state !== "returned") return null;
       const decision = GoalParentLocalDecisionSchema.safeParse(safeParseJson(current.call.proposalJson, null));
       if (!decision.success) return current.fail("invalid_parent_local_decision");
       this.recordDecisionAuditTx({
@@ -8643,8 +8690,283 @@ export class RouterService {
       }, "PROCESSED", null, this.nowIso());
       if (decision.data.outcome === "unresolved") {
         this.enqueueGoalRootDecisionNoticeTx(current.parent, { kind: "root_parent_decision", caseId: job.caseId });
+        return this.enqueueParentNativeReviewTx(current.parent, job);
       }
-      // No local disposition authorizes work or a further edge.
+      return null;
+    });
+    if (native) await this.evaluateGoalParentNativeReview(native);
+  }
+
+  private currentParentNativeVerifier(parent: TaskRecord) {
+    const owner = this.store.goalOwners?.getBinding(parent.taskId);
+    const binding = owner?.parentNativeReview;
+    const registration = binding && this.plugins.getTrustedParentNativeVerifier(binding.verifier);
+    if (!owner || !binding || !registration || registration.principal.principalId !== binding.principalId ||
+        registration.principal.revision !== owner.parentNativeRevision ||
+        [owner.principalId, owner.verifierPrincipalId, owner.arbitration?.principalId, owner.parentDecision?.principalId,
+          owner.rootDecisionNotice?.principalId].includes(registration.principal.principalId)) return undefined;
+    return registration;
+  }
+
+  private currentParentNativeEvidence(parent: TaskRecord, job: GoalParentDecisionJob):
+      Omit<GoalParentNativeAssessment, "triggerId"> | null {
+    const store = this.store.goalOwners;
+    const owner = store?.getBinding(parent.taskId);
+    const slot = this.store.getChildSlot(parent.taskId);
+    if (!store || !owner?.parentNativeApprovalKey || slot?.approvalKey !== owner.parentNativeApprovalKey ||
+        !this.isPlanningNode(parent.taskId) || !this.goalParentDecisionApproved(parent) ||
+        !this.currentGoalParentHandler(parent) || !this.currentParentNativeVerifier(parent) ||
+        this.unresolvedContinuationAttempt(parent) || job.parentTaskId !== parent.taskId || job.parentInputVersion !== parent.inputVersion) return null;
+    const edge = this.currentGoalParentHandoffEdge(parent, owner);
+    const next = edge && this.store.getTask(edge.parentTaskId);
+    const admitted = edge && this.store.getChildPlan(edge.parentTaskId, edge.parentInputVersion);
+    const admittedSpec = admitted && safeParseJson<NormalizedChildTaskSpec[]>(admitted.specJson, [])
+      .find((node) => node.key === edge.childKey);
+    if (!edge || !next || this.unresolvedContinuationAttempt(next) ||
+        admittedSpec?.kind !== "planning" || !admittedSpec.ownerParentStopHandoff || !admittedSpec.ownerHandoffToParent ||
+        !owner.parentNativeConfiguredStartCap ||
+        admittedSpec.childPlanLimits?.maxStarts !== owner.parentNativeConfiguredStartCap) return null;
+
+    // This only proves the parent's local decision was lawful and unresolved.
+    // No child fact, opinion, key, or reference is used as parent-native evidence.
+    const handoff = store.getParentHandoff(job.caseId);
+    const localTrigger = this.store.getTriggerById?.(job.triggerId);
+    const localAudit = this.store.getDecisionByActionKey(`goal_parent_local:${job.caseId}`);
+    const localCall = this.store.continuation?.getContinuationCall(job.triggerId);
+    const config = this.continuationConfig(parent.taskId);
+    if (!handoff || !config || handoff.disputeDigest !== job.disputeDigest ||
+        !this.currentGoalParentHandoffSummary(parent, handoff) ||
+        localTrigger?.kind !== "goal_parent_local_decision" || localTrigger.status !== "PROCESSED" ||
+        localAudit?.status !== "applied" || localAudit.triggerId !== job.triggerId || localAudit.taskId !== parent.taskId ||
+        localAudit.inputVersion !== parent.inputVersion || localCall?.state !== "returned" || localCall.taskId !== parent.taskId ||
+        localCall.rootTaskId !== config.rootTaskId || localCall.inputVersion !== parent.inputVersion ||
+        localCall.attemptId !== handoff.attemptId || localCall.snapshotSha256 !== handoff.disputeDigest) return null;
+    const local = GoalParentLocalDecisionSchema.safeParse(safeParseJson<{ decision?: unknown }>(localAudit.payloadJson, {}).decision);
+    if (!local.success || local.data.outcome !== "unresolved" ||
+        !isDeepStrictEqual(local.data, safeParseJson(localCall.proposalJson, null))) return null;
+
+    const plan = this.store.getChildPlan(parent.taskId, parent.inputVersion);
+    const control = this.store.getChildPlanControl(parent.taskId, parent.inputVersion);
+    const grants = this.store.listChildPlanStartGrants?.(parent.taskId, parent.inputVersion);
+    const maxStarts = control?.limits.maxStarts;
+    if (!plan || !control || !grants || maxStarts === undefined || maxStarts < owner.parentNativeConfiguredStartCap) return null;
+    const now = this.continuationNow(config.rootTaskId);
+    const deadline = Math.min(Date.parse(handoff.reviewBefore), Date.parse(owner.reviewBefore),
+      Date.parse(config.policy.decideBefore), control.limits.startBefore ? Date.parse(control.limits.startBefore) : Infinity);
+    if (now >= deadline) return null;
+    const settled = this.descendantChildSlots(parent.taskId, parent.inputVersion).flatMap((item) =>
+      this.store.listAttemptsByTask(item.taskId).filter((attempt) =>
+        ["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) &&
+        this.store.getChildDispatchExposure(attempt.attemptId) === true).map((attempt) => attempt.attemptId)).sort();
+    // A live or only reserved start can make the general admission counter look full.
+    // Here only settled, durably exposed charges establish the independent hard-cap fact.
+    if (settled.length < maxStarts) return null;
+    return {
+      sourceParentTaskId: parent.taskId, sourceParentInputVersion: parent.inputVersion, sourceParentPhase: parent.phase,
+      sourceParentAuthority: this.goalReviewAuthorityBinding(parent), localDecisionTriggerId: job.triggerId, localCaseId: job.caseId,
+      parentOwnFactDigest: crypto.createHash("sha256").update(JSON.stringify([
+        owner.parentNativeConfiguredStartCap, this.childPlanSha256(parent.taskId, parent.inputVersion, plan.specJson),
+        control.limits, grants.map((entry) => entry.idempotencyKey).sort(), settled,
+      ])).digest("hex"),
+      stop: { kind: "own_child_plan_start_budget_exhausted", maxStarts, settledExposedStarts: settled.length },
+      edge, reviewBefore: new Date(deadline).toISOString(),
+    };
+  }
+
+  private goalParentNativeTriggerKey(source: TaskRecord, edge: GoalParentHandoffEdge): string {
+    return `goal_parent_native:${source.taskId}:v${source.inputVersion}:${edge.parentTaskId}:v${edge.parentInputVersion}`;
+  }
+
+  private enqueueParentNativeReviewTx(parent: TaskRecord, job: GoalParentDecisionJob): TaskTriggerRecord | null {
+    const proof = this.currentParentNativeEvidence(parent, job);
+    if (!proof) return null;
+    const trigger = this.enqueueTriggerTx(parent.taskId, "goal_parent_native_review",
+      this.goalParentNativeTriggerKey(parent, proof.edge), "Review planning parent’s own exhausted start cap", {}, this.nowIso(), true);
+    if (trigger) this.store.goalOwners!.insertParentNativeAssessment({ ...proof, triggerId: trigger.triggerId });
+    return trigger;
+  }
+
+  private enqueueParentNativeAfterTerminalTx(taskId: string, attemptId: string): TaskTriggerRecord | null {
+    const slot = this.store.getChildSlot(taskId);
+    const store = this.store.goalOwners;
+    const owner = slot && store?.getBinding(slot.parentTaskId);
+    if (!slot || !store || !owner?.parentNativeApprovalKey) return null;
+    const parent = this.store.getTask(slot.parentTaskId);
+    const child = this.store.getTask(taskId);
+    const attempt = this.store.getAttempt(attemptId);
+    if (!parent || parent.inputVersion !== slot.parentInputVersion || !this.childParentIsCurrent(slot) ||
+        !child || !attempt || attempt.taskId !== taskId || attempt.dispatchedInputVersion !== child.inputVersion ||
+        !["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) ||
+        this.store.getChildDispatchExposure(attemptId) !== true) return null;
+    const edge = this.currentGoalParentHandoffEdge(parent, owner);
+    if (!edge || this.store.getTriggerByDedupKey(this.goalParentNativeTriggerKey(parent, edge))) return null;
+    for (const handoff of store.listParentHandoffs(parent.taskId, parent.inputVersion)) {
+      const job = store.getParentDecisionForCase(handoff.caseId);
+      if (!job) continue;
+      const trigger = this.enqueueParentNativeReviewTx(parent, job);
+      if (trigger) return trigger;
+    }
+    return null;
+  }
+
+  // The shared ledger's non-null physical attempt_id column doubles as a scoped
+  // correlation key here. This disjoint tag is never an AttemptRecord or Worker identity.
+  private parentNativeReservationSubject(triggerId: string): string {
+    return `parent-native-assessment:${triggerId}`;
+  }
+
+  private currentParentNativeAssessment(parent: TaskRecord, record: GoalParentNativeAssessment): boolean {
+    const job = this.store.goalOwners?.getParentDecision(record.localDecisionTriggerId);
+    const { triggerId: _id, ...snapshot } = record;
+    return !!job && isDeepStrictEqual(this.currentParentNativeEvidence(parent, job), snapshot);
+  }
+
+  private finishParentNativeTx(trigger: TaskTriggerRecord, record: GoalParentNativeAssessment, reason: string): null {
+    if (!this.isContinuationTriggerPending(trigger.triggerId) || trigger.taskId !== record.sourceParentTaskId) return null;
+    this.recordDecisionAuditTx({
+      actionKey: `goal_parent_native:${record.triggerId}`, triggerId: trigger.triggerId, taskId: record.sourceParentTaskId,
+      policyName: this.store.goalOwners?.getBinding(record.sourceParentTaskId)?.parentNativeReview?.verifier ?? "(unavailable)",
+      triggerKind: trigger.kind, inputVersion: record.sourceParentInputVersion, proposedAction: "goal_parent_native_review",
+      status: "rejected", reason, payloadJson: "{}", error: null,
+    }, "PROCESSED", null, this.nowIso());
+    return null;
+  }
+
+  private async evaluateGoalParentNativeReview(trigger: TaskTriggerRecord): Promise<void> {
+    const goals = this.store.goalOwners;
+    const store = this.store.continuation;
+    const record = goals?.getParentNativeAssessment(trigger.triggerId);
+    const config = this.continuationConfig(trigger.taskId);
+    if (!goals || !store || !record || !config || record.sourceParentTaskId !== trigger.taskId) return;
+    const subject = this.parentNativeReservationSubject(record.triggerId);
+    const digest = crypto.createHash("sha256").update(JSON.stringify(record)).digest("hex");
+    const checkTx = () => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const fail = (reason: string) => this.finishParentNativeTx(trigger, record, reason);
+      const call = store.getContinuationCall(trigger.triggerId);
+      const now = this.continuationNow(config.rootTaskId);
+      if (call?.state === "reconcile_pending") return fail("parent_native_result_unknown");
+      if (call?.state === "reserved" && now >= call.expiresAtMs) {
+        store.markContinuationReconcilePending(trigger.triggerId);
+        return fail("parent_native_result_unknown");
+      }
+      const deadline = Math.min(Date.parse(record.reviewBefore), Date.parse(config.policy.decideBefore));
+      if (now >= deadline) return fail("parent_native_deadline");
+      const parent = this.store.getTask(trigger.taskId);
+      if (!parent || !isDeepStrictEqual(config, this.continuationConfig(parent.taskId)) ||
+          !this.currentParentNativeAssessment(parent, record) ||
+          (call && (call.taskId !== parent.taskId || call.rootTaskId !== config.rootTaskId ||
+            call.attemptId !== subject || call.inputVersion !== parent.inputVersion || call.snapshotSha256 !== digest))) {
+        return fail("stale_parent_native_assessment");
+      }
+      const verifier = this.currentParentNativeVerifier(parent);
+      if (!verifier) return fail("parent_native_principal_unavailable");
+      const input: GoalParentNativeReviewInput = Object.freeze({
+        assessmentId: record.triggerId, parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion,
+        parentPhase: parent.phase, stop: Object.freeze({ ...record.stop }),
+      });
+      return { parent, call, now, deadline, input, invoke: verifier.invoke, fail };
+    };
+    const prepared = store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state === "reserved") return null;
+      if (current.call?.state === "returned") return { cached: true as const };
+      if (current.call?.state === "rejected") return current.fail("invalid_parent_native_verdict");
+      if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) return current.fail("parent_native_budget_exhausted");
+      const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
+      store.reserveContinuationCall({
+        triggerId: trigger.triggerId, taskId: record.sourceParentTaskId, rootTaskId: config.rootTaskId,
+        inputVersion: record.sourceParentInputVersion, attemptId: subject, snapshotSha256: digest,
+        state: "reserved", proposalJson: null, expiresAtMs,
+      });
+      return { cached: false as const, timeoutMs: expiresAtMs - current.now };
+    });
+    if (!prepared) return;
+    if (!prepared.cached) {
+      const launch = store.transaction(checkTx);
+      const closeKnown = () => {
+        if (!this.isContinuationTriggerPending(trigger.triggerId) && store.getContinuationCall(trigger.triggerId)?.state === "reserved") {
+          store.markContinuationRejected(trigger.triggerId);
+        }
+      };
+      if (!launch || launch.call?.state !== "reserved") { store.transaction(closeKnown); return; }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let raw: unknown;
+      try {
+        raw = await Promise.race([Promise.resolve(launch.invoke(launch.input)), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("parent-native review timed out")), prepared.timeoutMs);
+        })]);
+      } catch {
+        store.transaction(() => {
+          if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+          store.markContinuationReconcilePending(trigger.triggerId);
+          this.finishParentNativeTx(trigger, record, "parent_native_result_unknown");
+        });
+        return;
+      } finally { if (timer) clearTimeout(timer); }
+      const accepted = store.transaction(() => {
+        const current = checkTx();
+        if (!current || current.call?.state !== "reserved") { closeKnown(); return false; }
+        const result = GoalParentNativeVerdictSchema.safeParse(raw);
+        if (!result.success) {
+          store.markContinuationRejected(trigger.triggerId);
+          current.fail("invalid_parent_native_verdict");
+          return false;
+        }
+        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+      });
+      if (!accepted) return;
+    }
+    store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state !== "returned") return;
+      const verdict = GoalParentNativeVerdictSchema.safeParse(safeParseJson(current.call.proposalJson, null));
+      if (!verdict.success) return current.fail("invalid_parent_native_verdict");
+      this.recordDecisionAuditTx({
+        actionKey: `goal_parent_native:${record.triggerId}`, triggerId: trigger.triggerId,
+        taskId: current.parent.taskId, policyName: goals.getBinding(current.parent.taskId)!.parentNativeReview!.verifier,
+        triggerKind: trigger.kind, inputVersion: record.sourceParentInputVersion, proposedAction: "goal_parent_native_review",
+        status: "applied", reason: "parent_native_assessment_only", payloadJson: JSON.stringify(verdict.data), error: null,
+      }, "PROCESSED", null, this.nowIso());
+      if (verdict.data.outcome !== "confirmed") return;
+      goals.insertParentNativeHandoff({
+        assessmentId: record.triggerId, sourceParentTaskId: record.sourceParentTaskId,
+        sourceParentInputVersion: record.sourceParentInputVersion, sourceParentPhase: record.sourceParentPhase,
+        reason: "own_child_plan_start_budget_exhausted", impact: "planning_parent_requires_review",
+        reviewBefore: record.reviewBefore, edge: record.edge, factDigest: record.parentOwnFactDigest,
+      });
+      // Native notes are not inserted into the original handoff inbox and cannot auto-relay, authorize work, or notify.
+    });
+  }
+
+  describeGoalParentNativeHandoffs(taskId: string): { goalParentNativeHandoffs?: GoalParentNativeHandoffSummary[] } {
+    const store = this.store.goalOwners;
+    if (!store?.getBinding(taskId)?.parentNativeReview) return {};
+    return this.store.transaction(() => {
+      const recipient = this.store.getTask(taskId);
+      if (!recipient) return {};
+      const current = store.listParentNativeHandoffs(taskId, recipient.inputVersion).flatMap((note) => {
+        const record = store.getParentNativeAssessment(note.assessmentId);
+        const source = record && this.store.getTask(record.sourceParentTaskId);
+        if (!record || !source || record.edge.parentTaskId !== recipient.taskId ||
+            record.edge.parentInputVersion !== recipient.inputVersion || !isDeepStrictEqual(note.edge, record.edge) ||
+            note.factDigest !== record.parentOwnFactDigest || !this.currentParentNativeAssessment(source, record)) return [];
+        const decision = this.store.getDecisionByActionKey(`goal_parent_native:${record.triggerId}`);
+        const call = this.store.continuation?.getContinuationCall(record.triggerId);
+        if (decision?.status !== "applied" || decision.taskId !== source.taskId || decision.inputVersion !== source.inputVersion ||
+            call?.state !== "returned" || call.taskId !== source.taskId || call.inputVersion !== source.inputVersion ||
+            call.attemptId !== this.parentNativeReservationSubject(record.triggerId) ||
+            call.snapshotSha256 !== crypto.createHash("sha256").update(JSON.stringify(record)).digest("hex") ||
+            safeParseJson<{ outcome?: string }>(decision.payloadJson, {}).outcome !== "confirmed" ||
+            !isDeepStrictEqual(safeParseJson(decision.payloadJson, null), safeParseJson(call.proposalJson, null))) return [];
+        const summary: GoalParentNativeHandoffSummary = {
+          assessmentId: record.triggerId, sourceParentTaskId: record.sourceParentTaskId,
+          sourceParentInputVersion: record.sourceParentInputVersion, sourceParentPhase: record.sourceParentPhase,
+          reason: "own_child_plan_start_budget_exhausted", impact: "planning_parent_requires_review", reviewBefore: record.reviewBefore,
+        };
+        return [summary];
+      });
+      return current.length ? { goalParentNativeHandoffs: current } : {};
     });
   }
 
@@ -8838,6 +9160,10 @@ export class RouterService {
     }
     if (trigger.kind === "goal_parent_local_decision") {
       await this.evaluateGoalParentDecision(trigger);
+      return;
+    }
+    if (trigger.kind === "goal_parent_native_review") {
+      await this.evaluateGoalParentNativeReview(trigger);
       return;
     }
     const payload = safeParseJson<{

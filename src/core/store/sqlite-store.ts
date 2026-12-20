@@ -35,6 +35,8 @@ import type {
   GoalParentHandoffRecord,
   GoalParentDecisionJob,
   GoalRootDecisionNotice,
+  GoalParentNativeAssessment,
+  GoalParentNativeHandoffRecord,
   GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
@@ -359,6 +361,21 @@ CREATE TABLE IF NOT EXISTS goal_parent_local_jobs (
   case_id TEXT NOT NULL UNIQUE REFERENCES goal_parent_handoffs(case_id) ON DELETE CASCADE,
   job_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS goal_parent_native_assessments (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  assessment_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_parent_native_handoffs (
+  assessment_id TEXT PRIMARY KEY REFERENCES goal_parent_native_assessments(trigger_id) ON DELETE CASCADE,
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  parent_input_version INTEGER NOT NULL,
+  handoff_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_parent_native_handoffs_inbox
+  ON goal_parent_native_handoffs(parent_task_id, parent_input_version);
 
 CREATE TABLE IF NOT EXISTS goal_root_decision_notices (
   notice_key TEXT PRIMARY KEY,
@@ -1351,6 +1368,24 @@ export class SqliteStore implements Store {
         .get(caseId) as { job_json: string } | undefined;
       return row ? JSON.parse(row.job_json) as GoalParentDecisionJob : undefined;
     },
+    insertParentNativeAssessment: (record) => {
+      this.db.prepare("INSERT INTO goal_parent_native_assessments VALUES (?, ?)")
+        .run(record.triggerId, JSON.stringify(record));
+    },
+    getParentNativeAssessment: (triggerId) => {
+      const row = this.db.prepare("SELECT assessment_json FROM goal_parent_native_assessments WHERE trigger_id = ?")
+        .get(triggerId) as { assessment_json: string } | undefined;
+      return row ? JSON.parse(row.assessment_json) as GoalParentNativeAssessment : undefined;
+    },
+    insertParentNativeHandoff: (record) => {
+      this.db.prepare("INSERT INTO goal_parent_native_handoffs VALUES (?, ?, ?, ?)")
+        .run(record.assessmentId, record.edge.parentTaskId, record.edge.parentInputVersion, JSON.stringify(record));
+    },
+    listParentNativeHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
+      SELECT handoff_json FROM goal_parent_native_handoffs WHERE parent_task_id = ? AND parent_input_version = ?
+      ORDER BY rowid DESC LIMIT 128
+    `).all(parentTaskId, parentInputVersion) as { handoff_json: string }[])
+      .map((row) => JSON.parse(row.handoff_json) as GoalParentNativeHandoffRecord),
     insertRootDecisionNotice: (notice) => {
       this.db.prepare("INSERT INTO goal_root_decision_notices VALUES (?, ?, ?)")
         .run(notice.key, notice.state, JSON.stringify(notice));

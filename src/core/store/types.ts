@@ -19,6 +19,8 @@ import type {
   GoalOwnerBinding,
   GoalCounterevidence,
   GoalParentHandoffSummary,
+  GoalParentNativeHandoffSummary,
+  GoalParentNativeReviewInput,
   ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
@@ -441,6 +443,9 @@ export interface GoalOwnerRecord extends GoalOwnerBinding {
   handoffToParent?: true;
   parentDecisionRevision?: string;
   rootDecisionNotifierRevision?: string;
+  parentNativeRevision?: string;
+  parentNativeApprovalKey?: string;
+  parentNativeConfiguredStartCap?: number;
 }
 
 export interface GoalReviewCase {
@@ -502,6 +507,25 @@ export interface GoalRootDecisionNotice {
   state: "ready" | "claimed" | "delivered" | "suppressed" | "indeterminate";
 }
 
+export interface GoalParentNativeAssessment {
+  triggerId: string;
+  sourceParentTaskId: string;
+  sourceParentInputVersion: number;
+  sourceParentPhase: string;
+  sourceParentAuthority: string;
+  localDecisionTriggerId: string; // Correlation only, never sent to the parent-native verifier.
+  localCaseId: string; // Correlation only, not parent evidence or attempt identity.
+  parentOwnFactDigest: string;
+  stop: GoalParentNativeReviewInput["stop"];
+  edge: GoalParentHandoffEdge;
+  reviewBefore: string;
+}
+
+export interface GoalParentNativeHandoffRecord extends GoalParentNativeHandoffSummary {
+  edge: GoalParentHandoffEdge;
+  factDigest: string;
+}
+
 export interface GoalOwnerStore {
   authorityRevision(taskId: string): number;
   advanceAuthorityRevision(taskId: string): void;
@@ -516,6 +540,10 @@ export interface GoalOwnerStore {
   insertParentDecision(job: GoalParentDecisionJob): void;
   getParentDecision(triggerId: string): GoalParentDecisionJob | undefined;
   getParentDecisionForCase(caseId: string): GoalParentDecisionJob | undefined;
+  insertParentNativeAssessment(record: GoalParentNativeAssessment): void;
+  getParentNativeAssessment(triggerId: string): GoalParentNativeAssessment | undefined;
+  insertParentNativeHandoff(record: GoalParentNativeHandoffRecord): void;
+  listParentNativeHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentNativeHandoffRecord[];
   insertRootDecisionNotice(notice: GoalRootDecisionNotice): void;
   getRootDecisionNotice(key: string): GoalRootDecisionNotice | undefined;
   advanceRootDecisionNotice(key: string, expected: GoalRootDecisionNotice["state"], next: GoalRootDecisionNotice["state"]): boolean;

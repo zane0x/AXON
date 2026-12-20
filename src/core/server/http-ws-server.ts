@@ -538,6 +538,7 @@ export class HttpWsServer {
           ...this.router.describeTaskContinuation(taskId),
           ...this.router.describeGoalOwner(taskId),
           ...this.router.describeGoalParentHandoffs(taskId),
+          ...this.router.describeGoalParentNativeHandoffs(taskId),
           ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),
