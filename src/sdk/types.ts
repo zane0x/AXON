@@ -135,7 +135,9 @@ export interface GoalOwnerBinding {
   /** Enable separately opted-in direct child edges to hand unresolved arbitration to their immediate parent. */
   handoffUnresolved?: boolean;
   /** Explicit opt-in, pinned handler; each target parent must already hold its exact approval. */
-  parentDecision?: { handler: string; principalId: string; approvalKey: string; useChildApprovalGate?: boolean };
+  parentDecision?: { handler: string; principalId: string; approvalKey: string; useChildApprovalGate?: boolean;
+    /** Root alone may opt the same pinned handler into its directly addressed confirmed native notes. */
+    acceptNativeAtRoot?: boolean };
   /** Root only: opt in to one guarded decision request via a single pinned protected notifier. */
   rootDecisionNotice?: { notifier: string; principalId: string; approvalKey: string };
   /** Independently review a parent's own configured start-cap stop, on a separately approved outgoing edge. */
@@ -232,10 +234,19 @@ export type GoalParentLocalDecision = {
   readonly outcome: "acknowledge" | "await_local_follow_up" | "unresolved";
 };
 
+export interface GoalRootNativeDecisionInput {
+  readonly rootTaskId: string;
+  readonly rootInputVersion: number;
+  readonly rootPhase: string;
+  readonly nativeHandoff: GoalParentNativeHandoffSummary;
+}
+
 /** May record only a decision about a single current case on the handler's addressed parent. */
 export interface GoalParentDecisionHandler {
   readonly name: string;
   decide(input: GoalParentDecisionInput): GoalParentLocalDecision | Promise<GoalParentLocalDecision>;
+  /** Same registered principal; opt-in root-only typed path, never a raw child inbox. */
+  decideNativeRoot?(input: GoalRootNativeDecisionInput): GoalParentLocalDecision | Promise<GoalParentLocalDecision>;
 }
 
 export interface GoalParentNativeReviewInput {
@@ -482,6 +493,7 @@ export type DecisionTriggerKind =
   | "goal_arbitration"
   | "goal_parent_local_decision"
   | "goal_parent_native_review"
+  | "goal_root_native_local_decision"
   | "external_event"
   | "timer_expired";
 

@@ -753,3 +753,34 @@ forwards the original case. It cannot dispatch, grant, approve, notify the
 root/user, or relay farther on its own. It does not change existing Router
 caller ACLs. An exact user reply API and generalized recursive escalation
 are not included.
+
+### Optional root-local decision on a directly addressed native note
+
+A root can additionally set `goalOwner.parentDecision.acceptNativeAtRoot:
+true` and bind `decideNativeRoot` on the same trusted parent-local handler.
+Its typed input is the addressed root's ID/generation/phase and the minimum
+current confirmed native note. The ordinary parent callback and its
+Worker-origin handoff input are unchanged. The Router pins both callback
+identities under the same authorized host registration; it never falls back
+from a missing or changed native callback to the ordinary handler.
+
+This applies only if the note's real immediate recipient is the actual tree
+root and the root's own named parent-decision approval is still valid when
+the independently verified native note commits. A note that arrived while
+the root was ineligible stays inspect-only; adding a grant later or returning
+the root to an eligible state does not retroactively schedule its callback.
+It reserves at most one
+root-native local call per note under the same durable tree budget and lease.
+The root decision and notice paths both recheck the native planning fact,
+original authorization/generations, actual direct edge, registered roles,
+exact root authority and deadline. Exposed unknown calls never replay.
+A nested recipient retains the pull-only view; neither a local root decision
+nor a native note can cause another hop or execute work.
+
+Only the root's own current `unresolved` outcome can qualify for the
+already guarded `rootDecisionNotice` (which has separate explicit opt-in and
+authorization); acknowledgement/wait alone does not send. That request
+is still one per root input generation and uses the pinned notifier and
+final live delivery fence above. It contains no sender/child proof,
+instructions, or evidence. There is no reply-to-authorization endpoint,
+permission gain, generalized relay, or change to the existing caller ACL.

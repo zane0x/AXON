@@ -37,6 +37,7 @@ import type {
   GoalRootDecisionNotice,
   GoalParentNativeAssessment,
   GoalParentNativeHandoffRecord,
+  GoalRootNativeDecisionJob,
   GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
@@ -376,6 +377,12 @@ CREATE TABLE IF NOT EXISTS goal_parent_native_handoffs (
 
 CREATE INDEX IF NOT EXISTS idx_goal_parent_native_handoffs_inbox
   ON goal_parent_native_handoffs(parent_task_id, parent_input_version);
+
+CREATE TABLE IF NOT EXISTS goal_root_native_local_jobs (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  assessment_id TEXT NOT NULL UNIQUE REFERENCES goal_parent_native_handoffs(assessment_id) ON DELETE CASCADE,
+  job_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS goal_root_decision_notices (
   notice_key TEXT PRIMARY KEY,
@@ -1380,6 +1387,25 @@ export class SqliteStore implements Store {
     insertParentNativeHandoff: (record) => {
       this.db.prepare("INSERT INTO goal_parent_native_handoffs VALUES (?, ?, ?, ?)")
         .run(record.assessmentId, record.edge.parentTaskId, record.edge.parentInputVersion, JSON.stringify(record));
+    },
+    getParentNativeHandoff: (assessmentId) => {
+      const row = this.db.prepare("SELECT handoff_json FROM goal_parent_native_handoffs WHERE assessment_id = ?")
+        .get(assessmentId) as { handoff_json: string } | undefined;
+      return row ? JSON.parse(row.handoff_json) as GoalParentNativeHandoffRecord : undefined;
+    },
+    insertRootNativeDecision: (job) => {
+      this.db.prepare("INSERT INTO goal_root_native_local_jobs VALUES (?, ?, ?)")
+        .run(job.triggerId, job.assessmentId, JSON.stringify(job));
+    },
+    getRootNativeDecision: (triggerId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_root_native_local_jobs WHERE trigger_id = ?")
+        .get(triggerId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalRootNativeDecisionJob : undefined;
+    },
+    getRootNativeDecisionForAssessment: (assessmentId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_root_native_local_jobs WHERE assessment_id = ?")
+        .get(assessmentId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalRootNativeDecisionJob : undefined;
     },
     listParentNativeHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
       SELECT handoff_json FROM goal_parent_native_handoffs WHERE parent_task_id = ? AND parent_input_version = ?

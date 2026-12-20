@@ -32,6 +32,7 @@ export class PluginRegistry {
   private readonly parentHandlers = new Map<string, GoalParentDecisionHandler>();
   private readonly parentHandlerPrincipals = new WeakMap<GoalParentDecisionHandler, {
     principal: TrustedGoalPrincipal; name: string; callback: GoalParentDecisionHandler["decide"];
+    nativeCallback?: GoalParentDecisionHandler["decideNativeRoot"];
   }>();
   private readonly arbiters = new Map<string, GoalArbiter>();
   private readonly arbiterPrincipals = new WeakMap<GoalArbiter, { principal: TrustedGoalPrincipal; name: string; callback: GoalArbiter["decide"] }>();
@@ -173,7 +174,9 @@ export class PluginRegistry {
         const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult }));
         const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
         const arbiters = trustedArbiters.map((arbiter) => ({ arbiter, name: arbiter.name, callback: arbiter.decide }));
-        const parentHandlers = trustedParentHandlers.map((handler) => ({ handler, name: handler.name, callback: handler.decide }));
+        const parentHandlers = trustedParentHandlers.map((handler) => ({
+          handler, name: handler.name, callback: handler.decide, nativeCallback: handler.decideNativeRoot,
+        }));
         const goalNotifiers = trustedGoalNotifiers.map((notifier) => ({ notifier, name: notifier.name, callback: notifier.notify }));
         const genericStage = [...stagedGenericNotifiers,
           ...stagedGenericNotifiers.map(({ name, notifier }) => ({ name, notifier, callback: notifier.notify }))];
@@ -190,6 +193,7 @@ export class PluginRegistry {
         const parentNative = trustedParentNative.map((verifier) => ({ verifier, name: verifier.name, callback: verifier.verify }));
         const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback),
           ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
+          ...parentHandlers.flatMap((entry) => entry.nativeCallback === undefined ? [] : [entry.nativeCallback]),
           ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback)];
         if (new Set(callbacks).size !== callbacks.length ||
             callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
@@ -230,9 +234,9 @@ export class PluginRegistry {
           this.arbiters.set(name, arbiter);
           this.arbiterPrincipals.set(arbiter, { principal, name, callback });
         }
-        for (const { handler, name, callback } of parentHandlers) {
+        for (const { handler, name, callback, nativeCallback } of parentHandlers) {
           this.parentHandlers.set(name, handler);
-          this.parentHandlerPrincipals.set(handler, { principal, name, callback });
+          this.parentHandlerPrincipals.set(handler, { principal, name, callback, nativeCallback });
         }
         for (const { notifier, name, callback } of goalNotifiers) {
           this.goalDecisionNotifiers.set(name, notifier);
@@ -357,11 +361,15 @@ export class PluginRegistry {
   }
 
   getTrustedParentDecisionHandler(name: string):
-      { principal: TrustedGoalPrincipal; invoke: GoalParentDecisionHandler["decide"] } | undefined {
+      { principal: TrustedGoalPrincipal; invoke: GoalParentDecisionHandler["decide"];
+        invokeNativeRoot?: GoalParentDecisionHandler["decideNativeRoot"] } | undefined {
     const handler = this.parentHandlers.get(name);
     const registered = handler && this.parentHandlerPrincipals.get(handler);
     if (handler && registered?.name === handler.name && registered.callback === handler.decide) {
-      return { principal: registered.principal, invoke: registered.callback.bind(handler) };
+      return { principal: registered.principal, invoke: registered.callback.bind(handler),
+        ...(registered.nativeCallback && registered.nativeCallback === handler.decideNativeRoot
+          ? { invokeNativeRoot: registered.nativeCallback.bind(handler) } : {}),
+      };
     }
     return undefined;
   }

@@ -493,9 +493,19 @@ export interface GoalParentDecisionJob {
   disputeDigest: string;
 }
 
+export interface GoalRootNativeDecisionJob {
+  triggerId: string;
+  assessmentId: string;
+  rootTaskId: string;
+  rootInputVersion: number;
+  rootAuthority: string;
+  receiptDigest: string;
+}
+
 export type GoalRootDecisionNoticeSource =
   | { kind: "root_arbitration"; caseId: string }
-  | { kind: "root_parent_decision"; caseId: string };
+  | { kind: "root_parent_decision"; caseId: string }
+  | { kind: "root_native_decision"; assessmentId: string };
 
 export interface GoalRootDecisionNotice {
   key: string;
@@ -543,6 +553,10 @@ export interface GoalOwnerStore {
   insertParentNativeAssessment(record: GoalParentNativeAssessment): void;
   getParentNativeAssessment(triggerId: string): GoalParentNativeAssessment | undefined;
   insertParentNativeHandoff(record: GoalParentNativeHandoffRecord): void;
+  getParentNativeHandoff(assessmentId: string): GoalParentNativeHandoffRecord | undefined;
+  insertRootNativeDecision(job: GoalRootNativeDecisionJob): void;
+  getRootNativeDecision(triggerId: string): GoalRootNativeDecisionJob | undefined;
+  getRootNativeDecisionForAssessment(assessmentId: string): GoalRootNativeDecisionJob | undefined;
   listParentNativeHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentNativeHandoffRecord[];
   insertRootDecisionNotice(notice: GoalRootDecisionNotice): void;
   getRootDecisionNotice(key: string): GoalRootDecisionNotice | undefined;

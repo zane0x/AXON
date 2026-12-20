@@ -4,7 +4,7 @@ import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src
 import type { AttemptAssignMessage, WorkerCapabilities } from "../src/protocol/index.js";
 import {
   definePlugin, type ContinuationExecutor, type ContinuationExecutorInput, type ContinuationProposal,
-  type GoalParentNativeReviewInput, type GoalParentNativeVerifier, type GoalParentNativeReviewVerdict,
+  type GoalRootNativeDecisionInput, type GoalParentNativeReviewInput, type GoalParentNativeVerifier, type GoalParentNativeReviewVerdict,
   type NotificationPayload, type Notifier, type GoalParentDecisionHandler, type GoalParentDecisionInput, type GoalParentLocalDecision, type GoalArbiter, type GoalArbitrationInput, type GoalArbitrationVerdict, type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
   type PluginContext, type VerificationDecision, type WorkPlugin,
 } from "../src/sdk/index.js";
@@ -50,6 +50,7 @@ async function start(
     rootNotice?: { send?: Notifier["notify"]; revision?: string; genericSpy?: boolean };
     decisionTimeoutMs?: number;
     parentNative?: { verify?: GoalParentNativeVerifier["verify"]; edge?: boolean; cap?: number; ownerAlias?: boolean; omitOwnCap?: boolean };
+    rootNative?: { enabled?: boolean; directRoot?: boolean; decide?: GoalParentDecisionHandler["decideNativeRoot"] };
     arbitration?: { decide?: GoalArbiter["decide"]; bindTo?: "owner" | "verifier"; requireWorkerPrincipal?: boolean; revision?: string };
   } = {},
 ) {
@@ -57,6 +58,7 @@ async function start(
   const calls: ContinuationExecutorInput[] = [];
   const arbitrations: GoalArbitrationInput[] = [];
   const parentLocals: GoalParentDecisionInput[] = [];
+  const rootNativeLocals: GoalRootNativeDecisionInput[] = [];
   const protectedNotices: NotificationPayload[] = [];
   const genericNotices: NotificationPayload[] = [];
   const nativeReviews: GoalParentNativeReviewInput[] = [];
@@ -71,7 +73,10 @@ async function start(
   const localHandler: GoalParentDecisionHandler = { name: "parent-local-label", decide(input) {
     parentLocals.push(input);
     return opts.parentLocal?.decide?.(input) ?? { outcome: "acknowledge" };
-  } };
+  }, ...(opts.rootNative ? { decideNativeRoot(input: GoalRootNativeDecisionInput) {
+    rootNativeLocals.push(input);
+    return opts.rootNative?.decide?.(input) ?? { outcome: "unresolved" };
+  } } : {}) };
   const store = new SqliteStore(dbPath);
   const plugins = new PluginRegistry();
   const executor: ContinuationExecutor = {
@@ -110,6 +115,7 @@ async function start(
         ...(opts.parentLocal ? { parentDecision: {
           handler: localHandler.name, principalId: opts.parentLocal.ownerAlias ? ownerPrincipal.principalId : parentPrincipal.principalId,
           approvalKey: "parent-local-approved", useChildApprovalGate: opts.parentLocal.useChildApprovalGate,
+          acceptNativeAtRoot: opts.rootNative?.enabled,
         } } : {}),
         ...(opts.arbitration ? { arbitration: {
           arbiter: "arbiter-label",
@@ -177,16 +183,17 @@ async function start(
           if (intent) return { ...common, action: "dispatch_phase", nextPhase: { phase: "inspect", goal: intent, deliverableSpec: { desired: intent } } };
           if (context.trigger.kind === "task_created" && context.task.title === "native-tree") {
             const task = (key: string) => ({ key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {} });
-            return { ...common, action: "dispatch_children", children: [{
-              ...task("next-parent"), kind: "planning", children: [{
-                ...task("source-parent"), kind: "planning", ownerHandoffToParent: true,
-                ownerParentStopHandoff: opts.parentNative?.edge !== false, approvalPrompt: "Allow this planning parent’s exact decisions",
-                ...(opts.parentNative?.omitOwnCap ? {} : { childPlanLimits: { maxStarts: opts.parentNative?.cap ?? 2 } }),
-                children: [
-                  { ...task("a-origin"), ownerHandoffToParent: true },
-                  { ...task("b-counted"), approvalPrompt: "Allow the separately bounded last start" },
-                ],
-              }],
+            const source = {
+              ...task("source-parent"), kind: "planning" as const, ownerHandoffToParent: true,
+              ownerParentStopHandoff: opts.parentNative?.edge !== false, approvalPrompt: "Allow this planning parent’s exact decisions",
+              ...(opts.parentNative?.omitOwnCap ? {} : { childPlanLimits: { maxStarts: opts.parentNative?.cap ?? 2 } }),
+              children: [
+                { ...task("a-origin"), ownerHandoffToParent: true },
+                { ...task("b-counted"), approvalPrompt: "Allow the separately bounded last start" },
+              ],
+            };
+            return { ...common, action: "dispatch_children", children: opts.rootNative?.directRoot ? [source] : [{
+              ...task("next-parent"), kind: "planning", children: [source],
             }] };
           }
           if (context.trigger.kind === "task_created" && context.task.title === "handoff-tree") {
@@ -242,7 +249,7 @@ async function start(
     };
   };
   return {
-    router, store, calls, arbitrations, parentLocals, protectedNotices, genericNotices, nativeReviews, verifier, executor, arbiter, plugins, assignments, prepareResult,
+    router, store, calls, arbitrations, parentLocals, rootNativeLocals, protectedNotices, genericNotices, nativeReviews, verifier, executor, arbiter, plugins, assignments, prepareResult,
     admit: async (title: string) => (await router.ingestEvent({
       source: "fixture", kind: "fixture.goal", payload: { title, goalOwner: "payload-spoof" },
     })).taskId!,
@@ -1524,4 +1531,172 @@ describe("independently verified parent-native start-cap stop", () => {
       } finally { release?.(confirmed); await work; restarted?.close(); env.close(); tmp.cleanup(); }
     },
   );
+});
+
+describe("a directly addressed confirmed native note can request a root decision", () => {
+  const opts = {
+    executor: ((input) => ({ action: "noop", expectedInputVersion: input.inputVersion, reason: "child opinion must not reach root",
+      counterevidence: { evidenceIds: ["evidence-1"], statement: "private originating child evidence" } })) satisfies ContinuationExecutor["decide"],
+    arbitration: { decide: () => ({ disposition: "unresolved", reason: "private arbitration" }) } as const,
+    parentLocal: { useChildApprovalGate: true, decide: () => ({ outcome: "unresolved" }) } as const,
+    parentNative: {}, handoffUnresolved: true, maxCalls: 8, rootNotice: {},
+    rootNative: { enabled: true, directRoot: true },
+  };
+  const unresolved = { outcome: "unresolved" } as const;
+  const noticeKey = (root: string) => `goal_root_decision_notice:${root}:v1`;
+  async function stage(env: Awaited<ReturnType<typeof start>>, direct = true, localGrant = true, sendGrant = true) {
+    const root = await env.admit("native-tree");
+    if (localGrant) await env.router.approveTask(root, { approvalKey: "parent-local-approved" });
+    if (sendGrant) await env.router.approveTask(root, { approvalKey: "root-notice-approved" });
+    const next = direct ? root : env.store.listChildSlots(root, 1)[0]!.taskId;
+    const sourceSlot = env.store.listChildSlots(next, 1)[0]!;
+    const source = sourceSlot.taskId;
+    const [first, cap] = env.store.listChildSlots(source, 1);
+    await env.router.approveTask(source, { approvalKey: sourceSlot.approvalKey! });
+    await env.router.handleWorkerMessage("w", await env.prepareResult(
+      (await env.assignments()).find((item) => item.packet.taskId === first.taskId)!));
+    await env.router.approveTask(cap.taskId, { approvalKey: cap.approvalKey! });
+    const terminal = await env.prepareResult((await env.assignments()).find((item) => item.packet.taskId === cap.taskId)!);
+    return { root, next, source, first: first.taskId, cap: cap.taskId, terminal };
+  }
+
+  it("requires the exact typed host callback instead of falling back to ordinary parent-local input", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    try {
+      const registration = env.plugins.getTrustedParentDecisionHandler.bind(env.plugins);
+      env.plugins.getTrustedParentDecisionHandler = (name) => {
+        const existing = registration(name);
+        return existing && { principal: existing.principal, invoke: existing.invoke };
+      };
+      await expect(env.admit("native-tree")).rejects.toThrow("explicit typed root callback");
+      expect(env.store.listTasks()).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("uses the root's own exact decision once: minimal callback and notice, no workflow effects or duplicate across restart", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      const tree = await stage(env);
+      const before = env.store.getTask(tree.root)!;
+      expect(env.protectedNotices).toHaveLength(0);
+      await env.router.handleWorkerMessage("w", tree.terminal);
+      await env.router.handleWorkerMessage("w", tree.terminal);
+      expect(env.rootNativeLocals).toHaveLength(1);
+      const input = env.rootNativeLocals[0]!;
+      expect(input).toEqual({
+        rootTaskId: tree.root, rootInputVersion: 1, rootPhase: before.phase, nativeHandoff: {
+          assessmentId: expect.any(String), sourceParentTaskId: tree.source, sourceParentInputVersion: 1,
+          sourceParentPhase: "inspect", reason: "own_child_plan_start_budget_exhausted",
+          impact: "planning_parent_requires_review", reviewBefore: new Date(startTime + 40_000).toISOString(),
+        },
+      });
+      expect(Object.isFrozen(input.nativeHandoff)).toBe(true);
+      expect(JSON.stringify(input)).not.toContain(tree.first);
+      expect(JSON.stringify(input)).not.toContain("evidence");
+      expect(env.protectedNotices).toEqual([{
+        idempotencyKey: noticeKey(tree.root), taskId: tree.root, kind: "needs_input",
+        summary: "An unresolved goal needs an operator decision.",
+        details: { reason: "unresolved_goal_dispute", impact: "root_goal_requires_review" },
+      }]);
+      expect(env.router.describeGoalParentNativeHandoffs(tree.root).goalParentNativeHandoffs)
+        .toMatchObject([{ rootLocalDecision: { status: "recorded", outcome: "unresolved" } }]);
+      expect(env.store.getTask(tree.root)).toEqual(before);
+      expect(env.store.listAttemptsByTask(tree.root)).toHaveLength(0);
+      expect(env.store.continuation.countContinuationCalls(tree.root)).toBe(5);
+      restarted = await start(tmp.dbPath, opts);
+      await restarted.router.startupRecovery();
+      expect(restarted.rootNativeLocals).toHaveLength(0);
+      expect(restarted.protectedNotices).toHaveLength(0);
+      expect(restarted.store.getNotificationByIdempotencyKey(noticeKey(tree.root))?.status).toBe("sent");
+    } finally { restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["nested", "no-opt-in", "no-local-grant", "no-notifier-grant", "no-budget", "wait"] as const)(
+    "keeps %s from sending any root request", async (mode) => {
+      const tmp = createTempDbPath();
+      const direct = mode !== "nested";
+      const env = await start(tmp.dbPath, { ...opts, maxCalls: mode === "no-budget" ? 4 : 8,
+        rootNative: { enabled: mode !== "no-opt-in", directRoot: direct, decide: mode === "wait"
+          ? () => ({ outcome: "await_local_follow_up" }) : () => unresolved } });
+      try {
+        const tree = await stage(env, direct, mode !== "no-local-grant", mode !== "no-notifier-grant");
+        await env.router.handleWorkerMessage("w", tree.terminal);
+        expect(env.router.describeGoalParentNativeHandoffs(tree.next).goalParentNativeHandoffs).toHaveLength(1);
+        expect(env.rootNativeLocals).toHaveLength(mode === "wait" || mode === "no-notifier-grant" ? 1 : 0);
+        expect(env.protectedNotices).toHaveLength(0);
+        expect(env.store.getNotificationByIdempotencyKey(noticeKey(tree.root))).toBeUndefined();
+        if (!direct) expect(env.router.describeGoalParentNativeHandoffs(tree.root)).toEqual({});
+        if (mode === "no-local-grant") {
+          const note = env.store.goalOwners.listParentNativeHandoffs(tree.root, 1)[0]!;
+          expect(env.store.goalOwners.getRootNativeDecisionForAssessment(note.assessmentId)).toBeUndefined();
+          await env.router.approveTask(tree.root, { approvalKey: "parent-local-approved" });
+          await env.router.startupRecovery();
+          expect(env.store.goalOwners.getRootNativeDecisionForAssessment(note.assessmentId)).toBeUndefined();
+          expect(env.rootNativeLocals).toHaveLength(0);
+          expect(env.protectedNotices).toHaveLength(0);
+        }
+      } finally { env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("rechecks the originating native fact after the durable notice claim", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    try {
+      const tree = await stage(env);
+      const advance = env.store.goalOwners.advanceRootDecisionNotice;
+      env.store.goalOwners.advanceRootDecisionNotice = (key, before, after) => {
+        const claimed = advance(key, before, after);
+        if (claimed && after === "claimed") {
+          const plan = env.router.describeChildWork(tree.source).childPlans[0]!;
+          env.router.grantChildPlanStarts(tree.source, { expectedInputVersion: 1, childPlanVersion: 1,
+            idempotencyKey: "bounded-source-change", expectedPlanSha256: plan.planSha256, expectedStartsUsed: 2, maxStarts: 3 });
+        }
+        return claimed;
+      };
+      await env.router.handleWorkerMessage("w", tree.terminal);
+      expect(env.rootNativeLocals).toHaveLength(1);
+      expect(env.protectedNotices).toHaveLength(0);
+      expect(env.store.goalOwners.getRootDecisionNotice(noticeKey(tree.root))?.state).toBe("suppressed");
+      expect(env.router.describeGoalParentNativeHandoffs(tree.root)).toEqual({});
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["cached", "unknown", "revoked"] as const)("recovers a %s root-native call without blind replay", async (mode) => {
+    const tmp = createTempDbPath();
+    const clock = { wall: startTime, mono: 0 };
+    let release!: (decision: GoalParentLocalDecision) => void;
+    const env = await start(tmp.dbPath, { ...opts, clock,
+      rootNative: { ...opts.rootNative, decide: () => new Promise((done) => { release = done; }) } });
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    let work: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
+    try {
+      const tree = await stage(env);
+      work = env.router.handleWorkerMessage("w", tree.terminal);
+      await waitUntil(() => !!release);
+      const job = env.store.goalOwners.getRootNativeDecisionForAssessment(env.rootNativeLocals[0].nativeHandoff.assessmentId)!;
+      if (mode === "cached") expect(env.store.continuation.markContinuationReturned(job.triggerId, JSON.stringify(unresolved))).toBe(true);
+      if (mode === "revoked") {
+        env.router.revokePermission(tree.root, { approvalKeys: ["parent-local-approved"] });
+        await env.router.approveTask(tree.root, { approvalKey: "parent-local-approved" });
+      }
+      restarted = await start(tmp.dbPath, { ...opts, clock });
+      await restarted.router.startupRecovery();
+      if (mode === "unknown") {
+        expect(restarted.store.continuation.getContinuationCall(job.triggerId)?.state).toBe("reserved");
+        clock.wall += 30_000; clock.mono += 30_000;
+        await restarted.router.tickSupervisor();
+        expect(restarted.store.continuation.getContinuationCall(job.triggerId)?.state).toBe("reconcile_pending");
+      }
+      release(unresolved);
+      await work;
+      expect(restarted.rootNativeLocals).toHaveLength(0);
+      expect(restarted.protectedNotices).toHaveLength(mode === "cached" ? 1 : 0);
+      expect(env.protectedNotices).toHaveLength(0);
+      expect(restarted.store.continuation.countContinuationCalls(tree.root)).toBe(5);
+    } finally { release?.(unresolved); await work; restarted?.close(); env.close(); tmp.cleanup(); }
+  });
 });
