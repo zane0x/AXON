@@ -4,7 +4,7 @@ import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src
 import type { AttemptAssignMessage, WorkerCapabilities } from "../src/protocol/index.js";
 import {
   definePlugin, type ContinuationExecutor, type ContinuationExecutorInput, type ContinuationProposal,
-  type GoalArbiter, type GoalArbitrationInput, type GoalArbitrationVerdict, type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
+  type NotificationPayload, type Notifier, type GoalParentDecisionHandler, type GoalParentDecisionInput, type GoalParentLocalDecision, type GoalArbiter, type GoalArbitrationInput, type GoalArbitrationVerdict, type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
   type PluginContext, type VerificationDecision, type WorkPlugin,
 } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
@@ -14,6 +14,8 @@ const scope = { mode: "read_only", allowedResources: ["repo"], allowedActions: [
 const verifierPrincipal = { principalId: "verification-admin", revision: "v1" };
 const ownerPrincipal = { principalId: "owner-admin", revision: "v1" };
 const arbiterPrincipal = { principalId: "arbiter-admin", revision: "v1" };
+const parentPrincipal = { principalId: "parent-local-admin", revision: "v1" };
+const rootNoticePrincipal = { principalId: "root-notice-admin", revision: "v1" };
 const caps: WorkerCapabilities = {
   runtime: "synthetic", resources: ["repo"], supportsAppendInput: true, supportsQuery: true,
   supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 10,
@@ -41,12 +43,27 @@ async function start(
     dispatchIntent?: () => string | undefined;
     handoffUnresolved?: boolean;
     handoffEdge?: boolean;
+    parentLocal?: { decide?: GoalParentDecisionHandler["decide"]; useChildApprovalGate?: boolean; ownerAlias?: boolean };
+    parentGate?: boolean;
+    rootNotice?: { send?: Notifier["notify"]; revision?: string; genericSpy?: boolean };
+    decisionTimeoutMs?: number;
     arbitration?: { decide?: GoalArbiter["decide"]; bindTo?: "owner" | "verifier"; requireWorkerPrincipal?: boolean; revision?: string };
   } = {},
 ) {
   const clock = opts.clock ?? { wall: startTime, mono: 0 };
   const calls: ContinuationExecutorInput[] = [];
   const arbitrations: GoalArbitrationInput[] = [];
+  const parentLocals: GoalParentDecisionInput[] = [];
+  const protectedNotices: NotificationPayload[] = [];
+  const genericNotices: NotificationPayload[] = [];
+  const rootNotifier: Notifier = { name: "root-decision-route", async notify(payload) {
+    protectedNotices.push(payload);
+    await opts.rootNotice?.send?.(payload);
+  } };
+  const localHandler: GoalParentDecisionHandler = { name: "parent-local-label", decide(input) {
+    parentLocals.push(input);
+    return opts.parentLocal?.decide?.(input) ?? { outcome: "acknowledge" };
+  } };
   const store = new SqliteStore(dbPath);
   const plugins = new PluginRegistry();
   const executor: ContinuationExecutor = {
@@ -77,6 +94,12 @@ async function start(
         principalId: opts.combinedPrincipal ? verifierPrincipal.principalId : ownerPrincipal.principalId,
         reviewBefore: new Date(startTime + 40_000).toISOString(),
         ...(opts.handoffUnresolved ? { handoffUnresolved: true } : {}),
+        ...(opts.rootNotice ? { rootDecisionNotice: { notifier: rootNotifier.name, principalId: rootNoticePrincipal.principalId,
+          approvalKey: "root-notice-approved" } } : {}),
+        ...(opts.parentLocal ? { parentDecision: {
+          handler: localHandler.name, principalId: opts.parentLocal.ownerAlias ? ownerPrincipal.principalId : parentPrincipal.principalId,
+          approvalKey: "parent-local-approved", useChildApprovalGate: opts.parentLocal.useChildApprovalGate,
+        } } : {}),
         ...(opts.arbitration ? { arbitration: {
           arbiter: "arbiter-label",
           principalId: opts.arbitration.bindTo === "owner" ? ownerPrincipal.principalId :
@@ -103,6 +126,7 @@ async function start(
       register(ctx) {
         ctx.registerContinuationExecutor?.(executor);
         if (opts.arbitration?.bindTo === "owner") ctx.registerGoalArbiter?.(arbiter);
+        if (opts.parentLocal?.ownerAlias) ctx.registerGoalParentDecisionHandler?.(localHandler);
       },
     }), { goalPrincipal: { ...ownerPrincipal, revision: opts.ownerRevision ?? ownerPrincipal.revision } });
   }
@@ -111,6 +135,19 @@ async function start(
       name: "arbiter-module",
       register: (ctx) => ctx.registerGoalArbiter?.(arbiter),
     }), { goalPrincipal: { ...arbiterPrincipal, revision: opts.arbitration.revision ?? arbiterPrincipal.revision } });
+  }
+  if (opts.parentLocal && !opts.parentLocal.ownerAlias) {
+    await plugins.use(definePlugin({
+      name: "parent-local-module", register: (ctx) => ctx.registerGoalParentDecisionHandler?.(localHandler),
+    }), { goalPrincipal: parentPrincipal });
+  }
+  if (opts.rootNotice) {
+    await plugins.use(definePlugin({ name: "protected-root-notice",
+      register: (ctx) => ctx.registerGoalDecisionNotifier?.(rootNotifier),
+    }), { goalPrincipal: { ...rootNoticePrincipal, revision: opts.rootNotice.revision ?? rootNoticePrincipal.revision } });
+    if (opts.rootNotice.genericSpy) await plugins.use(definePlugin({ name: "generic-notifier",
+      register: (ctx) => ctx.registerNotifier?.({ name: "ordinary-route", async notify(payload) { genericNotices.push(payload); } }),
+    }));
   }
   await plugins.use(definePlugin({
     name: "planning-module",
@@ -125,6 +162,7 @@ async function start(
             return { ...common, action: "dispatch_children", children: [{
               key: "branch", title: "Immediate planning parent", goal: "Plan this branch", kind: "planning",
               phase: "plan", authScope: scope, deliverableSpec: {}, ownerHandoffToParent: opts.handoffEdge,
+              ...(opts.parentGate ? { approvalPrompt: "Approve this exact planning parent's bounded case processing" } : {}),
               children: ["designated", "sibling"].map((key) => ({
                 key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {},
                 ownerReviewBefore: new Date(startTime + (opts.childDeadlineMs ?? 20_000)).toISOString(),
@@ -138,6 +176,7 @@ async function start(
           return { ...common, action: "dispatch_children", children: ["child-a", "child-b"].map((key) => ({
             key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {},
             ownerReviewBefore: new Date(startTime + (opts.childDeadlineMs ?? 20_000)).toISOString(),
+            ...(opts.handoffEdge ? { ownerHandoffToParent: true } : {}),
             ...(opts.childApproval ? { approvalPrompt: "Approve this child’s bounded work and rework" } : {}),
           })) };
         },
@@ -146,7 +185,7 @@ async function start(
   }));
   const router = new RouterService({
     store, plugins, allowedWorkers: ["w"], now: () => new Date(clock.wall),
-    continuationMonotonicNow: () => clock.mono, decisionTimeoutMs: 30_000,
+    continuationMonotonicNow: () => clock.mono, decisionTimeoutMs: opts.decisionTimeoutMs ?? 30_000,
   });
 
   const assignments = async () => {
@@ -172,7 +211,7 @@ async function start(
     };
   };
   return {
-    router, store, calls, arbitrations, verifier, executor, arbiter, plugins, assignments, prepareResult,
+    router, store, calls, arbitrations, parentLocals, protectedNotices, genericNotices, verifier, executor, arbiter, plugins, assignments, prepareResult,
     admit: async (title: string) => (await router.ingestEvent({
       source: "fixture", kind: "fixture.goal", payload: { title, goalOwner: "payload-spoof" },
     })).taskId!,
@@ -932,6 +971,344 @@ describe("opt-in inspect-only direct parent goal handoff", () => {
       expect(env.router.describeGoalParentHandoffs(root)).toEqual({});
       expect(env.store.listNotificationsByTask(root).filter((entry) => entry.kind === "needs_input")).toHaveLength(0);
       expect(env.store.countAppliedReworks(root)).toBe(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+});
+
+describe("authorized local decisions on an actual parent inbox", () => {
+  const executor: ContinuationExecutor["decide"] = (input) => ({
+    action: "noop", expectedInputVersion: input.inputVersion, reason: "Restricted owner opinion",
+    counterevidence: { evidenceIds: ["evidence-1"], statement: "Restricted challenge" },
+  });
+  const unresolved = { outcome: "unresolved" } as const;
+  const base = {
+    executor, arbitration: { decide: () => ({ disposition: "unresolved", reason: "Restricted arbitration opinion" }) } as const,
+    handoffUnresolved: true, handoffEdge: true,
+  };
+  async function stage(env: Awaited<ReturnType<typeof start>>) {
+    const root = await env.admit("handoff-tree");
+    const slot = env.store.listChildSlots(root, 1)[0]!;
+    const [child, sibling] = env.store.listChildSlots(slot.taskId, 1);
+    if (slot.approvalKey) await env.router.approveTask(slot.taskId, { approvalKey: slot.approvalKey });
+    const assignment = (await env.assignments()).find((item) => item.packet.taskId === child.taskId)!;
+    return { root, parent: slot.taskId, child: child.taskId, sibling: sibling.taskId, result: await env.prepareResult(assignment) };
+  }
+
+  it("records exactly one bounded parent-local decision, and never promotes or relays it", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...base, parentGate: true,
+      parentLocal: { useChildApprovalGate: true, decide: () => unresolved } });
+    try {
+      const { root, parent, child, sibling, result } = await stage(env);
+      const before = env.store.getTask(parent)!;
+      const flags = env.store.listNotificationsByTask(parent);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.parentLocals).toHaveLength(1);
+      const input = env.parentLocals[0]!;
+      expect(input).toMatchObject({ parentTaskId: parent, parentInputVersion: 1, parentPhase: "plan", handoff: { childTaskId: child } });
+      expect(Object.isFrozen(input.handoff.evidenceIds)).toBe(true);
+      expect(JSON.stringify(input)).not.toContain("Restricted");
+      expect(JSON.stringify(input)).not.toContain(sibling);
+      expect(env.router.describeGoalParentHandoffs(parent).goalParentHandoffs).toMatchObject([{
+        parentDecision: { status: "recorded", outcome: "unresolved" },
+      }]);
+      expect(env.router.describeGoalParentHandoffs(root)).toEqual({});
+      expect(env.store.getTask(parent)).toEqual(before);
+      expect(env.store.listAttemptsByTask(parent)).toHaveLength(0);
+      expect(env.store.listNotificationsByTask(parent)).toEqual(flags);
+      expect(env.store.continuation.countContinuationCalls(root)).toBe(3);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["wrong-target-grant", "shared-quota", "invalid-outcome"] as const)(
+    "fails closed on %s without additional execution", async (condition) => {
+      const tmp = createTempDbPath();
+      const env = await start(tmp.dbPath, { ...base, parentGate: condition !== "wrong-target-grant",
+        maxCalls: condition === "shared-quota" ? 2 : 4,
+        parentLocal: { useChildApprovalGate: true, decide: condition === "invalid-outcome"
+          ? () => ({ outcome: "approve" } as unknown as GoalParentLocalDecision) : () => unresolved } });
+      try {
+        const { root, parent, result } = await stage(env);
+        if (condition === "wrong-target-grant") {
+          // Parent's child got no new grant: a matching key on the grandparent is not the parent's approval.
+          await env.router.approveTask(root, { approvalKey: "parent-local-approved" });
+        }
+        await env.router.handleWorkerMessage("w", result);
+        expect(env.parentLocals).toHaveLength(condition === "invalid-outcome" ? 1 : 0);
+        expect(env.store.continuation.countContinuationCalls(root)).toBe(condition === "invalid-outcome" ? 3 : 2);
+        expect(env.router.describeGoalParentHandoffs(parent).goalParentHandoffs).toMatchObject([{ parentDecision: { status: "rejected" } }]);
+        expect(env.store.listAttemptsByTask(parent)).toHaveLength(0);
+      } finally { env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("identifies a reservation invalidated before callback as known not called", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...base, parentGate: true, parentLocal: { useChildApprovalGate: true } });
+    try {
+      const { root, parent, child, result } = await stage(env);
+      const reserve = env.store.continuation.reserveContinuationCall;
+      env.store.continuation.reserveContinuationCall = (call) => {
+        reserve(call);
+        if (call.taskId === parent) env.store.updateTask(parent, { inputVersion: 2 });
+      };
+      await env.router.handleWorkerMessage("w", result);
+      const job = env.store.goalOwners.getParentDecisionForCase(env.store.goalOwners.getLatestCase(child)!.triggerId)!;
+      expect(env.parentLocals).toHaveLength(0);
+      expect(env.store.continuation.getContinuationCall(job.triggerId)?.state).toBe("rejected");
+      expect(env.store.continuation.countContinuationCalls(root)).toBe(3);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("rejects the owner principal as a distinct local handler", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...base, parentLocal: { ownerAlias: true } });
+    try {
+      await expect(env.admit("handoff-tree")).rejects.toThrow("distinct host-registered handler principal");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["saved", "indeterminate", "superseded"] as const)(
+    "recovers %s local work without re-exposing the handoff or rerunning its callback", async (kind) => {
+      const tmp = createTempDbPath();
+      const clock = { wall: startTime, mono: 0 };
+      const opts = { ...base, clock, childDeadlineMs: 36_000, parentGate: true };
+      let release!: (decision: GoalParentLocalDecision) => void;
+      const env = await start(tmp.dbPath, { ...opts, parentLocal: { useChildApprovalGate: true,
+        decide: () => new Promise((resolve) => { release = resolve; }) } });
+      let restarted: Awaited<ReturnType<typeof start>> | undefined;
+      let work: ReturnType<typeof env.router.handleWorkerMessage> | undefined;
+      try {
+        const { root, parent, child, result } = await stage(env);
+        work = env.router.handleWorkerMessage("w", result);
+        await waitUntil(() => !!release);
+        const job = env.store.goalOwners.getParentDecisionForCase(env.store.goalOwners.getLatestCase(child)!.triggerId)!;
+        if (kind === "saved") expect(env.store.continuation.markContinuationReturned(job.triggerId, JSON.stringify(unresolved))).toBe(true);
+        if (kind === "superseded") env.store.updateTask(parent, { inputVersion: 2 });
+        restarted = await start(tmp.dbPath, { ...opts, parentLocal: { useChildApprovalGate: true } });
+        await restarted.router.startupRecovery();
+        if (kind === "indeterminate") {
+          expect(restarted.store.continuation.getContinuationCall(job.triggerId)?.state).toBe("reserved");
+          clock.mono += 30_000; clock.wall += 30_000;
+          await restarted.router.tickSupervisor();
+        }
+        release(unresolved);
+        await work;
+        const expected = kind === "saved" ? "recorded" : "indeterminate";
+        if (kind === "superseded") expect(restarted.router.describeGoalParentHandoffs(parent)).toEqual({});
+        else expect(restarted.router.describeGoalParentHandoffs(parent).goalParentHandoffs)
+          .toMatchObject([{ parentDecision: { status: expected } }]);
+        expect(restarted.parentLocals).toHaveLength(0);
+        expect(restarted.store.continuation.countContinuationCalls(root)).toBe(3);
+        expect(restarted.store.listAttemptsByTask(parent)).toHaveLength(0);
+      } finally { release?.(unresolved); await work; restarted?.close(); env.close(); tmp.cleanup(); }
+    },
+  );
+});
+
+describe("protected root-only decision outbox", () => {
+  const executor: ContinuationExecutor["decide"] = (input) => ({
+    action: "rework", expectedInputVersion: input.inputVersion, reason: "Owner private",
+    reworkInstructions: "Never send me", counterevidence: { evidenceIds: ["evidence-1"], statement: "Private support" },
+  });
+  const unresolved = { disposition: "unresolved", reason: "Arbiter private reason" } as const;
+  const opts = { executor, maxCalls: 8, arbitration: { decide: () => unresolved }, rootNotice: { genericSpy: true } };
+  const key = (root: string) => `goal_root_decision_notice:${root}:v1`;
+  async function rootResult(env: Awaited<ReturnType<typeof start>>, approval = "root-notice-approved") {
+    const root = await env.admit("root-own-dispute");
+    await env.router.approveTask(root, { approvalKey: approval });
+    return { root, result: await env.prepareResult((await env.assignments())[0]) };
+  }
+
+  it.each(["before", "after", "same-batch-first", "same-batch-last"] as const)(
+    "rejects protected/generic direct aliases %s without partial publication", async (order) => {
+      for (const shape of ["name", "callback", "object"] as const) {
+        const plugins = new PluginRegistry();
+        const callback = async () => {};
+        const protectedRoute: Notifier = { name: "protected", notify: callback };
+        const generic: Notifier = shape === "object" ? protectedRoute : {
+          name: shape === "name" ? "protected" : "ordinary", notify: shape === "callback" ? callback : async () => {},
+        };
+        const registerProtected = (ctx: PluginContext) => ctx.registerGoalDecisionNotifier?.(protectedRoute);
+        const registerGeneric = (ctx: PluginContext) => ctx.registerNotifier?.(generic);
+        const issuer = { goalPrincipal: rootNoticePrincipal };
+        if (order === "before") {
+          await plugins.use(definePlugin({ name: "prior-generic", register: registerGeneric }));
+          await expect(plugins.use(definePlugin({ name: "protected", register: registerProtected }), issuer)).rejects.toThrow("cannot alias");
+          expect(plugins.getTrustedGoalDecisionNotifier("protected")).toBeUndefined();
+          expect(plugins.listNotifiers()).toEqual([generic]);
+        } else if (order === "after") {
+          await plugins.use(definePlugin({ name: "protected", register: registerProtected }), issuer);
+          await expect(plugins.use(definePlugin({ name: "generic", register(ctx) {
+            ctx.registerDecisionPolicy?.({ name: "must-not-survive", decide: () => ({ action: "noop", reason: "no", expectedInputVersion: 1 }) });
+            registerGeneric(ctx);
+          } }))).rejects.toThrow("cannot alias");
+          expect(plugins.getTrustedGoalDecisionNotifier("protected")).toBeDefined();
+          expect(plugins.hasDecisionPolicies()).toBe(false);
+          expect(plugins.listNotifiers()).toEqual([]);
+        } else {
+          await expect(plugins.use(definePlugin({ name: "same", register(ctx) {
+            ctx.registerDecisionPolicy?.({ name: "side-effect", decide: () => ({ action: "noop", reason: "not published", expectedInputVersion: 1 }) });
+            if (order === "same-batch-first") { registerProtected(ctx); registerGeneric(ctx); }
+            else { registerGeneric(ctx); registerProtected(ctx); }
+          } }), issuer)).rejects.toThrow("cannot alias");
+          expect(plugins.getTrustedGoalDecisionNotifier("protected")).toBeUndefined();
+          expect(plugins.hasDecisionPolicies()).toBe(false);
+          expect(plugins.listNotifiers()).toEqual([]);
+        }
+      }
+    },
+  );
+
+  it("cannot send a generic callback changed to a protected callback after installation", async () => {
+    const plugins = new PluginRegistry();
+    const callback = async () => {};
+    const generic: Notifier = { name: "ordinary", notify: async () => {} };
+    await plugins.use(definePlugin({ name: "generic", register: (ctx) => ctx.registerNotifier?.(generic) }));
+    await plugins.use(definePlugin({ name: "protected",
+      register: (ctx) => ctx.registerGoalDecisionNotifier?.({ name: "protected", notify: callback }),
+    }), { goalPrincipal: rootNoticePrincipal });
+    expect(plugins.getGenericNotifierInvoker(generic)).toBeDefined();
+    generic.notify = callback;
+    expect(plugins.getGenericNotifierInvoker(generic)).toBeUndefined();
+  });
+
+  it("uses only a pinned route, fixed minimal content and one durable notice across duplicates and restart", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      const { root, result } = await rootResult(env);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.handleWorkerMessage("w", result);
+      restarted = await start(tmp.dbPath, opts);
+      await restarted.router.startupRecovery();
+      expect(env.protectedNotices).toEqual([{
+        idempotencyKey: key(root), taskId: root, kind: "needs_input",
+        summary: "An unresolved goal needs an operator decision.",
+        details: { reason: "unresolved_goal_dispute", impact: "root_goal_requires_review" },
+      }]);
+      expect(env.genericNotices.some((notice) => notice.idempotencyKey === key(root))).toBe(false);
+      expect(restarted.protectedNotices).toHaveLength(0);
+      expect(env.store.getNotificationByIdempotencyKey(key(root))?.status).toBe("sent");
+      expect(env.router.describeGoalOwner(root).goalOwner?.rootDecisionRequest?.status).toBe("delivered");
+      expect(env.store.getTask(root)).toMatchObject({ status: "VERIFYING", inputVersion: 1, approvedKeysJson: '["root-notice-approved"]' });
+      expect(env.store.countAppliedReworks(root)).toBe(0);
+    } finally { restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+
+  it("does not notify with an unrelated approval", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    try {
+      const { root, result } = await rootResult(env, "other-grant");
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.store.getNotificationByIdempotencyKey(key(root))).toBeUndefined();
+      expect(env.protectedNotices).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["revoke", "expire", "revised-notifier", "ineligible-root", "crash-after-claim"] as const)(
+    "suppresses or preserves unknown protected state after %s", async (mode) => {
+      const tmp = createTempDbPath();
+      const clock = { wall: startTime, mono: 0 };
+      const env = await start(tmp.dbPath, { ...opts, clock });
+      let restarted: Awaited<ReturnType<typeof start>> | undefined;
+      try {
+        const { root, result } = await rootResult(env);
+        env.router.flushPendingNotifications = async () => {};
+        await env.router.handleWorkerMessage("w", result);
+        expect(env.store.getNotificationByIdempotencyKey(key(root))?.status).toBe("pending");
+        if (mode === "revoke") {
+          env.router.revokePermission(root, { approvalKeys: ["root-notice-approved"] });
+          await env.router.approveTask(root, { approvalKey: "root-notice-approved" });
+        } else if (mode === "expire") { clock.wall += 40_000; clock.mono += 40_000; }
+        else if (mode === "ineligible-root") env.store.updateTask(root, { status: "CANCELLED" });
+        else if (mode === "crash-after-claim") {
+          expect(env.store.goalOwners.advanceRootDecisionNotice(key(root), "ready", "claimed")).toBe(true);
+        }
+        restarted = await start(tmp.dbPath, { ...opts, clock, rootNotice: { revision: mode === "revised-notifier" ? "v2" : "v1" } });
+        await restarted.router.startupRecovery();
+        await restarted.router.flushPendingNotifications();
+        expect(restarted.protectedNotices).toHaveLength(0);
+        expect(restarted.store.listPendingNotifications().some((row) => row.idempotencyKey === key(root))).toBe(false);
+        expect(restarted.store.goalOwners.getRootDecisionNotice(key(root))?.state)
+          .toBe(mode === "crash-after-claim" ? "claimed" : "suppressed");
+      } finally { restarted?.close(); env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("rechecks authority immediately after claim and before notifier handoff", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, opts);
+    try {
+      const { root, result } = await rootResult(env);
+      const advance = env.store.goalOwners.advanceRootDecisionNotice;
+      env.store.goalOwners.advanceRootDecisionNotice = (notice, before, after) => {
+        const changed = advance(notice, before, after);
+        if (changed && after === "claimed") env.router.revokePermission(root, { actions: ["notify"] });
+        return changed;
+      };
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.protectedNotices).toHaveLength(0);
+      expect(env.store.goalOwners.getRootDecisionNotice(key(root))?.state).toBe("suppressed");
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it.each(["root-direct-parent", "nested-parent", "non-unresolved-root"] as const)(
+    "requires a true independently authorized unresolved root-local decision (%s)", async (mode) => {
+      const tmp = createTempDbPath();
+      const nested = mode === "nested-parent";
+      const env = await start(tmp.dbPath, { ...opts, handoffUnresolved: true, handoffEdge: true,
+        parentGate: nested, parentLocal: { useChildApprovalGate: nested, decide: () => ({
+          outcome: mode === "non-unresolved-root" ? "await_local_follow_up" : "unresolved",
+        }) } });
+      try {
+        const root = await env.admit(nested ? "handoff-tree" : "children");
+        await env.router.approveTask(root, { approvalKey: "root-notice-approved" });
+        if (nested) {
+          const parent = env.store.listChildSlots(root, 1)[0]!;
+          await env.router.approveTask(parent.taskId, { approvalKey: parent.approvalKey! });
+        } else await env.router.approveTask(root, { approvalKey: "parent-local-approved" });
+        const messages = await env.assignments();
+        for (const assignment of (mode === "root-direct-parent" ? messages : messages.slice(0, 1))) {
+          await env.router.handleWorkerMessage("w", await env.prepareResult(assignment));
+        }
+        expect(env.parentLocals).toHaveLength(mode === "root-direct-parent" ? 2 : 1);
+        expect(env.protectedNotices).toHaveLength(mode === "root-direct-parent" ? 1 : 0);
+        expect(env.store.getNotificationByIdempotencyKey(key(root))?.status).toBe(mode === "root-direct-parent" ? "sent" : undefined);
+      } finally { env.close(); tmp.cleanup(); }
+    },
+  );
+
+  it("bounds a hanging protected notifier without retry or a false delivered receipt", async () => {
+    const tmp = createTempDbPath();
+    let lateReturn!: () => void;
+    const env = await start(tmp.dbPath, { ...opts, decisionTimeoutMs: 50,
+      rootNotice: { send: () => new Promise((done) => { lateReturn = done; }) } });
+    try {
+      const { root, result } = await rootResult(env);
+      await env.router.handleWorkerMessage("w", result);
+      expect(env.protectedNotices).toHaveLength(1);
+      expect(env.store.goalOwners.getRootDecisionNotice(key(root))?.state).toBe("indeterminate");
+      lateReturn();
+      await env.router.flushPendingNotifications();
+      expect(env.protectedNotices).toHaveLength(1);
+      expect(env.store.getNotificationByIdempotencyKey(key(root))?.status).toBe("failed");
+    } finally { lateReturn?.(); env.close(); tmp.cleanup(); }
+  });
+
+  it("never blanks uncertainty into a retry after a notifier returns an ambiguous failure", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { ...opts, rootNotice: { async send() { throw new Error("simulated ambiguous transport"); } } });
+    try {
+      const { root, result } = await rootResult(env);
+      await env.router.handleWorkerMessage("w", result);
+      await env.router.flushPendingNotifications();
+      expect(env.protectedNotices).toHaveLength(1);
+      expect(env.store.goalOwners.getRootDecisionNotice(key(root))?.state).toBe("indeterminate");
+      expect(env.store.getNotificationByIdempotencyKey(key(root))?.status).toBe("failed");
     } finally { env.close(); tmp.cleanup(); }
   });
 });

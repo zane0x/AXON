@@ -72,6 +72,8 @@ import type {
   GoalArbitrationVerdict,
   GoalCounterevidence,
   GoalParentHandoffSummary,
+  GoalParentDecisionInput,
+  GoalParentLocalDecision,
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
@@ -93,6 +95,10 @@ import type {
   GoalArbitrationRecord,
   GoalParentHandoffEdge,
   GoalParentHandoffRecord,
+  GoalParentDecisionJob,
+  GoalRootDecisionNotice,
+  GoalRootDecisionNoticeSource,
+  NotificationRecord,
   MessageDeliveryState,
   MessageRecord,
   PendingInputRequest,
@@ -128,6 +134,7 @@ const ChildReviewSnapshotSchema = z.object({
 type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
 const childReviewTriggerPrefix = "child_review:";
 const childReviewNoticePrefix = "child_review_notice:";
+const goalRootNoticePrefix = "goal_root_decision_notice:";
 const ChildReviewNoticeGuardSchema = z.object({ source: z.string(), snapshot: ChildReviewSnapshotSchema });
 
 const ChildDispatchPreferenceSchema = z.object({
@@ -274,6 +281,17 @@ const GoalOwnerBindingSchema = z.object({
     requireWorkerPrincipal: z.boolean().optional(),
   }).strict().optional(),
   handoffUnresolved: z.boolean().optional(),
+  parentDecision: z.object({
+    handler: z.string().min(1).max(128),
+    principalId: z.string().min(1).max(128),
+    approvalKey: z.string().min(1).max(128).refine((value) => value.trim() === value),
+    useChildApprovalGate: z.boolean().optional(),
+  }).strict().optional(),
+  rootDecisionNotice: z.object({
+    notifier: z.string().min(1).max(128),
+    principalId: z.string().min(1).max(128),
+    approvalKey: z.string().min(1).max(128).refine((value) => value.trim() === value),
+  }).strict().optional(),
 }).strict();
 
 const GoalCounterevidenceSchema = z.object({
@@ -284,6 +302,10 @@ const GoalCounterevidenceSchema = z.object({
 const GoalArbitrationVerdictSchema = z.object({
   disposition: z.enum(["uphold", "suggest_local_follow_up", "unresolved"]),
   reason: z.string().min(1).max(1200).refine((value) => !!value.trim()),
+}).strict();
+
+const GoalParentLocalDecisionSchema = z.object({
+  outcome: z.enum(["acknowledge", "await_local_follow_up", "unresolved"]),
 }).strict();
 
 const ContinuationProposalSchema = z.discriminatedUnion("action", [
@@ -1352,10 +1374,37 @@ export class RouterService {
           }
           arbiterRevision = principal.revision;
         }
+        let parentDecisionRevision: string | undefined;
+        if (owner.parentDecision) {
+          if (!owner.handoffUnresolved || !owner.arbitration) {
+            throw new Error("parent-local decision requires trusted handoff and arbitration opt-in");
+          }
+          const handler = this.plugins.getTrustedParentDecisionHandler(owner.parentDecision.handler);
+          const principal = handler?.principal;
+          if (!principal || principal.principalId !== owner.parentDecision.principalId ||
+              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId].includes(principal.principalId)) {
+            throw new Error("parent-local decision requires a distinct host-registered handler principal");
+          }
+          parentDecisionRevision = principal.revision;
+        }
+        let rootDecisionNotifierRevision: string | undefined;
+        if (owner.rootDecisionNotice) {
+          if (!owner.arbitration) throw new Error("root decision notice requires trusted independent arbitration");
+          const notifier = this.plugins.getTrustedGoalDecisionNotifier(owner.rootDecisionNotice.notifier);
+          const principal = notifier?.principal;
+          if (!principal || principal.principalId !== owner.rootDecisionNotice.principalId ||
+              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
+                owner.parentDecision?.principalId].includes(principal.principalId)) {
+            throw new Error("root decision notice requires a distinct host-registered protected notifier");
+          }
+          rootDecisionNotifierRevision = principal.revision;
+        }
         this.store.goalOwners.setBinding(candidateTaskId, {
           ...owner, revision: ownerPrincipal.revision,
           verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
           ...(arbiterRevision ? { arbiterRevision } : {}),
+          ...(parentDecisionRevision ? { parentDecisionRevision } : {}),
+          ...(rootDecisionNotifierRevision ? { rootDecisionNotifierRevision } : {}),
         });
       }
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
@@ -4718,6 +4767,8 @@ export class RouterService {
         const owner = parentOwner && { ...parentOwner, ...(before ? { reviewBefore: before } : {}) };
         if (owner) {
           if (!owner.applyAdvice?.useChildApprovalGate) delete owner.applyAdvice;
+          delete owner.rootDecisionNotice;
+          delete owner.rootDecisionNotifierRevision;
           delete owner.handoffToParent; // An admitted door does not grant the same permission to other edges.
           if (node.ownerHandoffToParent) owner.handoffToParent = true;
           effectiveOwners.set(node.path, owner);
@@ -5855,6 +5906,11 @@ export class RouterService {
         this.continuationNow(call.rootTaskId);
         continuationStore!.markContinuationReconcilePending(call.triggerId);
         if (task && trigger && config && this.isContinuationTriggerPending(trigger.triggerId)) {
+          const local = trigger.kind === "goal_parent_local_decision" && this.store.goalOwners?.getParentDecision(trigger.triggerId);
+          if (local) {
+            this.finishGoalParentDecisionTx(trigger, local, "parent_local_result_unknown");
+            continue;
+          }
           const arbiter = trigger.kind === "goal_arbitration" && this.store.goalOwners?.getBinding(task.taskId)?.arbitration?.arbiter;
           this.finishContinuationTrigger(trigger, task, arbiter ? { ...config.policy, executor: arbiter } : config.policy,
             "continuation_result_unknown");
@@ -6180,6 +6236,10 @@ export class RouterService {
     if (pending.length === 0) return;
     const notifiers = this.plugins.listNotifiers();
     for (const row of pending) {
+      if (row.idempotencyKey.startsWith(goalRootNoticePrefix)) {
+        await this.flushGoalRootDecisionNotice(row);
+        continue;
+      }
       if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
@@ -6216,7 +6276,9 @@ export class RouterService {
             break;
           }
           try {
-            await n.notify(payload);
+            const invoke = this.plugins.getGenericNotifierInvoker(n);
+            if (!invoke) { anyFailed = true; continue; }
+            await invoke(payload);
             receipts?.markDelivered(row.notificationId, n.name);
           } catch {
             anyFailed = true;
@@ -6232,6 +6294,153 @@ export class RouterService {
         if (guarded) this.sendingGuardedNotices.delete(row.notificationId);
       }
     }
+  }
+
+  private currentGoalRootDecisionNotifier(root: TaskRecord) {
+    const owner = this.store.goalOwners?.getBinding(root.taskId);
+    const profile = owner?.rootDecisionNotice;
+    if (!owner || !profile || this.store.getChildSlot(root.taskId) ||
+        (root.status !== "OPEN" && root.status !== "VERIFYING") || root.activeAttemptId ||
+        this.unresolvedContinuationAttempt(root)) return undefined;
+    const config = this.continuationConfig(root.taskId);
+    if (!config || config.rootTaskId !== root.taskId) return undefined;
+    const approved = safeParseJson<string[]>(root.approvedKeysJson, []);
+    const gate = safeParseJson<TaskApprovalGate | null>(root.approvalGateJson, null);
+    const revoked = safeParseJson<DecisionActionKind[]>(root.revokedActionsJson, []);
+    if (!approved.includes(profile.approvalKey) || (gate && !approved.includes(gate.key)) || revoked.includes("notify")) return undefined;
+    const notifier = this.plugins.getTrustedGoalDecisionNotifier(profile.notifier);
+    return notifier?.principal.principalId === profile.principalId && notifier.principal.revision === owner.rootDecisionNotifierRevision &&
+      ![owner.principalId, owner.verifierPrincipalId, owner.arbitration?.principalId, owner.parentDecision?.principalId]
+        .includes(notifier.principal.principalId) ? notifier : undefined;
+  }
+
+  private goalRootDecisionSourceDigest(root: TaskRecord, source: GoalRootDecisionNoticeSource): string | null {
+    const goals = this.store.goalOwners;
+    const calls = this.store.continuation;
+    const goalCase = goals?.getCase(source.caseId);
+    if (!goals || !calls || !goalCase) return null;
+    const config = this.continuationConfig(root.taskId);
+    if (!config || config.rootTaskId !== root.taskId ||
+        this.continuationNow(root.taskId) >= Math.min(Date.parse(goalCase.owner.reviewBefore), Date.parse(config.policy.decideBefore))) {
+      return null;
+    }
+    if (source.kind === "root_parent_decision") {
+      const handoff = goals.getParentHandoff(source.caseId);
+      const job = goals.getParentDecisionForCase(source.caseId);
+      const decided = this.store.getDecisionByActionKey(`goal_parent_local:${source.caseId}`);
+      const trigger = job && this.store.getTriggerById?.(job.triggerId);
+      const call = job && calls.getContinuationCall(job.triggerId);
+      if (!handoff || !job || job.parentTaskId !== root.taskId || job.parentInputVersion !== root.inputVersion ||
+          job.disputeDigest !== handoff.disputeDigest || !this.goalParentDecisionApproved(root) || !this.currentGoalParentHandler(root) ||
+          !this.currentGoalParentHandoffSummary(root, handoff) || trigger?.kind !== "goal_parent_local_decision" ||
+          trigger.status !== "PROCESSED" || decided?.status !== "applied" || decided.triggerId !== job.triggerId ||
+          decided.taskId !== root.taskId || decided.inputVersion !== root.inputVersion ||
+          call?.state !== "returned" || call.taskId !== root.taskId || call.rootTaskId !== root.taskId ||
+          call.inputVersion !== root.inputVersion || call.attemptId !== handoff.attemptId || call.snapshotSha256 !== handoff.disputeDigest) return null;
+      const decision = GoalParentLocalDecisionSchema.safeParse(safeParseJson<{ decision?: unknown }>(decided.payloadJson, {}).decision);
+      return decision.success && decision.data.outcome === "unresolved" &&
+        isDeepStrictEqual(decision.data, safeParseJson(call.proposalJson, null))
+        ? crypto.createHash("sha256").update(JSON.stringify([job.triggerId, job.disputeDigest, decision.data])).digest("hex") : null;
+    }
+    if (source.kind !== "root_arbitration") return null;
+    const arb = goals.getArbitrationForCase(source.caseId);
+    const trigger = arb && this.store.getTriggerById?.(arb.triggerId);
+    const decided = this.store.getDecisionByActionKey(`goal_arbitration_advice:${source.caseId}`);
+    const call = arb && calls.getContinuationCall(arb.triggerId);
+    if (root.taskId !== goalCase.taskId || !arb || !trigger || trigger.kind !== "goal_arbitration" || trigger.status !== "PROCESSED" ||
+        decided?.status !== "applied" || decided.triggerId !== trigger.triggerId || decided.taskId !== root.taskId ||
+        call?.state !== "returned" || call.taskId !== root.taskId || call.rootTaskId !== root.taskId ||
+        call.attemptId !== goalCase.attemptId || call.snapshotSha256 !== goalCase.snapshotSha256 ||
+        !this.currentGoalArbiter(goalCase) || !this.currentGoalArbitrationInput(trigger, arb, goalCase, root)) return null;
+    const decision = GoalArbitrationVerdictSchema.safeParse(safeParseJson<{ verdict?: unknown }>(decided.payloadJson, {}).verdict);
+    return decision.success && decision.data.disposition === "unresolved" &&
+      isDeepStrictEqual(decision.data, safeParseJson(call.proposalJson, null))
+      ? this.goalHandoffDisputeDigest(goalCase, arb, decision.data) : null;
+  }
+
+  private goalRootDecisionPayload(notice: GoalRootDecisionNotice): NotificationPayload {
+    return {
+      idempotencyKey: notice.key, taskId: notice.rootTaskId, kind: "needs_input",
+      summary: "An unresolved goal needs an operator decision.",
+      details: { reason: "unresolved_goal_dispute", impact: "root_goal_requires_review" },
+    };
+  }
+
+  private enqueueGoalRootDecisionNoticeTx(root: TaskRecord, source: GoalRootDecisionNoticeSource): void {
+    const store = this.store.goalOwners;
+    if (!store || !this.currentGoalRootDecisionNotifier(root)) return;
+    const key = `${goalRootNoticePrefix}${root.taskId}:v${root.inputVersion}`;
+    if (store.getRootDecisionNotice(key) || this.store.getNotificationByIdempotencyKey(key)) return;
+    const sourceDigest = this.goalRootDecisionSourceDigest(root, source);
+    if (!sourceDigest) return;
+    const record: GoalRootDecisionNotice = {
+      key, rootTaskId: root.taskId, inputVersion: root.inputVersion, rootAuthority: this.goalReviewAuthorityBinding(root),
+      source, sourceDigest, state: "ready",
+    };
+    store.insertRootDecisionNotice(record);
+    this.insertNotificationTx(this.goalRootDecisionPayload(record), this.nowIso());
+  }
+
+  private async flushGoalRootDecisionNotice(row: NotificationRecord): Promise<void> {
+    const store = this.store.goalOwners;
+    if (!store) return;
+    const key = row.idempotencyKey;
+    const eligible = (record: GoalRootDecisionNotice) => {
+      const root = this.store.getTask(record.rootTaskId);
+      return root && root.inputVersion === record.inputVersion && row.kind === "needs_input" && row.taskId === root.taskId &&
+        key === `${goalRootNoticePrefix}${root.taskId}:v${root.inputVersion}` &&
+        record.rootAuthority === this.goalReviewAuthorityBinding(root) &&
+        record.sourceDigest === this.goalRootDecisionSourceDigest(root, record.source)
+        ? this.currentGoalRootDecisionNotifier(root) : undefined;
+    };
+    const finishTx = (expected: GoalRootDecisionNotice["state"], state: GoalRootDecisionNotice["state"],
+      status: NotificationRecord["status"]) => {
+      if (store.advanceRootDecisionNotice(key, expected, state)) {
+        this.store.updateNotificationStatus(row.notificationId, status, this.nowIso());
+      }
+    };
+    const claimed = this.store.transaction(() => {
+      if (this.store.getNotificationByIdempotencyKey(key)?.status !== "pending") return null;
+      const record = store.getRootDecisionNotice(key);
+      if (!record) {
+        this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
+        return null;
+      }
+      if (record.state !== "ready") return null; // A possibly exposed invocation must never replay.
+      if (!eligible(record)) {
+        finishTx("ready", "suppressed", "suppressed");
+        return null;
+      }
+      return store.advanceRootDecisionNotice(key, "ready", "claimed") ? record : null;
+    });
+    if (!claimed) return;
+    // Recheck last, with no await between this check and handing off to the pinned notifier.
+    const delivery = this.store.transaction(() => {
+      const saved = store.getRootDecisionNotice(key);
+      if (saved?.state !== "claimed") return null;
+      const notifier = this.store.getNotificationByIdempotencyKey(key)?.status === "pending" ? eligible(saved) : undefined;
+      const goalCase = store.getCase(saved.source.caseId);
+      const config = this.continuationConfig(saved.rootTaskId);
+      const deadline = goalCase && config
+        ? Math.min(Date.parse(goalCase.owner.reviewBefore), Date.parse(config.policy.decideBefore)) : 0;
+      const timeoutMs = Math.min(30_000, this.decisionTimeoutMs, deadline - this.continuationNow(saved.rootTaskId));
+      if (notifier && timeoutMs > 0) return { invoke: notifier.invoke, timeoutMs };
+      finishTx("claimed", "suppressed", "suppressed");
+      return null;
+    });
+    if (!delivery) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        delivery.invoke(this.goalRootDecisionPayload(claimed)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("protected root notice delivery outcome unknown")), delivery.timeoutMs);
+        }),
+      ]);
+      this.store.transaction(() => finishTx("claimed", "delivered", "sent"));
+    } catch {
+      this.store.transaction(() => finishTx("claimed", "indeterminate", "failed"));
+    } finally { if (timer) clearTimeout(timer); }
   }
 
   private buildWorkPluginContext(task: TaskRecord): WorkPluginContext {
@@ -8213,10 +8422,10 @@ export class RouterService {
 
   private recordGoalParentHandoffTx(
     child: TaskRecord, goalCase: GoalReviewCase, arbitration: GoalArbitrationRecord, verdict: GoalArbitrationVerdict,
-  ): void {
+  ): TaskTriggerRecord | null {
     const edge = goalCase.parentHandoffEdge;
     if (verdict.disposition !== "unresolved" || !edge ||
-        !isDeepStrictEqual(edge, this.currentGoalParentHandoffEdge(child, goalCase.owner))) return;
+        !isDeepStrictEqual(edge, this.currentGoalParentHandoffEdge(child, goalCase.owner))) return null;
     const handoff: GoalParentHandoffRecord = {
       edge, caseId: goalCase.triggerId, childTaskId: goalCase.taskId, childInputVersion: goalCase.inputVersion,
       childPhase: goalCase.phase, attemptId: goalCase.attemptId, reason: "independent_dispute_unresolved",
@@ -8224,45 +8433,218 @@ export class RouterService {
       reviewBefore: goalCase.owner.reviewBefore, arbitrationTriggerId: arbitration.triggerId,
       disputeDigest: this.goalHandoffDisputeDigest(goalCase, arbitration, verdict),
     };
-    this.store.goalOwners!.insertParentHandoff(handoff);
+    const goals = this.store.goalOwners!;
+    goals.insertParentHandoff(handoff);
+    const bound = goals.getBinding(edge.parentTaskId);
+    if (!bound?.parentDecision || !bound.parentDecisionRevision) return null;
+    const trigger = this.enqueueTriggerTx(edge.parentTaskId, "goal_parent_local_decision",
+      `goal_parent_local_decision:${handoff.caseId}`, "Direct parent case requires local review", {}, this.nowIso(), true);
+    if (trigger) goals.insertParentDecision({
+      triggerId: trigger.triggerId, caseId: handoff.caseId, parentTaskId: edge.parentTaskId,
+      parentInputVersion: edge.parentInputVersion, disputeDigest: handoff.disputeDigest,
+    });
+    return trigger;
   }
 
-  /** Pull-only read for the exact addressed parent; never a policy/work notification. */
-  describeGoalParentHandoffs(parentTaskId: string): { goalParentHandoffs?: GoalParentHandoffSummary[] } {
+  private currentGoalParentHandoffSummary(parent: TaskRecord, handoff: GoalParentHandoffRecord): GoalParentHandoffSummary | null {
+    const store = this.store.goalOwners;
+    if (!store || handoff.edge.parentTaskId !== parent.taskId || handoff.edge.parentInputVersion !== parent.inputVersion) return null;
+    const child = this.store.getTask(handoff.childTaskId);
+    const goalCase = store.getCase(handoff.caseId);
+    const arb = store.getArbitration(handoff.arbitrationTriggerId);
+    const trigger = arb && this.store.getTriggerById?.(arb.triggerId);
+    if (!child || !goalCase || !arb || !trigger || trigger.kind !== "goal_arbitration" || trigger.status !== "PROCESSED" ||
+        child.inputVersion !== handoff.childInputVersion || handoff.attemptId !== goalCase.attemptId ||
+        !isDeepStrictEqual(handoff.edge, goalCase.parentHandoffEdge) ||
+        !isDeepStrictEqual(handoff.edge, this.currentGoalParentHandoffEdge(child, goalCase.owner)) ||
+        !this.currentGoalArbiter(goalCase) || !this.currentGoalArbitrationInput(trigger, arb, goalCase, child)) return null;
+    const config = this.continuationConfig(child.taskId);
+    if (!config) return null;
+    const now = this.continuationNow(config.rootTaskId);
+    if (now >= Date.parse(goalCase.owner.reviewBefore) || now >= Date.parse(config.policy.decideBefore)) return null;
+    const audit = this.store.getDecisionByActionKey(`goal_arbitration_advice:${goalCase.triggerId}`);
+    const verdict = audit && GoalArbitrationVerdictSchema.safeParse(safeParseJson<{ verdict?: unknown }>(audit.payloadJson, {}).verdict);
+    if (!audit || audit.status !== "applied" || audit.triggerId !== trigger.triggerId ||
+        !verdict?.success || verdict.data.disposition !== "unresolved" ||
+        handoff.disputeDigest !== this.goalHandoffDisputeDigest(goalCase, arb, verdict.data)) return null;
+    return {
+      caseId: goalCase.triggerId, childTaskId: child.taskId, childInputVersion: child.inputVersion,
+      childPhase: goalCase.phase, attemptId: goalCase.attemptId, reason: "independent_dispute_unresolved",
+      impact: "local_goal_unresolved", evidenceIds: [...arb.counterevidence.evidenceIds],
+      reviewBefore: goalCase.owner.reviewBefore,
+    };
+  }
+
+  /** The existing task reader receives only the actual parent inbox and optional local outcomes. */
+  describeGoalParentHandoffs(parentTaskId: string) {
     const store = this.store.goalOwners;
     if (!store) return {};
     return this.store.transaction(() => {
       const parent = this.store.getTask(parentTaskId);
       if (!parent || !store.getBinding(parent.taskId)?.handoffUnresolved) return {};
-      const inbox: GoalParentHandoffSummary[] = [];
-      for (const handoff of store.listParentHandoffs(parentTaskId, parent.inputVersion)) {
-        if (handoff.edge.parentTaskId !== parentTaskId || handoff.edge.parentInputVersion !== parent.inputVersion) continue;
-        const child = this.store.getTask(handoff.childTaskId);
-        const goalCase = store.getCase(handoff.caseId);
-        const arb = store.getArbitration(handoff.arbitrationTriggerId);
-        const trigger = arb && this.store.getTriggerById?.(arb.triggerId);
-        if (!child || !goalCase || !arb || !trigger || trigger.kind !== "goal_arbitration" || trigger.status !== "PROCESSED" ||
-            child.inputVersion !== handoff.childInputVersion || handoff.attemptId !== goalCase.attemptId ||
-            !isDeepStrictEqual(handoff.edge, goalCase.parentHandoffEdge) ||
-            !isDeepStrictEqual(handoff.edge, this.currentGoalParentHandoffEdge(child, goalCase.owner)) ||
-            !this.currentGoalArbiter(goalCase) || !this.currentGoalArbitrationInput(trigger, arb, goalCase, child)) continue;
-        const config = this.continuationConfig(child.taskId);
-        if (!config) continue;
-        const now = this.continuationNow(config.rootTaskId);
-        if (now >= Date.parse(goalCase.owner.reviewBefore) || now >= Date.parse(config.policy.decideBefore)) continue;
-        const audit = this.store.getDecisionByActionKey(`goal_arbitration_advice:${goalCase.triggerId}`);
-        const verdict = audit && GoalArbitrationVerdictSchema.safeParse(safeParseJson<{ verdict?: unknown }>(audit.payloadJson, {}).verdict);
-        if (!audit || audit.status !== "applied" || audit.triggerId !== trigger.triggerId ||
-            !verdict?.success || verdict.data.disposition !== "unresolved" ||
-            handoff.disputeDigest !== this.goalHandoffDisputeDigest(goalCase, arb, verdict.data)) continue;
-        inbox.push({
-          caseId: goalCase.triggerId, childTaskId: child.taskId, childInputVersion: child.inputVersion,
-          childPhase: goalCase.phase, attemptId: goalCase.attemptId, reason: "independent_dispute_unresolved",
-          impact: "local_goal_unresolved", evidenceIds: [...arb.counterevidence.evidenceIds],
-          reviewBefore: goalCase.owner.reviewBefore,
-        });
-      }
+      const inbox = store.listParentHandoffs(parentTaskId, parent.inputVersion).flatMap((handoff) => {
+        const summary = this.currentGoalParentHandoffSummary(parent, handoff);
+        if (!summary) return [];
+        const job = store.getParentDecisionForCase(summary.caseId);
+        if (!job) return [summary];
+        const saved = this.store.getDecisionByActionKey(`goal_parent_local:${job.caseId}`);
+        const local = saved?.status === "applied" ? GoalParentLocalDecisionSchema.safeParse(
+          safeParseJson<{ decision?: unknown }>(saved.payloadJson, {}).decision) : undefined;
+        const call = this.store.continuation?.getContinuationCall(job.triggerId);
+        const status = local?.success ? "recorded" : call?.state === "reconcile_pending" ? "indeterminate" :
+          saved ? "rejected" : "pending";
+        return [{ ...summary, parentDecision: { status, ...(local?.success ? local.data : saved ? { reason: saved.reason } : {}) } }];
+      });
       return inbox.length ? { goalParentHandoffs: inbox } : {};
+    });
+  }
+
+  private currentGoalParentHandler(parent: TaskRecord) {
+    const bound = this.store.goalOwners?.getBinding(parent.taskId);
+    const profile = bound?.parentDecision;
+    if (!bound || !profile) return undefined;
+    const registration = this.plugins.getTrustedParentDecisionHandler(profile.handler);
+    return registration?.principal.principalId === profile.principalId &&
+      registration.principal.revision === bound.parentDecisionRevision &&
+      ![bound.principalId, bound.verifierPrincipalId, bound.arbitration?.principalId].includes(registration.principal.principalId)
+      ? registration : undefined;
+  }
+
+  private goalParentDecisionApproved(parent: TaskRecord): boolean {
+    const profile = this.store.goalOwners?.getBinding(parent.taskId)?.parentDecision;
+    const slot = this.store.getChildSlot(parent.taskId);
+    const exact = slot ? profile?.useChildApprovalGate && slot.approvalKey : profile?.approvalKey;
+    const approved = safeParseJson<string[]>(parent.approvedKeysJson, []);
+    const gate = safeParseJson<TaskApprovalGate | null>(parent.approvalGateJson, null);
+    return !!exact && approved.includes(exact) && (!gate || approved.includes(gate.key)) &&
+      !safeParseJson<DecisionActionKind[]>(parent.revokedActionsJson, []).includes("dispatch_children");
+  }
+
+  private finishGoalParentDecisionTx(trigger: TaskTriggerRecord, job: GoalParentDecisionJob, reason: string): null {
+    const parent = this.store.getTask(job.parentTaskId);
+    if (!parent || trigger.taskId !== parent.taskId || !this.isContinuationTriggerPending(trigger.triggerId)) return null;
+    this.recordDecisionAuditTx({
+      actionKey: `goal_parent_local:${job.caseId}`, triggerId: trigger.triggerId, taskId: parent.taskId,
+      policyName: this.store.goalOwners?.getBinding(parent.taskId)?.parentDecision?.handler ?? "(unavailable)",
+      triggerKind: trigger.kind, inputVersion: job.parentInputVersion, proposedAction: "goal_parent_local",
+      status: "rejected", reason, payloadJson: "{}", error: null,
+    }, "PROCESSED", null, this.nowIso());
+    return null;
+  }
+
+  private async evaluateGoalParentDecision(trigger: TaskTriggerRecord): Promise<void> {
+    const goals = this.store.goalOwners;
+    const store = this.store.continuation;
+    const job = goals?.getParentDecision(trigger.triggerId);
+    const handoff = job && goals?.getParentHandoff(job.caseId);
+    if (!job || !handoff || !store || handoff.disputeDigest !== job.disputeDigest ||
+        handoff.edge.parentTaskId !== trigger.taskId || job.parentTaskId !== trigger.taskId ||
+        handoff.edge.parentInputVersion !== job.parentInputVersion) return;
+    const config = this.continuationConfig(trigger.taskId);
+    const checkTx = () => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const fail = (reason: string) => this.finishGoalParentDecisionTx(trigger, job, reason);
+      const parent = this.store.getTask(trigger.taskId);
+      if (!parent || parent.inputVersion !== job.parentInputVersion || !config ||
+          !isDeepStrictEqual(config, this.continuationConfig(parent.taskId))) return fail("stale_parent_local_case");
+      const call = store.getContinuationCall(trigger.triggerId);
+      const now = this.continuationNow(config.rootTaskId);
+      const deadline = Math.min(Date.parse(handoff.reviewBefore), Date.parse(config.policy.decideBefore));
+      if (call?.state === "reconcile_pending") return fail("parent_local_result_unknown");
+      if (call?.state === "reserved" && now >= call.expiresAtMs) {
+        store.markContinuationReconcilePending(trigger.triggerId);
+        return fail("parent_local_result_unknown");
+      }
+      if (now >= deadline) return fail("parent_local_deadline");
+      const inbox = this.currentGoalParentHandoffSummary(parent, handoff);
+      if (!inbox || (call && (call.taskId !== parent.taskId || call.rootTaskId !== config.rootTaskId ||
+          call.attemptId !== handoff.attemptId || call.inputVersion !== parent.inputVersion ||
+          call.snapshotSha256 !== handoff.disputeDigest))) return fail("stale_parent_local_case");
+      if (!this.goalParentDecisionApproved(parent) || this.unresolvedContinuationAttempt(parent)) {
+        return fail("parent_local_not_authorized");
+      }
+      const handler = this.currentGoalParentHandler(parent);
+      if (!handler) return fail("parent_local_principal_unavailable");
+      const input: GoalParentDecisionInput = Object.freeze({
+        parentTaskId: parent.taskId, parentInputVersion: parent.inputVersion, parentPhase: parent.phase,
+        handoff: Object.freeze({ ...inbox, evidenceIds: Object.freeze([...inbox.evidenceIds]) }),
+      });
+      return { parent, call, input, invoke: handler.invoke, now, deadline, fail };
+    };
+    const prepared = store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state === "reserved") return null;
+      if (current.call?.state === "returned") return { cached: true as const };
+      if (current.call?.state === "rejected") return current.fail("invalid_parent_local_decision");
+      if (store.countContinuationCalls(config!.rootTaskId) >= config!.policy.maxCalls) return current.fail("parent_local_budget_exhausted");
+      const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
+      store.reserveContinuationCall({
+        triggerId: trigger.triggerId, taskId: job.parentTaskId, rootTaskId: config!.rootTaskId,
+        attemptId: handoff.attemptId, inputVersion: job.parentInputVersion, snapshotSha256: handoff.disputeDigest,
+        state: "reserved", proposalJson: null, expiresAtMs,
+      });
+      return { cached: false as const, timeoutMs: expiresAtMs - current.now };
+    });
+    if (!prepared) return;
+    if (!prepared.cached) {
+      const launch = store.transaction(checkTx);
+      if (!launch || launch.call?.state !== "reserved") {
+        // This Router owns the reservation and knows no callback was invoked.
+        // Close it without refund; do not turn a known non-call into an unknown outcome.
+        store.transaction(() => {
+          if (!this.isContinuationTriggerPending(trigger.triggerId) && store.getContinuationCall(trigger.triggerId)?.state === "reserved") {
+            store.markContinuationRejected(trigger.triggerId);
+          }
+        });
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let raw: unknown;
+      try {
+        raw = await Promise.race([Promise.resolve(launch.invoke(launch.input)), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("parent local decision deadline")), prepared.timeoutMs);
+        })]);
+      } catch {
+        store.transaction(() => {
+          if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+          store.markContinuationReconcilePending(trigger.triggerId);
+          this.finishGoalParentDecisionTx(trigger, job, "parent_local_result_unknown");
+        });
+        return;
+      } finally { if (timer) clearTimeout(timer); }
+      const accepted = store.transaction(() => {
+        const current = checkTx();
+        if (!current || current.call?.state !== "reserved") {
+          if (!this.isContinuationTriggerPending(trigger.triggerId) && store.getContinuationCall(trigger.triggerId)?.state === "reserved") {
+            store.markContinuationRejected(trigger.triggerId);
+          }
+          return false;
+        }
+        const result = GoalParentLocalDecisionSchema.safeParse(raw);
+        if (!result.success) {
+          store.markContinuationRejected(trigger.triggerId);
+          current.fail("invalid_parent_local_decision");
+          return false;
+        }
+        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+      });
+      if (!accepted) return;
+    }
+    store.transaction(() => {
+      const current = checkTx();
+      if (!current || current.call?.state !== "returned") return;
+      const decision = GoalParentLocalDecisionSchema.safeParse(safeParseJson(current.call.proposalJson, null));
+      if (!decision.success) return current.fail("invalid_parent_local_decision");
+      this.recordDecisionAuditTx({
+        actionKey: `goal_parent_local:${job.caseId}`, triggerId: trigger.triggerId, taskId: job.parentTaskId,
+        policyName: this.store.goalOwners?.getBinding(job.parentTaskId)?.parentDecision?.handler ?? "(unavailable)",
+        triggerKind: trigger.kind, inputVersion: job.parentInputVersion, proposedAction: "goal_parent_local",
+        status: "applied", reason: "parent_local_only", payloadJson: JSON.stringify({ decision: decision.data }), error: null,
+      }, "PROCESSED", null, this.nowIso());
+      if (decision.data.outcome === "unresolved") {
+        this.enqueueGoalRootDecisionNoticeTx(current.parent, { kind: "root_parent_decision", caseId: job.caseId });
+      }
+      // No local disposition authorizes work or a further edge.
     });
   }
 
@@ -8389,9 +8771,9 @@ export class RouterService {
       });
       if (!accepted) return;
     }
-    store.transaction(() => {
+    const parentDecision = store.transaction(() => {
       const current = checkTx();
-      if (!current || current.call?.state !== "returned") return;
+      if (!current || current.call?.state !== "returned") return null;
       const decision = GoalArbitrationVerdictSchema.safeParse(safeParseJson(current.call.proposalJson, null));
       if (!decision.success) return current.fail("invalid_goal_arbitration_verdict");
       this.recordDecisionAuditTx({
@@ -8400,8 +8782,12 @@ export class RouterService {
         proposedAction: "goal_arbitration_advice", status: "applied", reason: "advisory_only",
         payloadJson: JSON.stringify({ caseId: goalCase.triggerId, verdict: decision.data }), error: null,
       }, "PROCESSED", null, this.nowIso());
-      this.recordGoalParentHandoffTx(current.task, goalCase, arbitration, decision.data);
+      if (decision.data.disposition === "unresolved") {
+        this.enqueueGoalRootDecisionNoticeTx(current.task, { kind: "root_arbitration", caseId: goalCase.triggerId });
+      }
+      return this.recordGoalParentHandoffTx(current.task, goalCase, arbitration, decision.data);
     });
+    if (parentDecision) await this.evaluateGoalParentDecision(parentDecision);
   }
 
   describeGoalOwner(taskId: string) {
@@ -8412,12 +8798,15 @@ export class RouterService {
     const applied = decision?.status === "applied" && decision.actionKey === `goal_owner_apply:${review?.triggerId}`;
     const advisory = decision && (applied || decision.proposedAction === "goal_owner_advice") ? JSON.parse(decision.payloadJson).advice : undefined;
     const task = this.store.getTask(taskId);
+    const request = task && owner.rootDecisionNotice && !this.store.getChildSlot(taskId)
+      ? this.store.goalOwners?.getRootDecisionNotice(`${goalRootNoticePrefix}${taskId}:v${task.inputVersion}`) : undefined;
     const arbitration = review && this.store.goalOwners?.getArbitrationForCase(review.triggerId);
     const arbitrationDecision = arbitration && this.store.listDecisionsByTask(taskId).find((entry) => entry.triggerId === arbitration.triggerId);
     const arbitrationCall = arbitration && this.store.continuation?.getContinuationCall(arbitration.triggerId);
     const verdict = arbitrationDecision?.proposedAction === "goal_arbitration_advice"
       ? safeParseJson<{ verdict?: GoalArbitrationVerdict }>(arbitrationDecision.payloadJson, {}).verdict : undefined;
     return { goalOwner: { principalId: owner.principalId, revision: owner.revision, reviewBefore: owner.reviewBefore,
+      ...(request ? { rootDecisionRequest: { status: request.state === "claimed" ? "delivery_unconfirmed" : request.state } } : {}),
       ...(review ? { latestCase: {
         caseId: review.triggerId, inputVersion: review.inputVersion, phase: review.phase, attemptId: review.attemptId,
         verifierPrincipalId: review.verifier.principalId, reviewBefore: review.owner.reviewBefore,
@@ -8445,6 +8834,10 @@ export class RouterService {
     }
     if (trigger.kind === "goal_arbitration") {
       await this.evaluateGoalArbitration(trigger);
+      return;
+    }
+    if (trigger.kind === "goal_parent_local_decision") {
+      await this.evaluateGoalParentDecision(trigger);
       return;
     }
     const payload = safeParseJson<{

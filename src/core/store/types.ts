@@ -439,6 +439,8 @@ export interface GoalOwnerRecord extends GoalOwnerBinding {
   verifierRevision: string;
   arbiterRevision?: string;
   handoffToParent?: true;
+  parentDecisionRevision?: string;
+  rootDecisionNotifierRevision?: string;
 }
 
 export interface GoalReviewCase {
@@ -478,6 +480,28 @@ export interface GoalParentHandoffRecord extends GoalParentHandoffSummary {
   disputeDigest: string;
 }
 
+export interface GoalParentDecisionJob {
+  triggerId: string;
+  caseId: string;
+  parentTaskId: string;
+  parentInputVersion: number;
+  disputeDigest: string;
+}
+
+export type GoalRootDecisionNoticeSource =
+  | { kind: "root_arbitration"; caseId: string }
+  | { kind: "root_parent_decision"; caseId: string };
+
+export interface GoalRootDecisionNotice {
+  key: string;
+  rootTaskId: string;
+  inputVersion: number;
+  rootAuthority: string;
+  source: GoalRootDecisionNoticeSource;
+  sourceDigest: string;
+  state: "ready" | "claimed" | "delivered" | "suppressed" | "indeterminate";
+}
+
 export interface GoalOwnerStore {
   authorityRevision(taskId: string): number;
   advanceAuthorityRevision(taskId: string): void;
@@ -488,6 +512,13 @@ export interface GoalOwnerStore {
   getArbitration(triggerId: string): GoalArbitrationRecord | undefined;
   getArbitrationForCase(caseId: string): GoalArbitrationRecord | undefined;
   insertParentHandoff(handoff: GoalParentHandoffRecord): void;
+  getParentHandoff(caseId: string): GoalParentHandoffRecord | undefined;
+  insertParentDecision(job: GoalParentDecisionJob): void;
+  getParentDecision(triggerId: string): GoalParentDecisionJob | undefined;
+  getParentDecisionForCase(caseId: string): GoalParentDecisionJob | undefined;
+  insertRootDecisionNotice(notice: GoalRootDecisionNotice): void;
+  getRootDecisionNotice(key: string): GoalRootDecisionNotice | undefined;
+  advanceRootDecisionNotice(key: string, expected: GoalRootDecisionNotice["state"], next: GoalRootDecisionNotice["state"]): boolean;
   listParentHandoffs(parentTaskId: string, parentInputVersion: number): GoalParentHandoffRecord[];
   getCase(triggerId: string): GoalReviewCase | undefined;
   getLatestCase(taskId: string): GoalReviewCase | undefined;

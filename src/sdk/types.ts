@@ -134,6 +134,10 @@ export interface GoalOwnerBinding {
   arbitration?: { arbiter: string; principalId: string; requireWorkerPrincipal?: boolean };
   /** Enable separately opted-in direct child edges to hand unresolved arbitration to their immediate parent. */
   handoffUnresolved?: boolean;
+  /** Explicit opt-in, pinned handler; each target parent must already hold its exact approval. */
+  parentDecision?: { handler: string; principalId: string; approvalKey: string; useChildApprovalGate?: boolean };
+  /** Root only: opt in to one guarded decision request via a single pinned protected notifier. */
+  rootDecisionNotice?: { notifier: string; principalId: string; approvalKey: string };
 }
 
 export interface ContinuationExecutorInput {
@@ -213,6 +217,23 @@ export interface GoalParentHandoffSummary {
   readonly impact: "local_goal_unresolved";
   readonly evidenceIds: readonly string[];
   readonly reviewBefore: string;
+}
+
+export interface GoalParentDecisionInput {
+  readonly parentTaskId: string;
+  readonly parentInputVersion: number;
+  readonly parentPhase: string;
+  readonly handoff: GoalParentHandoffSummary;
+}
+
+export type GoalParentLocalDecision = {
+  readonly outcome: "acknowledge" | "await_local_follow_up" | "unresolved";
+};
+
+/** May record only a decision about a single current case on the handler's addressed parent. */
+export interface GoalParentDecisionHandler {
+  readonly name: string;
+  decide(input: GoalParentDecisionInput): GoalParentLocalDecision | Promise<GoalParentLocalDecision>;
 }
 
 export interface GoalArbitrationVerdict {
@@ -428,6 +449,7 @@ export type DecisionTriggerKind =
   | "worker_result"
   | "goal_owner_review"
   | "goal_arbitration"
+  | "goal_parent_local_decision"
   | "external_event"
   | "timer_expired";
 
@@ -636,6 +658,9 @@ export interface PluginContext {
   registerContinuationExecutor?(executor: ContinuationExecutor): void;
   /** Only a host-principal installation may register an arbiter. */
   registerGoalArbiter?(arbiter: GoalArbiter): void;
+  registerGoalParentDecisionHandler?(handler: GoalParentDecisionHandler): void;
+  /** Explicit host-principal adapter, never part of generic notifier fan-out. */
+  registerGoalDecisionNotifier?(notifier: Notifier): void;
 }
 
 export interface AxonPlugin {

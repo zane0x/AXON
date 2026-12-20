@@ -648,3 +648,63 @@ parent's own independently reviewed unresolved case**. A root with no parent
 keeps the same inspect-only arbitration status. Automatic parent-local
 processing and an explicitly configured, deduplicated root user-decision
 request are not part of this slice.
+
+### Optional parent-local decision
+
+The trusted owning plan can bind an independent
+`goalOwner.parentDecision: { handler, principalId, approvalKey }` registered
+using `registerGoalParentDecisionHandler` under a distinct host principal.
+The addressed root must already hold its exact named approval; a nested
+parent must explicitly be enabled by `useChildApprovalGate: true` and hold
+its own Router-generated planning approval. A child's approval, evidence
+or output never counts as its parent's grant or verdict.
+
+A single current direct handoff can invoke this read-only handler only once,
+under the same persisted tree decision allowance, exact parent generation
+and authority, and original lease. It receives only the minimal frozen
+inbox item and the addressed parent's current ID/generation/phase. It can
+record `acknowledge`, `await_local_follow_up`, or `unresolved`. The parent
+can inspect the durable local outcome in `goalParentHandoffs`; expired or
+superseded cases are no longer active. Crash/timeout state is not replayed.
+These outcomes are parent-local decisions, not permission, Worker instructions,
+independent parent evidence, or an automatic next-hop escalation. A next
+hop still requires the parent's own independently reviewed case and a
+separately authorized exact direct edge.
+
+### Optional protected root decision request
+
+An owning root may explicitly configure `goalOwner.rootDecisionNotice:
+{ notifier, principalId, approvalKey }` with independently bound arbitration.
+The root itself must already hold the exact named approval. The embedding host
+registers one approved destination adapter through
+`registerGoalDecisionNotifier` with a distinct host principal and revision.
+This registration is not part of generic notifier fan-out. Direct name,
+notifier-object and callback aliases to generic notifiers are rejected,
+including one install containing both registrations. Independently wrapped
+callbacks can still point to the same external endpoint; administrative
+configuration must keep those routes separate. The Router cannot prove
+endpoint independence from callback identity.
+
+The true root alone can queue one `needs_input` notification per root input
+generation, after its own current unresolved arbitration or its own current,
+unresolved local decision on an addressed direct handoff. A nested parent's
+local result is not promoted. The notification includes a fixed summary and
+typed reason/impact, not any owner/Worker text, evidence, child IDs, grants,
+or arbitrary destination. The existing outbox rechecks exact root and case
+authority, the current grant, deadline, and pinned notifier at enqueue and
+immediately before it hands off to the adapter.
+
+The protected claim is a durable **at-most-once invocation**, not a guarantee
+of delivery. A crash after the claim may lose the notice; the generic pending
+scan excludes claimed work, and inspection reports delivery unconfirmed.
+An ambiguous error or capped wait reports indeterminate and is not retried.
+A notifier that has already been invoked might still deliver later; the
+Router cannot retract an exposed external invocation. No generic notifier
+retry rule is changed. Unconfigured roots remain inspect-only.
+
+This sends an attention request only. No user-reply endpoint, new grant,
+verification, relay, or automatic action is added. The shared Router auth
+cannot authenticate an exact decision reply tied to this specific case:
+until a separately authorized exact reply/decision path exists, use existing
+manual operator procedures, and do not infer approval from a notification
+or a reply elsewhere.

@@ -33,6 +33,8 @@ import type {
   GoalOwnerStore,
   GoalArbitrationRecord,
   GoalParentHandoffRecord,
+  GoalParentDecisionJob,
+  GoalRootDecisionNotice,
   GoalReviewCase,
   TaskRecord,
   TaskReworkBinding,
@@ -351,6 +353,18 @@ CREATE TABLE IF NOT EXISTS goal_parent_handoffs (
 
 CREATE INDEX IF NOT EXISTS idx_goal_parent_handoffs_inbox
   ON goal_parent_handoffs(parent_task_id, parent_input_version);
+
+CREATE TABLE IF NOT EXISTS goal_parent_local_jobs (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL UNIQUE REFERENCES goal_parent_handoffs(case_id) ON DELETE CASCADE,
+  job_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goal_root_decision_notices (
+  notice_key TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  notice_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS continuation_calls (
   trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
@@ -1262,7 +1276,10 @@ export class SqliteStore implements Store {
   listPendingNotifications(): NotificationRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_at ASC",
+        `SELECT * FROM notifications n WHERE n.status = 'pending'
+          AND NOT EXISTS (SELECT 1 FROM goal_root_decision_notices g
+            WHERE g.notice_key = n.idempotency_key AND g.state <> 'ready')
+          ORDER BY n.created_at ASC`,
       )
       .all() as Record<string, unknown>[];
     return rows.map(mapNotification);
@@ -1315,6 +1332,37 @@ export class SqliteStore implements Store {
         .run(handoff.caseId, handoff.edge.parentTaskId, handoff.edge.parentInputVersion,
           handoff.childTaskId, handoff.childInputVersion, JSON.stringify(handoff));
     },
+    getParentHandoff: (caseId) => {
+      const row = this.db.prepare("SELECT handoff_json FROM goal_parent_handoffs WHERE case_id = ?")
+        .get(caseId) as { handoff_json: string } | undefined;
+      return row ? JSON.parse(row.handoff_json) as GoalParentHandoffRecord : undefined;
+    },
+    insertParentDecision: (job) => {
+      this.db.prepare("INSERT INTO goal_parent_local_jobs VALUES (?, ?, ?)")
+        .run(job.triggerId, job.caseId, JSON.stringify(job));
+    },
+    getParentDecision: (triggerId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_parent_local_jobs WHERE trigger_id = ?")
+        .get(triggerId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalParentDecisionJob : undefined;
+    },
+    getParentDecisionForCase: (caseId) => {
+      const row = this.db.prepare("SELECT job_json FROM goal_parent_local_jobs WHERE case_id = ?")
+        .get(caseId) as { job_json: string } | undefined;
+      return row ? JSON.parse(row.job_json) as GoalParentDecisionJob : undefined;
+    },
+    insertRootDecisionNotice: (notice) => {
+      this.db.prepare("INSERT INTO goal_root_decision_notices VALUES (?, ?, ?)")
+        .run(notice.key, notice.state, JSON.stringify(notice));
+    },
+    getRootDecisionNotice: (key) => {
+      const row = this.db.prepare("SELECT state, notice_json FROM goal_root_decision_notices WHERE notice_key = ?")
+        .get(key) as { state: GoalRootDecisionNotice["state"]; notice_json: string } | undefined;
+      return row ? { ...JSON.parse(row.notice_json) as GoalRootDecisionNotice, state: row.state } : undefined;
+    },
+    advanceRootDecisionNotice: (key, expected, next) => this.db.prepare(
+      "UPDATE goal_root_decision_notices SET state = ? WHERE notice_key = ? AND state = ?",
+    ).run(next, key, expected).changes === 1,
     listParentHandoffs: (parentTaskId, parentInputVersion) => (this.db.prepare(`
       SELECT handoff_json FROM goal_parent_handoffs h
       JOIN tasks child ON child.task_id = h.child_task_id AND child.input_version = h.child_input_version
