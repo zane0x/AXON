@@ -347,6 +347,23 @@ export interface WorkPluginEventProposal {
   contextPatch?: Record<string, unknown>;
 }
 
+/** Durable metadata for an ordinary, committed result verification outcome. */
+export interface MachineResultEvent {
+  cursor: number;
+  eventId: string;
+  taskId: string;
+  attemptId: string;
+  inputVersion: number;
+  verificationStatus: "verified" | "needs_review" | "rejected";
+  recordedAt: string;
+}
+
+export interface MachineResultPage {
+  events: MachineResultEvent[];
+  /** Persist after processing the page; unchanged on an empty page. */
+  nextCursor: number;
+}
+
 export interface VerificationDecision {
   status: "verified" | "needs_review" | "rejected" | "stale";
   summary: string;

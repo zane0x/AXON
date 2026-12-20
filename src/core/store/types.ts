@@ -566,7 +566,13 @@ export interface GoalOwnerStore {
   getLatestCase(taskId: string): GoalReviewCase | undefined;
 }
 
+export interface MachineResultJournal {
+  append(event: Omit<import("../../sdk/index.js").MachineResultEvent, "cursor">): void;
+  read(after?: number, limit?: number): import("../../sdk/index.js").MachineResultPage;
+}
+
 export interface Store {
+  readonly machineResults?: MachineResultJournal;
   readonly continuation?: ContinuationStore;
   readonly goalOwners?: GoalOwnerStore;
   transaction<T>(fn: () => T): T;
