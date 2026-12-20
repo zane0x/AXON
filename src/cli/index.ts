@@ -96,6 +96,25 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (group === "router" && sub === "machine-results") {
+    const { flags } = parseFlags(rest);
+    if (rest.filter(arg => arg === "--db" || arg.startsWith("--db=")).length > 1 ||
+        rest.some(arg => arg.startsWith("--db=")) ||
+        (flags.db !== undefined && (typeof flags.db !== "string" || !flags.db.trim() || flags.db === ":memory:" ||
+          flags.db.includes("\0")))) {
+      throw new Error("--db requires one nonempty path to an existing SQLite database");
+    }
+    const db = flags.db ?? path.join(os.homedir(), ".axon", "axon.db");
+    const numericFlag = (name: string, fallback: number) => {
+      const value = flags[name];
+      if (value === undefined) return fallback;
+      if (typeof value !== "string" || !/^\d+$/.test(value)) throw new Error(`--${name} requires an integer`);
+      return Number(value);
+    };
+    console.log(JSON.stringify(SqliteStore.readMachineResults(db, numericFlag("after", 0), numericFlag("limit", 100))));
+    return;
+  }
+
   if (group === "router" && sub === "start") {
     const { flags } = parseFlags(rest);
     const host = (typeof flags.host === "string" && flags.host) || "127.0.0.1";
@@ -140,6 +159,7 @@ async function main(): Promise<void> {
       store,
       plugins,
       allowedWorkers,
+      recordMachineResults: flags["record-machine-results"] === true,
     });
     const recoveryToken = process.env.AXON_RECOVERY_OPERATOR_TOKEN;
     const recoveryOperator = process.env.AXON_RECOVERY_OPERATOR_ID;
@@ -450,7 +470,8 @@ function printHelp(): void {
   console.log(`AXON — SPA Task Router & Control Plane
 
 Usage:
-  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...]
+  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--record-machine-results]
+  axon router machine-results [--db ~/.axon/axon.db] [--after 0] [--limit 100]
   axon worker sim [--url http://127.0.0.1:8787] [--worker-id sim-worker-1] [--token <token>] [--no-append] [--no-query] [--no-cancel] [--no-resume] [--resource <res> ...]
   axon event send <json-file> --url <url> [--token <token>]
   axon task list --url <url> [--token <token>]

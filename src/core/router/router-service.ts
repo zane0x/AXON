@@ -331,6 +331,8 @@ const ContinuationProposalSchema = z.discriminatedUnion("action", [
 export interface RouterServiceOptions {
   store: Store;
   plugins: PluginRegistry;
+  /** Host opt-in for the local machine result metadata journal. */
+  recordMachineResults?: boolean;
   allowedWorkers: Iterable<string>;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -474,6 +476,7 @@ export class RouterService {
   readonly reconcileTimeoutMs: number;
   readonly decisionTimeoutMs: number;
 
+  private readonly recordMachineResults: boolean;
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly dynamicNowMs: () => number;
@@ -495,6 +498,10 @@ export class RouterService {
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
+    this.recordMachineResults = opts.recordMachineResults === true;
+    if (this.recordMachineResults && !this.store.machineResults) {
+      throw new Error("recordMachineResults requires a store with a durable machine-result journal");
+    }
     this.plugins = opts.plugins;
     this.allowedWorkers = new Set(opts.allowedWorkers);
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 5000;
@@ -3298,6 +3305,27 @@ export class RouterService {
     return !terminal(before) && terminal(after);
   }
 
+  private recordMachineOutcomeTx(
+    task: TaskRecord, attemptId: string, inputVersion: number, status: VerificationDecision["status"], now: string,
+  ): string {
+    const eventId = `result:${attemptId}:${status}:v${inputVersion}`;
+    // An already emitted canonical outcome is not retroactively journaled after enabling capture.
+    if (this.recordMachineResults && status !== "stale" && inputVersion === task.inputVersion &&
+        !this.store.getNotificationByIdempotencyKey(eventId)) {
+      const taskId = task.taskId;
+      // Never export the protected owner path or results within its delegated tree.
+      let ancestor: string | undefined = taskId;
+      const seen = new Set<string>();
+      while (ancestor) {
+        if (seen.has(ancestor) || this.store.goalOwners?.getBinding(ancestor)) return eventId;
+        seen.add(ancestor);
+        ancestor = this.store.getChildSlot(ancestor)?.parentTaskId;
+      }
+      this.store.machineResults!.append({ eventId, taskId, attemptId, inputVersion, verificationStatus: status, recordedAt: now });
+    }
+    return eventId;
+  }
+
   private applyVerifiedResultTx(
     taskId: string,
     attemptId: string,
@@ -3520,7 +3548,7 @@ export class RouterService {
 
     this.insertNotificationTx(
       {
-        idempotencyKey: `result:${attemptId}:${decision.status}:v${payload.inputVersion}`,
+        idempotencyKey: this.recordMachineOutcomeTx(task, attemptId, payload.inputVersion, decision.status, now),
         taskId,
         attemptId,
         kind: notifyKind,
@@ -4558,7 +4586,7 @@ export class RouterService {
 
       this.insertNotificationTx(
         {
-          idempotencyKey: `result:${att.attemptId}:${decision.status}:v${pre.persistedResult.inputVersion}`,
+          idempotencyKey: this.recordMachineOutcomeTx(task, att.attemptId, pre.persistedResult.inputVersion, decision.status, now),
           taskId,
           attemptId: att.attemptId,
           kind: notifyKind,

@@ -33,6 +33,7 @@ async function start(
   dbPath: string,
   opts: {
     clock?: { wall: number; mono: number };
+    recordMachineResults?: boolean;
     executor?: ContinuationExecutor["decide"];
     verify?: WorkPlugin["verifyResult"];
     combinedPrincipal?: boolean;
@@ -222,7 +223,7 @@ async function start(
     },
   }));
   const router = new RouterService({
-    store, plugins, allowedWorkers: ["w"], now: () => new Date(clock.wall),
+    store, plugins, allowedWorkers: ["w"], recordMachineResults: opts.recordMachineResults, now: () => new Date(clock.wall),
     continuationMonotonicNow: () => clock.mono, decisionTimeoutMs: opts.decisionTimeoutMs ?? 30_000,
   });
 
@@ -258,6 +259,29 @@ async function start(
 }
 
 describe("host-trusted goal review cases (#83 foundation)", () => {
+  it("does not journal committed results from a protected root or its delegated child", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { recordMachineResults: true });
+    try {
+      const root = await env.admit("protected-root");
+      const parent = await env.admit("children");
+      const [child] = env.store.listChildSlots(parent, 1);
+      expect(env.store.goalOwners.getBinding(root)).toBeDefined();
+      expect(env.store.goalOwners.getBinding(parent)).toBeDefined();
+      expect(child.parentTaskId).toBe(parent);
+      const assignments = await env.assignments();
+      for (const taskId of [root, child.taskId]) {
+        const assignment = assignments.find(x => x.packet.taskId === taskId);
+        expect(assignment).toBeDefined();
+        const report = await env.prepareResult(assignment!);
+        expect((await env.router.handleWorkerMessage("w", report))?.stage).toBe("processed");
+        expect(env.store.getAttempt(report.attemptId)?.resultJson).not.toBeNull();
+        expect(env.store.goalOwners.getLatestCase(taskId)).toBeDefined();
+      }
+      expect(env.store.machineResults.read()).toEqual({ events: [], nextCursor: 0 });
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
   it("rejects display-name replacement, shared callback aliases, and duplicate administrative registration", async () => {
     const tmp = createTempDbPath();
     const env = await start(tmp.dbPath);

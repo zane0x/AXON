@@ -17,6 +17,7 @@ import type {
   DeliveredResultRecovery,
   MessageDeliveryState,
   MessageRecord,
+  MachineResultJournal,
   NotificationBinding,
   NotificationIncident,
   NotificationIncidentStore,
@@ -48,6 +49,18 @@ import type {
   TaskTriggerStatus,
   WorkerRecord,
 } from "./types.js";
+
+function readMachineResults(db: Database.Database, after = 0, limit = 100): ReturnType<MachineResultJournal["read"]> {
+  if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    throw new RangeError("machine results require a nonnegative safe cursor and page size 1–1000");
+  }
+  const events = db.prepare(`
+    SELECT cursor, event_id AS eventId, task_id AS taskId, attempt_id AS attemptId,
+      input_version AS inputVersion, verification_status AS verificationStatus, recorded_at AS recordedAt
+    FROM machine_results WHERE cursor > ? ORDER BY cursor LIMIT ?
+  `).all(after, limit) as ReturnType<MachineResultJournal["read"]>["events"];
+  return { events, nextCursor: events.at(-1)?.cursor ?? after };
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS events (
@@ -240,6 +253,16 @@ CREATE TABLE IF NOT EXISTS artifacts (
   summary TEXT,
   sha256 TEXT,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS machine_results (
+  cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  attempt_id TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  verification_status TEXT NOT NULL CHECK (verification_status IN ('verified', 'needs_review', 'rejected')),
+  recorded_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -1219,6 +1242,26 @@ export class SqliteStore implements Store {
   }
 
   // ── Notifications ──────────────────────────────────────────────────────────
+
+  readonly machineResults: MachineResultJournal = {
+    append: (event) => {
+      this.db.prepare(`
+        INSERT INTO machine_results (event_id, task_id, attempt_id, input_version, verification_status, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING
+      `).run(event.eventId, event.taskId, event.attemptId, event.inputVersion, event.verificationStatus, event.recordedAt);
+    },
+    read: (after, limit) => readMachineResults(this.db, after, limit),
+  };
+
+  /** Local host only; never creates or migrates a database. */
+  static readMachineResults(dbPath: string, after?: number, limit?: number): ReturnType<MachineResultJournal["read"]> {
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 5000 });
+    try {
+      return readMachineResults(db, after, limit);
+    } finally {
+      db.close();
+    }
+  }
 
   readonly notificationIncidents: NotificationIncidentStore = {
     hasActive: () => !!this.db.prepare("SELECT 1 FROM notification_incidents LIMIT 1").get(),
