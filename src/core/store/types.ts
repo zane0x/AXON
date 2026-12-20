@@ -519,6 +519,7 @@ export interface Store {
 
   // Decision Triggers, Timers & Audit
   getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined;
+  getTriggerById?(triggerId: string): TaskTriggerRecord | undefined;
   insertTrigger(record: TaskTriggerRecord): void;
   updateTriggerStatus(
     triggerId: string,
@@ -540,4 +541,5 @@ export interface Store {
   getDecisionByActionKey(actionKey: string): TaskDecisionRecord | undefined;
   insertDecision(record: TaskDecisionRecord): void;
   listDecisionsByTask(taskId: string): TaskDecisionRecord[];
+  countAppliedReworks?(taskId: string): number;
 }

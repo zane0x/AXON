@@ -356,3 +356,37 @@ By default (`reworkPolicy` omitted or `{ affinity: "none" }`), rework uses stand
 - If the pinned Worker is busy (`pinned_worker_busy`), offline (`pinned_worker_offline`), or missing required capabilities (`pinned_worker_incompatible`), Router keeps the task queued in `OPEN` (`dispatchWait`), consumes neither a start budget nor a concurrency slot, and does not spill over to another Worker. Once the pinned Worker becomes free, Router dispatches the pinned Attempt exactly once.
 - If task authorization or input constraints change while waiting (`pinned_rework_authorization_changed` or `pinned_rework_input_changed`), Router halts automatic dispatch until resolved.
 - When a pinned Worker is permanently unavailable or has lost local state, an operator can call `POST /api/v1/tasks/:taskId/rebind` (or `axon task rebind`) with CAS guards (`expectedInputVersion`, `expectedPriorAttemptId`) and `idempotencyKey` to either `release_worker_pin` (allowing fresh dispatch without `priorAttempt` on any eligible Worker) or `reconfirm_same_worker` (re-confirming revised input/constraints on the pinned Worker), subject to all existing approvals, revocations, child deadlines, and budgets.
+
+## Bound autonomous rework decisions
+
+A trusted WorkPlugin can opt into deterministic, per-goal rework ceilings
+through its initial TaskPlan:
+
+```typescript
+reworkPolicy: {
+  affinity: "none",
+  maxReworks: 2,
+  reworkBefore: "2026-03-01T01:00:00.000Z",
+}
+```
+
+Either ceiling can be omitted. `maxReworks` counts accepted `rework`
+proposals for that task ID, including across input revisions. A child
+inherits the parent's ceilings unless its own policy tightens them; each
+child has its own counter, not a share of a subtree pool. Use existing
+`childPlanLimits.maxStarts` when the entire subtree needs a shared dispatch
+budget. Legacy rework behavior is unchanged if neither ceiling is set.
+
+Duplicate, rejected and stale proposals do not consume the budget. Acceptance
+is persisted with the decision audit and goal transition in the same
+transaction. The exclusive cutoff is checked again when accepting an async
+proposal. This is a deadline for accepting new rework, not a cancellation or
+handoff deadline for already accepted work. Unknown execution or outstanding
+reconciliation blocks new budgeted rework without cancelling work in flight.
+Existing authorization, verification, child-plan limits and approval still
+apply. This does not budget model calls or general-purpose policy actions.
+
+Task inspection and the DecisionPolicy context expose `reworkBudget` with
+`used`, `remaining` (`null` if there is no count limit), the optional cutoff,
+and current budget blockers. A DecisionPolicy can use those blockers to wait,
+notify, or record a no-op; it cannot raise the limits through a proposal.

@@ -7,6 +7,7 @@ import {
   type ChildPlanLimits,
   type ChildTaskSpec,
   type DecisionPolicyContext,
+  type TaskReworkPolicy,
 } from "../src/sdk/index.js";
 import { createTempDbPath } from "./helpers.js";
 
@@ -32,6 +33,7 @@ const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().
 interface Choices {
   planFor: (ctx: DecisionPolicyContext) => ChildTaskSpec[] | null;
   limits?: ChildPlanLimits;
+  reworkPolicy?: TaskReworkPolicy;
   verifyTitle?: (title: string) => boolean;
   observations?: DecisionPolicyContext[];
 }
@@ -48,6 +50,7 @@ async function start(db: string, choices: Choices) {
         deriveGroupKey: () => undefined,
         createInitialPlan: () => ({
           childPlanLimits: choices.limits,
+          reworkPolicy: choices.reworkPolicy,
           title: "Project", goal: "Project", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: {},
         }),
@@ -131,6 +134,34 @@ const projectTree = (): ChildTaskSpec[] => [
 ];
 
 describe("recursive goal trees (issue #56)", () => {
+  it("inherits per-goal rework ceilings transitively and only allows tightening", async () => {
+    const tmp = createTempDbPath("axon-tree-rework-ceiling-");
+    const env = await start(tmp.dbPath, {
+      reworkPolicy: { affinity: "none", maxReworks: 3, reworkBefore: "2099-01-02T00:00:00Z" },
+      planFor: (ctx) => ctx.task.title === "Project" ? [
+        planning("a", "Story A", {
+          children: [leaf("a1", "Leaf A", {
+            reworkPolicy: { affinity: "same_worker", maxReworks: 10, reworkBefore: "2099-01-01T00:00:00Z" },
+          })],
+        }),
+        leaf("b", "Sibling B", { reworkPolicy: { affinity: "none", maxReworks: 2 } }),
+      ] : null,
+    });
+    try {
+      const root = (await env.admit("rework-ceiling")).body.taskId;
+      const [a, b] = (await env.inspect(root)).childPlans[0].children;
+      expect(a.reworkBudget).toMatchObject({ used: 0, remaining: 3, reworkBefore: "2099-01-02T00:00:00.000Z" });
+      expect(a.children[0]).toMatchObject({
+        reworkPolicy: { affinity: "same_worker" },
+        reworkBudget: { used: 0, remaining: 3, reworkBefore: "2099-01-01T00:00:00.000Z" },
+      });
+      expect(b.reworkBudget).toMatchObject({ used: 0, remaining: 2, reworkBefore: "2099-01-02T00:00:00.000Z" });
+    } finally {
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
   it("builds Project -> Story -> Task -> Attempt, releases cross-subtree deps only on verification, and survives restart without duplicates", async () => {
     const tmp = createTempDbPath("axon-tree-");
     const observations: DecisionPolicyContext[] = [];

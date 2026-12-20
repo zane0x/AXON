@@ -64,6 +64,17 @@ export type ReworkAffinityMode = "none" | "same_worker";
 
 export interface TaskReworkPolicy {
   affinity: ReworkAffinityMode;
+  /** Maximum accepted rework proposals for this goal's lifetime, including across input revisions. */
+  maxReworks?: number;
+  /** Exclusive RFC 3339 cutoff for accepting a new rework proposal. */
+  reworkBefore?: string;
+}
+
+export interface TaskReworkBudgetView {
+  readonly used: number;
+  readonly remaining: number | null;
+  readonly reworkBefore?: string;
+  readonly blockers: readonly string[];
 }
 
 export interface TaskPlan {
@@ -302,6 +313,7 @@ export interface DecisionPolicyContext {
   allowedActions: DecisionActionKind[];
   childPlan?: { inputVersion: number; children: DecisionPolicyChildView[] };
   latestResult?: DecisionPolicyLatestResult;
+  reworkBudget?: TaskReworkBudgetView;
 }
 
 /**

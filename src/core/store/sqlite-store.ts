@@ -1145,6 +1145,13 @@ export class SqliteStore implements Store {
 
   // ── Decision Triggers, Timers & Audit ──────────────────────────────────────
 
+  getTriggerById(triggerId: string): TaskTriggerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM task_triggers WHERE trigger_id = ?")
+      .get(triggerId) as Record<string, unknown> | undefined;
+    return row ? mapTrigger(row) : undefined;
+  }
+
   getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined {
     const row = this.db
       .prepare("SELECT * FROM task_triggers WHERE dedup_key = ?")
@@ -1282,6 +1289,13 @@ export class SqliteStore implements Store {
         r.error,
         r.createdAt,
       );
+  }
+
+  countAppliedReworks(taskId: string): number {
+    const row = this.db.prepare(
+      "SELECT count(*) AS count FROM task_decisions WHERE task_id = ? AND proposed_action = 'rework' AND status = 'applied'",
+    ).get(taskId) as { count: number };
+    return row.count;
   }
 
   listDecisionsByTask(taskId: string): TaskDecisionRecord[] {

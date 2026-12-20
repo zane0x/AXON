@@ -4497,7 +4497,17 @@ export class RouterService {
           } satisfies TaskApprovalGate) : null,
           approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
         });
-        const effectiveReworkPolicy = child.reworkPolicy ?? parentPolicy;
+        const effectiveReworkPolicy = (() => {
+          const policy = child.reworkPolicy ?? parentPolicy;
+          if (!policy) return undefined;
+          const counts = [parentPolicy?.maxReworks, policy.maxReworks].filter((n): n is number => n !== undefined);
+          const cutoffs = [parentPolicy?.reworkBefore, policy.reworkBefore].filter((s): s is string => s !== undefined);
+          return {
+            ...policy,
+            ...(counts.length ? { maxReworks: Math.min(...counts) } : {}),
+            ...(cutoffs.length ? { reworkBefore: cutoffs.sort((a, b) => Date.parse(a) - Date.parse(b))[0] } : {}),
+          };
+        })();
         if (effectiveReworkPolicy) {
           this.store.setTaskReworkPolicy(taskId, effectiveReworkPolicy);
         }
@@ -4753,6 +4763,7 @@ export class RouterService {
     return [...new Set([
       ...this.childBlockers(task, slot),
       ...this.childReviewPermissionBlockers(task, parent, source),
+      ...(this.describeReworkBudget(task)?.blockers ?? []),
       // Concurrency is a queue condition, whereas an exhausted start budget cannot be exceeded.
       ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
     ])];
@@ -4925,6 +4936,7 @@ export class RouterService {
         : undefined;
       const reworkPolicy = this.store.getTaskReworkPolicy(child.taskId);
       const reworkBinding = this.store.getTaskReworkBinding(child.taskId);
+      const reworkBudget = this.describeReworkBudget(task);
       const dispatchWait = this.describeDispatchWait(task);
       return {
         taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
@@ -4932,6 +4944,7 @@ export class RouterService {
         metadata: this.childMetadata(task),
         ...(reworkPolicy ? { reworkPolicy } : {}),
         ...(reworkBinding ? { reworkBinding } : {}),
+        ...(reworkBudget ? { reworkBudget } : {}),
         ...(dispatchWait ? { dispatchWait } : {}),
         status: task.status, inputVersion: task.inputVersion,
         authScope: safeParseJson(task.authScopeJson, null),
@@ -6363,15 +6376,44 @@ export class RouterService {
     const policy = this.store.getTaskReworkPolicy(taskId);
     const binding = this.store.getTaskReworkBinding(taskId);
     const rebinds = this.store.listTaskReworkRebinds(taskId);
+    const task = this.store.getTask(taskId);
+    const budget = task ? this.describeReworkBudget(task) : undefined;
     return {
       ...(policy ? { reworkPolicy: policy } : {}),
       ...(binding ? { reworkBinding: binding } : {}),
       ...(rebinds.length ? { reworkRebinds: rebinds } : {}),
+      ...(budget ? { reworkBudget: budget } : {}),
     };
   }
 
   private taskReworkPolicy(taskId: string): TaskReworkPolicy {
     return this.store.getTaskReworkPolicy(taskId) ?? { affinity: "none" };
+  }
+
+  private taskHasReworkBudget(taskId: string): boolean {
+    const policy = this.taskReworkPolicy(taskId);
+    return policy.maxReworks !== undefined || policy.reworkBefore !== undefined;
+  }
+
+  private describeReworkBudget(task: TaskRecord) {
+    const { maxReworks, reworkBefore } = this.taskReworkPolicy(task.taskId);
+    if (maxReworks === undefined && reworkBefore === undefined) return undefined;
+    // The durable audit row "applied" is written in the same SQLite
+    // transaction as the state change; duplicate, stale and rejected rows
+    // never debit the budget.
+    const used = this.store.countAppliedReworks?.(task.taskId) ??
+      this.store.listDecisionsByTask(task.taskId)
+        .filter((entry) => entry.status === "applied" && entry.proposedAction === "rework").length;
+    const remaining = maxReworks === undefined ? null : Math.max(0, maxReworks - used);
+    const blockers: string[] = [];
+    if (remaining === 0) blockers.push("rework_budget_exhausted");
+    if (reworkBefore !== undefined && this.nowFn().getTime() >= Date.parse(reworkBefore)) blockers.push("rework_window_closed");
+    if (task.status === "UNKNOWN" || task.status === "NEEDS_RECONCILE" ||
+        this.store.listAttemptsByTask(task.taskId).some(({ status }) =>
+          status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED")) {
+      blockers.push("rework_execution_unresolved");
+    }
+    return { used, remaining, ...(reworkBefore === undefined ? {} : { reworkBefore }), blockers };
   }
 
   private taskAuthScopeSha256(task: TaskRecord): string {
@@ -6985,7 +7027,10 @@ export class RouterService {
     const planning = this.isPlanningNode(task.taskId);
     if (!hasLiveAttempt && !this.store.getChildSlot(task.taskId)) {
       candidate.push("dispatch_children");
-      if (!parentPlan) candidate.push("dispatch_phase", "rework");
+      if (!parentPlan) {
+        candidate.push("dispatch_phase");
+        if (!(this.describeReworkBudget(task)?.blockers.length)) candidate.push("rework");
+      }
     } else if (!hasLiveAttempt && planning && !parentPlan) {
       // A planning node may propose the next level; it is never dispatched
       // to a Worker and cannot complete itself.
@@ -7072,6 +7117,7 @@ export class RouterService {
         pendingApproval,
       },
       allowedActions: this.computeAllowedActions(task, latestAttempt),
+      reworkBudget: this.describeReworkBudget(task),
       childPlan: this.childObserverPlan(task),
       latestResult: currentVerifiableAttempt
         ? {
@@ -7273,12 +7319,19 @@ export class RouterService {
     const reviewNoticeKey = isChildReview && proposal.action === "notify" && reviewSnapshot?.success
       ? `${childReviewNoticePrefix}${initialTask.taskId}:${reviewSnapshot.data.attemptId}:${reviewSnapshot.data.snapshotSha256}`
       : null;
+    const budgetedRework = proposal.action === "rework" && this.taskHasReworkBudget(initialTask.taskId);
     const actionKey = reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
       ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
-      : null);
+      : budgetedRework ? `budgeted-rework:${initialTask.taskId}:${trigger.triggerId}` : null);
 
     const now = this.nowIso();
     const txOut = this.store.transaction(() => {
+      if (proposal.action === "rework" && this.taskHasReworkBudget(trigger.taskId)) {
+        const stillPending = this.store.getTriggerById
+          ? this.store.getTriggerById(trigger.triggerId)?.status === "PENDING"
+          : this.store.listPendingTriggers().some((pending) => pending.triggerId === trigger.triggerId);
+        if (!stillPending) return { outcome: "done" as const, needSchedule: false };
+      }
       const freshTask = this.store.getTask(trigger.taskId);
       const latestAttempts = this.store.listAttemptsByTask(trigger.taskId);
       const latestAttempt =
@@ -7375,6 +7428,9 @@ export class RouterService {
       }
 
       const reviewBlockers = isChildReview ? this.childReviewReworkBlockers(freshTask, reviewSource) : [];
+      const reworkBlockers = proposal.action === "rework"
+        ? (isChildReview ? reviewBlockers : this.describeReworkBudget(freshTask)?.blockers ?? [])
+        : [];
       const freshAllowed = isChildReview
         ? allowedReviewActions.filter((action) => {
             if (action === "notify") return this.canNotifyChildReview(freshTask, reviewSource);
@@ -7395,8 +7451,8 @@ export class RouterService {
             inputVersion: freshTask.inputVersion,
             proposedAction: proposal.action,
             status: "rejected",
-            reason: isChildReview && proposal.action === "rework" && reviewBlockers.length > 0
-              ? reviewBlockers.join(",") : `action_not_allowed:${proposal.action}`,
+            reason: reworkBlockers.length > 0
+              ? reworkBlockers.join(",") : `action_not_allowed:${proposal.action}`,
             payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload } : proposal),
             error: `allowedActions=${JSON.stringify(freshAllowed)}`,
           },
