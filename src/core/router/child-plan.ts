@@ -27,6 +27,10 @@ export const ChildTaskMetadataSchema = z.object({
 
 export const TaskReworkPolicySchema = z.object({
   affinity: z.enum(["none", "same_worker"]),
+  maxReworks: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  reworkBefore: z.string().datetime({ offset: true })
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid absolute rework cutoff")
+    .transform((value) => new Date(value).toISOString()).optional(),
 }).strict();
 
 const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.lazy(() => z.object({
@@ -138,7 +142,11 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
         };
       }
       const normalizedReworkPolicy = reworkPolicy !== undefined
-        ? { affinity: reworkPolicy.affinity }
+        ? {
+            affinity: reworkPolicy.affinity,
+            ...(reworkPolicy.maxReworks === undefined ? {} : { maxReworks: reworkPolicy.maxReworks }),
+            ...(reworkPolicy.reworkBefore === undefined ? {} : { reworkBefore: reworkPolicy.reworkBefore }),
+          }
         : undefined;
       return {
         ...rest,

@@ -535,6 +535,7 @@ export class HttpWsServer {
           task,
           dispatchWait: this.router.describeDispatchWait(task),
           ...this.router.describeTaskRework(taskId),
+          ...this.router.describeTaskContinuation(taskId),
           ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),

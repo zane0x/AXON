@@ -49,6 +49,9 @@ import {
 } from "../../protocol/index.js";
 import type {
   ChildPlanLimits,
+  ContinuationExecutorInput,
+  ContinuationRecoveryAction,
+  TaskContinuationPolicy,
   ChildDispatchOrderContext,
   DeliveredResultBinding,
   ChildTaskMetadata,
@@ -72,6 +75,8 @@ import type {
   AttemptRecord,
   AttemptStatus,
   ChildDispatchChoice,
+  ContinuationCallRecord,
+  ContinuationProgressRecord,
   ChildPlanStartGrant,
   DeliveredResultRecovery,
   ChildPlanSource,
@@ -93,6 +98,8 @@ import type {
 import { attentionDeliverability, prepareNotificationAttention } from "./notification-attention.js";
 
 import { ChildPlanLimitsSchema, ChildPlanSchema, TaskReworkPolicySchema, childPlanLimits, normalizeChildPlan, scopeWithin, type NormalizedChildTaskSpec } from "./child-plan.js";
+
+import { applyStrategy, ContinuationStrategySchema, hasNewVerifiedProgress, observeStrategy, StrategyIdSchema } from "./continuation-strategy.js";
 
 /** A dependency bound at plan admission to one node generation. It releases
  * only while that exact node and ancestor chain are still current. */
@@ -234,6 +241,21 @@ export interface WorkerTransport {
   send(workerId: string, message: RouterToWorkerMessage): boolean;
 }
 
+const ContinuationPolicySchema = z.object({
+  executor: z.string().min(1).max(128),
+  maxCalls: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  decideBefore: z.string().datetime({ offset: true })
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid continuation cutoff")
+    .transform((value) => new Date(value).toISOString()),
+  strategy: ContinuationStrategySchema.optional(),
+}).strict();
+
+const ContinuationProposalSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("noop"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000) }).strict(),
+  z.object({ action: z.literal("rework"), expectedInputVersion: z.number().int().positive(), reason: z.string().min(1).max(2000),
+    reworkInstructions: z.string().min(1).max(8000), strategyId: StrategyIdSchema.optional() }).strict(),
+]);
+
 export interface RouterServiceOptions {
   store: Store;
   plugins: PluginRegistry;
@@ -246,6 +268,7 @@ export interface RouterServiceOptions {
   workerResultVerificationTimeoutMs?: number;
   serverInstanceId?: string;
   now?: () => Date;
+  continuationMonotonicNow?: () => number;
 }
 
 export interface IngestEventResult {
@@ -382,6 +405,8 @@ export class RouterService {
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly dynamicNowMs: () => number;
+  private readonly continuationMonotonicNow: () => number;
+  private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
@@ -412,6 +437,8 @@ export class RouterService {
     this.workerResultVerificationTimeoutMs = resultTimeout;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
+    this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
+    this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
     // Use a monotonic clock in production: NTP adjustments cannot revive leases.
     this.dynamicNowMs = opts.now ? () => this.nowFn().getTime() : () => performance.now();
   }
@@ -481,6 +508,7 @@ export class RouterService {
             status: "NEEDS_RECONCILE",
             updatedAt: now,
           });
+          this.recordContinuationWorkerRecovery(task, att.attemptId, now);
         }
       }
       return {
@@ -533,6 +561,7 @@ export class RouterService {
               status: "NEEDS_RECONCILE",
               updatedAt: now,
             });
+            this.recordContinuationWorkerRecovery(task, att.attemptId, now);
           }
         }
       }
@@ -1246,6 +1275,10 @@ export class RouterService {
 
       if (plan.childPlanLimits !== undefined) {
         this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
+      }
+      if (plan.continuation !== undefined) {
+        if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
+        this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
       }
       if (plan.reworkPolicy !== undefined) {
         this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
@@ -2922,12 +2955,15 @@ export class RouterService {
         }
         const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
         const updatedTask = this.store.getTask(task.taskId)!;
+        const continuationSource = this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
+          ? this.continuationSource(updatedTask) : null;
         const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
           ? this.enqueueTriggerTx(
             task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
             payload.conclusion, {
               attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
               verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
+              ...(continuationSource ? { continuationSnapshotSha256: continuationSource.snapshotSha256 } : {}),
             }, now,
           ) : null;
         return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
@@ -4297,6 +4333,12 @@ export class RouterService {
         };
       }
 
+      const rootContinuation = !slot ? this.continuationConfig(taskId) : undefined;
+      const strategy = rootContinuation?.policy.strategy;
+      if (strategy && (att.resultJson !== pre.att.resultJson || att.verificationJson !== pre.att.verificationJson)) {
+        throw new RouterConflictError("continuation source changed during independent reverification");
+      }
+      const previousSource = strategy ? this.continuationSource(task) : null;
       this.store.updateAttempt(att.attemptId, {
         verificationJson: JSON.stringify(decision),
         updatedAt: now,
@@ -4337,17 +4379,46 @@ export class RouterService {
         now,
       );
 
+      const updatedTask = this.store.getTask(taskId)!;
+      let continuationTrigger: TaskTriggerRecord | null = null;
+      if (strategy) {
+        const currentSource = this.continuationSource(updatedTask);
+        const previousVerification = safeParseJson<VerificationDecision | null>(att.verificationJson, null);
+        if (currentSource && currentSource.attemptId === att.attemptId &&
+            currentSource.snapshotSha256 !== previousSource?.snapshotSha256 &&
+            hasNewVerifiedProgress(previousVerification?.continuationProgress, decision.continuationProgress)) {
+          const observation = observeStrategy(strategy, this.store.continuation!.getContinuationProgress(taskId), decision.continuationProgress);
+          if (observation.novel) {
+            // The new independent evidence and its exact guarded trigger are
+            // committed together. No legacy or child reverification is rerouted.
+            continuationTrigger = this.enqueueTriggerTx(
+              taskId, "worker_result",
+              `continuation_reverify:${att.attemptId}:${currentSource.inputVersion}:${currentSource.snapshotSha256}`,
+              decision.summary,
+              {
+                attemptId: att.attemptId, inputVersion: currentSource.inputVersion,
+                continuationSnapshotSha256: currentSource.snapshotSha256,
+              },
+              now,
+            );
+          }
+        }
+      }
+
       return {
-        task: this.store.getTask(taskId)!,
+        task: updatedTask,
         attempt: this.store.getAttempt(att.attemptId)!,
         decision,
         idempotent: false,
+        continuationTrigger,
       };
     });
 
+    const { continuationTrigger, ...outcome } = committed;
+    if (continuationTrigger) await this.evaluateAndApplyTrigger(continuationTrigger);
     if (this.store.getChildSlot(taskId)) this.schedulePendingTasks();
     await this.flushPendingNotifications();
-    return committed;
+    return continuationTrigger ? { ...outcome, task: this.store.getTask(taskId) ?? outcome.task } : outcome;
   }
 
   // ── Scheduler & Supervisor ─────────────────────────────────────────────────
@@ -4595,7 +4666,17 @@ export class RouterService {
           } satisfies TaskApprovalGate) : null,
           approvedKeysJson: "[]", revokedActionsJson: "[]", createdAt: now, updatedAt: now,
         });
-        const effectiveReworkPolicy = child.reworkPolicy ?? parentPolicy;
+        const effectiveReworkPolicy = (() => {
+          const policy = child.reworkPolicy ?? parentPolicy;
+          if (!policy) return undefined;
+          const counts = [parentPolicy?.maxReworks, policy.maxReworks].filter((n): n is number => n !== undefined);
+          const cutoffs = [parentPolicy?.reworkBefore, policy.reworkBefore].filter((s): s is string => s !== undefined);
+          return {
+            ...policy,
+            ...(counts.length ? { maxReworks: Math.min(...counts) } : {}),
+            ...(cutoffs.length ? { reworkBefore: cutoffs.sort((a, b) => Date.parse(a) - Date.parse(b))[0] } : {}),
+          };
+        })();
         if (effectiveReworkPolicy) {
           this.store.setTaskReworkPolicy(taskId, effectiveReworkPolicy);
         }
@@ -4851,6 +4932,7 @@ export class RouterService {
     return [...new Set([
       ...this.childBlockers(task, slot),
       ...this.childReviewPermissionBlockers(task, parent, source),
+      ...(this.describeReworkBudget(task)?.blockers ?? []),
       // Concurrency is a queue condition, whereas an exhausted start budget cannot be exceeded.
       ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
     ])];
@@ -5023,6 +5105,7 @@ export class RouterService {
         : undefined;
       const reworkPolicy = this.store.getTaskReworkPolicy(child.taskId);
       const reworkBinding = this.store.getTaskReworkBinding(child.taskId);
+      const reworkBudget = this.describeReworkBudget(task);
       const dispatchWait = this.describeDispatchWait(task);
       return {
         taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
@@ -5030,6 +5113,7 @@ export class RouterService {
         metadata: this.childMetadata(task),
         ...(reworkPolicy ? { reworkPolicy } : {}),
         ...(reworkBinding ? { reworkBinding } : {}),
+        ...(reworkBudget ? { reworkBudget } : {}),
         ...(dispatchWait ? { dispatchWait } : {}),
         status: task.status, inputVersion: task.inputVersion,
         authScope: safeParseJson(task.authScopeJson, null),
@@ -5540,6 +5624,19 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
+      const continuationStore = this.store.continuation;
+      for (const call of continuationStore?.listExpiredContinuationReservations(this.continuationNow()) ?? []) {
+        const task = this.store.getTask(call.taskId);
+        const trigger = this.store.getTriggerById
+          ? this.store.getTriggerById(call.triggerId)
+          : this.store.listPendingTriggers().find((pending) => pending.triggerId === call.triggerId);
+        const config = task && this.continuationConfig(task.taskId);
+        this.continuationNow(call.rootTaskId);
+        continuationStore!.markContinuationReconcilePending(call.triggerId);
+        if (task && trigger && config && this.isContinuationTriggerPending(trigger.triggerId)) {
+          this.finishContinuationTrigger(trigger, task, config.policy, "continuation_result_unknown");
+        }
+      }
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
       const active = this.store.listAttemptsByStatuses([
@@ -5566,6 +5663,8 @@ export class RouterService {
               status: "NEEDS_RECONCILE",
               updatedAt: now,
             });
+            const task = this.store.getTask(att.taskId);
+            if (task?.activeAttemptId === att.attemptId) this.recordContinuationWorkerRecovery(task, att.attemptId, now);
             const queryMsg: AttemptQueryMessage = {
               messageId: newId("msg"),
               timestamp: now,
@@ -5804,6 +5903,7 @@ export class RouterService {
         status: "UNKNOWN",
         updatedAt: now,
       });
+      this.recordContinuationWorkerRecovery(task, att.attemptId, now);
     }
     this.insertNotificationTx(
       {
@@ -6489,15 +6589,44 @@ export class RouterService {
     const policy = this.store.getTaskReworkPolicy(taskId);
     const binding = this.store.getTaskReworkBinding(taskId);
     const rebinds = this.store.listTaskReworkRebinds(taskId);
+    const task = this.store.getTask(taskId);
+    const budget = task ? this.describeReworkBudget(task) : undefined;
     return {
       ...(policy ? { reworkPolicy: policy } : {}),
       ...(binding ? { reworkBinding: binding } : {}),
       ...(rebinds.length ? { reworkRebinds: rebinds } : {}),
+      ...(budget ? { reworkBudget: budget } : {}),
     };
   }
 
   private taskReworkPolicy(taskId: string): TaskReworkPolicy {
     return this.store.getTaskReworkPolicy(taskId) ?? { affinity: "none" };
+  }
+
+  private taskHasReworkBudget(taskId: string): boolean {
+    const policy = this.taskReworkPolicy(taskId);
+    return policy.maxReworks !== undefined || policy.reworkBefore !== undefined;
+  }
+
+  private describeReworkBudget(task: TaskRecord) {
+    const { maxReworks, reworkBefore } = this.taskReworkPolicy(task.taskId);
+    if (maxReworks === undefined && reworkBefore === undefined) return undefined;
+    // The durable audit row "applied" is written in the same SQLite
+    // transaction as the state change; duplicate, stale and rejected rows
+    // never debit the budget.
+    const used = this.store.countAppliedReworks?.(task.taskId) ??
+      this.store.listDecisionsByTask(task.taskId)
+        .filter((entry) => entry.status === "applied" && entry.proposedAction === "rework").length;
+    const remaining = maxReworks === undefined ? null : Math.max(0, maxReworks - used);
+    const blockers: string[] = [];
+    if (remaining === 0) blockers.push("rework_budget_exhausted");
+    if (reworkBefore !== undefined && this.nowFn().getTime() >= Date.parse(reworkBefore)) blockers.push("rework_window_closed");
+    if (task.status === "UNKNOWN" || task.status === "NEEDS_RECONCILE" ||
+        this.store.listAttemptsByTask(task.taskId).some(({ status }) =>
+          status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED")) {
+      blockers.push("rework_execution_unresolved");
+    }
+    return { used, remaining, ...(reworkBefore === undefined ? {} : { reworkBefore }), blockers };
   }
 
   private taskAuthScopeSha256(task: TaskRecord): string {
@@ -6977,7 +7106,9 @@ export class RouterService {
     now: string,
     childReview = false,
   ): TaskTriggerRecord | null {
-    if (!childReview && (!this.plugins.hasDecisionPolicies() ||
+    const continuationTrigger = kind === "worker_result" && !this.store.getChildSlot(taskId) &&
+      this.continuationConfig(taskId) !== undefined;
+    if (!childReview && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
         (this.store.getChildSlot(taskId) && !this.isPlanningNode(taskId)))) {
       return null;
     }
@@ -7111,7 +7242,10 @@ export class RouterService {
     const planning = this.isPlanningNode(task.taskId);
     if (!hasLiveAttempt && !this.store.getChildSlot(task.taskId)) {
       candidate.push("dispatch_children");
-      if (!parentPlan) candidate.push("dispatch_phase", "rework");
+      if (!parentPlan) {
+        candidate.push("dispatch_phase");
+        if (!(this.describeReworkBudget(task)?.blockers.length)) candidate.push("rework");
+      }
     } else if (!hasLiveAttempt && planning && !parentPlan) {
       // A planning node may propose the next level; it is never dispatched
       // to a Worker and cannot complete itself.
@@ -7198,6 +7332,7 @@ export class RouterService {
         pendingApproval,
       },
       allowedActions: this.computeAllowedActions(task, latestAttempt),
+      reworkBudget: this.describeReworkBudget(task),
       childPlan: this.childObserverPlan(task),
       latestResult: currentVerifiableAttempt
         ? {
@@ -7235,11 +7370,301 @@ export class RouterService {
     );
   }
 
+  describeTaskContinuation(taskId: string) {
+    const config = this.continuationConfig(taskId);
+    if (!config) return {};
+    const { rootTaskId, policy } = config;
+    const used = this.store.continuation!.countContinuationCalls(rootTaskId);
+    const progress = policy.strategy ? this.store.continuation!.getContinuationProgress(taskId) : undefined;
+    const recovery = this.currentContinuationRecovery(taskId);
+    return { continuationBudget: {
+      rootTaskId, used, remaining: Math.max(0, policy.maxCalls - used), decideBefore: policy.decideBefore,
+      reconcilePending: this.store.continuation!.countContinuationCalls(rootTaskId, "reconcile_pending"),
+      ...(recovery ? { recovery } : {}),
+      ...(policy.strategy ? { strategy: {
+        selected: progress?.selected ?? policy.strategy.initial,
+        tried: progress?.tried ?? [],
+        stalledReworks: progress?.stalledReworks ?? 0,
+        maxStalledReworks: policy.strategy.maxStalledReworks,
+        waiting: progress?.waiting ?? false,
+        progressFingerprint: progress?.progressFingerprint ?? null,
+        ...(policy.strategy.maxLocalReworks === undefined ? {} : {
+          maxLocalReworks: policy.strategy.maxLocalReworks,
+          localReworks: progress?.localReworks ?? {},
+        }),
+      } } : {}),
+    } };
+  }
+
+  private continuationConfig(taskId: string): { rootTaskId: string; policy: TaskContinuationPolicy } | undefined {
+    if (!this.store.continuation) return undefined;
+    const rootTaskId = this.childSlotChain(taskId).at(-1)?.parentTaskId ?? taskId;
+    const policy = this.store.continuation.getContinuationPolicy(rootTaskId);
+    return policy ? { rootTaskId, policy } : undefined;
+  }
+
+  /** Call inside a transaction when a root clock observation must be durable. */
+  private continuationNow(rootTaskId?: string): number {
+    const monoMs = this.continuationMonotonicNow();
+    const projected = this.continuationClockBase.wallMs + Math.max(0, monoMs - this.continuationClockBase.monoMs);
+    const wallMs = this.nowFn().getTime();
+    const savedMs = rootTaskId ? this.store.continuation?.getContinuationClock(rootTaskId) ?? 0 : 0;
+    const current = Math.max(projected, wallMs, savedMs);
+    if (current > projected) this.continuationClockBase = { wallMs: current, monoMs };
+    if (rootTaskId) this.store.continuation?.observeContinuationClock(rootTaskId, current);
+    return current;
+  }
+
+  private isContinuationTriggerPending(triggerId: string): boolean {
+    return this.store.getTriggerById
+      ? this.store.getTriggerById(triggerId)?.status === "PENDING"
+      : this.store.listPendingTriggers().some((pending) => pending.triggerId === triggerId);
+  }
+
+  private continuationWorkerOutcomeUnresolved(status: AttemptStatus): boolean {
+    return status === "UNKNOWN" || status === "NEEDS_RECONCILE" || status === "CANCEL_REQUESTED";
+  }
+
+  private unresolvedContinuationAttempt(task: TaskRecord): AttemptRecord | undefined {
+    const active = task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined;
+    return active && this.continuationWorkerOutcomeUnresolved(active.status) ? active :
+      this.store.listAttemptsByTask(task.taskId).find(({ status }) => this.continuationWorkerOutcomeUnresolved(status));
+  }
+
+  private currentContinuationRecovery(taskId: string) {
+    const task = this.store.getTask(taskId);
+    const saved = this.store.continuation?.getContinuationRecovery(taskId);
+    if (!task || !saved || saved.inputVersion !== task.inputVersion ||
+        task.status === "CANCELLED" || task.status === "COMPLETED") return undefined;
+    const slot = this.store.getChildSlot(taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return undefined;
+    if (saved.action.kind === "reconcile_worker_execution") {
+      const att = this.store.getAttempt(saved.action.attemptId);
+      if (!att || att.taskId !== taskId || !this.continuationWorkerOutcomeUnresolved(att.status)) return undefined;
+    }
+    if (saved.action.kind === "inspect_indeterminate_call" &&
+        !this.isCurrentIndeterminateCall(task, saved.action.triggerId)) return undefined;
+    if (saved.action.kind === "review_existing_permissions" && saved.triggerId) {
+      const trigger = this.store.getTriggerById?.(saved.triggerId);
+      if (trigger) {
+        const review = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix);
+        const payload = review ? safeParseJson<{ source?: string }>(trigger.payloadJson, {}) : undefined;
+        if (this.continuationGlobalBlocker(task, this.buildDecisionPolicyContext(trigger, task),
+            review ? payload?.source ?? "" : null, this.nowFn().getTime()) !== "continuation_not_authorized") return undefined;
+      }
+    }
+    return saved;
+  }
+
+  private isCurrentIndeterminateCall(task: TaskRecord, triggerId: string): boolean {
+    const call = this.store.continuation?.getContinuationCall(triggerId);
+    if (!call || (call.state !== "reserved" && call.state !== "reconcile_pending") || call.taskId !== task.taskId) return false;
+    const source = this.continuationSource(task);
+    return !!source && call.inputVersion === source.inputVersion &&
+      call.attemptId === source.attemptId && call.snapshotSha256 === source.snapshotSha256;
+  }
+
+  private recordContinuationRecovery(
+    task: TaskRecord, action: ContinuationRecoveryAction, observedAt: string, triggerId?: string,
+  ): void {
+    const current = this.store.getTask(task.taskId);
+    if (!current || current.inputVersion !== task.inputVersion || current.status === "CANCELLED" ||
+        current.status === "COMPLETED") return;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return;
+    if (action.kind === "inspect_indeterminate_call" &&
+        !this.isCurrentIndeterminateCall(current, action.triggerId)) return;
+    this.store.continuation?.putContinuationRecovery(task.taskId, {
+      action, observedAt, inputVersion: task.inputVersion, ...(triggerId ? { triggerId } : {}),
+    });
+  }
+
+  private recordContinuationWorkerRecovery(task: TaskRecord, attemptId: string, now: string): void {
+    if (!this.continuationConfig(task.taskId)) return;
+    this.recordContinuationRecovery(task, { kind: "reconcile_worker_execution", reason: "worker_outcome_unknown", attemptId }, now);
+  }
+
+  private continuationRecoveryAction(task: TaskRecord, reason: string, callId: string): ContinuationRecoveryAction | undefined {
+    switch (reason) {
+      case "continuation_waiting_for_progress": return { kind: "await_verified_progress", reason: "explicit_wait" };
+      case "continuation_no_progress": return { kind: "await_verified_progress", reason: "stalled" };
+      case "continuation_no_alternative": return { kind: "await_verified_progress", reason: "no_alternative" };
+      case "continuation_deadline": return { kind: "review_goal", reason: "deadline" };
+      case "continuation_budget_exhausted": return { kind: "review_goal", reason: "global_budget" };
+      case "continuation_not_authorized": return { kind: "review_existing_permissions", reason: "permission" };
+      case "continuation_result_unknown": return { kind: "inspect_indeterminate_call", reason: "executor_outcome_unknown", triggerId: callId };
+      case "continuation_worker_outcome_unknown": {
+        const attempt = this.unresolvedContinuationAttempt(task);
+        return attempt && { kind: "reconcile_worker_execution", reason: "worker_outcome_unknown", attemptId: attempt.attemptId };
+      }
+    }
+  }
+
+  private continuationGlobalBlocker(
+    task: TaskRecord, context: DecisionPolicyContext, reviewSource: string | null, now: number,
+  ): string | undefined {
+    const rework = this.describeReworkBudget(task);
+    const slot = this.store.getChildSlot(task.taskId);
+    if ((rework?.reworkBefore !== undefined && now >= Date.parse(rework.reworkBefore)) ||
+        (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot), now))) return "continuation_deadline";
+    if (rework?.remaining === 0) return "continuation_budget_exhausted";
+    const reviewBlockers = reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
+    if (reviewBlockers.includes("start_budget_exhausted")) return "continuation_budget_exhausted";
+    if (context.task.pendingApproval || context.task.revokedActions.some((a) => a === "dispatch_phase" || a === "rework") ||
+        reviewBlockers.some((reason) => [
+          "rework_revoked", "dispatch_revoked", "approval_required", "parent_approval_required",
+          "rework_approval_required", "parent_rework_approval_required", "authorization_no_longer_within_parent",
+        ].includes(reason))) return "continuation_not_authorized";
+    const reworkAllowed = reviewSource === null ? context.allowedActions.includes("rework") : reviewBlockers.length === 0;
+    return reworkAllowed ? undefined : "continuation_rework_ineligible";
+  }
+
+  private finishContinuationTrigger(
+    trigger: TaskTriggerRecord, task: TaskRecord, policy: TaskContinuationPolicy, reason: string, callId = trigger.triggerId,
+  ): void {
+    const now = this.nowIso();
+    const recovery = this.continuationRecoveryAction(task, reason, callId);
+    if (recovery) this.recordContinuationRecovery(task, recovery, now, trigger.triggerId);
+    this.recordDecisionAuditTx({
+      actionKey: null, triggerId: trigger.triggerId, taskId: task.taskId, policyName: policy.executor,
+      triggerKind: trigger.kind, inputVersion: task.inputVersion, proposedAction: "noop", status: "rejected",
+      reason, payloadJson: JSON.stringify(recovery ? { recovery } : {}), error: null,
+    }, "PROCESSED", null, now);
+  }
+
+  private continuationSource(task: TaskRecord): ChildPlanSource | null {
+    if (task.status !== "VERIFYING" || task.activeAttemptId) return null;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot && !this.childParentIsCurrent(slot)) return null;
+    if (this.unresolvedContinuationAttempt(task)) return null;
+    const snapshot = this.currentChildPlanSource(task);
+    if (!snapshot) return null;
+    const attempt = this.store.getAttempt(snapshot.attemptId);
+    const verification = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
+    return verification?.status === "rejected" || verification?.status === "needs_review" ? snapshot : null;
+  }
+
+  private async evaluateContinuation(
+    trigger: TaskTriggerRecord,
+    inputTask: TaskRecord,
+    sourceTrigger: ChildPlanSource | null,
+    reviewSource: string | null,
+    config: { rootTaskId: string; policy: TaskContinuationPolicy },
+  ): Promise<{ proposal: unknown; call: ContinuationCallRecord } | null> {
+    const store = this.store.continuation!;
+    const { rootTaskId, policy } = config;
+    const executor = this.plugins.getContinuationExecutor(policy.executor);
+    const prepared = store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const task = this.store.getTask(inputTask.taskId);
+      const call = store.getContinuationCall(trigger.triggerId);
+      const now = this.continuationNow(rootTaskId);
+      const currentConfig = task && this.continuationConfig(task.taskId);
+      if (!task || !currentConfig || currentConfig.rootTaskId !== rootTaskId ||
+          !isDeepStrictEqual(currentConfig.policy, policy)) return null;
+      const reject = (reason: string, callId?: string) => {
+        this.finishContinuationTrigger(trigger, task, policy, reason, callId);
+        return null;
+      };
+      if (call?.state === "reconcile_pending") return reject("continuation_result_unknown");
+      if (call?.state === "rejected") return reject("invalid_continuation_proposal");
+      if (call?.state === "reserved") {
+        if (now < call.expiresAtMs) return null;
+        store.markContinuationReconcilePending(trigger.triggerId);
+        return reject("continuation_result_unknown");
+      }
+      if (this.unresolvedContinuationAttempt(task)) return reject("continuation_worker_outcome_unknown");
+      const snapshot = this.continuationSource(task);
+      if (!snapshot || !sourceTrigger || snapshot.attemptId !== sourceTrigger.attemptId ||
+          snapshot.inputVersion !== sourceTrigger.inputVersion ||
+          snapshot.snapshotSha256 !== sourceTrigger.snapshotSha256) {
+        return reject("stale_continuation_source");
+      }
+      const deadline = Date.parse(policy.decideBefore);
+      if (now >= deadline) return reject("continuation_deadline");
+      if (call?.state === "returned") return { call, cached: true as const };
+      if (!executor) return reject("continuation_executor_missing");
+      const freshContext = this.buildDecisionPolicyContext(trigger, task);
+      const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now);
+      if (globalBlocker) return reject(globalBlocker);
+      const unresolved = store.findUnresolvedContinuation({ ...snapshot, taskId: task.taskId });
+      if (unresolved) return reject("continuation_result_unknown", unresolved.triggerId);
+      if (store.countContinuationCalls(rootTaskId) >= policy.maxCalls) return reject("continuation_budget_exhausted");
+      const result = freshContext.latestResult;
+      const status = result?.verification?.status;
+      if (!result || result.attemptId !== snapshot.attemptId || (status !== "rejected" && status !== "needs_review")) {
+        return reject("stale_continuation_source");
+      }
+      const strategy = policy.strategy && observeStrategy(
+        policy.strategy, store.getContinuationProgress(task.taskId), result.verification?.continuationProgress,
+      );
+      if (strategy?.blocked) return reject(strategy.blocked);
+      const request: ContinuationExecutorInput = Object.freeze({
+        requestId: trigger.triggerId, taskId: task.taskId, inputVersion: task.inputVersion,
+        title: task.title, goal: task.goal, phase: task.phase,
+        result: Object.freeze({
+          attemptId: snapshot.attemptId, conclusion: result.payload.conclusion, status,
+          reasons: Object.freeze([...result.verification!.reasons]),
+        }),
+        allowedActions: Object.freeze([
+          ...(freshContext.allowedActions.includes("noop") ? ["noop" as const] : []), "rework" as const,
+        ]),
+        ...(strategy?.view ? { strategy: strategy.view } : {}),
+      });
+      const reserved: ContinuationCallRecord = {
+        triggerId: trigger.triggerId, taskId: task.taskId, rootTaskId, inputVersion: snapshot.inputVersion,
+        attemptId: snapshot.attemptId, snapshotSha256: snapshot.snapshotSha256,
+        state: "reserved", proposalJson: null,
+        expiresAtMs: Math.min(deadline, now + this.decisionTimeoutMs),
+      };
+      store.reserveContinuationCall(reserved);
+      return { call: reserved, request, timeoutMs: reserved.expiresAtMs - now, cached: false as const };
+    });
+    if (!prepared) return null;
+    if (prepared.cached) return { proposal: JSON.parse(prepared.call.proposalJson!), call: prepared.call };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let raw: unknown;
+    try {
+      raw = await Promise.race([
+        Promise.resolve().then(() => executor!.decide(prepared.request)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), prepared.timeoutMs);
+        }),
+      ]);
+    } catch {
+      store.transaction(() => {
+        if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
+        this.continuationNow(rootTaskId);
+        store.markContinuationReconcilePending(trigger.triggerId);
+        this.finishContinuationTrigger(trigger, inputTask, policy, "continuation_result_unknown");
+      });
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const parsed = ContinuationProposalSchema.safeParse(raw);
+    return store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return null;
+      const now = this.continuationNow(rootTaskId);
+      if (now >= prepared.call.expiresAtMs || !parsed.success) {
+        const reason = now >= prepared.call.expiresAtMs ? "continuation_deadline" : "invalid_continuation_proposal";
+        store.markContinuationRejected(trigger.triggerId);
+        this.finishContinuationTrigger(trigger, inputTask, policy, reason);
+        return null;
+      }
+      if (!store.markContinuationReturned(trigger.triggerId, JSON.stringify(parsed.data))) return null;
+      return { proposal: parsed.data, call: prepared.call };
+    });
+  }
+
   private async evaluateAndApplyTrigger(
     trigger: TaskTriggerRecord,
   ): Promise<void> {
     const payload = safeParseJson<{
-      parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string;
+      parentInputVersion?: number; childTaskId?: string; stateKey?: string; attemptId?: string; inputVersion?: number;
+      continuationSnapshotSha256?: string;
       childObserverGuard?: string; snapshot?: ChildReviewSnapshot; source?: string; eventId?: string;
     }>(trigger.payloadJson, {});
     const isChildReview = trigger.kind === "external_event" && trigger.dedupKey?.startsWith(childReviewTriggerPrefix) === true;
@@ -7299,7 +7724,15 @@ export class RouterService {
       return;
     }
     const allowedObserverActions = observer ? [...ctx.allowedActions] : null;
-    const policy = this.plugins.matchDecisionPolicy(ctx);
+    const continuation = (isChildReview || (trigger.kind === "worker_result" && !this.store.getChildSlot(initialTask.taskId)))
+      ? this.continuationConfig(initialTask.taskId) : undefined;
+    if (!continuation && trigger.dedupKey?.startsWith("continuation_reverify:")) {
+      this.store.updateTriggerStatus(trigger.triggerId, "PROCESSED", "continuation_not_enabled", this.nowIso());
+      return;
+    }
+    const policy = continuation
+      ? { name: continuation.policy.executor, decide: null }
+      : this.plugins.matchDecisionPolicy(ctx);
     if (!policy) {
       if (isChildReview) {
         this.recordDecisionAuditTx({
@@ -7319,46 +7752,58 @@ export class RouterService {
     }
 
     let rawProposal: unknown;
-    let timerHandle: ReturnType<typeof setTimeout> | undefined;
-    try {
-      rawProposal = await Promise.race([
-        Promise.resolve(policy.decide(ctx)),
-        new Promise<never>((_, reject) => {
-          timerHandle = setTimeout(() => {
-            reject(
-              new Error(
-                `decision policy '${policy.name}' timed out after ${this.decisionTimeoutMs}ms`,
-              ),
-            );
-          }, this.decisionTimeoutMs);
-        }),
-      ]);
-    } catch (err) {
-      const now = this.nowIso();
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.store.transaction(() => {
-        this.recordDecisionAuditTx(
-          {
-            actionKey: null,
-            triggerId: trigger.triggerId,
-            taskId: initialTask.taskId,
-            policyName: policy.name,
-            triggerKind: trigger.kind,
-            inputVersion: initialTask.inputVersion,
-            proposedAction: "unknown",
-            status: "failed",
-            reason: "policy_error_or_timeout",
-            payloadJson: "{}",
-            error: errMsg,
-          },
-          "FAILED",
-          errMsg,
-          now,
-        );
-      });
-      return;
-    } finally {
-      if (timerHandle) clearTimeout(timerHandle);
+    let continuationCall: ContinuationCallRecord | undefined;
+    if (continuation) {
+      const result = isChildReview && reviewSnapshot?.success ? reviewSnapshot.data :
+        (typeof payload.attemptId === "string" && typeof payload.inputVersion === "number" &&
+          typeof payload.continuationSnapshotSha256 === "string"
+          ? { attemptId: payload.attemptId, inputVersion: payload.inputVersion, snapshotSha256: payload.continuationSnapshotSha256 } : null);
+      const outcome = await this.evaluateContinuation(trigger, initialTask, result, isChildReview ? reviewSource : null, continuation);
+      if (!outcome) return;
+      rawProposal = outcome.proposal;
+      continuationCall = outcome.call;
+    } else {
+      let timerHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        rawProposal = await Promise.race([
+          Promise.resolve(policy.decide!(ctx)),
+          new Promise<never>((_, reject) => {
+            timerHandle = setTimeout(() => {
+              reject(
+                new Error(
+                  `decision policy '${policy.name}' timed out after ${this.decisionTimeoutMs}ms`,
+                ),
+              );
+            }, this.decisionTimeoutMs);
+          }),
+        ]);
+      } catch (err) {
+        const now = this.nowIso();
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.store.transaction(() => {
+          this.recordDecisionAuditTx(
+            {
+              actionKey: null,
+              triggerId: trigger.triggerId,
+              taskId: initialTask.taskId,
+              policyName: policy.name,
+              triggerKind: trigger.kind,
+              inputVersion: initialTask.inputVersion,
+              proposedAction: "unknown",
+              status: "failed",
+              reason: "policy_error_or_timeout",
+              payloadJson: "{}",
+              error: errMsg,
+            },
+            "FAILED",
+            errMsg,
+            now,
+          );
+        });
+        return;
+      } finally {
+        if (timerHandle) clearTimeout(timerHandle);
+      }
     }
 
     const parsed = DecisionProposalSchema.safeParse(rawProposal);
@@ -7396,16 +7841,70 @@ export class RouterService {
     }
 
     const proposal: DecisionProposal = parsed.data;
+    const continuationProposal = continuationCall ? ContinuationProposalSchema.safeParse(rawProposal) : undefined;
     const reviewNoticeKey = isChildReview && proposal.action === "notify" && reviewSnapshot?.success
       ? `${childReviewNoticePrefix}${initialTask.taskId}:${reviewSnapshot.data.attemptId}:${reviewSnapshot.data.snapshotSha256}`
       : null;
-    const actionKey = reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
+    const budgetedRework = proposal.action === "rework" && this.taskHasReworkBudget(initialTask.taskId);
+    const actionKey = continuationCall ? `continuation:${continuationCall.triggerId}` :
+      reviewNoticeKey ?? (proposal.action !== "dispatch_children" && proposal.idempotencyKey
       ? `${initialTask.taskId}:${proposal.action}:${proposal.idempotencyKey}`
-      : null);
+      : budgetedRework ? `budgeted-rework:${initialTask.taskId}:${trigger.triggerId}` : null);
 
     const now = this.nowIso();
     const txOut = this.store.transaction(() => {
+      if (proposal.action === "rework" && this.taskHasReworkBudget(trigger.taskId)) {
+        const stillPending = this.store.getTriggerById
+          ? this.store.getTriggerById(trigger.triggerId)?.status === "PENDING"
+          : this.store.listPendingTriggers().some((pending) => pending.triggerId === trigger.triggerId);
+        if (!stillPending) return { outcome: "done" as const, needSchedule: false };
+      }
       const freshTask = this.store.getTask(trigger.taskId);
+      let strategyUpdate: ContinuationProgressRecord | undefined;
+      if (continuationCall && continuation) {
+        if (!this.isContinuationTriggerPending(trigger.triggerId)) return { outcome: "done" as const, needSchedule: false };
+        if (freshTask && this.unresolvedContinuationAttempt(freshTask)) {
+          this.finishContinuationTrigger(trigger, freshTask, continuation.policy, "continuation_worker_outcome_unknown");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        const current = freshTask && this.continuationSource(freshTask);
+        const config = freshTask && this.continuationConfig(freshTask.taskId);
+        const row = this.store.continuation!.getContinuationCall(trigger.triggerId);
+        const nowMs = this.continuationNow(continuation.rootTaskId);
+        const currentContext = freshTask && this.buildDecisionPolicyContext(trigger, freshTask);
+        if (!freshTask || !config || !current || !currentContext || row?.state !== "returned" ||
+            config.rootTaskId !== continuationCall.rootTaskId || !isDeepStrictEqual(config.policy, continuation.policy) ||
+            current.inputVersion !== continuationCall.inputVersion ||
+            current.attemptId !== continuationCall.attemptId || current.snapshotSha256 !== continuationCall.snapshotSha256) {
+          this.finishContinuationTrigger(trigger, freshTask ?? initialTask, continuation.policy, "stale_continuation_proposal");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        const globalBlocker = nowMs >= Date.parse(config.policy.decideBefore) ? "continuation_deadline" :
+          this.continuationGlobalBlocker(freshTask, currentContext, isChildReview ? reviewSource : null, nowMs);
+        if (globalBlocker) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, globalBlocker);
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        if (!continuationProposal?.success) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, "invalid_continuation_proposal");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+        if (config.policy.strategy) {
+          const observation = observeStrategy(
+            config.policy.strategy, this.store.continuation!.getContinuationProgress(freshTask.taskId),
+            currentContext.latestResult?.verification?.continuationProgress,
+          );
+          const updated = observation.blocked !== undefined ? null : applyStrategy(observation, continuationProposal.data);
+          if (!updated) {
+            this.finishContinuationTrigger(trigger, freshTask, config.policy, observation.blocked ?? "continuation_strategy_not_allowed");
+            return { outcome: "done" as const, needSchedule: false };
+          }
+          strategyUpdate = updated;
+        } else if (continuationProposal.data.action === "rework" && continuationProposal.data.strategyId !== undefined) {
+          this.finishContinuationTrigger(trigger, freshTask, config.policy, "continuation_strategy_not_enabled");
+          return { outcome: "done" as const, needSchedule: false };
+        }
+      }
       const latestAttempts = this.store.listAttemptsByTask(trigger.taskId);
       const latestAttempt =
         latestAttempts.length > 0
@@ -7501,6 +8000,9 @@ export class RouterService {
       }
 
       const reviewBlockers = isChildReview ? this.childReviewReworkBlockers(freshTask, reviewSource) : [];
+      const reworkBlockers = proposal.action === "rework"
+        ? (isChildReview ? reviewBlockers : this.describeReworkBudget(freshTask)?.blockers ?? [])
+        : [];
       const freshAllowed = isChildReview
         ? allowedReviewActions.filter((action) => {
             if (action === "notify") return this.canNotifyChildReview(freshTask, reviewSource);
@@ -7521,8 +8023,8 @@ export class RouterService {
             inputVersion: freshTask.inputVersion,
             proposedAction: proposal.action,
             status: "rejected",
-            reason: isChildReview && proposal.action === "rework" && reviewBlockers.length > 0
-              ? reviewBlockers.join(",") : `action_not_allowed:${proposal.action}`,
+            reason: reworkBlockers.length > 0
+              ? reworkBlockers.join(",") : `action_not_allowed:${proposal.action}`,
             payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload } : proposal),
             error: `allowedActions=${JSON.stringify(freshAllowed)}`,
           },
@@ -7730,6 +8232,7 @@ export class RouterService {
             instructions: proposal.reworkInstructions,
             reason: proposal.reason,
             at: now,
+            ...(strategyUpdate ? { strategyId: strategyUpdate.selected } : {}),
           });
           this.store.updateTask(freshTask.taskId, {
             contextJson: JSON.stringify({
@@ -7842,6 +8345,11 @@ export class RouterService {
         }
       }
 
+      if (strategyUpdate) this.store.continuation!.putContinuationProgress(freshTask.taskId, strategyUpdate);
+      if (continuationCall && proposal.action === "rework") this.store.continuation!.clearContinuationRecovery(freshTask.taskId);
+      if (continuationCall && strategyUpdate?.waiting) {
+        this.recordContinuationRecovery(freshTask, { kind: "await_verified_progress", reason: "explicit_wait" }, now, trigger.triggerId);
+      }
       this.recordDecisionAuditTx(
         {
           actionKey,
@@ -7853,7 +8361,11 @@ export class RouterService {
           proposedAction: proposal.action,
           status: "applied",
           reason: proposal.reason,
-          payloadJson: JSON.stringify(isChildReview ? { ...proposal, review: payload, blockers: reviewBlockers } : proposal),
+          payloadJson: JSON.stringify({
+            ...proposal,
+            ...(isChildReview ? { review: payload, blockers: reviewBlockers } : {}),
+            ...(strategyUpdate ? { strategyId: strategyUpdate.selected, progressFingerprint: strategyUpdate.progressFingerprint } : {}),
+          }),
           error: null,
         },
         "PROCESSED",

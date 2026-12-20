@@ -2,6 +2,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
   AxonPlugin,
+  ContinuationExecutor,
   DecisionPolicy,
   DecisionPolicyContext,
   InboundEvent,
@@ -23,6 +24,7 @@ export class PluginRegistry {
   private readonly decisionPolicies: DecisionPolicy[] = [];
   private readonly decisionPolicyNames = new Set<string>();
   private readonly notificationPolicies = new Map<string, NotificationPolicy>();
+  private readonly continuationExecutors = new Map<string, ContinuationExecutor>();
   private readonly notifiers = new Map<string, Notifier>();
 
   async use(plugin: AxonPlugin): Promise<void> {
@@ -38,6 +40,10 @@ export class PluginRegistry {
           this.workPluginNames.add(wp.name);
           this.workPlugins.push(wp);
         }
+      },
+      registerContinuationExecutor: (executor) => {
+        if (this.continuationExecutors.has(executor.name)) throw new Error(`duplicate continuation executor '${executor.name}'`);
+        this.continuationExecutors.set(executor.name, executor);
       },
       registerDecisionPolicy: (dp) => {
         if (this.decisionPolicyNames.has(dp.name)) {
@@ -95,6 +101,10 @@ export class PluginRegistry {
 
   matchDecisionPolicy(ctx: DecisionPolicyContext): DecisionPolicy | undefined {
     return this.decisionPolicies.find((p) => (p.matches ? p.matches(ctx) : true));
+  }
+
+  getContinuationExecutor(name: string): ContinuationExecutor | undefined {
+    return this.continuationExecutors.get(name);
   }
 
   hasDecisionPolicies(): boolean {

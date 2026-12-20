@@ -64,6 +64,93 @@ export type ReworkAffinityMode = "none" | "same_worker";
 
 export interface TaskReworkPolicy {
   affinity: ReworkAffinityMode;
+  /** Maximum accepted rework proposals for this goal's lifetime, including across input revisions. */
+  maxReworks?: number;
+  /** Exclusive RFC 3339 cutoff for accepting a new rework proposal. */
+  reworkBefore?: string;
+}
+
+export interface TaskReworkBudgetView {
+  readonly used: number;
+  readonly remaining: number | null;
+  readonly reworkBefore?: string;
+  readonly blockers: readonly string[];
+}
+
+export interface ContinuationStrategyPolicy {
+  initial: string;
+  allowed: readonly string[];
+  /** Accepted reworks allowed for a goal without a novel verified key. */
+  maxStalledReworks: number;
+  /** Accepted local rounds per allowlisted strategy and verified-progress window. Omit to disable. */
+  maxLocalReworks?: number;
+}
+
+/** Inspectable recovery advice, not an authorization, automatic notification, or operator action. */
+export type ContinuationRecoveryAction =
+  | { kind: "await_verified_progress"; reason: "explicit_wait" | "stalled" | "no_alternative" }
+  | { kind: "review_goal"; reason: "deadline" | "global_budget" }
+  | { kind: "reconcile_worker_execution"; reason: "worker_outcome_unknown"; attemptId: string }
+  | { kind: "inspect_indeterminate_call"; reason: "executor_outcome_unknown"; triggerId: string }
+  | { kind: "review_existing_permissions"; reason: "permission" };
+
+export interface ContinuationRecovery {
+  readonly action: ContinuationRecoveryAction;
+  readonly inputVersion: number;
+  readonly observedAt: string;
+  readonly triggerId?: string;
+}
+
+/** Stable semantic IDs assigned by the independent verifier, not by the executor. */
+export interface ContinuationProgressEvidence {
+  evidenceKeys?: readonly string[];
+  findingKeys?: readonly string[];
+}
+
+/** Root goal's shared budget for AXON-mediated autonomous continuation calls. */
+export interface TaskContinuationPolicy {
+  executor: string;
+  maxCalls: number;
+  /** Exclusive absolute RFC 3339 cutoff for both reserving and accepting a call. */
+  decideBefore: string;
+  strategy?: ContinuationStrategyPolicy;
+}
+
+export interface ContinuationExecutorInput {
+  readonly requestId: string;
+  readonly taskId: string;
+  readonly inputVersion: number;
+  readonly title: string;
+  readonly goal: string;
+  readonly phase: string;
+  readonly result: {
+    readonly attemptId: string;
+    readonly conclusion: string;
+    readonly status: "rejected" | "needs_review";
+    readonly reasons: readonly string[];
+  };
+  readonly allowedActions: readonly ("noop" | "rework")[];
+  readonly strategy?: {
+    readonly selected: string;
+    readonly tried: readonly string[];
+    readonly available: readonly string[];
+    readonly progressFingerprint: string;
+    readonly novelEvidenceCount: number;
+    readonly novelFindingCount: number;
+    readonly stalledReworks: number;
+    readonly maxLocalReworks?: number;
+    readonly localReworks?: Readonly<Record<string, number>>;
+  };
+}
+
+export type ContinuationProposal =
+  | { action: "noop"; expectedInputVersion: number; reason: string }
+  | { action: "rework"; expectedInputVersion: number; reason: string; reworkInstructions: string; strategyId?: string };
+
+/** Return a suggestion only; must not modify task, worker or external state. */
+export interface ContinuationExecutor {
+  readonly name: string;
+  decide(input: ContinuationExecutorInput): ContinuationProposal | Promise<ContinuationProposal>;
 }
 
 export interface TaskPlan {
@@ -79,6 +166,7 @@ export interface TaskPlan {
   requiresVerification?: boolean;
   childPlanLimits?: ChildPlanLimits;
   reworkPolicy?: TaskReworkPolicy;
+  continuation?: TaskContinuationPolicy;
 }
 
 export interface WorkPluginAttemptView {
@@ -120,6 +208,7 @@ export interface VerificationDecision {
   status: "verified" | "needs_review" | "rejected" | "stale";
   summary: string;
   reasons: string[];
+  continuationProgress?: ContinuationProgressEvidence;
 }
 
 /**
@@ -344,6 +433,7 @@ export interface DecisionPolicyContext {
   allowedActions: DecisionActionKind[];
   childPlan?: { inputVersion: number; children: DecisionPolicyChildView[] };
   latestResult?: DecisionPolicyLatestResult;
+  reworkBudget?: TaskReworkBudgetView;
 }
 
 /**
@@ -457,6 +547,7 @@ export interface PluginContext {
   registerNotifier(notifier: Notifier): void;
   registerNotificationPolicy?(policy: NotificationPolicy): void;
   registerDecisionPolicy?(policy: DecisionPolicy): void;
+  registerContinuationExecutor?(executor: ContinuationExecutor): void;
 }
 
 export interface AxonPlugin {

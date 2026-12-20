@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { ChildPlanLimits, TaskReworkPolicy } from "../../sdk/index.js";
+import type { ChildPlanLimits, ContinuationRecovery, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
@@ -26,6 +26,9 @@ import type {
   SubscriptionRecord,
   TaskDecisionRecord,
   TaskDecisionStatus,
+  ContinuationCallRecord,
+  ContinuationProgressRecord,
+  ContinuationStore,
   TaskRecord,
   TaskReworkBinding,
   TaskReworkRebindRecord,
@@ -304,7 +307,43 @@ CREATE TABLE IF NOT EXISTS task_decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_decisions_task ON task_decisions(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS continuation_policies (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  policy_json TEXT NOT NULL,
+  clock_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_calls (
+  trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  root_task_id TEXT NOT NULL REFERENCES continuation_policies(task_id) ON DELETE CASCADE,
+  input_version INTEGER NOT NULL,
+  attempt_id TEXT NOT NULL,
+  snapshot_sha256 TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('reserved', 'returned', 'reconcile_pending', 'rejected')),
+  proposal_json TEXT,
+  expires_at_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_recovery (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  recovery_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_progress (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  progress_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_budget ON continuation_calls(root_task_id);
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_expiry ON continuation_calls(state, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_continuation_calls_snapshot ON continuation_calls(task_id, attempt_id, input_version, snapshot_sha256, state);
 `;
+
+const continuationColumns = `trigger_id AS triggerId, task_id AS taskId, root_task_id AS rootTaskId,
+  input_version AS inputVersion, attempt_id AS attemptId, snapshot_sha256 AS snapshotSha256,
+  state, proposal_json AS proposalJson, expires_at_ms AS expiresAtMs`;
 
 export class SqliteStore implements Store {
   private readonly db: Database.Database;
@@ -1200,7 +1239,93 @@ export class SqliteStore implements Store {
     return rows.map(mapNotification);
   }
 
+  readonly continuation: ContinuationStore = {
+    transaction: (fn) => this.db.transaction(fn).immediate(),
+    setContinuationPolicy: (taskId, policy: TaskContinuationPolicy) => {
+      this.db.prepare("INSERT INTO continuation_policies VALUES (?, ?, 0)").run(taskId, JSON.stringify(policy));
+    },
+    getContinuationPolicy: (taskId) => {
+      const row = this.db.prepare("SELECT policy_json FROM continuation_policies WHERE task_id = ?")
+        .get(taskId) as { policy_json: string } | undefined;
+      return row ? JSON.parse(row.policy_json) as TaskContinuationPolicy : undefined;
+    },
+    getContinuationClock: (taskId) =>
+      (this.db.prepare("SELECT clock_ms FROM continuation_policies WHERE task_id = ?")
+        .get(taskId) as { clock_ms: number } | undefined)?.clock_ms ?? 0,
+    observeContinuationClock: (taskId, observedMs) => {
+      this.db.prepare("UPDATE continuation_policies SET clock_ms = max(clock_ms, ?) WHERE task_id = ?")
+        .run(observedMs, taskId);
+    },
+    countContinuationCalls: (rootTaskId, state) =>
+      (this.db.prepare("SELECT count(*) AS n FROM continuation_calls WHERE root_task_id = ?" + (state ? " AND state = ?" : ""))
+        .get(...(state ? [rootTaskId, state] : [rootTaskId])) as { n: number }).n,
+    getContinuationCall: (triggerId) =>
+      this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE trigger_id = ?")
+        .get(triggerId) as ContinuationCallRecord | undefined,
+    findUnresolvedContinuation: (snapshot) => this.db.prepare(`
+      SELECT ${continuationColumns} FROM continuation_calls WHERE task_id = @taskId AND attempt_id = @attemptId
+        AND input_version = @inputVersion AND snapshot_sha256 = @snapshotSha256
+        AND (state IN ('reserved', 'reconcile_pending') OR
+          (state = 'returned' AND EXISTS (
+            SELECT 1 FROM task_triggers AS t WHERE t.trigger_id = continuation_calls.trigger_id AND t.status = 'PENDING'
+          ))) LIMIT 1
+    `).get(snapshot) as ContinuationCallRecord | undefined,
+    reserveContinuationCall: (call) => {
+      this.db.prepare(`INSERT INTO continuation_calls (
+        trigger_id, task_id, root_task_id, input_version, attempt_id, snapshot_sha256,
+        state, proposal_json, expires_at_ms
+      ) VALUES (@triggerId, @taskId, @rootTaskId, @inputVersion, @attemptId, @snapshotSha256,
+        @state, @proposalJson, @expiresAtMs)`).run(call);
+    },
+    markContinuationReturned: (triggerId, proposalJson) =>
+      this.db.prepare("UPDATE continuation_calls SET state = 'returned', proposal_json = ? WHERE trigger_id = ? AND state = 'reserved'")
+        .run(proposalJson, triggerId).changes === 1,
+    markContinuationReconcilePending: (triggerId) => {
+      this.db.prepare("UPDATE continuation_calls SET state = 'reconcile_pending' WHERE trigger_id = ? AND state = 'reserved'")
+        .run(triggerId);
+    },
+    markContinuationRejected: (triggerId) => {
+      this.db.prepare("UPDATE continuation_calls SET state = 'rejected' WHERE trigger_id = ? AND state = 'reserved'")
+        .run(triggerId);
+    },
+    listExpiredContinuationReservations: (nowMs) =>
+      this.db.prepare("SELECT " + continuationColumns + " FROM continuation_calls WHERE state = 'reserved' AND expires_at_ms <= ?")
+        .all(nowMs) as ContinuationCallRecord[],
+    getContinuationProgress: (taskId) => {
+      const row = this.db.prepare("SELECT progress_json FROM continuation_progress WHERE task_id = ?")
+        .get(taskId) as { progress_json: string } | undefined;
+      return row ? JSON.parse(row.progress_json) as ContinuationProgressRecord : undefined;
+    },
+    putContinuationProgress: (taskId, progress) => {
+      this.db.prepare(`
+        INSERT INTO continuation_progress (task_id, progress_json) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET progress_json = excluded.progress_json
+      `).run(taskId, JSON.stringify(progress));
+    },
+    getContinuationRecovery: (taskId) => {
+      const row = this.db.prepare("SELECT recovery_json FROM continuation_recovery WHERE task_id = ?")
+        .get(taskId) as { recovery_json: string } | undefined;
+      return row ? JSON.parse(row.recovery_json) as ContinuationRecovery : undefined;
+    },
+    putContinuationRecovery: (taskId, recovery) => {
+      this.db.prepare(`
+        INSERT INTO continuation_recovery (task_id, recovery_json) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET recovery_json = excluded.recovery_json
+      `).run(taskId, JSON.stringify(recovery));
+    },
+    clearContinuationRecovery: (taskId) => {
+      this.db.prepare("DELETE FROM continuation_recovery WHERE task_id = ?").run(taskId);
+    },
+  };
+
   // ── Decision Triggers, Timers & Audit ──────────────────────────────────────
+
+  getTriggerById(triggerId: string): TaskTriggerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM task_triggers WHERE trigger_id = ?")
+      .get(triggerId) as Record<string, unknown> | undefined;
+    return row ? mapTrigger(row) : undefined;
+  }
 
   getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined {
     const row = this.db
@@ -1339,6 +1464,13 @@ export class SqliteStore implements Store {
         r.error,
         r.createdAt,
       );
+  }
+
+  countAppliedReworks(taskId: string): number {
+    const row = this.db.prepare(
+      "SELECT count(*) AS count FROM task_decisions WHERE task_id = ? AND proposed_action = 'rework' AND status = 'applied'",
+    ).get(taskId) as { count: number };
+    return row.count;
   }
 
   listDecisionsByTask(taskId: string): TaskDecisionRecord[] {

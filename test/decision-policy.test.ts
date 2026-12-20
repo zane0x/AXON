@@ -766,3 +766,174 @@ describe("Issue #5: pluggable DecisionPolicy control loop", () => {
     }
   });
 });
+
+describe("budgeted autonomous rework", () => {
+  const proposal = (ctx: DecisionPolicyContext, key: string): DecisionProposal => ({
+    action: "rework",
+    expectedInputVersion: ctx.task.inputVersion,
+    idempotencyKey: key,
+    reason: "new review feedback",
+    reworkInstructions: "Collect independent evidence",
+  });
+
+  function workWithBudget(reworkPolicy: NonNullable<ReturnType<WorkPlugin["createInitialPlan"]>["reworkPolicy"]>): WorkPlugin {
+    const base = makeDeliveryWorkPlugin(() => false);
+    return {
+      ...base,
+      createInitialPlan(event) {
+        return { ...base.createInitialPlan(event), reworkPolicy };
+      },
+    };
+  }
+
+  it("keeps each goal's accepted reworks separate and durable across replay and restart", async () => {
+    const db = createTempDbPath("axon-budgeted-rework-");
+    let key = "first";
+    const policy: DecisionPolicy = {
+      name: "review-feedback",
+      matches: (ctx) => ctx.trigger.kind === "user_directive",
+      decide: (ctx) => proposal(ctx, key),
+    };
+    const opts = { dbPath: db.dbPath, policy, workPlugin: workWithBudget({ affinity: "none", maxReworks: 1 }) };
+    let env = await setupPolicyServer(opts);
+    const ask = (id: string) => env.router.appendUserInput(id, { content: "Review feedback", substantive: false });
+    try {
+      const makeGoal = async (reqId: string) => (await env.router.ingestEvent({
+        source: "test", kind: "feature_goal", payload: { reqId },
+      })).taskId!;
+      const a = await makeGoal("one");
+      const b = await makeGoal("two");
+      await ask(a);
+      await ask(a);
+      expect(env.store.listDecisionsByTask(a).map((x) => x.status)).toEqual(["applied", "duplicate"]);
+      expect(env.router.describeTaskRework(a).reworkBudget).toMatchObject({ used: 1, remaining: 0 });
+      expect(env.router.describeTaskRework(b).reworkBudget).toMatchObject({ used: 0, remaining: 1 });
+
+      await env.close();
+      env = await setupPolicyServer(opts);
+      key = "different-review";
+      await ask(a);
+      await ask(b);
+      expect(env.store.listDecisionsByTask(a).at(-1)).toMatchObject({
+        status: "rejected", reason: "rework_budget_exhausted",
+      });
+      expect(env.store.listDecisionsByTask(b).at(-1)).toMatchObject({ status: "applied" });
+      expect(env.router.describeTaskRework(a).reworkBudget?.used).toBe(1);
+    } finally {
+      await env.close();
+      db.cleanup();
+    }
+  });
+
+  it("applies one persisted trigger only once even if overlapping evaluations propose different keys", async () => {
+    const db = createTempDbPath("axon-rework-concurrent-");
+    const releases: (() => void)[] = [];
+    const policy: DecisionPolicy = {
+      name: "concurrent-review-feedback",
+      matches: (ctx) => ctx.trigger.kind === "user_directive",
+      async decide(ctx) {
+        const key = String(releases.length);
+        await new Promise<void>((resolve) => { releases.push(resolve); });
+        return { ...proposal(ctx, key), reworkInstructions: `candidate ${key}` };
+      },
+    };
+    const env = await setupPolicyServer({
+      dbPath: db.dbPath, policy, decisionTimeoutMs: 2000,
+      workPlugin: workWithBudget({ affinity: "none", maxReworks: 2 }),
+    });
+    try {
+      const { taskId } = await env.router.ingestEvent({
+        source: "test", kind: "feature_goal", payload: { reqId: "same-trigger" },
+      });
+      const first = env.router.appendUserInput(taskId!, { content: "Review feedback", substantive: false });
+      await waitUntil(() => releases.length === 1, 1000);
+      const trigger = env.store.listPendingTriggers().find((candidate) => candidate.taskId === taskId)!;
+      const second = env.router["evaluateAndApplyTrigger"](trigger);
+      await waitUntil(() => releases.length === 2, 1000);
+      releases.forEach((resolve) => resolve());
+      await Promise.all([first, second]);
+      expect(env.store.listDecisionsByTask(taskId!).filter((decision) => decision.status === "applied")).toHaveLength(1);
+      expect(env.router.describeTaskRework(taskId!).reworkBudget).toMatchObject({ used: 1, remaining: 1 });
+      expect(JSON.parse(env.store.getTask(taskId!)!.contextJson).reworkHistory).toHaveLength(1);
+    } finally {
+      releases.forEach((resolve) => resolve());
+      await env.close();
+      db.cleanup();
+    }
+  });
+
+  it("does not debit while the current execution outcome is unknown", async () => {
+    const db = createTempDbPath("axon-rework-unresolved-");
+    const env = await setupPolicyServer({
+      dbPath: db.dbPath,
+      policy: {
+        name: "requires-current-outcome",
+        matches: (ctx) => ctx.trigger.kind === "user_directive",
+        decide: (ctx) => proposal(ctx, "new-evidence"),
+      },
+      workPlugin: workWithBudget({ affinity: "none", maxReworks: 2 }),
+    });
+    try {
+      const { taskId } = await env.router.ingestEvent({
+        source: "test", kind: "feature_goal", payload: { reqId: "unresolved" },
+      });
+      const ask = () => env.router.appendUserInput(taskId!, { content: "Review feedback", substantive: false });
+      env.store.updateTask(taskId!, { status: "UNKNOWN" });
+      await ask();
+      expect(env.store.listDecisionsByTask(taskId!).at(-1)).toMatchObject({
+        status: "rejected", reason: "rework_execution_unresolved",
+      });
+      expect(env.router.describeTaskRework(taskId!).reworkBudget?.used).toBe(0);
+      // Simulate the store state after reconciliation determines the terminal result.
+      env.store.updateTask(taskId!, { status: "VERIFYING" });
+      await ask();
+      expect(env.store.listDecisionsByTask(taskId!).at(-1)).toMatchObject({ status: "applied" });
+      expect(env.router.describeTaskRework(taskId!).reworkBudget?.used).toBe(1);
+    } finally {
+      await env.close();
+      db.cleanup();
+    }
+  });
+
+  it("rechecks the exclusive deadline after an async decision and does not debit a blocked proposal", async () => {
+    const db = createTempDbPath("axon-rework-cutoff-");
+    let clock = Date.parse("2026-01-01T00:00:00Z");
+    const cutoff = new Date(clock + 1000).toISOString();
+    let release: (() => void) | undefined;
+    const policy: DecisionPolicy = {
+      name: "async-review-feedback",
+      matches: (ctx) => ctx.trigger.kind === "user_directive",
+      async decide(ctx) {
+        expect(ctx.reworkBudget?.blockers).toEqual([]);
+        expect(ctx.allowedActions).toContain("rework");
+        await new Promise<void>((resolve) => { release = resolve; });
+        return proposal(ctx, "after-cutoff");
+      },
+    };
+    const env = await setupPolicyServer({
+      dbPath: db.dbPath,
+      policy,
+      now: () => new Date(clock),
+      workPlugin: workWithBudget({ affinity: "none", maxReworks: 2, reworkBefore: cutoff }),
+    });
+    try {
+      const { taskId } = await env.router.ingestEvent({
+        source: "test", kind: "feature_goal", payload: { reqId: "clock" },
+      });
+      const pending = env.router.appendUserInput(taskId!, { content: "Review feedback", substantive: false });
+      await waitUntil(() => release !== undefined, 200);
+      clock += 1000;
+      release!();
+      await pending;
+      expect(env.store.listDecisionsByTask(taskId!).at(-1)).toMatchObject({
+        status: "rejected", reason: "rework_window_closed",
+      });
+      expect(env.router.describeTaskRework(taskId!).reworkBudget).toMatchObject({
+        used: 0, remaining: 2, blockers: ["rework_window_closed"],
+      });
+    } finally {
+      await env.close();
+      db.cleanup();
+    }
+  });
+});

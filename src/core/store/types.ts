@@ -14,6 +14,8 @@ import type {
   NotificationKind,
   RequiredWorkerCapabilities,
   TaskReworkPolicy,
+  TaskContinuationPolicy,
+  ContinuationRecovery,
   VerificationDecision,
 } from "../../sdk/index.js";
 
@@ -384,7 +386,51 @@ export interface TaskReworkRebindRecord {
   reboundAt: string;
 }
 
+export interface ContinuationCallRecord {
+  triggerId: string;
+  taskId: string;
+  rootTaskId: string;
+  inputVersion: number;
+  attemptId: string;
+  snapshotSha256: string;
+  state: "reserved" | "returned" | "reconcile_pending" | "rejected";
+  proposalJson: string | null;
+  expiresAtMs: number;
+}
+
+export interface ContinuationProgressRecord {
+  selected: string;
+  tried: string[];
+  seenKeys: string[];
+  progressFingerprint: string;
+  stalledReworks: number;
+  waiting: boolean;
+  localReworks?: Record<string, number>;
+}
+
+export interface ContinuationStore {
+  transaction<T>(fn: () => T): T;
+  setContinuationPolicy(taskId: string, policy: TaskContinuationPolicy): void;
+  getContinuationPolicy(taskId: string): TaskContinuationPolicy | undefined;
+  getContinuationClock(taskId: string): number;
+  observeContinuationClock(taskId: string, observedMs: number): void;
+  countContinuationCalls(rootTaskId: string, state?: ContinuationCallRecord["state"]): number;
+  getContinuationCall(triggerId: string): ContinuationCallRecord | undefined;
+  findUnresolvedContinuation(snapshot: Pick<ContinuationCallRecord, "taskId" | "attemptId" | "inputVersion" | "snapshotSha256">): ContinuationCallRecord | undefined;
+  reserveContinuationCall(call: ContinuationCallRecord): void;
+  markContinuationReturned(triggerId: string, proposalJson: string): boolean;
+  markContinuationReconcilePending(triggerId: string): void;
+  markContinuationRejected(triggerId: string): void;
+  listExpiredContinuationReservations(nowMs: number): ContinuationCallRecord[];
+  getContinuationProgress(taskId: string): ContinuationProgressRecord | undefined;
+  putContinuationProgress(taskId: string, progress: ContinuationProgressRecord): void;
+  getContinuationRecovery(taskId: string): ContinuationRecovery | undefined;
+  putContinuationRecovery(taskId: string, recovery: ContinuationRecovery): void;
+  clearContinuationRecovery(taskId: string): void;
+}
+
 export interface Store {
+  readonly continuation?: ContinuationStore;
   transaction<T>(fn: () => T): T;
   close(): void;
 
@@ -545,6 +591,7 @@ export interface Store {
 
   // Decision Triggers, Timers & Audit
   getTriggerByDedupKey(dedupKey: string): TaskTriggerRecord | undefined;
+  getTriggerById?(triggerId: string): TaskTriggerRecord | undefined;
   insertTrigger(record: TaskTriggerRecord): void;
   updateTriggerStatus(
     triggerId: string,
@@ -566,4 +613,5 @@ export interface Store {
   getDecisionByActionKey(actionKey: string): TaskDecisionRecord | undefined;
   insertDecision(record: TaskDecisionRecord): void;
   listDecisionsByTask(taskId: string): TaskDecisionRecord[];
+  countAppliedReworks?(taskId: string): number;
 }

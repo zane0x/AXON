@@ -356,3 +356,161 @@ By default (`reworkPolicy` omitted or `{ affinity: "none" }`), rework uses stand
 - If the pinned Worker is busy (`pinned_worker_busy`), offline (`pinned_worker_offline`), or missing required capabilities (`pinned_worker_incompatible`), Router keeps the task queued in `OPEN` (`dispatchWait`), consumes neither a start budget nor a concurrency slot, and does not spill over to another Worker. Once the pinned Worker becomes free, Router dispatches the pinned Attempt exactly once.
 - If task authorization or input constraints change while waiting (`pinned_rework_authorization_changed` or `pinned_rework_input_changed`), Router halts automatic dispatch until resolved.
 - When a pinned Worker is permanently unavailable or has lost local state, an operator can call `POST /api/v1/tasks/:taskId/rebind` (or `axon task rebind`) with CAS guards (`expectedInputVersion`, `expectedPriorAttemptId`) and `idempotencyKey` to either `release_worker_pin` (allowing fresh dispatch without `priorAttempt` on any eligible Worker) or `reconfirm_same_worker` (re-confirming revised input/constraints on the pinned Worker), subject to all existing approvals, revocations, child deadlines, and budgets.
+
+## Bound autonomous rework decisions
+
+A trusted WorkPlugin can opt into deterministic, per-goal rework ceilings
+through its initial TaskPlan:
+
+```typescript
+reworkPolicy: {
+  affinity: "none",
+  maxReworks: 2,
+  reworkBefore: "2026-03-01T01:00:00.000Z",
+}
+```
+
+Either ceiling can be omitted. `maxReworks` counts accepted `rework`
+proposals for that task ID, including across input revisions. A child
+inherits the parent's ceilings unless its own policy tightens them; each
+child has its own counter, not a share of a subtree pool. Use existing
+`childPlanLimits.maxStarts` when the entire subtree needs a shared dispatch
+budget. Legacy rework behavior is unchanged if neither ceiling is set.
+
+Duplicate, rejected and stale proposals do not consume the budget. Acceptance
+is persisted with the decision audit and goal transition in the same
+transaction. The exclusive cutoff is checked again when accepting an async
+proposal. This is a deadline for accepting new rework, not a cancellation or
+handoff deadline for already accepted work. Unknown execution or outstanding
+reconciliation blocks new budgeted rework without cancelling work in flight.
+Existing authorization, verification, child-plan limits and approval still
+apply. This does not budget model calls or general-purpose policy actions.
+
+Task inspection and the DecisionPolicy context expose `reworkBudget` with
+`used`, `remaining` (`null` if there is no count limit), the optional cutoff,
+and current budget blockers. A DecisionPolicy can use those blockers to wait,
+notify, or record a no-op; it cannot raise the limits through a proposal.
+
+## Budget decision calls for a goal tree
+
+A trusted root WorkPlugin can also set
+`continuation: { executor: "review-recovery", maxCalls: 4, decideBefore: "2026-03-01T01:00:00.000Z" }`
+on its initial TaskPlan, and register the named executor with
+`registerContinuationExecutor`. This is opt-in. It evaluates authoritative
+rejected/needs-review root results and existing independently accepted child
+review events, not generic heartbeat, timer or user directive events.
+Without `continuation`, the existing DecisionPolicy runs as before.
+
+Each executor gets a frozen view of the current task/result, independent
+verification reasons, and supported actions; it does not receive the Router,
+Worker, generic task context, approval credentials, or tools. Return a
+structured `rework` or `noop` with the expected input version. Rework is a
+proposal subject to the existing authorization, review, dispatch and rework
+budget checks; it cannot approve, verify, complete, or change task scope.
+An executor is a trusted plugin that must not have side effects. The limit
+counts AXON-mediated invocations, not hidden calls from arbitrary plugin code.
+
+The configured root and all its descendants share one lifetime call allowance;
+creating or revising child plans does not replenish it. An invocation is
+debited in SQLite before the callback receives its stable `requestId`.
+A saved proposal can be applied on recovery without executing the callback
+again. If a process stops after reservation and before recording a proposal,
+an outstanding invocation is not retried. After its invocation window it is
+marked as reconciliation pending with an audited indeterminate result; the
+reservation still counts. A separate review of the same task and result
+snapshot cannot start a second unresolved invocation. Task inspection includes
+the shared `continuationBudget` usage, deadline, and `reconcilePending` count.
+Persisted indeterminate calls are not silently reset or treated as finished.
+When a worker attempt is unknown, use the existing worker query/evidence
+reconciliation instead of requesting a new continuation.
+
+Both claim and apply check an exclusive deadline. Elapsed process time and a
+persisted observed-clock high-water prevent clock rollback reopening an
+observed expiry. Time spent offline relies on the host UTC clock. The executor
+is not called for unresolved, stale, approval-blocked, or exhausted
+continuation work, and an async proposal cannot apply against replaced
+verification evidence. This does not add a Goal Owner runtime or an arbiter.
+
+### Strategy switching and stalled work
+
+To enable bounded strategy choice, add a trusted configuration like:
+
+```typescript
+strategy: {
+  initial: "collect",
+  allowed: ["collect", "cross-check"],
+  maxStalledReworks: 2,
+}
+```
+
+This lives inside the existing `continuation` TaskPlan policy, not a Worker
+result, review comment, or executor proposal. The read-only executor may
+supply `strategyId` on rework to choose the current strategy or switch to an
+untried allowlisted strategy. The strategy is only a label for the way
+existing rework is performed, not a credential, phase, tool grant, or
+verification. Its choice appears in the durable rework audit, and selection
+and the existing task update commit together. Children inherit the
+allowlist and the shared call/deadline ceilings; their strategy histories
+and stalled counts are separate.
+
+Independent WorkPlugin verifiers may return
+`continuationProgress: { evidenceKeys: ["ci:accepted-run"], findingKeys: ["failure:stale-input"] }`
+on a rejected or needs-review result. These are compact stable semantic IDs
+for evidence the verifier accepted or findings it independently established.
+Do not encode timestamps, worker attempt IDs, raw text, or arbitrary
+summaries. Without this field, progress is conservatively unchanged. Worker
+conclusions, event IDs, elapsed time, revisions, and changing strategies
+alone never renew the allowance. Keys already observed for the goal do not
+renew it if they disappear and return. An explicit root result re-verification
+can wake a stalled goal only if it independently adds a previously unseen key.
+The exact persisted result and verification are bound to that wake; reordering
+or repeating the same checks creates no new call. Child results keep their
+existing independent review event mechanism.
+
+The Router checks the bound before invoking the executor and checks again
+before applying a proposal. A newly observed verifier key starts a fresh
+stall window; reworks without such a key spend one stalled round. At the
+configured bound, the Router audits the stall without another call or
+dispatch. An explicit no-op also waits for new verified progress without
+arming a timer. The overall root call allowance, deadline, independent
+verification, approvals, and unknown-execution reconciliation still apply.
+Without the optional strategy configuration, the prior continuation
+behavior is unchanged.
+
+### Local rounds and recovery advice
+
+Optionally set a positive `strategy.maxLocalReworks` to cap the accepted rework rounds
+for each allowed strategy **within each goal's verified-progress window**.
+Omitting it keeps the earlier behavior. This cap is distinct from the total
+`reworkPolicy.maxReworks`, the root tree's `continuation.maxCalls` and
+deadline, and the goal's `maxStalledReworks`. A stall bound that has already
+run out remains a stop, not permission to try another strategy.
+
+For example, give `collect` and `cross-check` a local cap of one each and
+set a higher total limit. If one `collect` round is insufficient and the
+total limits and approvals permit more work, the executor receives
+`available: ["cross-check"]`. It can suggest an explicit switch with
+read-only rework instructions to supplement evidence, or return a no-op to
+wait. Returning rework without an explicit eligible strategy does not
+switch automatically. When neither is eligible, no extra call is reserved.
+A switch and its existing rework action debit the existing total and one
+local round atomically. Verified new evidence can reset the local counters;
+attempt replay, restarts, and switching never do, and no action refunds
+total rounds or calls.
+
+Task inspection exposes local counters in `continuationBudget.strategy`
+and, when work stops or waits, a structured `continuationBudget.recovery`.
+This is durable, inspectable advice, not an auto-dispatched action or alert:
+
+| Recovery action | Meaning |
+| --- | --- |
+| `await_verified_progress` | Explicit no-op, stall, or no eligible strategy. For a root, genuinely new independent evidence can wake via existing reverification; a child still uses accepted independent review. No retry timer is created. |
+| `review_goal` | A total budget or deadline has stopped this goal. Review whether to leave it stopped or authorize separate work. No limit is raised in place. |
+| `reconcile_worker_execution` | Inspect the referenced attempt through the existing worker query/evidence reconciliation path; do not launch a replacement blindly. |
+| `inspect_indeterminate_call` | The referenced executor invocation is unresolved; inspecting it does not repeat it or mark it complete. |
+| `review_existing_permissions` | Check the existing approval or permission gate; the continuation executor cannot authorize or change it. |
+
+Only a currently applicable recovery is surfaced. It is replaced by a later
+authoritative disposition, and accepted rework clears it. This path creates
+no user notification, parent/owner arbitration, additional permission, or
+quota expansion.
