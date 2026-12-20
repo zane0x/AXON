@@ -148,6 +148,8 @@ export interface WorkPlugin {
     ctx: WorkPluginContext,
     result: AttemptResultPayload,
     taskInputVersion: number,
+    /** A worker-ingress verification may time out. Cancel outstanding checks when signaled. */
+    signal?: AbortSignal,
   ): VerificationDecision | Promise<VerificationDecision>;
 }
 

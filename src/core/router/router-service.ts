@@ -212,6 +212,22 @@ export class RouterConflictError extends Error {
   }
 }
 
+/** Retryable result-verification pressure. Do not acknowledge an uncommitted result. */
+export class RouterResultVerificationUnavailableError extends Error {
+  constructor() {
+    super("result verification temporarily unavailable");
+    this.name = "RouterResultVerificationUnavailableError";
+  }
+}
+
+interface WorkerResultGate {
+  readonly done: Promise<void>;
+  waiters: number;
+  retryableFailure?: RouterResultVerificationUnavailableError;
+}
+
+const maxWorkerResultWaiters = 8;
+
 export interface WorkerTransport {
   send(workerId: string, message: RouterToWorkerMessage): boolean;
 }
@@ -225,6 +241,7 @@ export interface RouterServiceOptions {
   progressStallTimeoutMs?: number;
   reconcileTimeoutMs?: number;
   decisionTimeoutMs?: number;
+  workerResultVerificationTimeoutMs?: number;
   serverInstanceId?: string;
   now?: () => Date;
 }
@@ -369,6 +386,8 @@ export class RouterService {
     version: number; expiresAt: number; resources: Set<string>;
   }>();
   private readonly inFlightEvents = new Map<string, Promise<IngestEventResult>>();
+  private readonly workerResultGates = new Map<string, WorkerResultGate>();
+  private readonly workerResultVerificationTimeoutMs: number;
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
@@ -384,6 +403,11 @@ export class RouterService {
     this.progressStallTimeoutMs = opts.progressStallTimeoutMs ?? 60000;
     this.reconcileTimeoutMs = opts.reconcileTimeoutMs ?? 30000;
     this.decisionTimeoutMs = opts.decisionTimeoutMs ?? 5000;
+    const resultTimeout = opts.workerResultVerificationTimeoutMs ?? 60_000;
+    if (!Number.isFinite(resultTimeout) || resultTimeout < 1 || resultTimeout > 2_147_483_647) {
+      throw new RangeError("workerResultVerificationTimeoutMs must be between 1 and 2147483647");
+    }
+    this.workerResultVerificationTimeoutMs = resultTimeout;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
     // Use a monotonic clock in production: NTP adjustments cannot revive leases.
@@ -2816,6 +2840,7 @@ export class RouterService {
       targetMessageId: msg.messageId, stage, ...(detail ? { detail } : {}),
     });
     const query = msg.type === "attempt.query_response" ? msg : null;
+    const canonicalResultId = query ? query.resultMessageId : msg.messageId;
     const settleQueryTx = () => {
       if (!query) return;
       const row = this.store.getMessage(query.inReplyTo);
@@ -2848,7 +2873,6 @@ export class RouterService {
         return { ack: ack("rejected", detail) };
       }
 
-      const canonicalResultId = query ? query.resultMessageId : msg.messageId;
       const alreadyRecorded =
         this.classifyByResultIdentityTx(
           workerId,
@@ -2873,31 +2897,39 @@ export class RouterService {
       return { att, task };
     };
 
-    const pre = this.store.transaction(readResultTargetTx);
-    if (pre.ack) return pre.ack;
-    const decision = await this.evaluateVerification(pre.task, payload);
+    // The Worker can replay a pending query response before the first async verifier
+    // commits. Serialize only reports that claim the same result identity. A
+    // distinct result (including a legacy query without a canonical ID) keeps
+    // the existing race semantics; the transaction still rechecks durable state.
+    const gateKey = JSON.stringify([workerId, msg.attemptId, canonicalResultId ?? msg.messageId]);
+    const committed = await this.withWorkerResultGate(gateKey, async () => {
+      const pre = this.store.transaction(readResultTargetTx);
+      if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
+      const { verdict: decision, assertBeforeDeadline } = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
 
-    const committed = this.store.transaction(() => {
-      // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
-      const current = readResultTargetTx();
-      if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
-      const { att, task } = current;
-      this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
-      if (query) {
-        settleQueryTx();
-        this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
-      }
-      const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
-      const updatedTask = this.store.getTask(task.taskId)!;
-      const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
-        ? this.enqueueTriggerTx(
-          task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
-          payload.conclusion, {
-            attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
-            verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
-          }, now,
-        ) : null;
-      return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+      return this.store.transaction(() => {
+        // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
+        const current = readResultTargetTx();
+        if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
+        assertBeforeDeadline();
+        const { att, task } = current;
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
+        if (query) {
+          settleQueryTx();
+          this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
+        }
+        const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
+        const updatedTask = this.store.getTask(task.taskId)!;
+        const trigger = updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
+          ? this.enqueueTriggerTx(
+            task.taskId, "worker_result", `result_trig:${att.attemptId}:v${payload.inputVersion}`,
+            payload.conclusion, {
+              attemptId: att.attemptId, inputVersion: payload.inputVersion, phase: att.phase,
+              verificationStatus: decision.status, unresolvedCount: payload.unresolved.length,
+            }, now,
+          ) : null;
+        return { ack: ack("processed"), trigger, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
+      });
     });
 
     if (committed.ack.stage !== "processed") return committed.ack;
@@ -2907,9 +2939,73 @@ export class RouterService {
     return committed.ack;
   }
 
+  private async withWorkerResultGate<T>(key: string, process: () => Promise<T>): Promise<T> {
+    while (true) {
+      const current = this.workerResultGates.get(key);
+      if (!current) break;
+      if (current.waiters >= maxWorkerResultWaiters) throw new RouterResultVerificationUnavailableError();
+      current.waiters++;
+      try {
+        await current.done;
+      } finally {
+        current.waiters--;
+      }
+      // The caller should retry on a fresh transport delivery rather than starting
+      // a fresh verification for every replay that was queued behind a timeout.
+      if (current.retryableFailure) throw current.retryableFailure;
+    }
+
+    let release!: () => void;
+    const gate: WorkerResultGate = { done: new Promise<void>((resolve) => { release = resolve; }), waiters: 0 };
+    this.workerResultGates.set(key, gate);
+    try {
+      return await process();
+    } catch (error) {
+      if (error instanceof RouterResultVerificationUnavailableError) gate.retryableFailure = error;
+      throw error;
+    } finally {
+      this.workerResultGates.delete(key);
+      release();
+    }
+  }
+
+  private async verifyWorkerResultWithinDeadline(task: TaskRecord, payload: AttemptResultPayload) {
+    const controller = new AbortController();
+    const startedAt = performance.now();
+    const assertBeforeDeadline = () => {
+      if (performance.now() - startedAt >= this.workerResultVerificationTimeoutMs) {
+        controller.abort();
+        throw new RouterResultVerificationUnavailableError();
+      }
+    };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          reject(new RouterResultVerificationUnavailableError());
+          controller.abort();
+        }, this.workerResultVerificationTimeoutMs);
+      });
+      // Only the winning verdict returns to the commit path. A plugin ignoring
+      // cancellation can settle late, but its verdict will never be used.
+      const verdict = await Promise.race([deadline, this.evaluateVerification(task, payload, controller.signal)]);
+      // Verifier resolution can run ahead of an overdue timer after an event-loop
+      // stall. Reject by elapsed monotonic time even if the timer did not fire.
+      assertBeforeDeadline();
+      return { verdict, assertBeforeDeadline };
+    } catch (error) {
+      // A late verifier exception is also transient, not a terminal rejection.
+      assertBeforeDeadline();
+      throw error;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  }
+
   private async evaluateVerification(
     task: TaskRecord,
     result: AttemptResultPayload,
+    signal?: AbortSignal,
   ): Promise<VerificationDecision> {
     // Hard stale-input gate enforced by Router regardless of plugin implementation
     if (result.inputVersion < task.inputVersion) {
@@ -2942,7 +3038,7 @@ export class RouterService {
     }
 
     const ctx = this.buildWorkPluginContext(task);
-    const decision = await plugin.verifyResult(ctx, result, task.inputVersion);
+    const decision = await plugin.verifyResult(ctx, result, task.inputVersion, signal);
     if (result.inputVersion < task.inputVersion && decision.status === "verified") {
       return {
         status: "stale",

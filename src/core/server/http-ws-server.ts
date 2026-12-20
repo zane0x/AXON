@@ -24,6 +24,7 @@ import {
   RouterAuthError,
   RouterConflictError,
   RouterNotFoundError,
+  RouterResultVerificationUnavailableError,
   type RegisterWorkerOutcome,
   type RouterService,
   newId,
@@ -348,6 +349,12 @@ export class HttpWsServer {
         ws.send(JSON.stringify(outcome));
       }
     } catch (err) {
+      if (ws.readyState === WebSocket.OPEN && err instanceof RouterResultVerificationUnavailableError) {
+        // The Worker SDK removes an envelope after any ACK, including rejected.
+        // Close without acknowledging so durable replay keeps the original result.
+        ws.close(1013, "retry result verification");
+        return;
+      }
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({
@@ -702,6 +709,8 @@ export class HttpWsServer {
         sendJson(res, 404, { error: err.message });
       } else if (err instanceof RouterConflictError) {
         sendJson(res, 409, { error: err.message });
+      } else if (err instanceof RouterResultVerificationUnavailableError) {
+        sendJson(res, 503, { error: err.message });
       } else {
         sendJson(res, 500, {
           error: err instanceof Error ? err.message : String(err),
