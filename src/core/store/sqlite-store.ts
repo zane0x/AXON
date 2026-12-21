@@ -349,6 +349,10 @@ CREATE TABLE IF NOT EXISTS goal_owner_bindings (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
   binding_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS goal_deferred_verification (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  record_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS goal_review_cases (
   trigger_id TEXT PRIMARY KEY REFERENCES task_triggers(trigger_id) ON DELETE CASCADE,
   task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
@@ -1362,6 +1366,16 @@ export class SqliteStore implements Store {
   }
 
   readonly goalOwners: GoalOwnerStore = {
+    getDeferredVerification: (attemptId) => {
+      const row = this.db.prepare("SELECT record_json FROM goal_deferred_verification WHERE attempt_id = ?")
+        .get(attemptId) as { record_json: string } | undefined;
+      return row ? JSON.parse(row.record_json) : undefined;
+    },
+    putDeferredVerification: (attemptId, record) => {
+      this.db.prepare(`INSERT INTO goal_deferred_verification VALUES (?, ?)
+        ON CONFLICT(attempt_id) DO UPDATE SET record_json = excluded.record_json`)
+        .run(attemptId, JSON.stringify(record));
+    },
     authorityRevision: (taskId) => (this.db.prepare("SELECT revision FROM goal_owner_authority WHERE task_id = ?")
       .get(taskId) as { revision: number } | undefined)?.revision ?? 0,
     advanceAuthorityRevision: (taskId) => {

@@ -536,7 +536,15 @@ export interface GoalParentNativeHandoffRecord extends GoalParentNativeHandoffSu
   factDigest: string;
 }
 
+/** Internal durable proof only; not projected into generic notification/journal records. */
+export interface DeferredGoalVerification {
+  snapshot: string;
+  final: "verified" | "rejected" | null;
+}
+
 export interface GoalOwnerStore {
+  getDeferredVerification?(attemptId: string): DeferredGoalVerification | undefined;
+  putDeferredVerification?(attemptId: string, record: DeferredGoalVerification): void;
   authorityRevision(taskId: string): number;
   advanceAuthorityRevision(taskId: string): void;
   setBinding(taskId: string, owner: GoalOwnerRecord): void;
