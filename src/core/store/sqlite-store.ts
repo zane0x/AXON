@@ -1,3 +1,4 @@
+import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -264,6 +265,14 @@ CREATE TABLE IF NOT EXISTS machine_results (
   verification_status TEXT NOT NULL CHECK (verification_status IN ('verified', 'needs_review', 'rejected')),
   recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS scoped_goal_inputs (
+  id TEXT PRIMARY KEY, outbound_id TEXT UNIQUE REFERENCES messages(message_id), attempt_id TEXT NOT NULL,
+  version INTEGER NOT NULL, active INTEGER NOT NULL, expires_at TEXT NOT NULL,
+  exposed INTEGER NOT NULL DEFAULT 0, accepted INTEGER NOT NULL DEFAULT 0, record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scoped_input_attempt ON scoped_goal_inputs(attempt_id,version);
+CREATE INDEX IF NOT EXISTS scoped_input_expiry ON scoped_goal_inputs(expires_at) WHERE active = 1;
 
 CREATE TABLE IF NOT EXISTS notifications (
   notification_id TEXT PRIMARY KEY,
@@ -1082,6 +1091,33 @@ export class SqliteStore implements Store {
       active: Boolean(row.active),
       createdAt: String(row.created_at),
     }));
+  }
+
+  readonly scopedInputs: ScopedInputStore = {
+    byId: id => this.readScopedInput("id", id),
+    byOutbound: id => this.readScopedInput("outbound_id", id),
+    count: () => (this.db.prepare("SELECT count(*) AS n FROM scoped_goal_inputs").get() as {n:number}).n,
+    insert: r => { this.db.prepare("INSERT INTO scoped_goal_inputs(id,outbound_id,attempt_id,version,active,expires_at,record_json) VALUES(?,?,?,?,?,?,?)")
+      .run(r.id, r.outboundId, r.authority.attemptId, r.version, Number(r.content !== null), r.authority.expiresAt, JSON.stringify(r)); },
+    activeForAttempt: attempt => (this.db.prepare("SELECT record_json FROM scoped_goal_inputs WHERE attempt_id = ? AND active = 1")
+      .all(attempt) as {record_json:string}[]).map(row => JSON.parse(row.record_json) as ScopedInputReceipt),
+    expired: now => (this.db.prepare("SELECT record_json FROM scoped_goal_inputs WHERE active = 1 AND expires_at <= ? ORDER BY expires_at LIMIT 128")
+      .all(now) as {record_json:string}[]).map(row => JSON.parse(row.record_json) as ScopedInputReceipt),
+    proposedVersion: (attempt, version) => !!this.db.prepare(
+      "SELECT 1 FROM scoped_goal_inputs WHERE attempt_id = ? AND version = ? AND outbound_id IS NOT NULL LIMIT 1").get(attempt, version),
+    redact: (r, accepted=false) => { this.db.prepare(
+      "UPDATE scoped_goal_inputs SET active = 0, accepted = MAX(accepted, ?), record_json = ? WHERE id = ?")
+      .run(Number(accepted),JSON.stringify({...r,content:null}),r.id); },
+    markExposed: id => { this.db.prepare(
+      "UPDATE scoped_goal_inputs SET exposed = 1 WHERE id = ? AND exposed = 0 AND active = 1").run(id); },
+    quarantined: attempt => !!this.db.prepare(
+      "SELECT 1 FROM scoped_goal_inputs WHERE attempt_id = ? AND exposed = 1 AND accepted = 0 LIMIT 1").get(attempt),
+  };
+
+  private readScopedInput(column: "id" | "outbound_id", id: string): ScopedInputReceipt | undefined {
+    const row = this.db.prepare(`SELECT record_json FROM scoped_goal_inputs WHERE ${column} = ?`)
+      .get(id) as {record_json: string} | undefined;
+    return row ? JSON.parse(row.record_json) as ScopedInputReceipt : undefined;
   }
 
   // ── Messages ───────────────────────────────────────────────────────────────

@@ -11,3 +11,4 @@ export function definePlugin(plugin: AxonPlugin): AxonPlugin {
 
 export * from "./conversation.js";
 export { SqliteConversationJournal } from "./conversation-journal.js";
+export * from "./scoped-input-adapter.js";

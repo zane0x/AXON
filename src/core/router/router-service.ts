@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { ScopedGoalInput, ScopedGoalInputAuthority, ScopedGoalInputPolicy, ScopedGoalInputResult, ScopedInputReceipt } from "./conversation-input.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -330,6 +331,7 @@ const ContinuationProposalSchema = z.discriminatedUnion("action", [
 ]);
 
 export interface RouterServiceOptions {
+  scopedGoalInput?: ScopedGoalInputPolicy;
   store: Store;
   plugins: PluginRegistry;
   /** Host opt-in for the local machine result metadata journal. */
@@ -478,6 +480,7 @@ export class RouterService {
   readonly decisionTimeoutMs: number;
 
   private readonly recordMachineResults: boolean;
+  private readonly scopedGoalInput?: ScopedGoalInputPolicy;
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly dynamicNowMs: () => number;
@@ -499,6 +502,8 @@ export class RouterService {
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
+    this.scopedGoalInput = opts.scopedGoalInput;
+    if (this.scopedGoalInput && !opts.store.scopedInputs) throw new Error("Scoped goal input requires transactional receipts");
     this.recordMachineResults = opts.recordMachineResults === true;
     if (this.recordMachineResults && !this.store.machineResults) {
       throw new Error("recordMachineResults requires a store with a durable machine-result journal");
@@ -1697,6 +1702,7 @@ export class RouterService {
           }
         }
         if (row.msgType === "attempt.append_input" && row.taskId) {
+          if (!this.scopedInputMayExpose(row.messageId, workerId)) continue;
           const slot = this.store.getChildSlot(row.taskId);
           if (slot && !this.childParentIsCurrent(slot)) continue;
         }
@@ -1749,6 +1755,11 @@ export class RouterService {
         }
       });
     }
+    response.pendingMessages = this.store.transaction(() => response.pendingMessages.flatMap<RouterToWorkerMessage>(msg => {
+      if (msg.type !== "attempt.append_input") return [msg];
+      const envelope = this.scopedInputEnvelope(msg,workerId);
+      return envelope ? [envelope] : [];
+    }));
     return response;
   }
 
@@ -2001,6 +2012,7 @@ export class RouterService {
   ): Promise<RouterMessageAck | RegisterWorkerOutcome> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
+    const scopedAck = msg.type === "message.ack" && !!this.store.scopedInputs?.byOutbound(msg.targetMessageId);
 
     if (msg.type === "worker.dynamic_resources") {
       const ack = (stage: RouterMessageAck["stage"], detail?: string): RouterMessageAck => ({
@@ -2179,6 +2191,13 @@ export class RouterService {
         }
       }
 
+      if (msg.type === "message.ack" && scopedAck) {
+        const receipt = this.store.scopedInputs?.byOutbound(msg.targetMessageId);
+        if (receipt?.authority.workerId === workerId && msg.attemptId === receipt.authority.attemptId &&
+            msg.inputVersion === receipt.version && this.scopedInputCurrent(receipt,true)) {
+          throw new RouterResultVerificationUnavailableError();
+        }
+      }
       // Skip persisting noisy heartbeats into messages table while still processing them
       if (
         !(msg.type === "attempt.status" && msg.kind === "heartbeat")
@@ -2211,7 +2230,7 @@ export class RouterService {
         return { messageId: newId("msg"), timestamp: now, type: "message.ack",
           targetMessageId: msg.messageId, stage: "rejected", detail };
       }
-      const childBefore = msg.type === "attempt.status" && msg.kind === "heartbeat"
+      const childBefore = scopedAck || (msg.type === "attempt.status" && msg.kind === "heartbeat")
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
         case "attempt.accept":
@@ -2258,8 +2277,10 @@ export class RouterService {
       };
     });
 
-    await this.flushPendingNotifications();
-    this.schedulePendingTasks();
+    if (!scopedAck) {
+      await this.flushPendingNotifications();
+      this.schedulePendingTasks();
+    }
     return ack;
   }
 
@@ -2560,6 +2581,7 @@ export class RouterService {
     }
     const req: PendingInputRequest = {
       requestId: msg.requestId,
+      requestMessageId: msg.messageId,
       attemptId: msg.attemptId,
       kind: msg.kind,
       prompt: msg.prompt,
@@ -2892,6 +2914,11 @@ export class RouterService {
     if (!outbound || outbound.workerId !== workerId) {
       return;
     }
+    const scoped = this.store.scopedInputs?.byOutbound(outbound.messageId);
+    if (scoped) {
+      this.applyScopedInputAckTx(scoped,outbound,workerId,msg,now);
+      return;
+    }
     this.store.updateMessageDelivery(
       outbound.messageId,
       msg.stage,
@@ -3093,6 +3120,12 @@ export class RouterService {
       }
 
       if (this.ownerReworkUnexposed(att)) return { ack: ack("rejected", "owner rework was not handed off") };
+      if (this.store.scopedInputs?.quarantined(att.attemptId)) {
+        return {ack:ack("rejected","scoped input outcome is unconfirmed; exact accepted input or explicit reconciliation required")};
+      }
+      if (payload.inputVersion > task.inputVersion && this.store.scopedInputs?.proposedVersion(att.attemptId,payload.inputVersion)) {
+        return {ack:ack("rejected","scoped input version has not been accepted")};
+      }
 
       const alreadyRecorded =
         this.classifyByResultIdentityTx(
@@ -3573,6 +3606,205 @@ export class RouterService {
   }
 
   // ── Operator / Control Actions ─────────────────────────────────────────────
+
+  /** Embedding only: never call with identity supplied by a request or model. */
+  appendScopedGoalInput(input: ScopedGoalInput): ScopedGoalInputResult {
+    if (!this.scopedGoalInput || !this.store.scopedInputs) return {status:"disabled"};
+    const id = (value: unknown): value is string => typeof value === "string" &&
+      value.length > 0 && value.length <= 160 && !/[\p{C}\s]/u.test(value);
+    if (!input || ![input.actorId,input.conversationId,input.messageId,input.taskId,input.attemptId,input.workerId].every(id) ||
+        typeof input.executionHandle !== "string" || !input.executionHandle || input.executionHandle.length > 1024 ||
+        !id(input.expiresAt) || !Number.isFinite(Date.parse(input.expiresAt)) ||
+        (input.child !== undefined && (!input.child || !id(input.child.parentTaskId) || !id(input.child.childKey) ||
+          !Number.isSafeInteger(input.child.parentInputVersion) || input.child.parentInputVersion < 1)) ||
+        !Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1 || typeof input.content !== "string" ||
+        !input.content.trim() || input.content.length > 4000 || !input.action ||
+        (input.action.kind !== "revision" && (input.action.kind !== "clarification" || !id(input.action.requestId) ||
+          !id(input.action.requestedAt) || !id(input.action.requestMessageId) || !Number.isFinite(Date.parse(input.action.requestedAt))))) return {status:"invalid"};
+
+    const authority = Object.freeze({
+      actorId:input.actorId, conversationId:input.conversationId, taskId:input.taskId,
+      expectedVersion:input.expectedVersion, attemptId:input.attemptId, workerId:input.workerId,
+      executionHandle:input.executionHandle, expiresAt:new Date(input.expiresAt).toISOString(),
+      ...(input.child ? {child:Object.freeze({parentTaskId:input.child.parentTaskId,
+        parentInputVersion:input.child.parentInputVersion,childKey:input.child.childKey})} : {}),
+      action:Object.freeze(input.action.kind === "revision" ? {kind:"revision" as const} :
+        {kind:"clarification" as const,requestId:input.action.requestId,requestedAt:input.action.requestedAt,requestMessageId:input.action.requestMessageId}),
+    });
+    const hash = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const key = hash(["axon.scoped_input.v1",authority.actorId,authority.conversationId,input.messageId]);
+    const content = input.content.replace(/\r\n?/g, "\n").normalize("NFC").trim();
+    if (content.length > 4000) return {status:"invalid"};
+    const fingerprint = hash([authority,content]);
+    const store = this.store.scopedInputs;
+    let pending: AttemptAppendInputMessage | null = null;
+    const result = this.store.transaction((): ScopedGoalInputResult => {
+      if (!this.scopedInputAllowed(authority)) return {status:"denied"};
+      const previous = store.byId(key);
+      if (previous) return previous.fingerprint === fingerprint
+        ? this.scopedInputOutcome(previous, true) : {status:"conflict"};
+      const expiry = Date.parse(authority.expiresAt), nowMs = this.nowFn().getTime();
+      if (expiry <= nowMs || expiry - nowMs > 300_000) return {status:"stale"};
+      if (store.count() >= 100_000) return {status:"capacity"};
+      const task = this.store.getTask(authority.taskId), attempt = this.store.getAttempt(authority.attemptId);
+      const question = safeParseJson<PendingInputRequest | null>(task?.pendingInputRequestJson ?? null, null);
+      const action = authority.action;
+      if (!task || !attempt || task.activeAttemptId !== attempt.attemptId || attempt.taskId !== task.taskId ||
+          task.inputVersion !== authority.expectedVersion || attempt.workerId !== authority.workerId ||
+          attempt.executionHandle !== authority.executionHandle || attempt.phase !== task.phase ||
+          attempt.dispatchedInputVersion !== task.inputVersion || attempt.acceptedInputVersion !== task.inputVersion ||
+          !this.scopedInputChildCurrent(authority,task)) return {status:"stale"};
+      if (action.kind === "clarification" ?
+          task.status !== "WAITING_INPUT" || attempt.status !== "WAITING_INPUT" ||
+          question?.kind !== "clarification" || question.attemptId !== attempt.attemptId ||
+          question.requestId !== action.requestId || question.requestedAt !== action.requestedAt ||
+          question.requestMessageId !== action.requestMessageId :
+          task.status !== "RUNNING" || attempt.status !== "RUNNING" || !!question ||
+          task.inputVersion >= Number.MAX_SAFE_INTEGER) return {status:"stale"};
+
+      if (store.quarantined(attempt.attemptId)) return {status:"conflict"};
+      for (const queued of store.activeForAttempt(attempt.attemptId)) {
+        if (this.scopedInputCurrent(queued)) return {status:"conflict"};
+        this.retireScopedInput(queued);
+      }
+      const worker = this.store.getWorker(attempt.workerId);
+      const caps = safeParseJson<WorkerCapabilities | null>(worker?.capabilitiesJson ?? null, null);
+      const record: ScopedInputReceipt = {id:key,fingerprint,authority,outboundId:null,version:task.inputVersion,content:null};
+      if (caps?.supportsAppendInput === true) {
+        record.version += Number(action.kind === "revision");
+        const now = this.nowIso();
+        const outbound: AttemptAppendInputMessage = {
+          type:"attempt.append_input",messageId:newId("msg"),timestamp:now,taskId:task.taskId,attemptId:attempt.attemptId,
+          inputVersion:record.version,content:"",substantive:action.kind === "revision",
+          ...(action.kind === "clarification" ? {inReplyToRequestId:action.requestId} : {}),
+        };
+        // Ordinary task/message inspectors never see scoped text. Only eligible Worker egress hydrates it.
+        this.insertOutboundMessageTx(attempt.workerId,task.taskId,attempt.attemptId,outbound,"pending",now);
+        record.outboundId = outbound.messageId;
+        record.content = content;
+        pending = outbound;
+      }
+      store.insert(record);
+      return this.scopedInputOutcome(record,false);
+    });
+    if (pending && result.status === "recorded" && this.trySendOutbound(authority.workerId,pending)) {
+      return {...result,stage:"sent"};
+    }
+    return result;
+  }
+
+  readScopedGoalInputReceipt(actorId: string, conversationId: string, receiptId: string): ScopedGoalInputResult {
+    if (!this.scopedGoalInput || !this.store.scopedInputs) return {status:"disabled"};
+    if (typeof receiptId !== "string" || !/^[a-f0-9]{64}(?![\s\S])/.test(receiptId)) return {status:"denied"};
+    return this.store.transaction(() => {
+      const receipt = this.store.scopedInputs!.byId(receiptId);
+      if (!receipt || receipt.authority.actorId !== actorId || receipt.authority.conversationId !== conversationId ||
+          !this.scopedInputAllowed(receipt.authority)) return {status:"denied"};
+      return this.scopedInputOutcome(receipt, false);
+    });
+  }
+
+  private scopedInputAllowed(authority: ScopedGoalInputAuthority): boolean {
+    try {
+      const decision: unknown = this.scopedGoalInput?.authorize(authority);
+      if (decision instanceof Promise) void decision.catch(() => undefined);
+      return decision === true;
+    } catch { return false; }
+  }
+
+  private scopedInputOutcome(receipt: ScopedInputReceipt, duplicate: boolean): ScopedGoalInputResult {
+    const outbound = receipt.outboundId ? this.store.getMessage(receipt.outboundId) : undefined;
+    const stage = !receipt.outboundId ? "unsupported" : !outbound ||
+      outbound.detail === "scoped_input_retired" || outbound.deliveryState === "duplicate" ? "retired" : outbound.deliveryState;
+    return {status:"recorded",receiptId:receipt.id,inputVersion:receipt.version,stage,duplicate};
+  }
+
+  private scopedInputChildCurrent(binding: ScopedGoalInputAuthority, task: TaskRecord): boolean {
+    if (this.isPlanningNode(task.taskId) || this.store.getChildPlan(task.taskId,task.inputVersion)) return false;
+    const slot = this.store.getChildSlot(task.taskId);
+    if (!slot) return binding.child === undefined;
+    const child = binding.child;
+    if (!child || binding.action.kind !== "clarification" || child.parentTaskId !== slot.parentTaskId ||
+        child.parentInputVersion !== slot.parentInputVersion || child.childKey !== slot.childKey ||
+        this.store.getChildDispatchExposure(binding.attemptId) === false ||
+        !this.store.getChildPlan(slot.parentTaskId,slot.parentInputVersion)) return false;
+    try { return this.childParentIsCurrent(slot) && this.childBlockers(task,slot).length === 0; }
+    catch { return false; }
+  }
+
+  private scopedInputCurrent(receipt: ScopedInputReceipt, reconciling = false): boolean {
+    const binding = receipt.authority;
+    const task = this.store.getTask(binding.taskId), attempt = this.store.getAttempt(binding.attemptId);
+    const question = safeParseJson<PendingInputRequest | null>(task?.pendingInputRequestJson ?? null,null);
+    const caps = safeParseJson<WorkerCapabilities | null>(this.store.getWorker(binding.workerId)?.capabilitiesJson ?? null,null);
+    if (Date.parse(binding.expiresAt) <= this.nowFn().getTime() || !this.scopedInputAllowed(binding) ||
+        receipt.content === null || !task || !attempt || task.activeAttemptId !== binding.attemptId ||
+        task.inputVersion !== binding.expectedVersion || attempt.taskId !== task.taskId || attempt.workerId !== binding.workerId ||
+        attempt.executionHandle !== binding.executionHandle || attempt.phase !== task.phase ||
+        attempt.dispatchedInputVersion !== task.inputVersion || attempt.acceptedInputVersion !== task.inputVersion ||
+        caps?.supportsAppendInput !== true || !this.scopedInputChildCurrent(binding,task)) return false;
+    const action = binding.action;
+    const matchesState = (state: "RUNNING"|"WAITING_INPUT") => reconciling
+      ? task.status === "NEEDS_RECONCILE" && attempt.status === "NEEDS_RECONCILE"
+      : task.status === state && attempt.status === state;
+    return action.kind === "revision" ? matchesState("RUNNING") && !question :
+      matchesState("WAITING_INPUT") && question?.kind === "clarification" &&
+      question.attemptId === attempt.attemptId && question.requestId === action.requestId &&
+      question.requestedAt === action.requestedAt && question.requestMessageId === action.requestMessageId;
+  }
+
+  private retireScopedInput(receipt: ScopedInputReceipt): void {
+    if (receipt.outboundId) this.store.updateMessageDelivery(receipt.outboundId,"rejected","scoped_input_retired",this.nowIso());
+    this.store.scopedInputs!.redact(receipt);
+  }
+
+  private scopedInputMayExpose(messageId: string, workerId: string): boolean {
+    const receipt = this.store.scopedInputs?.byOutbound(messageId);
+    if (!receipt) return true;
+    const row = this.store.getMessage(messageId);
+    if (!row || workerId !== receipt.authority.workerId ||
+        (row.deliveryState !== "pending" && row.deliveryState !== "sent")) return false;
+    if (this.scopedInputCurrent(receipt)) return true;
+    if (this.scopedInputCurrent(receipt,true)) return false;
+    this.retireScopedInput(receipt);
+    return false;
+  }
+
+  private scopedInputEnvelope(msg: AttemptAppendInputMessage, workerId: string):
+    AttemptAppendInputMessage | null {
+    if (!this.scopedInputMayExpose(msg.messageId,workerId)) return null;
+    const receipt = this.store.scopedInputs?.byOutbound(msg.messageId);
+    if (!receipt) return msg;
+    // Exposure is monotone; a different Router may already be handing off this exact message.
+    this.store.scopedInputs!.markExposed(receipt.id);
+    return {...msg,content:receipt.content!};
+  }
+
+  private applyScopedInputAckTx(receipt: ScopedInputReceipt, row: MessageRecord, workerId: string,
+    msg: WorkerMessageAck, now: string): void {
+    if (row.msgType !== "attempt.append_input" || row.direction !== "outbound" ||
+        receipt.authority.workerId !== workerId || msg.attemptId !== receipt.authority.attemptId ||
+        msg.inputVersion !== receipt.version || !["sent","received","submitted"].includes(row.deliveryState) ||
+        (row.deliveryState === "submitted" && msg.stage === "received")) return;
+    if (receipt.content === null) {
+      // An accepted submitted acknowledgment can later be upgraded, but cannot reapply state.
+      if (row.deliveryState === "submitted" && msg.stage === "processed") this.store.updateMessageDelivery(row.messageId,"processed",null,now);
+      return;
+    }
+    if (!this.scopedInputCurrent(receipt)) { this.retireScopedInput(receipt); return; }
+    this.store.updateMessageDelivery(row.messageId,msg.stage,null,now);
+    const caps = safeParseJson<WorkerCapabilities | null>(this.store.getWorker(workerId)?.capabilitiesJson ?? null,null);
+    if (msg.stage === "processed" || (msg.stage === "submitted" && caps?.inputAckGranularity === "submitted")) {
+      const {taskId,attemptId} = receipt.authority;
+      // Never copy scoped text into ordinary task context or future assignments.
+      this.store.updateTask(taskId,{inputVersion:receipt.version,pendingInputRequestJson:null,status:"RUNNING",updatedAt:now});
+      this.store.updateAttempt(attemptId,{status:"RUNNING",dispatchedInputVersion:receipt.version,
+        acceptedInputVersion:receipt.version,updatedAt:now});
+      this.store.scopedInputs!.redact(receipt,true);
+    } else if (msg.stage === "rejected" || msg.stage === "unsupported") {
+      this.store.scopedInputs!.redact(receipt);
+    }
+  }
 
   async appendUserInput(
     taskId: string,
@@ -6106,6 +6338,7 @@ export class RouterService {
     this.store.transaction(() => {
       this.retireExpiredChildReservationsTx(now);
       this.retireBlockedOwnerReworkReservationsTx(now);
+      for (const receipt of this.store.scopedInputs?.expired(now) ?? []) this.retireScopedInput(receipt);
       const continuationStore = this.store.continuation;
       for (const call of continuationStore?.listExpiredContinuationReservations(this.continuationNow()) ?? []) {
         const task = this.store.getTask(call.taskId);
@@ -6302,6 +6535,12 @@ export class RouterService {
     msg: RouterToWorkerMessage,
   ): boolean {
     if (!this.transport) return false;
+    if (msg.type === "attempt.append_input") {
+      const append = msg;
+      const guarded = this.store.transaction(() => this.scopedInputEnvelope(append,workerId));
+      if (!guarded) return false;
+      msg = guarded;
+    }
     if (msg.type === "attempt.assign") {
       if (!this.canDeliverChildAssignment(msg.packet.taskId, msg.packet)) return false;
       if (!this.canDeliverPinnedReworkAssignment(workerId, msg.packet)) return false;
@@ -6378,7 +6617,8 @@ export class RouterService {
       taskId,
       attemptId,
       msgType: msg.type,
-      payloadJson: JSON.stringify(msg),
+      payloadJson: JSON.stringify(msg.type === "message.ack" && this.store.scopedInputs?.byOutbound(msg.targetMessageId)
+        ? {...msg,detail:undefined} : msg),
       deliveryState,
       detail,
       createdAt: now,

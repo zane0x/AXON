@@ -1,3 +1,4 @@
+import type { ScopedInputStore } from "../router/conversation-input.js";
 import type {
   AttemptResultPayload,
   AuthScope,
@@ -258,6 +259,7 @@ export interface NotificationRecord {
 }
 
 export interface PendingInputRequest {
+  requestMessageId?: string;
   requestId: string;
   attemptId: string;
   kind: "clarification" | "permission" | "decision";
@@ -580,6 +582,7 @@ export interface MachineResultJournal {
 }
 
 export interface Store {
+  readonly scopedInputs?: ScopedInputStore;
   readonly machineResults?: MachineResultJournal;
   readonly continuation?: ContinuationStore;
   readonly goalOwners?: GoalOwnerStore;

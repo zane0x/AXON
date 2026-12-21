@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { conversationDigest as digest, conversationScopeKey } from "./conversation-reference.js";
 
 export interface ConversationBinding {
   readonly actorId: string;
@@ -65,7 +65,6 @@ const id = (value: unknown): value is string => typeof value === "string" &&
   value.length > 0 && value.length <= 160 && !/[\p{C}\s]/u.test(value);
 const title = (value: unknown): value is string => typeof value === "string" &&
   value.length > 0 && value.length <= 100 && value === value.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value);
-const digest = (parts: readonly string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const exact = (obj: object, keys: string[]) => Object.keys(obj).length === keys.length && keys.every(key => Object.hasOwn(obj, key));
 const bounded = (n: number, max: number, name: string) => {
   if (!Number.isSafeInteger(n) || n < 1 || n > max) throw new RangeError(`Invalid conversation ${name}`);
@@ -131,7 +130,7 @@ export class ReadOnlyConversationHost {
     if (!text) return { status: "invalid" };
     if (this.active >= this.limit || this.callbacks >= this.limit) return { status: "budget" };
     const binding = Object.freeze({ actorId: input.binding.actorId, conversationId: input.binding.conversationId });
-    const scopeKey = digest(["axon.conversation.scope.v1", binding.actorId, binding.conversationId]);
+    const scopeKey = conversationScopeKey(binding);
     const key = digest(["axon.conversation.reply.v1", scopeKey, input.messageId]);
     let claim: ReturnType<ConversationJournal["claim"]>;
     try { claim = this.options.journal.claim(scopeKey, key, digest([text, inReplyTo ?? ""])); }

@@ -98,9 +98,37 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       });
       expect(helpOut).toContain("AXON");
 
+      const write = (name: string, value: unknown) => {
+        fs.writeFileSync(path.join(consumerDir,name+".tmp"),JSON.stringify(value));
+        fs.renameSync(path.join(consumerDir,name+".tmp"),path.join(consumerDir,name));
+      };
+      const adapterPath = path.join(consumerDir,"scoped-adapter.mjs");
+      fs.writeFileSync(adapterPath,`import fs from "node:fs";
+        import {defineScopedInputAdapter,SqliteConversationJournal} from "axon/sdk";
+        const json = path => JSON.parse(fs.readFileSync(path,"utf8"));
+        const journal = new SqliteConversationJournal("./scoped-test.db");
+        const valid = b => b.actorId==="fixture-actor" && b.conversationId==="fixture-chat";
+        const visible = b => valid(b) && fs.existsSync("./cards") ? json("./cards") : [];
+        export default defineScopedInputAdapter({ journal, readVisible:visible,
+          authorize:b=>visible(b).some(c=>c.taskId===b.taskId),
+          async connect(host, signal) {
+            if (fs.existsSync("./hold-init")) {
+              fs.writeFileSync("./initializing",JSON.stringify(host.receipt({actorId:"fixture-actor",conversationId:"fixture-chat"},"unavailable")));
+              while (!fs.existsSync("./initialized")) await new Promise(r=>setTimeout(r,20));
+            }
+            const timer=setInterval(()=>{
+              if(!fs.existsSync("./command"))return;
+              const packet=json("./command");fs.unlinkSync("./command");
+              const output=packet.receipt ? host.receipt(packet.input.binding,packet.receipt) : host.submit(packet.input,packet.proposal);
+              fs.writeFileSync("./answer.tmp",JSON.stringify(output));fs.renameSync("./answer.tmp","./answer");
+            },20);
+            signal.addEventListener("abort",()=>{clearInterval(timer);journal.close();},{once:true});
+          }
+        });`);
+
       // Start installed `axon router start` on port 0
       const dbPath = path.join(consumerDir, "smoke.db");
-      routerProc = spawn(
+      const spawnRouter = () => spawn(
         axonBin,
         [
           "router",
@@ -113,10 +141,12 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "smoke-tok",
           "--allow-worker",
           "sim-smoke-1",
+          "--scoped-input-adapter", adapterPath,
         ],
         { cwd: consumerDir, stdio: ["ignore", "pipe", "pipe"] },
       );
 
+      routerProc = spawnRouter();
       let routerOut = "";
       let routerErr = "";
       routerProc.stdout?.on("data", (d) => {
@@ -135,7 +165,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       const routerStartLine = routerOut
         .split("\n")
         .find((l) => l.includes("router_started"))!;
-      const { url: routerUrl } = JSON.parse(routerStartLine) as {
+      let { url: routerUrl } = JSON.parse(routerStartLine) as {
         url: string;
       };
 
@@ -206,6 +236,76 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           (t) => t.taskId === taskId && t.status === "COMPLETED",
         );
       }, 10000);
+      await stopProc(workerProc);
+      workerProc = null;
+      const capabilities = {runtime:"fixture",resources:[],supportsAppendInput:true,supportsQuery:false,
+        supportsCancel:false,supportsResume:false,inputAckGranularity:"received",maxConcurrency:4};
+      const api = async (route:string, body?:object) => {
+        const res=await fetch(routerUrl+"/api/v1/"+route,{headers:{authorization:"Bearer smoke-tok","content-type":"application/json"},
+          ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
+        expect(res.ok).toBe(true);return res.json();
+      };
+      const route="workers/sim-smoke-1", sync=()=>api(route+"/sync",{capabilities});
+      const worker = (body:object)=>api(route+"/messages",{messageId:crypto.randomUUID(),timestamp:new Date().toISOString(),...body});
+      const admit = async (service:string) => {
+        await sync();
+        const {taskId}=await api("events",{source:"alertmanager",kind:"panic_alert",payload:{service,panicType:"fixture",topFrame:"report.go:8",requiredResources:[]}});
+        const assign=(await sync()).pendingMessages.find(m=>m.type==="attempt.assign"&&m.packet.taskId===taskId)!;
+        expect(assign).toBeDefined();
+        const executionHandle="handle-"+service;
+        await worker({type:"attempt.accept",taskId,attemptId:assign.packet.attemptId,inReplyTo:assign.messageId,accepted:true,executionHandle});
+        return {taskId,attemptId:assign.packet.attemptId,workerId:"sim-smoke-1",executionHandle,inputVersion:1,title:service};
+      };
+      const monthly=await admit("Monthly Report"), inventory=await admit("Inventory Report");
+      await worker({type:"attempt.request_input",taskId:monthly.taskId,attemptId:monthly.attemptId,requestId:"timezone",
+        prompt:"Which timezone?",kind:"clarification"});
+      const question=JSON.parse((await api("tasks/"+monthly.taskId)).task.pendingInputRequestJson);
+      const clarification={kind:"clarification",requestId:question.requestId,requestedAt:question.requestedAt,requestMessageId:question.requestMessageId};
+      write("cards",[{...monthly,clarification},inventory]);
+      const base={binding:{actorId:"fixture-actor",conversationId:"fixture-chat"},expiresAt:new Date(Date.now()+90000).toISOString()};
+      const command = async (input:object,proposal?:unknown,receipt?:string) => {
+        const answer=path.join(consumerDir,"answer");
+        write("command",{input,proposal,receipt});
+        await waitUntil(()=>fs.existsSync(answer),3000);
+        const result=JSON.parse(fs.readFileSync(answer,"utf8"));fs.unlinkSync(answer);
+        return result;
+      };
+      const answer=await command({...base,intent:"clarification",messageId:"clarify",content:"Use UTC",
+        quotedQuestion:{...monthly,question:clarification}});
+      expect(answer).toMatchObject({status:"recorded",stage:"pending"});
+      const edit=await command({...base,intent:"revision",messageId:"revise",content:"Keep zero rows"},{title:"Inventory Report"});
+      expect(edit).toMatchObject({status:"recorded",stage:"pending",inputVersion:2});
+      const sent=(await sync()).pendingMessages.filter(m=>m.type==="attempt.append_input");
+      expect(sent.map(m=>[m.taskId,m.content])).toEqual([[monthly.taskId,"Use UTC"],[inventory.taskId,"Keep zero rows"]]);
+      await worker({type:"message.ack",targetMessageId:sent[0].messageId,attemptId:monthly.attemptId,inputVersion:1,stage:"processed"});
+      expect(await command({binding:base.binding},undefined,answer.receiptId)).toMatchObject({status:"recorded",stage:"processed"});
+      expect((await api("tasks/"+inventory.taskId)).task.inputVersion).toBe(1);
+
+      // An already handed-off unacknowledged input survives initialization/restart reconciliation.
+      await stopProc(routerProc);
+      write("hold-init",true);
+      let restartedOutput="";
+      routerProc=spawnRouter();
+      routerProc.stdout?.on("data",data=>{restartedOutput+=data.toString();});
+      await waitUntil(()=>fs.existsSync(path.join(consumerDir,"initializing")),4000);
+      expect(JSON.parse(fs.readFileSync(path.join(consumerDir,"initializing"),"utf8"))).toEqual({status:"disabled"});
+      expect(restartedOutput).not.toContain("router_started");
+      write("initialized",true);
+      await waitUntil(()=>restartedOutput.includes("router_started"),4000);
+      routerUrl=JSON.parse(restartedOutput.split("\n").find(l=>l.includes("router_started"))!).url;
+      const reconnect=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      expect(reconnect.pendingMessages.some(m=>m.type==="attempt.append_input")).toBe(false);
+      expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"sent"});
+      const query=reconnect.pendingMessages.find(m=>m.type==="attempt.query"&&m.attemptId===inventory.attemptId);
+      expect(query).toBeDefined();
+      await worker({type:"attempt.query_response",attemptId:inventory.attemptId,queryId:query.queryId,inReplyTo:query.messageId,
+        found:true,querySupported:true,state:"running",executionHandle:inventory.executionHandle,inputVersion:1});
+      const resumed=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      const resent=resumed.pendingMessages.find(m=>m.type==="attempt.append_input");
+      expect(resent).toMatchObject({messageId:sent[1].messageId,attemptId:inventory.attemptId,content:"Keep zero rows"});
+      await worker({type:"message.ack",targetMessageId:resent.messageId,attemptId:inventory.attemptId,inputVersion:2,stage:"processed"});
+      expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"processed"});
+      expect((await api("tasks/"+inventory.taskId)).task.inputVersion).toBe(2);
     } finally {
       await stopProc(workerProc);
       await stopProc(routerProc);
