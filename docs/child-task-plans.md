@@ -545,8 +545,44 @@ retains the original opinion, exact attempt/result/evidence fingerprint,
 goal, input version, phase, authority/ancestor generation, principal pair
 and exclusive lease. Only a committed matching callback mints a case.
 Legacy `axon.child_review` source labels cannot wake owner-bound goals.
-Explicit re-verification and other recovery paths do not mint owner cases
-in this initial slice; unbound goals continue their current behavior.
+By default explicit re-verification and other recovery paths do not mint
+owner cases; unbound goals continue their current behavior.
+
+### Opt-in deferred independent verification
+
+A trusted WorkPlugin can set `goalOwner.deferredVerification: true` at
+initial admission. Child goals inheriting that owner also inherit the mode
+and retain their own lease and parent-generation checks. A provisional
+`needs_review` persists an immutable protected snapshot (the current
+goal, attempt, input version, phase, result and evidence digest, verifier
+principal/revision, and review authority). It consumes no owner invocation
+or rework budget and does not start owner deliberation. The verifier may
+consult its own authoritative data later; it should be read-only and safely
+repeatable because an interrupted lookup can be retried.
+
+Use the existing authenticated control route
+`POST /api/v1/tasks/:taskId/reverify` with only
+`{ "attemptId": "...", "expectedInputVersion": 1 }`, or the equivalent
+Router service method. This is a pull, not a verdict callback or a Worker
+operation. The caller cannot supply evidence, a principal, or a verdict.
+Only the existing bound host verifier can decide, and its registration
+must still match when the Router commits. Return `needs_review` if no
+final opinion is available; it leaves the stored snapshot untouched.
+A verified outcome completes the task without waking the owner. A rejected
+outcome can enqueue one exact owner case in the same transaction, then
+uses the existing owner budget, approval, deadline and recovery gates.
+An exposed child start awaiting its deferred verdict does not count as
+settled for an independent parent-native stop proof. The final result
+can resume that existing, separately approved parent review, but a
+verified child does not open a case for its own Goal Owner.
+Retry the exact current snapshot after restart; a final decision replays
+without calling the verifier again. A superseded or authority-mismatched
+snapshot cannot accept a late decision; this mode does not backfill
+results committed before opt-in. There is no new API for externally
+pushing verdicts. Generic notifications contain only status and safe
+identifiers for this lane, not verdict reasons or unresolved evidence,
+and the machine result journal still excludes protected goals and their
+delegated tree.
 
 A wake uses the existing durable root invocation budget, snapshot checks
 and no-blind-replay recovery. Unknown Worker outcomes, approval stops,

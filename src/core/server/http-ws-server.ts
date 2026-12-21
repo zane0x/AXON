@@ -610,7 +610,7 @@ export class HttpWsServer {
       if (method === "POST" && reverifyMatch) {
         const taskId = decodeURIComponent(reverifyMatch[1]);
         const body = await readJsonBody(req);
-        const parsed = ReverifyAttemptRequestSchema.safeParse(body);
+        const parsed = ReverifyAttemptRequestSchema.passthrough().safeParse(body);
         if (!parsed.success) {
           sendJson(res, 400, { error: parsed.error.flatten() });
           return;

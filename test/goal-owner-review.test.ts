@@ -42,6 +42,8 @@ async function start(
     childDeadlineMs?: number;
     childApproval?: boolean;
     ownerRevision?: string;
+    verifierRevision?: string;
+    deferredVerification?: boolean;
     applyApprovalKey?: string;
     dispatchIntent?: () => string | undefined;
     handoffUnresolved?: boolean;
@@ -108,6 +110,7 @@ async function start(
         executor: "owner-label",
         principalId: opts.combinedPrincipal ? verifierPrincipal.principalId : ownerPrincipal.principalId,
         reviewBefore: new Date(startTime + 40_000).toISOString(),
+        ...(opts.deferredVerification ? { deferredVerification: true } : {}),
         ...(opts.handoffUnresolved ? { handoffUnresolved: true } : {}),
         ...(opts.parentNative ? { parentNativeReview: { verifier: nativeVerifier.name,
           principalId: opts.parentNative.ownerAlias ? ownerPrincipal.principalId : nativePrincipal.principalId } } : {}),
@@ -137,7 +140,7 @@ async function start(
       if (opts.combinedPrincipal) ctx.registerContinuationExecutor?.(executor);
       if (opts.arbitration?.bindTo === "verifier") ctx.registerGoalArbiter?.(arbiter);
     },
-  }), { goalPrincipal: verifierPrincipal });
+  }), { goalPrincipal: { ...verifierPrincipal, revision: opts.verifierRevision ?? verifierPrincipal.revision } });
   if (!opts.combinedPrincipal) {
     await plugins.use(definePlugin({
       name: "owner-module",
@@ -1442,6 +1445,54 @@ describe("independently verified parent-native start-cap stop", () => {
     } finally { restarted?.close(); env.close(); tmp.cleanup(); }
   });
 
+  it("excludes a provisional sibling from the parent stop proof and recovers the atomic final wake after restart", async () => {
+    const tmp = createTempDbPath();
+    let final = false;
+    const settings = { ...opts, deferredVerification: true, verify: (_ctx: PluginContext, result: { conclusion: string }) =>
+      result.conclusion.includes("b-counted") && !final ? finding :
+        result.conclusion.includes("b-counted") ? { ...finding, status: "verified" as const } :
+          { ...finding, status: "rejected" as const } };
+    let env = await start(tmp.dbPath, settings);
+    try {
+      const tree = await stage(env);
+      await env.router.handleWorkerMessage("w", tree.result);
+      expect(env.parentLocals).toHaveLength(1);
+      const counted = await tree.countedResult();
+      // The second start uses the last slot and settles its transport but not verification.
+      await env.router.handleWorkerMessage("w", counted);
+      expect(env.router.describeChildWork(tree.source).childPlans[0]?.startsRemaining).toBe(0);
+      const probe = env.router as unknown as {
+        enqueueParentNativeAfterTerminalTx(taskId: string, attemptId: string): unknown;
+      };
+      // Another terminal notification for the already settled sibling cannot count
+      // the pending result, even when the ordinary cap counter is already full.
+      expect(env.store.transaction(() =>
+        probe.enqueueParentNativeAfterTerminalTx(tree.origin, tree.result.attemptId))).toBeNull();
+      expect(env.nativeReviews).toHaveLength(0);
+      expect(env.calls).toHaveLength(1);
+      final = true;
+      // Simulate process loss after committing the case and before starting its callback.
+      const evaluator = env.router as unknown as { evaluateGoalParentNativeReview(trigger: unknown): Promise<void> };
+      evaluator.evaluateGoalParentNativeReview = async () => {};
+      const req = { attemptId: counted.attemptId, expectedInputVersion: counted.inputVersion };
+      expect((await env.router.reverifyAttempt(tree.counted, req)).task.status).toBe("COMPLETED");
+      expect(env.store.listPendingTriggers().filter(t => t.kind === "goal_parent_native_review")).toHaveLength(1);
+      expect(env.store.goalOwners.getLatestCase(tree.counted)).toBeUndefined();
+      expect(env.nativeReviews).toHaveLength(0);
+      env.close();
+      env = await start(tmp.dbPath, settings);
+      await env.router.startupRecovery();
+      expect(env.nativeReviews).toHaveLength(1);
+      expect(env.nativeReviews[0]?.stop).toEqual({ kind: "own_child_plan_start_budget_exhausted",
+        maxStarts: 2, settledExposedStarts: 2 });
+      expect(env.router.describeGoalParentNativeHandoffs(tree.next).goalParentNativeHandoffs).toHaveLength(1);
+      expect(env.router.describeGoalParentNativeHandoffs(tree.root)).toEqual({});
+      expect(env.calls).toHaveLength(0);
+      expect((await env.router.reverifyAttempt(tree.counted, req)).idempotent).toBe(true);
+      expect(env.nativeReviews).toHaveLength(1);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
   it("also wakes when the last terminal start happens while the local decision is still awaiting", async () => {
     const tmp = createTempDbPath();
     let resume!: (local: GoalParentLocalDecision) => void;
@@ -1722,5 +1773,117 @@ describe("a directly addressed confirmed native note can request a root decision
       expect(env.protectedNotices).toHaveLength(0);
       expect(restarted.store.continuation.countContinuationCalls(tree.root)).toBe(5);
     } finally { release?.(unresolved); await work; restarted?.close(); env.close(); tmp.cleanup(); }
+  });
+});
+
+describe("protected deferred verifier pulls", () => {
+  const privateOpinion = { ...finding, summary: "PRIVATE provisional", reasons: ["PRIVATE verifier evidence"] };
+  const rejected = { ...privateOpinion, status: "rejected" as const };
+  const verified = { ...privateOpinion, status: "verified" as const };
+  it("isolates concurrent goals; only final rejection opens one case, survives restart and never exports evidence", async () => {
+    const tmp = createTempDbPath();
+    let env = await start(tmp.dbPath, { deferredVerification: true, verify: () => privateOpinion, recordMachineResults: true });
+    try {
+      const rejectId = await env.admit("to reject");
+      const acceptId = await env.admit("to verify");
+      const reports = new Map<string, { attemptId: string; expectedInputVersion: number }>();
+      for (const assignment of await env.assignments()) {
+        const report = await env.prepareResult(assignment);
+        expect((await env.router.handleWorkerMessage("w", { ...report, unresolved: ["PRIVATE worker content"] }))?.stage).toBe("processed");
+        reports.set(report.taskId, { attemptId: report.attemptId, expectedInputVersion: report.inputVersion });
+      }
+      for (const id of [rejectId, acceptId]) {
+        expect(env.store.getTask(id)?.status).toBe("VERIFYING");
+        expect(env.store.goalOwners.getLatestCase(id)).toBeUndefined();
+        expect(env.store.continuation.countContinuationCalls(id)).toBe(0);
+        expect(JSON.stringify(env.store.listNotificationsByTask(id))).not.toContain("PRIVATE");
+      }
+      expect(env.calls).toHaveLength(0);
+      expect(await env.router.reverifyAttempt(rejectId, reports.get(rejectId)!)).toMatchObject({ decision: { status: "needs_review" }, idempotent: true });
+      env.close();
+      env = await start(tmp.dbPath, { deferredVerification: true, recordMachineResults: true, verify: (_ctx, result) =>
+        result.conclusion.includes("to reject") ? rejected : verified });
+      await env.router.startupRecovery();
+      // Bypass only the post-commit evaluator to model process loss before owner invocation.
+      const evaluator = env.router as unknown as { evaluateAndApplyTrigger(trigger: unknown): Promise<void> };
+      evaluator.evaluateAndApplyTrigger = async () => {};
+      const [a,b] = await Promise.all([
+        env.router.reverifyAttempt(rejectId, reports.get(rejectId)!),
+        env.router.reverifyAttempt(acceptId, reports.get(acceptId)!),
+      ]);
+      expect(a.decision.status).toBe("rejected");
+      expect(b.task.status).toBe("COMPLETED");
+      expect(env.calls).toHaveLength(0);
+      expect(env.store.listPendingTriggers().filter(t => t.kind === "goal_owner_review")).toHaveLength(1);
+      expect(env.store.goalOwners.getLatestCase(rejectId)?.attemptId).toBe(reports.get(rejectId)?.attemptId);
+      expect(env.store.goalOwners.getLatestCase(acceptId)).toBeUndefined();
+      await expect(env.router.reverifyAttempt(acceptId, reports.get(rejectId)!)).rejects.toThrow("attempt not found");
+      expect(env.store.machineResults.read()).toEqual({ events: [], nextCursor: 0 });
+      for (const id of [rejectId, acceptId]) expect(JSON.stringify(env.store.listNotificationsByTask(id))).not.toContain("PRIVATE");
+      env.close();
+      env = await start(tmp.dbPath, { deferredVerification: true, verify: () => { throw Error("replay invoked verifier"); } });
+      await env.router.startupRecovery();
+      expect(env.calls).toHaveLength(1);
+      expect(env.calls[0]?.taskId).toBe(rejectId);
+      expect(await env.router.reverifyAttempt(rejectId, reports.get(rejectId)!)).toMatchObject({ decision: { status: "rejected" }, idempotent: true });
+      expect(await env.router.reverifyAttempt(acceptId, reports.get(acceptId)!)).toMatchObject({ decision: { status: "verified" }, idempotent: true });
+      expect(env.calls).toHaveLength(1);
+    } finally { env.close(); tmp.cleanup(); }
+  });
+
+  it("rejects wrong-version callers and late verdicts after authority changes without mutating pending evidence", async () => {
+    const tmp = createTempDbPath();
+    let release!: () => void, seen!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { seen = resolve; });
+    let count = 0;
+    const env = await start(tmp.dbPath, { deferredVerification: true, async verify() {
+      if (++count === 1) return privateOpinion;
+      seen(); await waiting; return rejected;
+    } });
+    let server: HttpWsServer | undefined;
+    try {
+      const task = await env.admit("late");
+      const report = await env.prepareResult((await env.assignments())[0]);
+      await env.router.handleWorkerMessage("w", report);
+      const before = env.store.getAttempt(report.attemptId)!;
+      const req = { attemptId: report.attemptId, expectedInputVersion: report.inputVersion };
+      server = new HttpWsServer({ router: env.router, host: "127.0.0.1", port: 0, authToken: "test-only" });
+      const address = await server.start();
+      const url = `${address.url}/api/v1/tasks/${task}/reverify`;
+      const headers = { "content-type": "application/json" };
+      expect((await fetch(url, { method: "POST", headers, body: JSON.stringify(req) })).status).toBe(401);
+      const spoof = await fetch(url, { method: "POST", headers: { ...headers, authorization: "Bearer test-only" },
+        body: JSON.stringify({ ...req, verdict: rejected }) });
+      expect(spoof.status).toBe(409);
+      expect(await spoof.text()).toContain("accepts only an attempt");
+      expect(count).toBe(1);
+      const pending = env.router.reverifyAttempt(task, req);
+      const refused = expect(pending).rejects.toThrow("no longer current");
+      await entered;
+      await expect(env.router.reverifyAttempt(task, { ...req, expectedInputVersion: report.inputVersion + 1 }))
+        .rejects.toThrow("no exact pending");
+      env.store.goalOwners.advanceAuthorityRevision(task);
+      release();
+      await refused;
+      expect(env.store.getAttempt(report.attemptId)).toEqual(before);
+      expect(env.calls).toHaveLength(0);
+    } finally { release(); if (server) await server.stop(); env.close(); tmp.cleanup(); }
+  });
+
+  it("refuses a replacement verifier revision after restart", async () => {
+    const tmp = createTempDbPath();
+    let env = await start(tmp.dbPath, { deferredVerification: true });
+    try {
+      const task = await env.admit("rotated");
+      const report = await env.prepareResult((await env.assignments())[0]);
+      await env.router.handleWorkerMessage("w", report);
+      env.close();
+      env = await start(tmp.dbPath, { deferredVerification: true, verifierRevision: "v2",
+        verify: () => { throw Error("rotated verifier invoked"); } });
+      await expect(env.router.reverifyAttempt(task, { attemptId: report.attemptId, expectedInputVersion: report.inputVersion }))
+        .rejects.toThrow("no longer current");
+      expect(env.calls).toHaveLength(0);
+    } finally { env.close(); tmp.cleanup(); }
   });
 });

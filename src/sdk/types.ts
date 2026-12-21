@@ -124,6 +124,8 @@ export interface TrustedGoalPrincipal {
 
 /** Immutable admission-time binding; the host registration, not this name, supplies authority. */
 export interface GoalOwnerBinding {
+  /** Keep provisional needs_review results pending for the same registered verifier. */
+  deferredVerification?: boolean;
   executor: string;
   principalId: string;
   /** Exclusive RFC 3339 deadline for the inherited review lease. */

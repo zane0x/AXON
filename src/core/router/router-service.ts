@@ -274,6 +274,7 @@ const ContinuationPolicySchema = z.object({
 }).strict();
 
 const GoalOwnerBindingSchema = z.object({
+  deferredVerification: z.boolean().optional(),
   executor: z.string().min(1).max(128),
   principalId: z.string().min(1).max(128),
   reviewBefore: OwnerReviewDeadlineSchema,
@@ -1368,6 +1369,10 @@ export class RouterService {
           throw new Error("goal ownership requires a durable continuation budget, owner store, and independent verification");
         }
         const owner = GoalOwnerBindingSchema.parse(plan.goalOwner);
+        if (owner.deferredVerification && (!this.store.goalOwners.getDeferredVerification ||
+            !this.store.goalOwners.putDeferredVerification)) {
+          throw new Error("deferred verification requires a durable protected review store");
+        }
         const evaluator = this.plugins.getContinuationExecutor(owner.executor);
         const ownerPrincipal = evaluator && this.plugins.getTrustedOwnerPrincipal(evaluator);
         const verifierPrincipal = this.plugins.getTrustedVerifierPrincipal(plugin);
@@ -3137,12 +3142,14 @@ export class RouterService {
           this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
         }
         const slotReleased = this.applyResultAndCheckWorkerSlotTx(task.taskId, att.attemptId, payload, decision, now);
+        const deferred = this.store.goalOwners?.getBinding(task.taskId)?.deferredVerification && decision.status === "needs_review";
+        this.captureDeferredGoalTx(task, att.attemptId, decision, ownerAuthority);
         const updatedTask = this.store.getTask(task.taskId)!;
         const owner = this.store.goalOwners?.getBinding(task.taskId);
         const continuationSource = !owner && this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
           ? this.continuationSource(updatedTask) : null;
         const trigger = owner
-          ? ownerAuthority === this.goalReviewAuthorityBinding(updatedTask)
+          ? !deferred && ownerAuthority === this.goalReviewAuthorityBinding(updatedTask)
             ? this.enqueueGoalOwnerCaseTx(updatedTask, att.attemptId, owner, verifier, now) : null
           : updatedTask.status !== "CANCELLED" && updatedTask.status !== "COMPLETED"
           ? this.enqueueTriggerTx(
@@ -3153,7 +3160,7 @@ export class RouterService {
               ...(continuationSource ? { continuationSnapshotSha256: continuationSource.snapshotSha256 } : {}),
             }, now,
           ) : null;
-        const nativeWake = this.enqueueParentNativeAfterTerminalTx(task.taskId, att.attemptId);
+        const nativeWake = deferred ? null : this.enqueueParentNativeAfterTerminalTx(task.taskId, att.attemptId);
         return { ack: ack("processed"), trigger, nativeWake, schedule: slotReleased || !!this.store.getChildSlot(task.taskId) };
       });
     });
@@ -3335,6 +3342,7 @@ export class RouterService {
   ): void {
     const task = this.store.getTask(taskId)!;
     const att = this.store.getAttempt(attemptId)!;
+    const protectedReview = this.store.goalOwners?.getBinding(taskId)?.deferredVerification;
 
     // Re-delivery with a fresh message ID must not erase an accepted child proof.
     if (this.store.getChildSlot(taskId) &&
@@ -3502,7 +3510,7 @@ export class RouterService {
           details: {
             verificationStatus: staleDecision.status,
             reasons: staleDecision.reasons,
-            unresolved: payload.unresolved,
+            ...(!protectedReview ? { unresolved: payload.unresolved } : {}),
             inputVersion: payload.inputVersion,
             currentTaskInputVersion: task.inputVersion,
           },
@@ -3552,11 +3560,10 @@ export class RouterService {
         taskId,
         attemptId,
         kind: notifyKind,
-        summary: decision.summary,
+        summary: protectedReview ? "Protected goal verification updated" : decision.summary,
         details: {
           verificationStatus: decision.status,
-          reasons: decision.reasons,
-          unresolved: payload.unresolved,
+          ...(!protectedReview ? { reasons: decision.reasons, unresolved: payload.unresolved } : {}),
           inputVersion: payload.inputVersion,
           currentTaskInputVersion: task.inputVersion,
         },
@@ -4127,14 +4134,20 @@ export class RouterService {
       const stored = this.classifyStoredResult(task, existing, req.result);
       if (stored?.stage === "duplicate") return existing;
       if (stored) throw new RouterConflictError(stored.detail);
-      const decision = await this.evaluateVerification(task, req.result);
+      const deferred = this.store.goalOwners?.getBinding(taskId)?.deferredVerification;
+      const authority = deferred ? this.goalReviewAuthorityBinding(task) : undefined;
+      const evaluated = deferred ? await this.verifyWorkerResultWithinDeadline(task, req.result) : undefined;
+      const decision = evaluated?.verdict ?? await this.evaluateVerification(task, req.result);
       const workerSlotReleased = this.store.transaction(() => {
         const currentTask = this.store.getTask(taskId)!;
         const currentAttempt = this.store.getAttempt(req.attemptId)!;
         const replay = this.classifyStoredResult(currentTask, currentAttempt, req.result!);
         if (replay?.stage === "duplicate") return false;
         if (replay) throw new RouterConflictError(replay.detail);
-        return this.applyResultAndCheckWorkerSlotTx(taskId, req.attemptId, req.result!, decision, now);
+        evaluated?.assertBeforeDeadline();
+        const freed = this.applyResultAndCheckWorkerSlotTx(taskId, req.attemptId, req.result!, decision, now);
+        this.captureDeferredGoalTx(currentTask, req.attemptId, decision, authority);
+        return freed;
       });
       if (workerSlotReleased || this.store.getChildSlot(taskId)) this.schedulePendingTasks();
       await this.flushPendingNotifications();
@@ -4192,12 +4205,17 @@ export class RouterService {
     taskId: string,
     req: ReverifyAttemptRequest,
   ): Promise<ReverifyAttemptResult> {
-    const flightKey = `${taskId}:${req.attemptId}`;
+    const protectedReview = this.store.goalOwners?.getBinding(taskId)?.deferredVerification;
+    if (protectedReview && Object.keys(req).some(key => key !== "attemptId" && key !== "expectedInputVersion")) {
+      throw new RouterConflictError("protected verification accepts only an attempt and expected input version");
+    }
+    const flightKey = JSON.stringify(protectedReview
+      ? [taskId, req.attemptId, req.expectedInputVersion] : [taskId, req.attemptId]);
     const existingFlight = this.inFlightReverify.get(flightKey);
     if (existingFlight) {
       return existingFlight;
     }
-    const promise = this.reverifyAttemptInternal(taskId, req);
+    const promise = protectedReview ? this.reverifyDeferredGoal(taskId, req) : this.reverifyAttemptInternal(taskId, req);
     this.inFlightReverify.set(flightKey, promise);
     try {
       return await promise;
@@ -4206,6 +4224,125 @@ export class RouterService {
         this.inFlightReverify.delete(flightKey);
       }
     }
+  }
+
+  private captureDeferredGoalTx(task: TaskRecord, attemptId: string, decision: VerificationDecision, authority?: string): void {
+    const goals = this.store.goalOwners;
+    if (!goals?.getBinding(task.taskId)?.deferredVerification || decision.status !== "needs_review" ||
+        !authority || authority !== this.goalReviewAuthorityBinding(task)) return;
+    const saved = this.store.getAttempt(attemptId)!;
+    const current = this.store.getTask(task.taskId)!;
+    if (saved.verificationJson === JSON.stringify(decision) && this.deferredTargetIsCurrent(current, saved) &&
+        !goals.getDeferredVerification!(attemptId)) {
+      goals.putDeferredVerification!(attemptId, { snapshot: this.deferredSnapshot(current, saved), final: null });
+    }
+  }
+
+  private deferredTargetIsCurrent(task: TaskRecord, attempt: AttemptRecord): boolean {
+    const slot = this.store.getChildSlot(task.taskId);
+    return task.status === "VERIFYING" && attempt.status === "COMPLETED" &&
+      attempt.phase === task.phase && attempt.dispatchedInputVersion === task.inputVersion &&
+      !this.isAttemptSupersededTx(task, attempt) && !this.store.getChildPlan(task.taskId, task.inputVersion) &&
+      (!slot || (this.childParentIsCurrent(slot) && this.childBlockers(task, slot).length === 0));
+  }
+
+  private deferredSnapshot(task: TaskRecord, attempt: AttemptRecord): string {
+    return crypto.createHash("sha256").update(JSON.stringify([
+      task.taskId, attempt.attemptId, task.inputVersion, task.pluginName, attempt.phase,
+      attempt.resultJson, attempt.evidenceJson, attempt.verificationJson,
+      this.store.goalOwners?.getBinding(task.taskId), this.goalReviewAuthorityBinding(task),
+    ])).digest("hex");
+  }
+
+  private async reverifyDeferredGoal(taskId: string, req: ReverifyAttemptRequest): Promise<ReverifyAttemptResult> {
+    const goals = this.store.goalOwners!;
+    const read = () => {
+      const task = this.store.getTask(taskId);
+      const attempt = this.store.getAttempt(req.attemptId);
+      if (!task || !attempt || attempt.taskId !== taskId) throw new RouterNotFoundError("protected verification attempt not found");
+      const record = goals.getDeferredVerification!(attempt.attemptId);
+      if (!record || !attempt.resultJson || req.expectedInputVersion !== attempt.dispatchedInputVersion) {
+        throw new RouterConflictError("no exact pending protected verification for this attempt");
+      }
+      return { task, attempt, record };
+    };
+    const replay = (current: ReturnType<typeof read>) => {
+      const decision = safeParseJson<VerificationDecision | null>(current.attempt.verificationJson, null);
+      if (decision && decision.status === current.record.final &&
+          current.record.snapshot === this.deferredSnapshot(current.task, current.attempt)) {
+        return { task: current.task, attempt: current.attempt, decision, idempotent: true };
+      }
+      throw new RouterConflictError("protected verification is no longer current");
+    };
+    const assertCurrent = (current: ReturnType<typeof read>) => {
+      const { task, attempt, record } = current;
+      const owner = goals.getBinding(taskId);
+      const config = this.continuationConfig(taskId);
+      const plugin = this.plugins.getWorkPlugin(task.pluginName);
+      const verifier = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+      const executor = owner && this.plugins.getContinuationExecutor(owner.executor);
+      const currentOwner = executor && this.plugins.getTrustedOwnerPrincipal(executor);
+      if (!owner?.deferredVerification || !config || config.policy.executor !== owner.executor ||
+          !currentOwner || currentOwner.principalId !== owner.principalId || currentOwner.revision !== owner.revision ||
+          this.continuationNow(config.rootTaskId) >= Date.parse(owner.reviewBefore) ||
+          !verifier || verifier.principalId !== owner.verifierPrincipalId || verifier.revision !== owner.verifierRevision ||
+          !this.deferredTargetIsCurrent(task, attempt) || record.snapshot !== this.deferredSnapshot(task, attempt)) {
+        throw new RouterConflictError("protected verification lease or snapshot is no longer current");
+      }
+      return { owner, verifier };
+    };
+    const pre = this.store.transaction(() => {
+      const current = read();
+      if (!current.record.final) assertCurrent(current);
+      return current;
+    });
+    if (pre.record.final) return replay(pre);
+    const payload = JSON.parse(pre.attempt.resultJson!) as AttemptResultPayload;
+    const evaluated = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
+    const committed = this.store.transaction(() => {
+      const fresh = read();
+      if (fresh.record.final) return { outcome: replay(fresh), trigger: null, nativeWake: null };
+      const { task, attempt } = fresh;
+      const { owner, verifier } = assertCurrent(fresh);
+      evaluated.assertBeforeDeadline();
+      const decision = evaluated.verdict;
+      if (fresh.record.snapshot !== pre.record.snapshot || evaluated.verifier !== verifier ||
+          payload.inputVersion !== task.inputVersion || (decision.status !== "needs_review" && decision.status !== "verified" && decision.status !== "rejected")) {
+        throw new RouterConflictError("protected verification authority or snapshot changed");
+      }
+      if (decision.status === "needs_review") {
+        const persisted = JSON.parse(attempt.verificationJson!) as VerificationDecision;
+        return { outcome: { task, attempt, decision: persisted, idempotent: true }, trigger: null, nativeWake: null };
+      }
+      const now = this.nowIso();
+      const childBefore = this.childLifecycle(taskId);
+      this.store.updateAttempt(attempt.attemptId, { verificationJson: JSON.stringify(decision), updatedAt: now });
+      this.store.updateTask(taskId, { status: decision.status === "verified" ? "COMPLETED" : "VERIFYING",
+        pendingInputRequestJson: null, updatedAt: now });
+      if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
+      const updated = this.store.getTask(taskId)!;
+      const result = this.store.getAttempt(attempt.attemptId)!;
+      goals.putDeferredVerification!(attempt.attemptId, {
+        snapshot: this.deferredSnapshot(updated, result), final: decision.status,
+      });
+      const trigger = decision.status === "rejected"
+        ? this.enqueueGoalOwnerCaseTx(updated, attempt.attemptId, owner, evaluated.verifier, now) : null;
+      this.insertNotificationTx({
+        idempotencyKey: this.recordMachineOutcomeTx(updated, attempt.attemptId, payload.inputVersion, decision.status, now),
+        taskId, attemptId: attempt.attemptId, kind: decision.status === "rejected" ? "anomaly" : "result_ready",
+        summary: "Protected goal verification updated",
+        details: { verificationStatus: decision.status, inputVersion: payload.inputVersion },
+      }, now);
+      // The exact terminal proof and any independently eligible parent-native wake
+      // commit together, so startup recovery can finish a wake after process loss.
+      const nativeWake = this.enqueueParentNativeAfterTerminalTx(taskId, attempt.attemptId);
+      return { outcome: { task: updated, attempt: result, decision, idempotent: false }, trigger, nativeWake };
+    });
+    if (committed.trigger) await this.evaluateAndApplyTrigger(committed.trigger);
+    if (committed.nativeWake) await this.evaluateGoalParentNativeReview(committed.nativeWake);
+    if (this.store.getChildSlot(taskId)) this.schedulePendingTasks();
+    await this.flushPendingNotifications();
+    return committed.trigger ? { ...committed.outcome, task: this.store.getTask(taskId)! } : committed.outcome;
   }
 
   private async reverifyAttemptInternal(
@@ -8266,7 +8403,7 @@ export class RouterService {
   /** Current authority from the durable task and its admitted generation, never a review payload. */
   private needsGoalAuthorityRevision(taskId: string): boolean {
     const owner = this.store.goalOwners?.getBinding(taskId);
-    return !!(owner?.applyAdvice || owner?.arbitration);
+    return !!(owner?.applyAdvice || owner?.arbitration || owner?.deferredVerification);
   }
 
   private goalReviewAuthorityBinding(task: TaskRecord): string {
@@ -8770,6 +8907,18 @@ export class RouterService {
     return registration;
   }
 
+  private parentNativeAttemptSettled(attempt: AttemptRecord): boolean {
+    if (!["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status)) return false;
+    if (attempt.status === "COMPLETED" && this.store.goalOwners?.getBinding(attempt.taskId)?.deferredVerification) {
+      // Worker completion releases its slot, but a provisional review does not
+      // establish a settled terminal start in an independent parent proof.
+      const pending = this.store.goalOwners.getDeferredVerification?.(attempt.attemptId);
+      const decision = safeParseJson<VerificationDecision | null>(attempt.verificationJson, null);
+      if (pending?.final === null || decision?.status === "needs_review") return false;
+    }
+    return this.store.getChildDispatchExposure(attempt.attemptId) === true;
+  }
+
   private currentParentNativeEvidence(parent: TaskRecord, job: GoalParentDecisionJob):
       Omit<GoalParentNativeAssessment, "triggerId"> | null {
     const store = this.store.goalOwners;
@@ -8818,8 +8967,7 @@ export class RouterService {
     if (now >= deadline) return null;
     const settled = this.descendantChildSlots(parent.taskId, parent.inputVersion).flatMap((item) =>
       this.store.listAttemptsByTask(item.taskId).filter((attempt) =>
-        ["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) &&
-        this.store.getChildDispatchExposure(attempt.attemptId) === true).map((attempt) => attempt.attemptId)).sort();
+        this.parentNativeAttemptSettled(attempt)).map((attempt) => attempt.attemptId)).sort();
     // A live or only reserved start can make the general admission counter look full.
     // Here only settled, durably exposed charges establish the independent hard-cap fact.
     if (settled.length < maxStarts) return null;
@@ -8858,8 +9006,7 @@ export class RouterService {
     const attempt = this.store.getAttempt(attemptId);
     if (!parent || parent.inputVersion !== slot.parentInputVersion || !this.childParentIsCurrent(slot) ||
         !child || !attempt || attempt.taskId !== taskId || attempt.dispatchedInputVersion !== child.inputVersion ||
-        !["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) ||
-        this.store.getChildDispatchExposure(attemptId) !== true) return null;
+        !this.parentNativeAttemptSettled(attempt)) return null;
     const edge = this.currentGoalParentHandoffEdge(parent, owner);
     if (!edge || this.store.getTriggerByDedupKey(this.goalParentNativeTriggerKey(parent, edge))) return null;
     for (const handoff of store.listParentHandoffs(parent.taskId, parent.inputVersion)) {
