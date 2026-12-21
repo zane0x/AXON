@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   approvalCandidates, ciPath, isBootstrap, latestAllows, mergedVersionPr, nextAlpha,
@@ -234,4 +235,75 @@ test("mechanical policy rejects cross-base, alternate CI source, ambiguity and p
   const jobs = {jobs:[{name:"verify",completed_at:mvDate("10")}]};
   assert.equal(successfulPremergeJob(pre,jobs,pr.merged_at,(_run,_jobs,b)=>b===ref), true);
   assert.equal(successfulPremergeJob({...pre,updated_at:mvDate("20")},jobs,pr.merged_at,()=>true), false);
+});
+
+import { downloadReceipt, logStorageUrl, matchesReceipt, parseReceiptLog, qualifyingReceiptJob, testedMergeTree, verifiedCheckout } from "./receipt.mjs";
+
+const rcPR = { id: 10, number: 96, head: {sha: H, ref:"release/v0.2.0-alpha.33"} };
+const rcRun = {...run,head_branch:rcPR.head.ref,created_at:"2026-12-20T01:00:00Z"};
+const rcInput = { schema:1, repositoryId:repo.id, prId:rcPR.id, prNumber:rcPR.number,
+  headRepositoryId:repo.id, headRef:rcPR.head.ref, headSha:H, baseRepositoryId:repo.id, baseRef:"main",
+  baseSha:P, mergeSha:OTHER, runId:rcRun.id, attempt:rcRun.run_attempt };
+const rcLog = (obj = rcInput) => "2026-12-20T01:00:01.0000000Z AXON_ALPHA_PR_RECEIPT_V1 " +
+  Buffer.from(JSON.stringify(obj)).toString("base64") + "\n";
+test("only one canonical bounded receipt from the exact job may bind a cleared PR association", () => {
+  const input = parseReceiptLog(Buffer.from("2026-12-20T01:00:01Z console.log('AXON_ALPHA_PR_RECEIPT_V1')\n" + rcLog()));
+  const ctx = {metadata:repo,pr:rcPR,parent:P};
+  assert.equal(matchesReceipt(input,ctx,rcRun),true);
+  for (const bad of [{baseSha:H},{headSha:P},{attempt:2},{runId:99},{prNumber:97},{repositoryId:12},{extra:true}])
+    assert.equal(matchesReceipt({...input,...bad},ctx,rcRun),false);
+  for (const log of [rcLog()+rcLog(),rcLog().replace("Z "," "),rcLog()+"2026-12-20T01:00:01Z AXON_ALPHA_PR_RECEIPT_V1 bad!\n",
+    "x".repeat(70_000),rcLog().trimEnd() + "=\n"])
+    assert.throws(()=>parseReceiptLog(Buffer.from(log)));
+  const testMerge = {sha:OTHER,parents:[{sha:P},{sha:H}],tree:{sha:H}};
+  assert.equal(testedMergeTree(testMerge,input,P,H,H),true);
+  assert.equal(testedMergeTree({...testMerge,parents:[{sha:H},{sha:P}]},input,P,H,H),false);
+  assert.equal(testedMergeTree(testMerge,input,P,H,P),false);
+});
+
+test("receipt producer is isolated in the exact attempt and completes before verify starts", () => {
+  const stamp = n => `2026-12-20T01:00:0${n}Z`;
+  const job = {id:34,name:"capture-pr-receipt",workflow_name:"CI",run_id:rcRun.id,run_attempt:rcRun.run_attempt,
+    head_sha:H,head_branch:rcRun.head_branch,status:"completed",conclusion:"success",started_at:stamp(1),completed_at:stamp(4),
+    steps:[{name:"Set up job",number:1},{name:"Record alpha PR event receipt",number:2,status:"completed",conclusion:"success",
+      started_at:stamp(2),completed_at:stamp(3)},{name:"Complete job",number:3}]};
+  const verify = {id:35,name:"verify",started_at:stamp(5),
+    steps:[{name:verifiedCheckout,number:2,status:"completed",conclusion:"success"}]};
+  const requireJob = (...jobs) => qualifyingReceiptJob(rcRun,{total_count:jobs.length,jobs});
+  assert.equal(requireJob(job,verify),job);
+  assert.throws(()=>requireJob(job,{...verify,started_at:stamp(3)}));
+  assert.throws(()=>requireJob(job,{...verify,steps:[]}));
+  assert.throws(()=>requireJob(job,{...job,id:36},verify));
+  assert.throws(()=>requireJob({...job,run_attempt:2},verify));
+  assert.throws(()=>requireJob({...job,steps:[...job.steps,{name:"checkout"}]},verify));
+});
+
+test("fetch receipt logs through exactly one authorized API hop without sending credentials to storage", async () => {
+  const url = "https://storage01.blob.core.windows.net/receipt?mock=1";
+  for (const bad of ["http://storage01.blob.core.windows.net/a","https://evil.example/a",
+    "https://u@storage01.blob.core.windows.net/a","https://storage01.blob.core.windows.net:444/a","https://blob.core.windows.net.test/a"])
+    assert.throws(()=>logStorageUrl(bad));
+  assert.equal(logStorageUrl("https://results-receiver.actions.githubusercontent.com/a").hostname,
+    "results-receiver.actions.githubusercontent.com");
+  const seen = [];
+  const parsed = await downloadReceipt(async (u, opts) => {
+    seen.push([String(u), opts.redirect, opts.headers]);
+    return seen.length === 1 ? new Response(null,{status:302,headers:{location:url}}) : new Response(rcLog());
+  },"https://api.github.com/repos/fixture/AXON/actions/jobs/34/logs",{authorization:"fake-only"});
+  assert.equal(parsed.runId,rcRun.id);
+  assert.deepEqual(seen,[
+    ["https://api.github.com/repos/fixture/AXON/actions/jobs/34/logs","manual",{authorization:"fake-only"}],
+    [url,"error",undefined],
+  ]);
+  await assert.rejects(downloadReceipt(async () => new Response(null,{status:403}),"x",{}));
+});
+
+test("required CI verify is never skipped on a failed receipt; only ordinary no-receipt paths can pass without one", () => {
+  const ci = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+  const verify = ci.slice(ci.indexOf("  verify:\n"));
+  assert.match(verify, /^  verify:\n    needs: capture-pr-receipt\n    if: \$\{\{ always\(\) \}\}\n/);
+  assert.match(verify, /      - run: pnpm typecheck\n      - run: pnpm build\n      - run: pnpm test\n      - name: Fail closed/);
+  assert.match(verify, /if: \$\{\{ always\(\) && \(cancelled\(\) \|\| \(needs\.capture-pr-receipt\.result != 'success' && needs\.capture-pr-receipt\.result != 'skipped'\)\) \}\}\n        run: exit 1/);
+  assert.match(ci, /push:\n    branches: \[main\]\n  pull_request:\n    branches: \[main\]/);
+  assert.match(ci, /capture-pr-receipt:\n    if: github\.event_name == 'pull_request'.+startsWith\(github\.head_ref, 'release\/v'\)/);
 });

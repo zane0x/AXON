@@ -160,3 +160,38 @@ blocking rules or publisher acceptance to that reviewer.
 in-flight validate/publish run before disabling the config via the owner path.
 Inspect the tag and release before any retry; never overwrite or auto-delete
 them. The ordinary human lane stays available.
+
+### Durable provider evidence after a squash
+
+GitHub can clear `workflow_run.pull_requests` (and check suite associations)
+after a PR merges. Do not infer which base CI tested from an empty list or
+from the merged PR alone. For a same-repository release branch, CI captures
+the GitHub event in a separate `capture-pr-receipt` job. It has no repository
+token permissions, checkout, contributed code, artifact or cache; it emits
+one bounded, versioned record. The ordinary required `verify` job runs after
+that receipt. The required verify job still runs when the receipt job fails,
+and reports failure after the normal checks if receipt generation failed, or
+CI was cancelled. Ordinary pushes and PRs intentionally skip only the receipt
+job, not verify. There is no new paid service or publishing permission.
+
+The publisher finds exactly one receipt job in the exact trusted CI run
+and attempt using GitHub's Jobs API, checks its step and timing before
+`verify`, and reads that job's GitHub-hosted log. It accepts one structured
+line, matches its exact PR/repository/head/base/run identity, and verifies
+the tested merge tree equals the actual landed version tree. An available
+live association is still checked and contradictory live metadata fails.
+No candidate-controlled source can change the receipt workflow in this lane:
+the head/landed tree must match and the only allowed edit against the actual
+base is the byte-exact package version token. The logs endpoint redirect
+uses only documented GitHub Actions log origins, never forwards authorization
+and never logs the signed URL.
+
+If an old run lacks the isolated receipt, or the provider expired/redacted
+its log or merge commit, the mechanical lane remains blocked. Do not rerun
+old CI as premerge proof, manually move a tag, add a bootstrap shortcut or
+use the controller's private receipt to impersonate GitHub evidence. For an
+unpublished release, use an owner-governed forward correction to restore
+only the unpublished version and land the CI repair, then exercise the
+receipt log end-to-end on a non-release dry run. Prepare a new normal
+version PR with fresh CI and independent controller review. Restoring an
+unpublished version does not revert merged feature code.

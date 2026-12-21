@@ -116,10 +116,11 @@ export function exactPremergeRun(run, { metadata, workflow, pr, parent, pin }) {
     run.path === workflow.path && run.name === "CI" && run.event === "pull_request" &&
     run.repository?.id === metadata.id && run.head_repository?.id === metadata.id &&
     run.head_sha === pr.head.sha && run.head_branch === pr.head.ref &&
-    run.pull_requests?.length === 1 && association?.id === pr.id && association.number === pr.number &&
-    association.head?.repo?.id === metadata.id && association.head.sha === pr.head.sha &&
-    association.head.ref === pr.head.ref && association.base?.repo?.id === metadata.id &&
-    association.base.ref === "main" && association.base.sha === parent &&
+    Array.isArray(run.pull_requests) && (run.pull_requests.length === 0 ||
+      (run.pull_requests.length === 1 && association?.id === pr.id && association.number === pr.number &&
+        association.head?.repo?.id === metadata.id && association.head.sha === pr.head.sha &&
+        association.head.ref === pr.head.ref && association.base?.repo?.id === metadata.id &&
+        association.base.ref === "main" && association.base.sha === parent)) &&
     time(run.created_at) > time(pin.notBefore) && time(run.created_at) < time(pr.merged_at);
 }
 
