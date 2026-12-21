@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
+import { HttpWsServer, PluginRegistry, RouterService, SqliteStore, type ScopedGoalInputPolicy } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerAttemptAdviceResponse, WorkerSyncResponse } from "../src/protocol/index.js";
 import { definePlugin, type ChildTaskSpec, type DeliveredResultBinding, type DeliveredResultProof, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
 import { FileWorkerStateStore, WorkerClient, type QueryAttemptResult, type WorkerAdapter } from "../src/worker-sdk/index.js";
@@ -18,7 +18,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: boolean; verifyOrdinary?: boolean; recovery?: { operatorId: string; authToken: string }; readDelivery?: (binding: DeliveredResultBinding, signal: AbortSignal) => DeliveredResultProof | null | Promise<DeliveredResultProof | null>; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPolicy; plan: ChildTaskSpec[]; verifyA: boolean; verifyOrdinary?: boolean; recovery?: { operatorId: string; authToken: string }; readDelivery?: (binding: DeliveredResultBinding, signal: AbortSignal) => DeliveredResultProof | null | Promise<DeliveredResultProof | null>; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -59,7 +59,7 @@ async function start(db: string, choices: { plan: ChildTaskSpec[]; verifyA: bool
       });
     },
   }));
-  const router = new RouterService({ store, plugins, allowedWorkers: ["w", "w2"], now: choices.now });
+  const router = new RouterService({ store, plugins, allowedWorkers: ["w", "w2"], now: choices.now, scopedGoalInput:choices.scopedGoalInput });
   const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token", resultRecovery: choices.recovery });
   const addr = await server.start();
   const api = async (path: string, data?: object) => {
@@ -1637,4 +1637,67 @@ describe("one-level child plans through the Router HTTP API", () => {
     } finally { await env.close(); tmp.cleanup(); }
   });
 
+});
+
+it("permits only an exact current leaf clarification under the existing ancestor permission and attempt fences", async () => {
+  const tmp=createTempDbPath();
+  const env=await start(tmp.dbPath,{plan:makePlan(),verifyA:false,scopedGoalInput:{authorize:()=>true}});
+  try {
+    const {taskId:parent}= (await env.admit("scoped-leaf")).body;
+    await env.sync();
+    const [assignment]=await env.sync();
+    const {taskId,attemptId}=assignment.packet;
+    const slot=env.store.getChildSlot(taskId)!;
+    expect(slot.childKey).toBe("b");
+    await env.api("workers/w/messages",{...envelope(),type:"attempt.accept",taskId,attemptId,inReplyTo:assignment.messageId,
+      accepted:true,executionHandle:"leaf-worker"});
+    await env.api("workers/w/messages",{...envelope(),type:"attempt.request_input",taskId,attemptId,
+      requestId:"leaf-question",kind:"clarification",prompt:"Which timezone?"});
+    const ask=JSON.parse(env.store.getTask(taskId)!.pendingInputRequestJson!);
+    const cmd={actorId:"host-fixture",conversationId:"leaf",messageId:"child-input",
+      expiresAt:new Date(Date.now()+100_000).toISOString(),taskId,attemptId,expectedVersion:1,workerId:"w",
+      executionHandle:"leaf-worker",content:"UTC",
+      child:{parentTaskId:parent,parentInputVersion:1,childKey:slot.childKey},
+      action:{kind:"clarification" as const,requestId:ask.requestId,requestedAt:ask.requestedAt,requestMessageId:ask.requestMessageId}};
+    expect(env.router.appendScopedGoalInput({...cmd,child:undefined})).toEqual({status:"stale"});
+    expect(env.router.appendScopedGoalInput({...cmd,action:{kind:"revision"}})).toEqual({status:"stale"});
+    const before=env.store.getChildPlanControl(parent,1);
+    env.router.setTransport(null); // test strictly never-marked HTTP before exposure
+    const first=env.router.appendScopedGoalInput(cmd);
+    if(first.status!=="recorded")throw Error("missing authorized leaf receipt: "+first.status);
+    env.store.updateTask(parent,{revokedActionsJson:'["dispatch_children"]'});
+    let synced=await env.api("workers/w/sync",{capabilities});
+    expect(synced.body.pendingMessages.some((m:{type:string})=>m.type==="attempt.append_input")).toBe(false);
+    expect(env.router.readScopedGoalInputReceipt(cmd.actorId,cmd.conversationId,first.receiptId)).toMatchObject({stage:"retired"});
+    expect(env.store.getTask(taskId)?.pendingInputRequestJson).not.toBeNull();
+    env.store.updateTask(parent,{revokedActionsJson:"[]"});
+    const second=env.router.appendScopedGoalInput({...cmd,messageId:"child-input-fresh"});
+    if(second.status!=="recorded")throw Error("missing second receipt: "+second.status);
+    synced=await env.api("workers/w/sync",{capabilities});
+    const append=synced.body.pendingMessages.find((m:{type:string})=>m.type==="attempt.append_input");
+    expect(append).toMatchObject({attemptId,inputVersion:1,content:"UTC",inReplyToRequestId:"leaf-question"});
+    await env.api("workers/w/messages",{...envelope(),type:"message.ack",targetMessageId:append.messageId,attemptId,inputVersion:1,stage:"processed"});
+    expect(env.router.readScopedGoalInputReceipt(cmd.actorId,cmd.conversationId,second.receiptId)).toMatchObject({stage:"processed"});
+    expect(env.store.getChildPlanControl(parent,1)).toEqual(before);
+    expect(env.store.getTask(taskId)?.pendingInputRequestJson).toBeNull();
+    expect(env.store.getTask(taskId)?.inputVersion).toBe(1);
+    expect(env.store.listAttemptsByTask(taskId)).toHaveLength(1);
+
+    await env.api("workers/w/messages",{...envelope(),type:"attempt.request_input",taskId,attemptId,
+      requestId:"another-question",kind:"clarification",prompt:"Which month?"});
+    const later=JSON.parse(env.store.getTask(taskId)!.pendingInputRequestJson!);
+    const third=env.router.appendScopedGoalInput({...cmd,messageId:"after-ack",action:{kind:"clarification",
+      requestId:later.requestId,requestedAt:later.requestedAt,requestMessageId:later.requestMessageId}});
+    if(third.status!=="recorded")throw Error("missing third receipt: "+third.status);
+    const sent=(await env.api("workers/w/sync",{capabilities})).body.pendingMessages
+      .find((m:{type:string})=>m.type==="attempt.append_input");
+    expect(sent).toBeDefined();
+    env.store.updateTask(parent,{revokedActionsJson:'["dispatch_children"]'});
+    await env.api("workers/w/messages",{...envelope(),type:"message.ack",targetMessageId:sent.messageId,attemptId,inputVersion:1,stage:"processed"});
+    env.store.updateTask(parent,{revokedActionsJson:"[]"});
+    expect(env.router.readScopedGoalInputReceipt(cmd.actorId,cmd.conversationId,third.receiptId)).toMatchObject({stage:"retired"});
+    expect(env.store.scopedInputs?.quarantined(attemptId)).toBe(true);
+    expect(JSON.parse(env.store.getTask(taskId)!.pendingInputRequestJson!).requestId).toBe("another-question");
+    expect(env.store.getChildPlanControl(parent,1)).toEqual(before);
+  } finally {await env.close();tmp.cleanup();}
 });

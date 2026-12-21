@@ -2,15 +2,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   HttpWsServer,
   type ModuleGoalPrincipal,
   PluginRegistry,
   RouterService,
+  submitVerifiedConversationInput,
   SqliteStore,
 } from "../core/index.js";
 import { panicPlugin } from "../plugins/panic/index.js";
-import { definePlugin } from "../sdk/index.js";
+import { definePlugin, type ScopedInputAdapter, type ScopedInputHostHandle } from "../sdk/index.js";
 import { runSimulatedWorkerCli } from "./sim-worker.js";
 
 function parseFlags(argv: string[]): {
@@ -152,6 +154,22 @@ async function main(): Promise<void> {
       if (!Array.isArray(flags.plugin) || pluginCount !== flags.plugin.length ||
           rest.some(arg => arg.startsWith("--plugin="))) throw new Error("--plugin-principals requires explicit --plugin paths");
     }
+    const adapterPath = option("scoped-input-adapter");
+    let scopedAdapter: ScopedInputAdapter | undefined;
+    if (adapterPath) {
+      if (!path.isAbsolute(adapterPath) && !adapterPath.startsWith("./") && !adapterPath.startsWith("../")) {
+        throw new Error("--scoped-input-adapter requires one explicit local module path");
+      }
+      const adapterFile = fs.realpathSync(adapterPath);
+      if (!fs.statSync(adapterFile).isFile()) throw new Error("--scoped-input-adapter requires a regular local module");
+      const module = await import(pathToFileURL(adapterFile).href) as {default?: ScopedInputAdapter};
+      const candidate = module.default;
+      if (!candidate || typeof candidate.authorize !== "function" || typeof candidate.readVisible !== "function" ||
+          typeof candidate.connect !== "function" || typeof candidate.journal?.selection !== "function") {
+        throw new Error("Scoped input adapter requires an authorized default adapter");
+      }
+      scopedAdapter = candidate;
+    }
     const host = (typeof flags.host === "string" && flags.host) || "127.0.0.1";
     const port = Number(flags.port ?? 8787);
     const dbPath =
@@ -195,6 +213,7 @@ async function main(): Promise<void> {
       plugins,
       allowedWorkers,
       decisionTimeoutMs,
+      ...(scopedAdapter ? {scopedGoalInput:{authorize:scopedAdapter.authorize.bind(scopedAdapter)}} : {}),
       recordMachineResults: flags["record-machine-results"] === true,
     });
     const recoveryToken = process.env.AXON_RECOVERY_OPERATOR_TOKEN;
@@ -211,7 +230,32 @@ async function main(): Promise<void> {
       supervisorIntervalMs: 5000,
     });
 
-    const info = await server.start();
+    const adapterShutdown = new AbortController();
+    let hostLive = false;
+    if (scopedAdapter) {
+      const adapter = scopedAdapter;
+      const handle: ScopedInputHostHandle = {
+        submit: (input, proposal) => !hostLive ? {status:"disabled"} :
+          submitVerifiedConversationInput(input,proposal,{journal:adapter.journal,readVisible:adapter.readVisible.bind(adapter),
+            append:command=>router.appendScopedGoalInput(command)}),
+        receipt: (binding, receiptId) => !hostLive ? {status:"disabled"} :
+          router.readScopedGoalInputReceipt(binding.actorId,binding.conversationId,receiptId),
+      };
+      try { await adapter.connect(Object.freeze(handle),adapterShutdown.signal); } catch {
+        adapterShutdown.abort();
+        await server.stop();
+        store.close();
+        throw new Error("Scoped input adapter startup failed");
+      }
+    }
+    // The adapter must hydrate authoritative local grants before recovery or any Worker can access the Router.
+    const info = await server.start().catch(async err => {
+      await server.stop();
+      adapterShutdown.abort();
+      store.close();
+      throw err;
+    });
+    hostLive = true;
     console.log(
       JSON.stringify({
         event: "router_started",
@@ -223,7 +267,9 @@ async function main(): Promise<void> {
     );
 
     const shutdown = async () => {
+      hostLive = false;
       await server.stop();
+      adapterShutdown.abort();
       store.close();
       process.exit(0);
     };
@@ -506,7 +552,7 @@ function printHelp(): void {
   console.log(`AXON — SPA Task Router & Control Plane
 
 Usage:
-  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--plugin-principals <json-file>] [--decision-timeout-ms <1..30000>] [--record-machine-results]
+  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--plugin-principals <json-file>] [--scoped-input-adapter <local-module>] [--decision-timeout-ms <1..30000>] [--record-machine-results]
   axon router machine-results [--db ~/.axon/axon.db] [--after 0] [--limit 100]
   axon worker sim [--url http://127.0.0.1:8787] [--worker-id sim-worker-1] [--token <token>] [--no-append] [--no-query] [--no-cancel] [--no-resume] [--resource <res> ...]
   axon event send <json-file> --url <url> [--token <token>]
