@@ -8,3 +8,6 @@ import type { AxonPlugin } from "./types.js";
 export function definePlugin(plugin: AxonPlugin): AxonPlugin {
   return plugin;
 }
+
+export * from "./conversation.js";
+export { SqliteConversationJournal } from "./conversation-journal.js";

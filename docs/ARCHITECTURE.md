@@ -81,3 +81,5 @@ Keep the open-source `AXON` repository free of internal company endpoints or cre
 Router-side policies can also propose [recursive child task plans](./child-task-plans.md) (goal trees with planning nodes, cross-subtree dependencies, local approval gates, and verified fan-in).
 
 See [Dynamic Worker resources](dynamic-worker-resources.md) for expiring availability labels and dispatch rules, and [Recursive child task plans](child-task-plans.md#stateful-rework-affinity-and-prior-attempt-binding) for stateful rework Worker pinning and explicit rebinding.
+
+Embedding hosts may opt into [read-only conversations](./read-only-conversations.md) over their own authorized projections, without a Router endpoint or task dispatch capability.
