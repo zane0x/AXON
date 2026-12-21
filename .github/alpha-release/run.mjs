@@ -1,6 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import {
+  exactPremergeRun, exactVersionBytes, mechanicalPath, mechanicalPin, mechanicalRules,
+  successfulPremergeJob, uniquePremergeRun,
+} from "./mechanical.mjs";
+import {
   approvalCandidates, check, isBootstrap, latestAllows, mergedVersionPr,
   positiveId, qualifyingVerifyJob, repoName, reviewerPermission, sha, trustedCi, validPackage, verifiedPublication, versionOnly,
 } from "./policy.mjs";
@@ -88,7 +92,70 @@ async function checkedRequiredSteps(run) {
   check(qualifyingVerifyJob(run, jobs), "trusted CI verify job did not successfully run all release checks");
 }
 
-async function readVersionPr({ metadata, commit, version, bootstrap }) {
+async function verifyMechanical({ metadata, workflow, pr, commit, parent, files, before, pkg, reviews }) {
+  const pin = mechanicalPin(JSON.parse(git("show", parent + ":" + mechanicalPath)), metadata.id);
+  if (!pin) return false;
+  // Defense in depth: this lane cannot be invoked for code, workflow or policy changes.
+  check(versionOnly(files, before, pkg, repo), "mechanical policy accepts only one alpha package version edit");
+  const mode = (rev) => /^(100644|100755) blob [a-f0-9]+\tpackage\.json\n$/.exec(
+    git("ls-tree", rev, "--", "package.json"))?.[1];
+  check(exactVersionBytes({
+    before: execFileSync("git", ["show", parent + ":package.json"], { maxBuffer: 65_536 }),
+    after: execFileSync("git", ["show", commit + ":package.json"], { maxBuffer: 65_536 }),
+    beforeMode: mode(parent), afterMode: mode(commit), fromVersion: before.version, toVersion: pkg.version,
+  }), "release package must be a byte-exact version-token replacement with unchanged regular mode");
+  check(positiveId(pr.id) && pr.head.sha !== commit && pr.head.sha !== parent &&
+    pr.merged_by?.id === pin.controllerId && Date.parse(pr.merged_at) > Date.parse(pin.notBefore),
+  "mechanical policy requires an exact-head merge by the pinned controller after activation");
+  const reviewPath = "/pulls/" + pr.number + "/reviews";
+  const blocked = (items) => {
+    const byReviewer = new Map();
+    for (const r of items) {
+      if (r.user?.id !== pr.user.id && r.user?.type !== "Bot" && positiveId(r.user?.id) &&
+          ["OWNER", "MEMBER", "COLLABORATOR"].includes(r.author_association) &&
+          ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) {
+        if (r.state === "CHANGES_REQUESTED" && Date.parse(r.submitted_at) >= Date.parse(pr.merged_at)) return true;
+        if (Date.parse(r.submitted_at) < Date.parse(pr.merged_at)) byReviewer.set(r.user.id, r);
+      }
+    }
+    return [...byReviewer.values()].some(r => r.state === "CHANGES_REQUESTED");
+  };
+  check(!blocked(reviews), "unresolved formal changes were requested");
+  const checkRules = async () => {
+    const joined = await Promise.all([api("/branches/main"), api("/rules/branches/main"), api("/rulesets/" + pin.rulesetId)]);
+    check(mechanicalRules(pin, repo, ...joined), "cannot match the owner-certified ruleset revision, effective PR protection and strict required CI");
+  };
+  await checkRules();
+  const runList = () => api("/actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + pr.head.sha + "&per_page=100");
+  const [premerge, landed, compare, runs] = await Promise.all([
+    api("/git/commits/" + pr.head.sha), api("/git/commits/" + commit),
+    api("/compare/" + parent + "..." + pr.head.sha + "?per_page=1"), runList(),
+  ]);
+  // A refreshed PR may have two parents. The landed squash is still one-parent, and
+  // compare proves the actual squash parent is in the reviewed head's history.
+  check(sha.test(premerge.tree?.sha) && landed.tree?.sha === premerge.tree.sha &&
+    landed.tree.sha === git("rev-parse", commit + "^{tree}").trim() &&
+    compare.status === "ahead" && compare.merge_base_commit?.sha === parent,
+  "reviewed version head does not contain the exact squash parent and landed tree");
+  const context = { metadata, workflow, parent, pr, pin };
+  const candidate = uniquePremergeRun(runs, context);
+  check(candidate, "expected one unambiguous premerge CI run for the same PR head and actual squash base");
+  const run = await api("/actions/runs/" + candidate.id);
+  check(run.id === candidate.id && run.run_attempt === candidate.run_attempt &&
+    exactPremergeRun(run, context), "premerge CI identity changed");
+  const jobs = await api(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+  check(successfulPremergeJob(run, jobs, pr.merged_at, qualifyingVerifyJob),
+    "exact premerge CI verify did not finish successfully before squash");
+  check(!blocked(await pages(reviewPath)), "formal reviewer requested changes during validation");
+  await checkRules();
+  const latest = uniquePremergeRun(await runList(), context);
+  check(latest?.id === run.id && latest.run_attempt === run.run_attempt && latest.updated_at === run.updated_at &&
+    latest.status === "completed" && latest.conclusion === "success", "premerge CI changed during validation");
+  console.log(`Mechanical release proof (not agent approval): PR #${pr.number}, head ${pr.head.sha}, base ${parent}, CI ${run.id} attempt ${run.run_attempt}`);
+  return true;
+}
+
+async function readVersionPr({ metadata, commit, version, bootstrap, workflow, parent, files, before, pkg }) {
   const pulls = (await pages("/commits/" + commit + "/pulls"))
     .filter((p) => p.merge_commit_sha === commit && p.base?.repo?.id === metadata.id);
   check(pulls.length === 1 && positiveId(pulls[0].number), "expected exactly one associated version PR");
@@ -97,11 +164,14 @@ async function readVersionPr({ metadata, commit, version, bootstrap }) {
   if (bootstrap) check(pr.number === bootstrap.versionPr, "invalid bootstrap version PR");
   else {
     let approved = false;
-    for (const user of approvalCandidates(pr, await pages("/pulls/" + pr.number + "/reviews"))) {
+    const reviews = await pages("/pulls/" + pr.number + "/reviews");
+    for (const user of approvalCandidates(pr, reviews)) {
+      if (user.type === "Bot") continue;
       const role = await api("/collaborators/" + encodeURIComponent(user.login) + "/permission", { missing: true });
       if (reviewerPermission(user, role)) { approved = true; break; }
     }
-    check(approved, "version PR requires a current-head formal review by a trusted nonauthor with write access");
+    if (!approved) approved = await verifyMechanical({ metadata, workflow, pr, commit, parent, files, before, pkg, reviews });
+    check(approved, "version PR requires formal nonauthor approval or an expressly enabled mechanical release policy");
   }
   return pr.number;
 }
@@ -152,7 +222,7 @@ async function validate() {
     previousTag = config.previousTag;
     bootstrap = config;
   }
-  const pr = await readVersionPr({ metadata, commit: versionCommit, version: pkg.version, bootstrap });
+  const pr = await readVersionPr({ metadata, commit: versionCommit, version: pkg.version, bootstrap, workflow, parent, files, before, pkg });
   const already = await api("/releases/tags/" + encodeURIComponent(tag), { missing: true });
   if (already) {
     const tagged = (await ref("tags", tag))?.object;

@@ -164,3 +164,74 @@ test("writer fails closed on occupancy, stale main, atomic claim race or failed 
     assert.deepEqual(writes.map(([path]) => path), ["/git/refs", "/releases"]);
   }
 });
+
+import { exactVersionBytes, mechanicalPin, mechanicalRules, successfulPremergeJob, uniquePremergeRun, visibleRulesFingerprint } from "./mechanical.mjs";
+
+const mvBefore = "0.2.0-alpha.32", mvAfter = "0.2.0-alpha.33";
+const mvDoc = version => `{\r\n  "name":"axon", "version" : "${version}", "scripts": {"version":"leave untouched compiler 💡"},\r\n  "dependencies": {}\r\n}\r\n`;
+const mvBytes = (before, after, overrides = {}) => exactVersionBytes({
+  before: Buffer.from(before), after: Buffer.from(after), beforeMode: "100644", afterMode: "100644",
+  fromVersion: mvBefore, toVersion: mvAfter, ...overrides,
+});
+test("mechanical version acceptance changes literally one unescaped top-level version token with regular mode", () => {
+  const b = mvDoc(mvBefore), a = mvDoc(mvAfter);
+  assert.equal(mvBytes(b, a), true);
+  assert.equal(mvBytes(b, a, { beforeMode: "100755", afterMode: "100755" }), true);
+  for (const after of [a.replace("{}", '{"package":"^4"}'), a.replace("compiler 💡", "compiler"),
+    a.replaceAll("\r\n", "\n"), a + " ", a.replace('"version" :', '"ver\\u0073ion" :'),
+    a.replace('"name":"axon"', '"name":"axon","version":"0.2.0-alpha.33"'),
+    a.replace('"name":"axon"', '"name":"axon","ver\\u0073ion":"0.2.0-alpha.33"'),
+    a.replace(mvAfter, "0.2.0-alpha.34"), a.replace(mvAfter, "0.2.0")]) assert.equal(mvBytes(b, after), false);
+  assert.equal(mvBytes(b.replace('"name":"axon"', '"name":"axon","version":"0.2.0-alpha.32"'), a), false);
+  assert.equal(mvBytes(b, a, { beforeMode: "120000", afterMode: "120000" }), false);
+  assert.equal(mvBytes(b, a, { afterMode: "100755" }), false);
+  assert.equal(mvBytes(b, a, { after: Buffer.concat([Buffer.from(a), Buffer.from([255])]) }), false);
+  assert.equal(versionOnly([{status:"M",path:"package.json"}, {status:"M",path:"pnpm-lock.yaml"}],
+    goodPkg(mvBefore), goodPkg(mvAfter), repoSlug), false);
+});
+
+const mvDate = s => `2026-12-20T10:00:${s}Z`;
+const mvPin = {enabled:true, repositoryId:repo.id, rulesetId:50, notBefore:mvDate("02"),
+  ownerVerifiedNoBypass:true, controllerId:15, rulesetUpdatedAt:mvDate("01"), rulesetRulesSha256:"a".repeat(64)};
+test("mechanical policy default off; owner-attested read-visible revision and App-pinned effective rules required", () => {
+  assert.equal(mechanicalPin({enabled:false}, repo.id), null);
+  assert.deepEqual(mechanicalPin(mvPin, repo.id), mvPin);
+  for (const bad of [{repositoryId:900},{controllerId:undefined},{ownerVerifiedNoBypass:false},
+    {rulesetUpdatedAt:""},{rulesetUpdatedAt:mvDate("03")},{rulesetRulesSha256:""}]) assert.throws(() => mechanicalPin({...mvPin,...bad},repo.id));
+  const source = {ruleset_id: mvPin.rulesetId, ruleset_source_type:"Repository",ruleset_source:repoSlug};
+  const strict = {...source,type:"required_status_checks", parameters:{strict_required_status_checks_policy:true,
+    do_not_enforce_on_create:false, required_status_checks:[{context:"verify",integration_id:15368}]}};
+  const pulls = {...source,type:"pull_request",parameters:{allowed_merge_methods:["squash"]}};
+  const branch = {name:"main",protected:true};
+  const detail = {id:mvPin.rulesetId,source_type:"Repository",source:repoSlug,target:"branch",enforcement:"active",
+    bypass_actors:[],updated_at:mvPin.rulesetUpdatedAt,conditions:{ref_name:{include:["refs/heads/main"],exclude:[]}},rules:[strict,pulls]};
+  const {bypass_actors: _, ...hidden} = detail;
+  const pin = {...mvPin,rulesetRulesSha256:visibleRulesFingerprint(repoSlug, mvPin.rulesetId, [strict,pulls], detail)};
+  assert.equal(mechanicalRules(pin, repoSlug, branch, [strict,pulls], detail), true);
+  assert.equal(mechanicalRules(pin, repoSlug, branch, [pulls,strict], hidden), true);
+  assert.equal(mechanicalRules({...pin,ownerVerifiedNoBypass:false},repoSlug,branch,[strict,pulls],hidden),false);
+  for (const bad of [{bypass_actors:undefined},{bypass_actors:null},{bypass_actors:[{actor_type:"RepositoryRole"}]},
+    {updated_at:undefined},{updated_at:mvDate("03")},{conditions:{ref_name:{include:["~ALL"]}}},
+    {target:"tag"},{enforcement:"evaluate"},{source:"evil/repo"}])
+    assert.equal(mechanicalRules(pin, repoSlug, branch, [strict,pulls], {...hidden,...bad}), false);
+  for (const ci of [{...strict, ruleset_id:51}, {...strict, parameters:{...strict.parameters, extra_setting:true}},
+    {...strict, parameters:{...strict.parameters, required_status_checks:[{context:"verify",integration_id:444}]}}])
+    assert.equal(mechanicalRules(pin, repoSlug, branch, [ci,pulls], hidden), false);
+});
+
+test("mechanical policy rejects cross-base, alternate CI source, ambiguity and postmerge success", () => {
+  const ref = "release/v0.2.0-alpha.33", parent = P;
+  const pr = {id:10,number:42,head:{sha:H,ref,repo},base:{sha:parent,ref:"main",repo},merged_at:mvDate("20")};
+  const pre = {...run,id:11,head_branch:ref,event:"pull_request",pull_requests:[pr],
+    created_at:mvDate("04"),updated_at:mvDate("12")};
+  const ctx = {metadata:repo, workflow, pr, parent, pin:mvPin};
+  const choose = (...values) => uniquePremergeRun({total_count:values.length,workflow_runs:values},ctx);
+  assert.equal(choose(pre), pre);
+  assert.equal(choose(pre, {...pre,id:12,status:"in_progress"}), null);
+  for (const candidate of [{...pre,event:"push"}, {...pre,workflow_id:8},
+    {...pre,pull_requests:[{...pr,base:{...pr.base,sha:OTHER}}]}, {...pre,created_at:mvDate("01")}])
+    assert.equal(choose(candidate), null);
+  const jobs = {jobs:[{name:"verify",completed_at:mvDate("10")}]};
+  assert.equal(successfulPremergeJob(pre,jobs,pr.merged_at,(_run,_jobs,b)=>b===ref), true);
+  assert.equal(successfulPremergeJob({...pre,updated_at:mvDate("20")},jobs,pr.merged_at,()=>true), false);
+});

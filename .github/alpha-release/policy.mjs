@@ -54,14 +54,14 @@ const requiredSteps = [
   "Run pnpm test",
 ];
 
-export function qualifyingVerifyJob(run, response) {
+export function qualifyingVerifyJob(run, response, expectedBranch = "main") {
   const jobs = response?.jobs;
   if (!Array.isArray(jobs) || response.total_count !== jobs.length) return false;
   const matches = jobs.filter((job) => job.name === "verify");
   if (matches.length !== 1) return false;
   const job = matches[0];
   if (!positiveId(job.id) || job.run_id !== run.id || job.run_attempt !== run.run_attempt ||
-      job.head_sha !== run.head_sha || job.head_branch !== "main" || job.workflow_name !== "CI" ||
+      job.head_sha !== run.head_sha || job.head_branch !== expectedBranch || job.workflow_name !== "CI" ||
       job.status !== "completed" || job.conclusion !== "success" || !Array.isArray(job.steps)) return false;
   let lastStep = 0;
   for (const name of requiredSteps) {
