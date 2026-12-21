@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   HttpWsServer,
+  type ModuleGoalPrincipal,
   PluginRegistry,
   RouterService,
   SqliteStore,
@@ -117,6 +118,40 @@ async function main(): Promise<void> {
 
   if (group === "router" && sub === "start") {
     const { flags } = parseFlags(rest);
+    const option = (name: string): string | undefined => {
+      const spellings = rest.filter(arg => arg === "--" + name || arg.startsWith("--" + name + "="));
+      const value = flags[name];
+      if (spellings.length > 1 || spellings.some(arg => arg.includes("=")) ||
+          (value !== undefined && (typeof value !== "string" || !value.trim()))) {
+        throw new Error(`--${name} requires one explicit value`);
+      }
+      return value as string | undefined;
+    };
+    const timeout = option("decision-timeout-ms");
+    const decisionTimeoutMs = timeout === undefined ? undefined : Number(timeout);
+    if (timeout !== undefined && (!/^[0-9]+(?![\s\S])/.test(timeout) || !Number.isSafeInteger(decisionTimeoutMs) ||
+        decisionTimeoutMs! < 1 || decisionTimeoutMs! > 30_000)) {
+      throw new Error("--decision-timeout-ms requires an integer from 1 through 30000");
+    }
+    const principalFile = option("plugin-principals");
+    let bindings: readonly ModuleGoalPrincipal[] | undefined;
+    if (principalFile !== undefined) {
+      const fd = fs.openSync(principalFile, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > 65_536) throw new Error("--plugin-principals requires a regular JSON file up to 64 KiB");
+        const contents = Buffer.alloc(65_537);
+        let size = 0, bytes = 0;
+        while (size < contents.length && (bytes = fs.readSync(fd, contents, size, contents.length - size, null)) > 0) size += bytes;
+        if (size > 65_536) throw new Error("--plugin-principals exceeds 64 KiB");
+        const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(contents.subarray(0, size)));
+        if (!Array.isArray(value)) throw new Error("--plugin-principals must contain a JSON array of triples");
+        bindings = value;
+      } finally { fs.closeSync(fd); }
+      const pluginCount = rest.filter(arg => arg === "--plugin" || arg.startsWith("--plugin=")).length;
+      if (!Array.isArray(flags.plugin) || pluginCount !== flags.plugin.length ||
+          rest.some(arg => arg.startsWith("--plugin="))) throw new Error("--plugin-principals requires explicit --plugin paths");
+    }
     const host = (typeof flags.host === "string" && flags.host) || "127.0.0.1";
     const port = Number(flags.port ?? 8787);
     const dbPath =
@@ -127,7 +162,6 @@ async function main(): Promise<void> {
       ? flags["allow-worker"]
       : ["sim-worker-1", "codex-local", "flower-remote"];
 
-    const store = new SqliteStore(dbPath);
     const plugins = new PluginRegistry();
     await plugins.use(panicPlugin);
     await plugins.use(
@@ -152,13 +186,15 @@ async function main(): Promise<void> {
     );
 
     if (Array.isArray(flags.plugin)) {
-      await plugins.loadFromPaths(flags.plugin);
+      await plugins.loadFromPaths(flags.plugin, bindings);
     }
 
+    const store = new SqliteStore(dbPath);
     const router = new RouterService({
       store,
       plugins,
       allowedWorkers,
+      decisionTimeoutMs,
       recordMachineResults: flags["record-machine-results"] === true,
     });
     const recoveryToken = process.env.AXON_RECOVERY_OPERATOR_TOKEN;
@@ -470,7 +506,7 @@ function printHelp(): void {
   console.log(`AXON — SPA Task Router & Control Plane
 
 Usage:
-  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--record-machine-results]
+  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--plugin-principals <json-file>] [--decision-timeout-ms <1..30000>] [--record-machine-results]
   axon router machine-results [--db ~/.axon/axon.db] [--after 0] [--limit 100]
   axon worker sim [--url http://127.0.0.1:8787] [--worker-id sim-worker-1] [--token <token>] [--no-append] [--no-query] [--no-cancel] [--no-resume] [--resource <res> ...]
   axon event send <json-file> --url <url> [--token <token>]

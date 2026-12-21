@@ -1,5 +1,6 @@
+import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
   AxonPlugin,
   ContinuationExecutor,
@@ -17,6 +18,20 @@ import type {
   WorkPlugin,
   TrustedGoalPrincipal,
 } from "../../sdk/index.js";
+
+/** An operator-controlled module path and its exact administrative identity. */
+export type ModuleGoalPrincipal = readonly [modulePath: string, principalId: string, revision: string];
+const principalComponent = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}(?![\s\S])/;
+const localPath = (value: string) => path.isAbsolute(value) || value.startsWith("./") || value.startsWith("../");
+
+function guardedFile(specifier: string): { url: string; identity: string } {
+  const url = new URL(localPath(specifier) ? pathToFileURL(path.resolve(specifier)).href : import.meta.resolve(specifier));
+  if (url.protocol !== "file:" || url.search || url.hash) throw new Error("trusted plugin startup requires local files");
+  const filename = fs.realpathSync(fileURLToPath(url));
+  const stat = fs.statSync(filename, { bigint: true });
+  if (!stat.isFile()) throw new Error("trusted plugin startup requires regular module files");
+  return { url: pathToFileURL(filename).href, identity: `${stat.dev}:${stat.ino}` };
+}
 
 /**
  * Holds Router-process plugins (SourceAdapters, WorkPlugins, DecisionPolicies, Notifiers).
@@ -294,23 +309,50 @@ export class PluginRegistry {
     }
   }
 
-  /** Legacy file loading is intentionally unprivileged for goal ownership. */
-  async loadFromPaths(pluginPaths: string[]): Promise<void> {
-    for (const rawPath of pluginPaths) {
-      const resolved = rawPath.startsWith(".") || rawPath.startsWith("/")
-        ? pathToFileURL(path.resolve(rawPath)).href
-        : rawPath;
+  /** Trust is assigned only by the host. Omitting bindings preserves legacy loading. */
+  async loadFromPaths(pluginPaths: string[], bindings?: readonly ModuleGoalPrincipal[]): Promise<void> {
+    const plan = pluginPaths.map(rawPath => ({ rawPath, resolved: rawPath.startsWith(".") || rawPath.startsWith("/")
+      ? pathToFileURL(path.resolve(rawPath)).href : rawPath, principal: undefined as TrustedGoalPrincipal | undefined }));
+    if (bindings !== undefined) {
+      const byUrl = new Map<string, typeof plan[number]>();
+      const inodeKeys = new Set<string>();
+      const principals = new Set(this.trustedPrincipalIds);
+      for (const entry of plan) {
+        const { url, identity } = guardedFile(entry.rawPath);
+        if (byUrl.has(url) || inodeKeys.has(identity)) throw new Error("duplicate or aliased plugin module path");
+        byUrl.set(url, entry);
+        inodeKeys.add(identity);
+        entry.resolved = url;
+      }
+      for (const binding of bindings) {
+        if (!Array.isArray(binding) || binding.length !== 3 ||
+            !binding.every(value => typeof value === "string") || !localPath(binding[0]) ||
+            !principalComponent.test(binding[1]) || !principalComponent.test(binding[2])) {
+          throw new Error("expected [local module path, principalId, revision] for each trusted plugin");
+        }
+        const entry = byUrl.get(guardedFile(binding[0]).url);
+        if (!entry) throw new Error("trusted plugin binding does not match an explicit --plugin module");
+        if (!localPath(entry.rawPath)) throw new Error("trusted plugins must be explicitly loaded by local path");
+        if (entry.principal || principals.has(binding[1])) throw new Error("duplicate plugin binding or trusted goal principal");
+        principals.add(binding[1]);
+        entry.principal = { principalId: binding[1], revision: binding[2] };
+      }
+    }
+    for (const { rawPath, resolved, principal } of plan) {
       const mod = (await import(resolved)) as {
         default?: AxonPlugin;
         plugin?: AxonPlugin;
       };
+      if (principal && mod.default !== undefined && mod.plugin !== undefined && mod.default !== mod.plugin) {
+        throw new Error(`Trusted plugin module ${rawPath} has ambiguous default and named exports`);
+      }
       const candidate = mod.default ?? mod.plugin;
       if (!candidate || typeof candidate.register !== "function") {
         throw new Error(
           `Plugin module ${rawPath} does not export a valid AxonPlugin as default or named 'plugin'`,
         );
       }
-      await this.use(candidate);
+      await this.use(candidate, principal ? { goalPrincipal: principal } : undefined);
     }
   }
 

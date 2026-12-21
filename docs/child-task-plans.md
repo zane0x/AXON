@@ -784,3 +784,49 @@ is still one per root input generation and uses the pinned notifier and
 final live delivery fence above. It contains no sender/child proof,
 instructions, or evidence. There is no reply-to-authorization endpoint,
 permission gain, generalized relay, or change to the existing caller ACL.
+
+### Trusted Goal Owner modules in the Router CLI
+
+The Router process normally loads `--plugin` modules without assigning a
+Goal Owner principal. To opt in, keep an operator-owned JSON file (up to
+64 KiB) with one exact triple per trusted module:
+
+```json
+[
+  ["./plugins/verifier.mjs", "verification-admin", "verifier-v1"],
+  ["./plugins/owner.mjs", "owner-admin", "owner-v4"]
+]
+```
+
+```sh
+axon router start \
+  --plugin ./plugins/verifier.mjs --plugin ./plugins/owner.mjs \
+  --plugin-principals ./operator-principals.json --decision-timeout-ms 5000
+```
+
+Both path lists resolve relative to the process working directory, not to
+the JSON file. A trusted triple must match one explicit local
+`--plugin` path (absolute or starting with `./` or `../`), after canonical
+file resolution. A module not listed in a triple remains a legacy plugin.
+Unknown paths, duplicate principals or bindings, duplicated module aliases
+(including links to the same file), invalid identities, and competing
+default/named exports for a trusted module are rejected. File identities and
+bindings are checked before configured modules are imported when possible;
+an invalid export can only be detected during module loading.
+The programmatic equivalent is `PluginRegistry.use(plugin, { goalPrincipal })`.
+
+A label declared by the plugin, in a task, or in a request is not authority.
+The verifier and owner must use distinct host principals. Use a new revision
+whenever deploying materially different trusted code or dependencies; review
+state bound to the old revision cannot authorize further work after restart.
+Keep the JSON, modules, code dependencies and directories under operator
+control. This is host attestation of the selected local code, not package
+signing, sandboxing, or an operating-system isolation boundary: all loaded
+plugins execute in the Router process, including legacy modules.
+
+`--decision-timeout-ms` accepts an integer from 1 to 30,000; the existing
+default is 5,000 ms. It bounds Router policy/owner decision waits, also subject
+to shorter existing review deadlines or budgets. It does not set the Worker
+result verification timeout or terminate JavaScript that blocks the entire
+process. An asynchronous decision that returns late gains no authority and
+does not trigger a repeat dispatch.
