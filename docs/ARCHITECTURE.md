@@ -75,7 +75,7 @@ Inbound Sources (Alert / IM / iCafe / CLI)
 ## 4. Extending AXON for Private / Internal Environments
 
 Keep the open-source `AXON` repository free of internal company endpoints or credentials:
-- **Router-side extensions (`axon/sdk`)**: Implement `SourceAdapter` (e.g. internal alert/ticket webhooks), `WorkPlugin` (e.g. team SOP phases & verification rules), `DecisionPolicy` (optional Router-verified next-step orchestration), and `Notifier` (e.g. internal IM cards) in a private package and pass `--plugin <path>` to `axon router start`.
+- **Router-side extensions (`axon/sdk`)**: Implement `SourceAdapter` (e.g. internal alert/ticket webhooks), `WorkPlugin` (e.g. team SOP phases & verification rules), `DecisionPolicy` (optional Router-verified next-step orchestration), and `Notifier` (e.g. internal IM cards) in a private package and pass `--plugin <path>` to `axon router start`. Trusted Goal Owner roles require a separate [operator-controlled module identity configuration](./child-task-plans.md#trusted-goal-owner-modules-in-the-router-cli).
 - **Worker-side adapters (`axon/worker-sdk`)**: Wrap internal runtimes (e.g. FlowerAI or local Codex) in a `WorkerAdapter` and run `WorkerClient` on the machine/network that has access to that runtime.
 
 Router-side policies can also propose [recursive child task plans](./child-task-plans.md) (goal trees with planning nodes, cross-subtree dependencies, local approval gates, and verified fan-in).
