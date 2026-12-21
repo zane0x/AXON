@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
+import { downloadReceipt, matchesReceipt, qualifyingReceiptJob, testedMergeTree } from "./receipt.mjs";
 import {
   exactPremergeRun, exactVersionBytes, mechanicalPath, mechanicalPin, mechanicalRules,
   successfulPremergeJob, uniquePremergeRun,
@@ -146,6 +147,12 @@ async function verifyMechanical({ metadata, workflow, pr, commit, parent, files,
   const jobs = await api(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
   check(successfulPremergeJob(run, jobs, pr.merged_at, qualifyingVerifyJob),
     "exact premerge CI verify did not finish successfully before squash");
+  const receiptJob = qualifyingReceiptJob(run, jobs);
+  const receipt = await downloadReceipt(fetch, "https://api.github.com" + prefix + "/actions/jobs/" + receiptJob.id + "/logs", header);
+  check(matchesReceipt(receipt, context, run), "isolated CI receipt does not match the exact run, PR head or squash base");
+  const tested = await api("/git/commits/" + receipt.mergeSha);
+  check(testedMergeTree(tested, receipt, parent, pr.head.sha, landed.tree.sha),
+    "premerge CI's tested merge tree does not match the landed release tree");
   check(!blocked(await pages(reviewPath)), "formal reviewer requested changes during validation");
   await checkRules();
   const latest = uniquePremergeRun(await runList(), context);
