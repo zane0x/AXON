@@ -47,6 +47,8 @@ export const AttemptAcceptMessageSchema = z.object({
   executionHandle: z.string().optional(),
   reason: z.string().optional(),
   rejectionCode: z.literal("dynamic_resources_unavailable").optional(),
+  /** Explicit assurance from the trusted Worker: no execution or external submission occurred. */
+  preExecutionRejected: z.literal(true).optional(),
 });
 
 export const AttemptStatusKindSchema = z.enum([

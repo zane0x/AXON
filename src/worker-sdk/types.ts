@@ -135,6 +135,8 @@ export interface WorkerAdapter {
     reason?: string;
     /** Set only if the dynamic check failed before any external action or submission. */
     rejectionCode?: "dynamic_resources_unavailable";
+    /** Only when rejecting before any execution, submission or lifecycle callbacks. */
+    preExecutionRejected?: true;
   }>;
   /**
    * Re-attaches live execution callbacks to an already-running execution recovered after a

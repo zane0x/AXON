@@ -114,6 +114,24 @@ export type RevokePermissionRequest = z.infer<
   typeof RevokePermissionRequestSchema
 >;
 
+/** Separately authorized, idempotent recovery of one explicit no-start rejection. */
+export const RecoverDispatchRejectionRequestSchema = z.object({
+  idempotencyKey: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/),
+  expectedInputVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  expectedRejectedAttemptId: z.string().min(1).max(160),
+  expectedDispatchGeneration: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1),
+  reason: z.string().trim().min(1).max(1000),
+}).strict();
+export type RecoverDispatchRejectionRequest = z.infer<typeof RecoverDispatchRejectionRequestSchema>;
+export interface RecoverDispatchRejectionReceipt {
+  readonly taskId: string;
+  readonly recoveredAttemptId: string;
+  readonly inputVersion: number;
+  readonly dispatchGeneration: number;
+  /** Reopened atomically; not assurance that an execution was dispatched. */
+  readonly status: "reopened";
+}
+
 export const RetryTaskRequestSchema = z.object({
   reason: z.string().min(1).default("operator requested dispatch retry"),
 });

@@ -705,7 +705,10 @@ export class WorkerClient {
       const dynamicMiss = !outcome.accepted && outcome.rejectionCode === "dynamic_resources_unavailable";
       // A handle means an external action may already exist. Preserve it and
       // reconcile as accepted rather than advertising a safe-to-retry rejection.
-      const accepted = outcome.accepted || (dynamicMiss && !!outcome.executionHandle);
+      const accepted = outcome.accepted || ((dynamicMiss || outcome.preExecutionRejected === true) && !!outcome.executionHandle);
+      const noStart = !accepted && !dynamicMiss && outcome.preExecutionRejected === true &&
+        outcome.executionHandle === undefined;
+      if (noStart) this.abortedAttempts.add(packet.attemptId);
       if (dynamicMiss) {
         if (!accepted) this.abortedAttempts.add(packet.attemptId);
         if (this.dynamicResources === snapshot) this.dynamicResources = null;
@@ -734,6 +737,7 @@ export class WorkerClient {
         executionHandle: outcome.executionHandle,
         reason: dynamicMiss ? undefined : outcome.reason,
         ...(dynamicMiss && !accepted ? { rejectionCode: "dynamic_resources_unavailable" as const } : {}),
+        ...(noStart ? { preExecutionRejected: true as const } : {}),
       };
       this.seenInbound.set(msg.messageId, [acceptMsg]);
       this.persistState();

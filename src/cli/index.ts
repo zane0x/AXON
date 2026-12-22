@@ -221,12 +221,19 @@ async function main(): Promise<void> {
     if ((recoveryToken && !recoveryOperator) || (!recoveryToken && recoveryOperator)) {
       throw new Error("Result recovery requires both AXON_RECOVERY_OPERATOR_ID and AXON_RECOVERY_OPERATOR_TOKEN");
     }
+    const dispatchRecoveryToken = process.env.AXON_DISPATCH_RECOVERY_OPERATOR_TOKEN;
+    const dispatchRecoveryOperator = process.env.AXON_DISPATCH_RECOVERY_OPERATOR_ID;
+    if ((dispatchRecoveryToken !== undefined || dispatchRecoveryOperator !== undefined) &&
+        (!dispatchRecoveryToken || !dispatchRecoveryOperator)) {
+      throw new Error("Dispatch recovery requires both AXON_DISPATCH_RECOVERY_OPERATOR_ID and AXON_DISPATCH_RECOVERY_OPERATOR_TOKEN");
+    }
     const server = new HttpWsServer({
       router,
       host,
       port,
       authToken: token,
       ...(recoveryToken && recoveryOperator ? { resultRecovery: { authToken: recoveryToken, operatorId: recoveryOperator } } : {}),
+      ...(dispatchRecoveryToken && dispatchRecoveryOperator ? { dispatchRecovery: {authToken:dispatchRecoveryToken,operatorId:dispatchRecoveryOperator} } : {}),
       supervisorIntervalMs: 5000,
     });
 

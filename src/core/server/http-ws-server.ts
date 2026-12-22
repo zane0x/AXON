@@ -13,6 +13,7 @@ import {
   RebindTaskRequestSchema,
   ReconcileAttemptRequestSchema,
   RetryTaskRequestSchema,
+  RecoverDispatchRejectionRequestSchema,
   ReverifyAttemptRequestSchema,
   RevokePermissionRequestSchema,
   type RouterToWorkerMessage,
@@ -37,6 +38,8 @@ export interface HttpWsServerOptions {
   authToken: string;
   /** Default off. This credential is isolated from the shared Router/Worker bearer. */
   resultRecovery?: { operatorId: string; authToken: string };
+  /** Default off; independent authority for ordinary no-start recovery only. */
+  dispatchRecovery?: { operatorId: string; authToken: string };
   tls?: {
     key: string | Buffer;
     cert: string | Buffer;
@@ -62,6 +65,7 @@ export class HttpWsServer {
   private readonly requestedPort: number;
   private readonly authToken: string;
   private readonly resultRecovery?: { operatorId: string; authToken: string };
+  private readonly dispatchRecovery?: { operatorId: string; authToken: string };
   private readonly tls?: { key: string | Buffer; cert: string | Buffer };
   private readonly supervisorIntervalMs: number;
 
@@ -85,6 +89,14 @@ export class HttpWsServer {
         throw new Error("Delivered result recovery requires a distinct operator credential and operator ID");
       }
       this.resultRecovery = { operatorId: operatorId.trim(), authToken };
+    }
+    if (opts.dispatchRecovery) {
+      const { authToken, operatorId } = opts.dispatchRecovery;
+      if (!operatorId?.trim() || operatorId !== operatorId.trim() || operatorId.length > 128 ||
+          !authToken || authToken.trim() !== authToken || Buffer.byteLength(authToken) < 32 ||
+          authToken === opts.authToken.trim() || authToken === this.resultRecovery?.authToken)
+        throw new Error("Dispatch recovery requires a distinct operator credential and operator ID");
+      this.dispatchRecovery = { operatorId, authToken };
     }
     this.tls = opts.tls;
     this.supervisorIntervalMs = opts.supervisorIntervalMs ?? 0;
@@ -196,9 +208,12 @@ export class HttpWsServer {
     if (!entry || entry.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    entry.ws.send(JSON.stringify(msg));
-    this.router.markOutboundSent(msg.messageId);
-    return true;
+    return this.router.withProtectedDispatchEgress([msg],workerId,current=>{
+      if (!current.length) return false;
+      entry.ws.send(JSON.stringify(current[0]));
+      this.router.markOutboundSent(current[0].messageId);
+      return true;
+    });
   }
 
   private isAuthorized(req: http.IncomingMessage, token = this.authToken): boolean {
@@ -339,8 +354,7 @@ export class HttpWsServer {
         ws.send(JSON.stringify(outcome.registered));
         for (const msg of outcome.outboundToPush) {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(msg));
-            this.router.markOutboundSent(msg.messageId);
+            this.sendToWorker(workerId,msg);
           }
         }
         // Dispatch queued work only AFTER registered + reconcile messages are sent
@@ -382,6 +396,30 @@ export class HttpWsServer {
         ok: true,
         serverInstanceId: this.router.serverInstanceId,
       });
+      return;
+    }
+
+    const dispatchRecovery = /^\/api\/v1\/dispatch-recovery\/tasks\/([^/]+)$/.exec(url.pathname);
+    if (dispatchRecovery) {
+      res.setHeader("Cache-Control","no-store");
+      if (!this.dispatchRecovery) { sendJson(res,404,{error:"not found"}); return; }
+      if (!this.isAuthorized(req,this.dispatchRecovery.authToken)) {
+        sendJson(res,401,{error:"unauthorized"}); return;
+      }
+      if (method!=="POST" || url.search) { sendJson(res,404,{error:"not found"}); return; }
+      let taskId: string, body: unknown;
+      try { taskId=decodeURIComponent(dispatchRecovery[1]); body=await readJsonBody(req,8192); }
+      catch { sendJson(res,400,{error:"invalid recovery request"}); return; }
+      const parsed=RecoverDispatchRejectionRequestSchema.safeParse(body);
+      if (!parsed.success || !taskId || taskId.length>160) {
+        sendJson(res,400,{error:"invalid recovery request"}); return;
+      }
+      try {
+        sendJson(res,200,this.router.recoverDispatchRejection(taskId,parsed.data,this.dispatchRecovery.operatorId));
+      } catch (err) {
+        if (err instanceof RouterConflictError) sendJson(res,409,{error:"dispatch rejection recovery conflict"});
+        else sendJson(res,500,{error:"dispatch recovery unavailable"});
+      }
       return;
     }
 
@@ -451,7 +489,10 @@ export class HttpWsServer {
           return;
         }
         const out = await this.router.syncWorker(workerId, parsed.data);
-        sendJson(res, 200, out);
+        this.router.withProtectedDispatchEgress(out.pendingMessages,workerId,current=>{
+          sendJson(res,200,{...out,pendingMessages:current});
+          for (const msg of current) this.router.markOutboundSent(msg.messageId);
+        });
         return;
       }
 

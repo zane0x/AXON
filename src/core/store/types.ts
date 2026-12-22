@@ -1,3 +1,4 @@
+import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputStore } from "../router/conversation-input.js";
 import type {
   AttemptResultPayload,
@@ -581,7 +582,33 @@ export interface MachineResultJournal {
   read(after?: number, limit?: number): import("../../sdk/index.js").MachineResultPage;
 }
 
+export interface DispatchNoStartProof {
+  readonly attemptId: string;
+  readonly taskId: string;
+  readonly inboundId: string;
+  readonly assignmentId: string;
+  readonly generation: number;
+  readonly version: number;
+  readonly blockedTaskSha256: string;
+  readonly attemptSha256: string;
+}
+export interface DispatchRecoveryStore {
+  transaction<T>(fn: () => T): T;
+  proof(attemptId: string): DispatchNoStartProof | undefined;
+  insertProof(record: DispatchNoStartProof): void;
+  invalidateProof(attemptId: string): void;
+  hasRecoveredInput(taskId: string, inputVersion: number): boolean;
+  recoveredDependencies(taskId: string, inputVersion: number): readonly string[];
+  receipt(operatorId: string, taskId: string, key: string):
+    { request: RecoverDispatchRejectionRequest; receipt: RecoverDispatchRejectionReceipt } | undefined;
+  insertReceipt(operatorId: string, taskId: string, key: string,
+    request: RecoverDispatchRejectionRequest, receipt: RecoverDispatchRejectionReceipt,
+    dependencies: readonly string[]): void;
+}
+
 export interface Store {
+  /** Optional atomic, private no-start rejection recovery; absent capability fails closed. */
+  readonly dispatchRecovery?: DispatchRecoveryStore;
   readonly scopedInputs?: ScopedInputStore;
   readonly machineResults?: MachineResultJournal;
   readonly continuation?: ContinuationStore;
