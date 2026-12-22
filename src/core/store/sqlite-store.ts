@@ -1,3 +1,5 @@
+import type { DispatchRecoveryStore, DispatchNoStartProof } from "./types.js";
+import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -176,6 +178,23 @@ CREATE TABLE IF NOT EXISTS task_rework_bindings (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
   binding_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dispatch_no_start_proofs (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  proof_json TEXT,
+  invalidated INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS dispatch_recovery_receipts (
+  operator_id TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  request_key TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  receipt_json TEXT NOT NULL,
+  dependencies_json TEXT NOT NULL,
+  PRIMARY KEY (operator_id, task_id, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_recovery_task ON dispatch_recovery_receipts(task_id);
 
 CREATE TABLE IF NOT EXISTS task_rework_rebinds (
   task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
@@ -1092,6 +1111,47 @@ export class SqliteStore implements Store {
       createdAt: String(row.created_at),
     }));
   }
+
+  readonly dispatchRecovery: DispatchRecoveryStore = {
+    transaction: fn => this.db.transaction(fn).immediate(),
+    proof: attemptId => {
+      const row = this.db.prepare("SELECT proof_json FROM dispatch_no_start_proofs WHERE attempt_id = ? AND invalidated=0").get(attemptId) as
+        { proof_json: string } | undefined;
+      return row ? JSON.parse(row.proof_json) as DispatchNoStartProof : undefined;
+    },
+    insertProof: proof => {
+      this.db.prepare("INSERT OR IGNORE INTO dispatch_no_start_proofs (attempt_id,proof_json) VALUES (?,?)")
+        .run(proof.attemptId, JSON.stringify(proof));
+    },
+    invalidateProof: attemptId => {
+      this.db.prepare(`INSERT INTO dispatch_no_start_proofs(attempt_id,invalidated) VALUES (?,1)
+        ON CONFLICT(attempt_id) DO UPDATE SET invalidated=1`).run(attemptId);
+    },
+    hasRecoveredInput: (taskId,version) => !!this.db.prepare(`SELECT 1 FROM dispatch_recovery_receipts
+      WHERE task_id=? AND json_extract(receipt_json,'$.inputVersion')=? LIMIT 1`).get(taskId,version),
+    recoveredDependencies: (taskId,version) => {
+      const rows = this.db.prepare(`SELECT dependencies_json FROM dispatch_recovery_receipts WHERE task_id=?
+        AND json_extract(receipt_json,'$.inputVersion')=?`).all(taskId,version) as {dependencies_json:string}[];
+      return [...new Set(rows.flatMap(row=>{
+        const values:unknown=JSON.parse(row.dependencies_json);
+        if (!Array.isArray(values) || !values.length || values.some(v=>typeof v!=="string" || !v))
+          throw new Error("invalid dispatch recovery dependencies");
+        return values as string[];
+      }))];
+    },
+    receipt: (operatorId, taskId, key) => {
+      const row = this.db.prepare(`SELECT request_json,receipt_json FROM dispatch_recovery_receipts
+        WHERE operator_id=? AND task_id=? AND request_key=?`).get(operatorId,taskId,key) as
+          {request_json:string;receipt_json:string} | undefined;
+      return row ? {request:JSON.parse(row.request_json) as RecoverDispatchRejectionRequest,
+        receipt:JSON.parse(row.receipt_json) as RecoverDispatchRejectionReceipt} : undefined;
+    },
+    insertReceipt: (operatorId,taskId,key,request,receipt,dependencies) => {
+      this.db.prepare(`INSERT INTO dispatch_recovery_receipts
+        (operator_id,task_id,request_key,request_json,receipt_json,dependencies_json) VALUES (?,?,?,?,?,?)`)
+        .run(operatorId,taskId,key,JSON.stringify(request),JSON.stringify(receipt),JSON.stringify(dependencies));
+    },
+  };
 
   readonly scopedInputs: ScopedInputStore = {
     byId: id => this.readScopedInput("id", id),

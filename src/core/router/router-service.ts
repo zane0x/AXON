@@ -33,6 +33,9 @@ import {
   type IngestEventRequest,
   type ReconcileAttemptRequest,
   type RetryTaskRequest,
+  RecoverDispatchRejectionRequestSchema,
+  type RecoverDispatchRejectionRequest,
+  type RecoverDispatchRejectionReceipt,
   type ReverifyAttemptRequest,
   type RevokePermissionRequest,
   type RouterMessageAck,
@@ -1595,7 +1598,8 @@ export class RouterService {
         const slot = this.store.getChildSlot(row.taskId);
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
-        if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot))) continue;
+        if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
+            this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
         if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
@@ -1695,7 +1699,8 @@ export class RouterService {
           }
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
-          if ((slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion))) {
+          if ((slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
+              this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
             continue;
@@ -1747,8 +1752,9 @@ export class RouterService {
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
               !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
-          if (unexposed) this.store.setChildDispatchExposure(att.attemptId, true);
-          if (row.deliveryState === "pending") {
+          const recovered=this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
+          if (unexposed && !recovered) this.store.setChildDispatchExposure(att.attemptId, true);
+          if (row.deliveryState === "pending" && !recovered) {
             this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
           }
           response.pendingMessages.push(JSON.parse(row.payloadJson));
@@ -1756,6 +1762,8 @@ export class RouterService {
       });
     }
     response.pendingMessages = this.store.transaction(() => response.pendingMessages.flatMap<RouterToWorkerMessage>(msg => {
+      if (msg.type==="attempt.assign" && this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion))
+        return this.canDeliverChildAssignment(msg.packet.taskId,msg.packet) ? [msg] : [];
       if (msg.type !== "attempt.append_input") return [msg];
       const envelope = this.scopedInputEnvelope(msg,workerId);
       return envelope ? [envelope] : [];
@@ -1892,6 +1900,13 @@ export class RouterService {
     reconcileAttemptIds: string[];
     outboundToPush: RouterToWorkerMessage[];
   } {
+    // A later inventory that reports an execution for a supposedly no-start
+    // attempt contradicts the Worker assertion, regardless of terminal status.
+    for (const item of activeExecutions) {
+      const attempt=this.store.getAttempt(item.attemptId);
+      if (attempt?.workerId===workerId && (attempt.status==="DISPATCHING" || this.store.dispatchRecovery?.proof(item.attemptId)))
+        this.store.dispatchRecovery?.invalidateProof(item.attemptId);
+    }
     const activeMap = new Map(
       activeExecutions.map((item) => [item.attemptId, item]),
     );
@@ -2030,7 +2045,7 @@ export class RouterService {
       return ack("processed");
     }
 
-    if (msg.type === "attempt.accept" && msg.rejectionCode &&
+    if (msg.type === "attempt.accept" && (msg.rejectionCode || msg.preExecutionRejected) &&
         (!registeredConnection || this.activeConnections.get(workerId) !== registeredConnection)) {
       return { messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
         stage: "rejected", detail: "current registered connection required" };
@@ -2042,6 +2057,25 @@ export class RouterService {
         );
       }
       return this.registerWorker(msg);
+    }
+
+    // Durable contradiction tombstones also fence a proof which another Router
+    // might not have recorded yet. Compare the entire authenticated inbound
+    // envelope: reusing a message ID with a different payload is NOT replay.
+    if ("attemptId" in msg && msg.attemptId && this.store.dispatchRecovery &&
+        ["attempt.accept","attempt.status","attempt.request_input","attempt.result","attempt.query_response","attempt.cancel_ack"].includes(msg.type)) {
+      const gate=this.store.dispatchRecovery, id=msg.attemptId;
+      gate.transaction(()=>{
+        const attempt=this.store.getAttempt(id);
+        if (attempt?.workerId!==workerId || (attempt.status!=="DISPATCHING" && !gate.proof(id))) return;
+        const existing=this.store.getMessage(msg.messageId);
+        const exactReplay=existing?.direction==="inbound" && existing.workerId===workerId &&
+          existing.attemptId===id && existing.msgType===msg.type &&
+          isDeepStrictEqual(safeParseJson(existing.payloadJson,null),msg);
+        if (exactReplay) return;
+        if (msg.type==="attempt.accept" && msg.preExecutionRejected && !existing && !gate.proof(id)) return;
+        gate.invalidateProof(id);
+      });
     }
 
     // Special async handling for attempt.result and query_response with result
@@ -2234,7 +2268,14 @@ export class RouterService {
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
         case "attempt.accept":
-          if (msg.rejectionCode) {
+          if (msg.preExecutionRejected) {
+            if (!this.applyExplicitNoStartRejectionTx(msg, now)) {
+              const detail = "not a current explicit no-start assignment rejection";
+              this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
+              return { messageId: newId("msg"), timestamp: now, type:"message.ack",
+                targetMessageId:msg.messageId, stage:"rejected", detail };
+            }
+          } else if (msg.rejectionCode) {
             if (!this.applyDynamicResourceRejectionTx(msg, now)) {
               const detail = "not an unaccepted dynamic assignment or an execution may exist";
               this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
@@ -2282,6 +2323,69 @@ export class RouterService {
       this.schedulePendingTasks();
     }
     return ack;
+  }
+
+  private ordinaryDispatchRecovery(task: TaskRecord): boolean {
+    return !this.store.getChildSlot(task.taskId) && !this.isPlanningNode(task.taskId) &&
+      !this.store.listChildPlans(task.taskId).length && !this.store.getTaskChildPlanLimits(task.taskId) &&
+      !this.store.getTaskReworkBinding(task.taskId) && !this.taskHasReworkBudget(task.taskId) &&
+      this.taskReworkPolicy(task.taskId).affinity === "none" &&
+      !this.continuationConfig(task.taskId) && !this.store.goalOwners?.getBinding(task.taskId) &&
+      !this.requiredDynamicResources(task).length;
+  }
+
+  private recoveredDispatchProofsCurrent(taskId:string,inputVersion:number): boolean {
+    const gate=this.store.dispatchRecovery;
+    if (!gate?.hasRecoveredInput(taskId,inputVersion)) return true;
+    const ids=gate.recoveredDependencies(taskId,inputVersion);
+    return ids.length>0 && ids.every(id=>{
+      const proof=gate.proof(id), attempt=this.store.getAttempt(id);
+      return !!proof && !!attempt && proof.taskId===taskId && proof.version===inputVersion &&
+        attempt.status==="FAILED" && this.dispatchRecoveryDigest(attempt)===proof.attemptSha256;
+    });
+  }
+
+  private dispatchRecoveryDigest(value: unknown): string {
+    return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  }
+
+  private applyExplicitNoStartRejectionTx(msg: AttemptAcceptMessage, now: string): boolean {
+    const att = this.store.getAttempt(msg.attemptId)!;
+    const task = this.store.getTask(att.taskId);
+    const assignment = this.store.getMessage(msg.inReplyTo);
+    const packet = safeParseJson<TaskPacket | null>(att.packetJson,null);
+    // Acceptance is a positive assertion by the currently registered trusted Worker.
+    // Legacy generic rejection and reconciliation/unknown states cannot establish this proof.
+    if (msg.accepted || msg.executionHandle !== undefined || msg.rejectionCode || !task ||
+        task.taskId !== msg.taskId || task.status !== "DISPATCHING" || task.activeAttemptId !== att.attemptId ||
+        att.status !== "DISPATCHING" || att.acceptedInputVersion !== 0 || att.executionHandle !== null ||
+        att.lastHeartbeatAt !== null || att.lastProgressAt !== null || att.lastCheckpointId !== null ||
+        att.resultJson !== null || att.verificationJson !== null || att.evidenceJson !== "[]" ||
+        att.dispatchedInputVersion !== task.inputVersion || att.phase !== task.phase ||
+        !packet || packet.taskId !== task.taskId || packet.attemptId !== att.attemptId ||
+        packet.inputVersion !== task.inputVersion || packet.phase !== task.phase ||
+        assignment?.direction !== "outbound" || assignment.msgType !== "attempt.assign" ||
+        assignment.taskId !== task.taskId || assignment.attemptId !== att.attemptId || assignment.workerId !== att.workerId ||
+        assignment.deliveryState !== "sent") return false;
+    const previous = this.store.listMessagesByTask(task.taskId).filter(row=>row.attemptId===att.attemptId);
+    if (previous.some(row=>row.messageId!==msg.messageId && row.messageId!==assignment.messageId &&
+        row.msgType!=="message.ack")) return false;
+    const originalContext = safeParseJson<Record<string,unknown>>(task.contextJson,{});
+    const generation = originalContext.dispatchGeneration ?? 0;
+    const eligible = this.ordinaryDispatchRecovery(task) && typeof generation==="number" &&
+      Number.isSafeInteger(generation) && generation>=0 && this.dynamicDispatchAuthorized(task);
+    this.applyAttemptAcceptTx(msg,now);
+    // This preserves normal rejection behavior even for other task classes, but
+    // never grants them the separately protected recovery capability.
+    const blocked = this.store.getTask(task.taskId);
+    const rejected = this.store.getAttempt(att.attemptId);
+    if (eligible && blocked && rejected?.status==="FAILED" && blocked.activeAttemptId===null) {
+      this.store.dispatchRecovery?.insertProof({attemptId:att.attemptId,taskId:task.taskId,
+        inboundId:msg.messageId,assignmentId:assignment.messageId,generation:generation as number,
+        version:task.inputVersion,blockedTaskSha256:this.dispatchRecoveryDigest(blocked),
+        attemptSha256:this.dispatchRecoveryDigest(rejected)});
+    }
+    return true;
   }
 
   private applyDynamicResourceRejectionTx(msg: AttemptAcceptMessage, now: string): boolean {
@@ -5561,6 +5665,17 @@ export class RouterService {
 
   private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
     const task = this.store.getTask(taskId);
+    // Recovery-derived reservations cannot bypass later permission changes at
+    // any transport handoff (including a delayed or replayed assignment).
+    if (packet && this.store.dispatchRecovery?.hasRecoveredInput(taskId,packet.inputVersion)) {
+      const attempt=this.store.getAttempt(packet.attemptId);
+      if (!attempt || attempt.taskId!==taskId || attempt.status!=="DISPATCHING" ||
+          attempt.phase!==packet.phase || attempt.dispatchedInputVersion!==packet.inputVersion ||
+          !isDeepStrictEqual(safeParseJson(attempt.packetJson,null),packet) || !task || task.status!=="DISPATCHING" || task.activeAttemptId!==packet.attemptId ||
+          task.inputVersion!==packet.inputVersion || !this.ordinaryDispatchRecovery(task) ||
+          !this.dynamicDispatchAuthorized(task) || !this.recoveredDispatchProofsCurrent(taskId,packet.inputVersion) ||
+          !isDeepStrictEqual(safeParseJson(task.authScopeJson,null),packet.authScope)) return false;
+    }
     const rework = task && this.queuedOwnerRework(task, packet?.inputVersion);
     if (task && rework && ((packet && (task.inputVersion !== packet.inputVersion ||
         task.activeAttemptId !== packet.attemptId)) || this.ownerReworkDispatchBlocker(task, rework))) return false;
@@ -6150,6 +6265,9 @@ export class RouterService {
         const pick = group && this.rankNextChild(group);
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
+        if (this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) &&
+            (!this.ordinaryDispatchRecovery(task) || !this.dynamicDispatchAuthorized(task) ||
+              !this.recoveredDispatchProofsCurrent(task.taskId,task.inputVersion))) continue;
         if (this.store.getChildPlan(task.taskId, task.inputVersion)) continue;
         if (this.isPlanningNode(task.taskId)) continue; // planning nodes never reach a Worker
         const ownerRework = this.queuedOwnerRework(task);
@@ -6286,7 +6404,8 @@ export class RouterService {
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
+        if (this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
+            requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
             (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
           this.store.recordChildDispatch(attemptId);
@@ -6530,6 +6649,65 @@ export class RouterService {
     }
   }
 
+  private protectedDispatchAssignment(msg:RouterToWorkerMessage): boolean {
+    const gate=this.store.dispatchRecovery;
+    if (!gate || msg.type!=="attempt.assign") return false;
+    if (gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
+    const row=this.store.getMessage(msg.messageId);
+    // A mismatched claimed task/version cannot declassify a protected
+    // reservation identified by the original attempt or assignment ID.
+    return [this.store.getAttempt(msg.packet.attemptId),
+      row?.attemptId ? this.store.getAttempt(row.attemptId) : undefined].some(attempt=>
+        !!attempt && gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion));
+  }
+
+  /** Trusted transport calls this at actual egress, including HTTP catch-up.
+   * Persist possible exposure first, never undo it, then revalidate under a
+   * second immediate transaction held across the synchronous send operation.
+   * A concurrent contradiction before egress cannot release the assignment.
+   */
+  withProtectedDispatchEgress<T>(messages: readonly RouterToWorkerMessage[], workerId:string,
+    send: (current: readonly RouterToWorkerMessage[])=>T): T {
+    const gate=this.store.dispatchRecovery;
+    const protectedAssign=(msg:RouterToWorkerMessage):msg is AttemptAssignMessage =>
+      msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg);
+    if (!gate || !messages.some(protectedAssign)) return send(messages);
+    const exactAssignment=(msg:AttemptAssignMessage):boolean=>{
+      const attempt=this.store.getAttempt(msg.packet.attemptId);
+      const row=this.store.getMessage(msg.messageId);
+      return attempt?.workerId===workerId && row?.workerId===workerId &&
+        row.direction==="outbound" && row.msgType==="attempt.assign" &&
+        row.taskId===msg.packet.taskId && row.attemptId===msg.packet.attemptId &&
+        (row.deliveryState==="pending" || row.deliveryState==="sent") &&
+        isDeepStrictEqual(safeParseJson(row.payloadJson,null),msg) &&
+        this.canDeliverChildAssignment(msg.packet.taskId,msg.packet);
+    };
+    const current=gate.transaction(()=>messages.filter(msg=>{
+      if (!protectedAssign(msg)) return true;
+      if (!exactAssignment(msg)) return false;
+      const exposure=this.store.getChildDispatchExposure(msg.packet.attemptId);
+      if (exposure===null) return false; // a protected reservation must be durable
+      if (!exposure) {
+        if (!this.workerCanExposeChildDispatch(this.store.getAttempt(msg.packet.attemptId)!.workerId,msg.packet.taskId)) return false;
+        this.store.setChildDispatchExposure(msg.packet.attemptId,true);
+      }
+      return true;
+    }));
+    return gate.transaction(()=>send(current.filter(msg=>{
+      if (!protectedAssign(msg)) return true;
+      const attempt=this.store.getAttempt(msg.packet.attemptId);
+      const worker=attempt && this.store.getWorker(attempt.workerId);
+      const task=this.store.getTask(msg.packet.taskId);
+      const caps=worker && safeParseJson<WorkerCapabilities|null>(worker.capabilitiesJson,null);
+      return this.store.getChildDispatchExposure(msg.packet.attemptId)===true &&
+        exactAssignment(msg) && !!worker?.online && !!task && !!caps &&
+        (!this.allowedWorkers || this.allowedWorkers.has(worker.workerId)) &&
+        this.workerMatchesTaskRequirements(worker,task) &&
+        this.store.listActiveAttemptsForWorker(worker.workerId)
+          .filter(a=>this.store.getChildDispatchExposure(a.attemptId)!==false).length<=caps.maxConcurrency;
+    })));
+  }
+
   private trySendOutbound(
     workerId: string,
     msg: RouterToWorkerMessage,
@@ -6550,6 +6728,14 @@ export class RouterService {
         if (!task || task.activeAttemptId !== msg.packet.attemptId || task.inputVersion !== msg.packet.inputVersion ||
             !this.dynamicDispatchAuthorized(task) || !this.workerHasDynamicResources(workerId, required)) return false;
       }
+    }
+    if (msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg)) {
+      return this.withProtectedDispatchEgress([msg],workerId,current=>{
+        if (!current.length) return false;
+        const sent=this.transport!.send(workerId,current[0]);
+        if (sent) this.markOutboundSent(current[0].messageId);
+        return sent;
+      });
     }
     const expose = msg.type === "attempt.assign" &&
       this.store.getChildDispatchExposure(msg.packet.attemptId) === false ? msg.packet.attemptId : null;
@@ -7222,6 +7408,66 @@ export class RouterService {
     }
 
     return { fresh: true, task: freshTask };
+  }
+
+  /** Trusted operator surface. The transport must authenticate a separate current principal first. */
+  recoverDispatchRejection(taskId: string, request: RecoverDispatchRejectionRequest,
+    operatorId: string): RecoverDispatchRejectionReceipt {
+    const gate = this.store.dispatchRecovery;
+    const parsed = RecoverDispatchRejectionRequestSchema.safeParse(request);
+    if (!gate || !parsed.success || !operatorId?.trim() || operatorId !== operatorId.trim() ||
+        operatorId.length>128) throw new RouterConflictError("dispatch recovery unavailable");
+    const req = parsed.data;
+    const conflict = () => { throw new RouterConflictError("dispatch rejection recovery conflict"); };
+    const txOut = gate.transaction(()=>{
+      const prior = gate.receipt(operatorId,taskId,req.idempotencyKey);
+      if (prior) {
+        if (!isDeepStrictEqual(prior.request,req)) return conflict();
+        return { receipt:prior.receipt, replay:true };
+      }
+      const task = this.store.getTask(taskId);
+      const proof = gate.proof(req.expectedRejectedAttemptId);
+      if (!task || !proof || proof.taskId!==taskId || proof.version!==req.expectedInputVersion ||
+          proof.generation!==req.expectedDispatchGeneration || task.status!=="WAITING_INPUT" ||
+          task.inputVersion!==req.expectedInputVersion || task.activeAttemptId!==null ||
+          !this.ordinaryDispatchRecovery(task) || !this.dynamicDispatchAuthorized(task) ||
+          this.dispatchRecoveryDigest(task)!==proof.blockedTaskSha256) return conflict();
+      const ctx = safeParseJson<Record<string,unknown>>(task.contextJson,{});
+      const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson,null);
+      const att = this.store.getAttempt(proof.attemptId);
+      if (ctx.dispatchBlocked!==true || ctx.lastRejectedAttemptId!==proof.attemptId ||
+          ctx.dispatchGeneration!==req.expectedDispatchGeneration || !pending ||
+          pending.kind!=="decision" || pending.attemptId!==proof.attemptId || !att ||
+          att.status!=="FAILED" || this.dispatchRecoveryDigest(att)!==proof.attemptSha256) return conflict();
+      const attempts = this.store.listAttemptsByTask(taskId);
+      const relevant = attempts.filter(a=>a.dispatchedInputVersion===task.inputVersion && a.phase===task.phase);
+      if (attempts.at(-1)?.attemptId!==proof.attemptId || !this.recoveredDispatchProofsCurrent(taskId,task.inputVersion) ||
+          attempts.some(a=>["UNKNOWN","NEEDS_RECONCILE","CANCEL_REQUESTED","RUNNING","DISPATCHING"].includes(a.status)) ||
+          relevant.some(a=>{
+            const previous=gate.proof(a.attemptId);
+            return a.status!=="FAILED" || !previous || previous.taskId!==taskId || previous.version!==task.inputVersion ||
+              this.dispatchRecoveryDigest(a)!==previous.attemptSha256;
+          })) return conflict();
+      const inbound = this.store.getMessage(proof.inboundId), assignment = this.store.getMessage(proof.assignmentId);
+      if (!inbound || !assignment || inbound.direction!=="inbound" || inbound.msgType!=="attempt.accept" ||
+          inbound.deliveryState!=="processed" || inbound.taskId!==taskId || inbound.attemptId!==att.attemptId ||
+          inbound.workerId!==att.workerId || assignment.direction!=="outbound" || assignment.msgType!=="attempt.assign" ||
+          assignment.deliveryState!=="rejected" || assignment.taskId!==taskId || assignment.attemptId!==att.attemptId ||
+          assignment.workerId!==att.workerId) return conflict();
+      const now = this.nowIso();
+      const generation = req.expectedDispatchGeneration+1;
+      const receipt: RecoverDispatchRejectionReceipt = {taskId,recoveredAttemptId:att.attemptId,
+        inputVersion:task.inputVersion,dispatchGeneration:generation,status:"reopened"};
+      this.store.updateTask(taskId,{status:"OPEN",pendingInputRequestJson:null,
+        contextJson:JSON.stringify({...ctx,dispatchGeneration:generation,dispatchBlocked:false,
+          dispatchBlockedReason:null,resumedFromAttemptId:att.attemptId,retryReason:req.reason,retriedAt:now}),updatedAt:now});
+      gate.insertReceipt(operatorId,taskId,req.idempotencyKey,req,receipt,relevant.map(a=>a.attemptId));
+      return {receipt,replay:false};
+    });
+    // The receipt commits before scheduling and describes only that commit.
+    // Neither retries nor a failed response can enqueue another dispatch cycle.
+    if (!txOut.replay) this.schedulePendingTasks();
+    return txOut.receipt;
   }
 
   retryTask(taskId: string, req: RetryTaskRequest): RetryTaskResult {

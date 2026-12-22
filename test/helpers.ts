@@ -43,6 +43,7 @@ export function createTempDbPath(prefix = "axon-test-"): {
 export async function startTestRouter(opts: {
   dbPath: string;
   authToken?: string;
+  dispatchRecovery?: {operatorId:string;authToken:string};
   allowedWorkers?: string[];
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -86,6 +87,7 @@ export async function startTestRouter(opts: {
     host: "127.0.0.1",
     port: 0,
     authToken: opts.authToken ?? "test-secret-token",
+    dispatchRecovery: opts.dispatchRecovery,
   });
 
   const addr = await server.start();
