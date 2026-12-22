@@ -149,3 +149,76 @@ it("anchors ordinals to exact confirmed overview when sends reorder; drops an un
     expect(revoke).toMatchObject({status:"delivered",code:"not_found"});
   } finally { finish(); journal.close(); tmp.cleanup(); }
 });
+
+it("filters live visible cross-goal queries without claiming actor authority or creating ordinal references", async () => {
+  const tmp = createTempDbPath();
+  const journal = new SqliteConversationJournal(tmp.dbPath);
+  const input: ConversationGoal = {id:"input",title:"Draft",phase:"waiting_input",blocker:"input"};
+  const dependency: ConversationGoal = {id:"dep",title:"Integrate",phase:"queued",blocker:"dependency"};
+  const hidden: ConversationGoal = {id:"hidden",title:"Private",phase:"waiting_approval",blocker:"approval"};
+  let scope: ConversationScope = {status:"visible",goals:[alpha,input,beta,dependency],complete:true};
+  let reads = 0;
+  const reader = new ReadOnlyConversationHost({journal,
+    readScope:b=>{reads++;return b.actorId === actor.actorId ? scope : {status:"visible",goals:[hidden],complete:true};},
+    propose:text=>text === "pending" || text === "blockers" ? {kind:text} :
+      text === "filter" ? {kind:"pending",filter:"all"} : intent(text)});
+  const ask = (messageId:string,text:string,binding=actor,inReplyTo?:string) => receive(reader,{binding,messageId,text,inReplyTo});
+  try {
+    let captured!: ConversationReply;
+    const delivered = await reader.handle({binding:actor,messageId:"pending",text:"pending"},{
+      send:(_binding,reply,_signal,disclosure)=>{
+        captured=reply;
+        expect(disclosure).toEqual([input,beta]);
+        expect(reply.query).toEqual({kind:"pending",complete:true});
+        expect(Object.isFrozen(reply.query)).toBe(true);
+        return true;
+      }});
+    expect(reads).toBe(2);
+    expect(delivered).toMatchObject({status:"delivered",code:"pending"});
+    expect(captured.text).toContain("Draft: Waiting for input");
+    expect(captured.text).toContain("Deploy: Waiting for approval");
+    expect(captured.text).toContain("not a statement of your authority");
+    for (const title of [alpha.title,dependency.title,hidden.title]) expect(captured.text).not.toContain(title);
+    expect(result(await ask("ordinal","second",actor,captured.id)).code).toBe("not_found");
+    expect((await ask("pending","pending")).outcome.status).toBe("duplicate");
+    const blockers = result(await ask("blocks","blockers"));
+    expect(blockers.code).toBe("blockers");
+    expect(blockers.text).toContain("Draft: Input needed");
+    expect(blockers.text).toContain("Deploy: Approval needed");
+    expect(blockers.text).toContain("Integrate: Waiting for a dependency");
+    expect(blockers.text).not.toContain(alpha.title);
+    expect(blockers.text).not.toContain(hidden.title);
+    expect(result(await ask("filter","filter")).code).toBe("unsupported");
+    expect(result(await ask("other","pending",other)).text).toContain(hidden.title);
+
+    scope=visible(input); // old hosts do not attest complete coverage
+    expect(result(await ask("partial-match","pending"))).toMatchObject({code:"partial",query:{kind:"pending",complete:false}});
+    scope=visible(alpha);
+    const partial = result(await ask("partial-empty","pending"));
+    expect(partial.code).toBe("partial");
+    expect(partial.text).toContain("No matches in the available snapshot.");
+    scope={status:"visible",goals:[alpha],complete:true};
+    const empty = result(await ask("complete-empty","blockers"));
+    expect(empty).toMatchObject({code:"empty",query:{kind:"blockers",complete:true}});
+    expect(empty.text).toContain("No matching visible goals.");
+    scope={status:"visible",goals:[alpha,input],complete:true};
+    const revoke = await reader.handle({binding:actor,messageId:"revoked",text:"pending"},{
+      ready:()=>{scope={status:"visible",goals:[alpha],complete:true};return true;},
+      send:(_binding,reply,_signal,disclosure)=>{
+        expect(reply.code).toBe("empty");
+        expect(disclosure).toEqual([]);
+        expect(reply.text).not.toContain(input.title);
+        return true;
+      }});
+    expect(revoke).toMatchObject({status:"delivered",code:"empty"});
+    scope={status:"denied"};
+    expect(result(await ask("denied","pending")).code).toBe("denied");
+
+    scope={status:"visible",goals:[input,beta],complete:true};
+    let lost!: ConversationReply;
+    expect(await reader.handle({binding:actor,messageId:"lost-pending",text:"pending"},{
+      send:(_binding,reply)=>{lost=reply;return false;}})).toEqual({status:"uncertain"});
+    expect((await ask("lost-pending","pending")).outcome.status).toBe("duplicate");
+    expect(result(await ask("lost-ref","second",actor,lost.id)).code).toBe("not_found");
+  } finally {journal.close();tmp.cleanup();}
+});

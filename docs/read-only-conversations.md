@@ -37,13 +37,21 @@ membership and goal grants for the exact actor/conversation pair on every call.
 It returns denied or visible with only the deliberately authorized projection
 (maximum twenty goals). Use stable goal IDs, safe display titles and enumerated
 phases/blockers. Never project raw transcript, evidence, artifacts, free-form
-reasons or secrets. An exception means unavailable, not denied or visible-empty.
+reasons or secrets. An exception means unavailable, not denied or visible-empty. For cross-goal
+queries, optionally return `complete: true` only when the bounded snapshot
+covers every currently visible goal for this binding, regardless of filter.
+Never include hidden goals or let their number affect completeness. Omitted
+or false completeness means the result is partial, even when no matches exist.
 
 The planner sees only the current normalized text and an abort signal. It
 cannot get actor metadata, prior messages, goal records or arbitrary tools.
 It must propose exactly one of:
 
 - `{kind:"overview"}`
+- `{kind:"pending"}` for visible goals whose phase is waiting for input or
+  approval. This does not say which goals the actor has authority to resolve.
+- `{kind:"blockers"}` for visible goals reporting a blocker other than "none",
+  including "unknown" where the category is unavailable.
 - `{kind:"status"|"blocker"|"decision",target:{title:"Exact displayed title"}}`
 - The same queries with `target:{previous:2}` for an earlier overview item.
 - `{kind:"read_only"}` for action requests such as continue or approve.
@@ -55,6 +63,11 @@ matches ask for clarification. Ordinals require the exact prior delivered
 overview ID echoed by trusted reply/quote metadata, scoped to the same actor
 and conversation. There is no implicit latest pointer. Missing, dropped and
 unconfirmed overview IDs cannot resolve a reference.
+Cross-goal pending/blocker lists intentionally have no numbered selections.
+Use a visible title or request an overview to select a goal. They return
+`pending` or `blockers` for complete matching results, `empty` for complete
+absence, and `partial` when coverage is unconfirmed. Existing proposals and
+their reply behavior are unchanged.
 Verifying means execution ended and the result awaits verification, not that
 the goal completed. Nothing writes goals, launches work, changes approval or
 spends execution budget.
@@ -68,7 +81,12 @@ once after a fresh disclosure read at actual transport readiness, passing
 the exact allowed projections to the sender. This is not atomic with an
 asynchronous platform send. The adapter must verify current membership and
 each exact projection atomically with its external send where required, or
-decline delivery. Do not queue, retain, or send stale payloads under
+decline delivery. Filtered replies carry immutable `reply.query` metadata
+(`kind` and `complete`). At an asynchronous send, validate the queried
+snapshot's completeness and exact matching projection set/order against
+current authorization and state, not just the listed goal grants; even an
+empty disclosure can represent a stale completeness/absence assertion.
+Do not queue, retain, or send stale payloads under
 membership-only authorization; the delivery callback can return uncertainty.
 
 The SQLite journal atomically claims a stable message for the actor and
