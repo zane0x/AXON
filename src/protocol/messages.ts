@@ -58,6 +58,7 @@ export const AttemptStatusKindSchema = z.enum([
   "waiting",
   "failed",
   "aborted",
+  "unresolved_result",
 ]);
 export type AttemptStatusKind = z.infer<typeof AttemptStatusKindSchema>;
 
@@ -67,6 +68,8 @@ export const DeliveredResultReceiptSchema = z.object({
   externalJobId: z.string().min(1).max(512),
   inputVersion: z.number().int().positive(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  nativeReason: z.enum(["missing_evidence", "invalid_format", "ambiguous", "identity_conflict"]).optional(),
+  nativeOperation: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/).optional(),
 }).strict();
 export type DeliveredResultReceipt = z.infer<typeof DeliveredResultReceiptSchema>;
 
@@ -166,7 +169,7 @@ export const WorkerMessageAckSchema = z.object({
   inputVersion: z.number().int().positive().optional(),
 });
 
-export const WorkerToRouterMessageSchema = z.discriminatedUnion("type", [
+const WorkerToRouterMessageUnion = z.discriminatedUnion("type", [
   WorkerRegisterMessageSchema,
   WorkerDynamicResourcesMessageSchema,
   AttemptAcceptMessageSchema,
@@ -177,6 +180,32 @@ export const WorkerToRouterMessageSchema = z.discriminatedUnion("type", [
   AttemptQueryResponseMessageSchema,
   WorkerMessageAckSchema,
 ]);
+export const WorkerToRouterMessageSchema = z.preprocess((raw,ctx)=>{
+  if (raw && typeof raw==="object" && "type" in raw &&
+      (raw.type==="attempt.status" || raw.type==="attempt.query_response") &&
+      !validNativeResultEnvelope(raw as z.infer<typeof AttemptStatusMessageSchema>|z.infer<typeof AttemptQueryResponseMessageSchema>))
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"invalid native result envelope"});
+  return raw;
+}, WorkerToRouterMessageUnion);
+
+/** Native receipt messages are mutually exclusive with free-form output.
+ * Keep this predicate at the Router boundary too, for trusted direct callers. */
+export function validNativeResultEnvelope(msg: z.infer<typeof AttemptStatusMessageSchema> | z.infer<typeof AttemptQueryResponseMessageSchema> | {type:string}): boolean {
+  if(msg.type!=="attempt.status" && msg.type!=="attempt.query_response")return true;
+  const m=msg as z.infer<typeof AttemptStatusMessageSchema> | z.infer<typeof AttemptQueryResponseMessageSchema>;
+  const r=m.decodeFailureReceipt;
+  const native=!!r?.nativeReason || !!r?.nativeOperation || (m.type==="attempt.status" && m.kind==="unresolved_result");
+  if(!native)return true;
+  if(!r?.nativeReason || !r.nativeOperation || !DeliveredResultReceiptSchema.safeParse(r).success ||
+      !m.executionHandle || m.executionHandle!==r.externalJobId)return false;
+  const allowed = new Set(["type","messageId","timestamp","attemptId","executionHandle","decodeFailureReceipt",
+    ...(m.type==="attempt.status"?["taskId","kind"]:["queryId","inReplyTo","found","querySupported","state","inputVersion"])]);
+  if(Object.entries(m).some(([key,value])=>value!==undefined&&!allowed.has(key)))return false;
+  if(m.type==="attempt.status")return m.kind==="unresolved_result" && m.summary===undefined && m.error===undefined &&
+    m.evidence===undefined && m.checkpointId===undefined;
+  return m.found && m.querySupported && m.state==="completed" && m.inputVersion===r.inputVersion &&
+    m.result===undefined && m.resultMessageId===undefined && m.lastCheckpointId===undefined;
+}
 
 export type WorkerRegisterMessage = z.infer<typeof WorkerRegisterMessageSchema>;
 export type AttemptAcceptMessage = z.infer<typeof AttemptAcceptMessageSchema>;

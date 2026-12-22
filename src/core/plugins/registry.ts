@@ -64,6 +64,7 @@ export class PluginRegistry {
   private readonly trustedPlugins = new WeakSet<AxonPlugin>();
   private readonly loadedPlugins = new WeakSet<AxonPlugin>();
   private readonly trustedCallbacks = new WeakSet<Function>();
+  private readonly nativeResultPrincipals = new WeakMap<WorkPlugin,{principal:TrustedGoalPrincipal; callback:NonNullable<WorkPlugin["readNativeResult"]>}>();
   private readonly verifierPrincipals = new WeakMap<WorkPlugin, { principal: TrustedGoalPrincipal; name: string; callback: WorkPlugin["verifyResult"] }>();
   private readonly executorPrincipals = new WeakMap<ContinuationExecutor, { principal: TrustedGoalPrincipal; name: string; callback: ContinuationExecutor["decide"] }>();
 
@@ -186,7 +187,7 @@ export class PluginRegistry {
       await plugin.register(ctx);
       registrationOpen = false;
       if (principal) {
-        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult }));
+        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult, native:wp.readNativeResult }));
         const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
         const arbiters = trustedArbiters.map((arbiter) => ({ arbiter, name: arbiter.name, callback: arbiter.decide }));
         const parentHandlers = trustedParentHandlers.map((handler) => ({
@@ -206,7 +207,7 @@ export class PluginRegistry {
         }
 
         const parentNative = trustedParentNative.map((verifier) => ({ verifier, name: verifier.name, callback: verifier.verify }));
-        const callbacks = [...verifiers.map((entry) => entry.callback), ...executors.map((entry) => entry.callback),
+        const callbacks = [...verifiers.map((entry) => entry.callback), ...verifiers.flatMap(entry=>entry.native===undefined?[]:[entry.native]), ...executors.map((entry) => entry.callback),
           ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
           ...parentHandlers.flatMap((entry) => entry.nativeCallback === undefined ? [] : [entry.nativeCallback]),
           ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback)];
@@ -236,10 +237,11 @@ export class PluginRegistry {
         }
 
         // Commit every staged registration together after all plugin code and validation.
-        for (const { wp, name, callback } of verifiers) {
+        for (const { wp, name, callback, native } of verifiers) {
           this.workPlugins.push(wp);
           this.workPluginNames.add(name);
           this.verifierPrincipals.set(wp, { principal, name, callback });
+          if (native) this.nativeResultPrincipals.set(wp,{principal,callback:native});
         }
         for (const { executor, name, callback } of executors) {
           this.continuationExecutors.set(name, executor);
@@ -378,6 +380,11 @@ export class PluginRegistry {
 
   getContinuationExecutor(name: string): ContinuationExecutor | undefined {
     return this.continuationExecutors.get(name);
+  }
+
+  getTrustedNativeResultPrincipal(plugin:WorkPlugin):TrustedGoalPrincipal|undefined {
+    const registration=this.nativeResultPrincipals.get(plugin);
+    return registration?.callback===plugin.readNativeResult && registration?.principal===this.getTrustedVerifierPrincipal(plugin) ? registration?.principal : undefined;
   }
 
   getTrustedVerifierPrincipal(plugin: WorkPlugin): TrustedGoalPrincipal | undefined {

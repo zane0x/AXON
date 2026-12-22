@@ -18,6 +18,7 @@ import {
   type AttemptResultPayload,
   type AttemptStatusMessage,
   type DeliveredResultReceipt,
+  validNativeResultEnvelope,
   AttemptResultPayloadSchema,
   type AdoptDeliveredResultRequest,
   GrantChildPlanStartsRequestSchema,
@@ -84,6 +85,7 @@ import type {
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
+import { validateSemanticResultInput, buildAttemptResultPayload, canonicalResultJson } from "../../worker-sdk/semantic-result.js";
 import type { PluginRegistry } from "../plugins/registry.js";
 import type {
   AttemptRecord,
@@ -500,6 +502,9 @@ export class RouterService {
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
+  private nativeResultRecoveryConfigured = false;
+  /** Trusted server enables this only when a distinct protected operator is configured. */
+  setNativeResultRecoveryConfigured(enabled: boolean): void { this.nativeResultRecoveryConfigured = enabled; }
   private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
   private readonly sendingGuardedNotices = new Set<string>();
 
@@ -2027,6 +2032,12 @@ export class RouterService {
   ): Promise<RouterMessageAck | RegisterWorkerOutcome> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
+    if (!validNativeResultEnvelope(msg)) return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"invalid native result envelope"};
+    if ((msg.type==="attempt.status"||msg.type==="attempt.query_response") && msg.decodeFailureReceipt?.nativeReason &&
+        (!registeredConnection || this.activeConnections.get(workerId)!==registeredConnection)) {
+      return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
+        stage:this.nativeReceiptMatches(workerId,msg)?"duplicate":"rejected",detail:"current registered connection required for native receipt"};
+    }
     const scopedAck = msg.type === "message.ack" && !!this.store.scopedInputs?.byOutbound(msg.targetMessageId);
 
     if (msg.type === "worker.dynamic_resources") {
@@ -2089,25 +2100,29 @@ export class RouterService {
 
     // Dedup inbound messageId
     const existingInbound = this.store.getMessage(msg.messageId);
+    const nativeMessage=(msg.type==="attempt.status"||msg.type==="attempt.query_response") && !!msg.decodeFailureReceipt?.nativeReason;
+    const nativeDuplicate=()=> nativeMessage && this.nativeReceiptMatches(workerId,msg as AttemptStatusMessage|AttemptQueryResponseMessage);
     if (existingInbound) {
       return {
         messageId: newId("msg"),
         timestamp: now,
         type: "message.ack",
         targetMessageId: msg.messageId,
-        stage: "duplicate",
+        stage: nativeMessage && (!nativeDuplicate() || existingInbound.workerId!==workerId ||
+          !isDeepStrictEqual(safeParseJson(existingInbound.payloadJson,null),msg)) ? "rejected" : "duplicate",
       };
     }
 
     const ack = this.store.transaction((): RouterMessageAck => {
       // Re-check inside tx
-      if (this.store.getMessage(msg.messageId)) {
+      const collision=this.store.getMessage(msg.messageId);
+      if (collision) {
         return {
           messageId: newId("msg"),
           timestamp: now,
           type: "message.ack",
           targetMessageId: msg.messageId,
-          stage: "duplicate",
+          stage: nativeMessage && (!nativeDuplicate() || collision.workerId!==workerId || !isDeepStrictEqual(safeParseJson(collision.payloadJson,null),msg)) ? "rejected":"duplicate",
         };
       }
 
@@ -2172,6 +2187,12 @@ export class RouterService {
         }
         taskId = att.taskId;
         const terminalAttempt = this.toRouterTerminalAttempt(att, workerId, msgTaskId);
+        if (att.status === "COMPLETED" && (msg.type === "attempt.status" || msg.type === "attempt.query_response") &&
+            msg.decodeFailureReceipt?.nativeReason && this.nativeReceiptMatches(workerId,msg) &&
+            (msg.type!=="attempt.query_response" || this.isCurrentAttemptQuery(workerId,msg))) {
+          if (msg.type==="attempt.query_response") this.closeAttemptQueryTx(workerId,msg,"native result already recorded",now);
+          return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"duplicate",...(terminalAttempt?{terminalAttempt}:{})};
+        }
         // A delayed lifecycle message must not reopen a failed assignment before its late result arrives.
         if (att.status === "FAILED" && (msg.type === "attempt.status" || msg.type === "attempt.request_input" ||
             msg.type === "attempt.query_response" || msg.type === "attempt.cancel_ack")) {
@@ -2257,12 +2278,28 @@ export class RouterService {
           targetMessageId: msg.messageId, stage: "rejected", detail: "inactive child attempt" };
       }
       if (msg.type === "attempt.query_response" && msg.decodeFailureReceipt &&
-          (msg.result || !msg.found || !msg.querySupported || msg.state !== "failed" ||
+          (msg.result || !msg.found || !msg.querySupported || (msg.decodeFailureReceipt.nativeReason ? msg.state !== "completed" : msg.state !== "failed") ||
             !this.isCurrentAttemptQuery(workerId, msg))) {
         const detail = "not a current failed query receipt";
         this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
         return { messageId: newId("msg"), timestamp: now, type: "message.ack",
           targetMessageId: msg.messageId, stage: "rejected", detail };
+      }
+      if ((msg.type === "attempt.status" && (msg.kind === "unresolved_result" || msg.decodeFailureReceipt?.nativeReason)) ||
+          (msg.type === "attempt.query_response" && msg.decodeFailureReceipt?.nativeReason)) {
+        const marker = msg.decodeFailureReceipt;
+        const att = this.store.getAttempt(msg.attemptId);
+        const valid = marker?.nativeReason && att && (
+          msg.type === "attempt.status" ? msg.kind === "unresolved_result" && msg.taskId === att.taskId &&
+            msg.executionHandle === att.executionHandle :
+            msg.state === "completed" && msg.executionHandle === att.executionHandle &&
+            msg.inputVersion === marker.inputVersion && this.isCurrentAttemptQuery(workerId,msg));
+        if (!valid || !this.recordNativeUnresolvedTx(att!, marker!, msg.messageId, now)) {
+          this.store.updateMessageDelivery(msg.messageId,"rejected","not a current native result",now);
+          return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"not a current native result"};
+        }
+        if (msg.type === "attempt.query_response") this.closeAttemptQueryTx(workerId,msg,"native result unresolved",now);
+        return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"processed"};
       }
       const childBefore = scopedAck || (msg.type === "attempt.status" && msg.kind === "heartbeat")
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
@@ -3160,6 +3197,7 @@ export class RouterService {
     attempt: AttemptRecord,
     payload: AttemptResultPayload,
   ): { stage: "duplicate" | "rejected"; detail: string } | null {
+    if (this.store.getDeliveredResultRecovery?.(attempt.attemptId)?.binding.nativeReason) return {stage:"rejected",detail:"native result requires protected recovery"};
     const failed = attempt.status === "FAILED";
     if (attempt.resultJson === null) return failed ? { stage: "rejected", detail: confirmedFailedAttemptDetail } : null;
     const saved = safeParseJson<AttemptResultPayload | null>(attempt.resultJson, null);
@@ -3922,6 +3960,7 @@ export class RouterService {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
 
+      if (this.nativeReviewPending(task) && !req.substantive) throw new RouterConflictError("native result requires protected recovery");
       const slot = this.store.getChildSlot(taskId);
       const childBefore = slot ? this.childLifecycle(taskId) : null;
       if (slot && this.isPlanningNode(taskId)) {
@@ -4233,6 +4272,73 @@ export class RouterService {
       ])).digest("hex") };
   }
 
+  private nativeReviewer(task:TaskRecord) {
+    const plugin=this.plugins.getWorkPlugin(task.pluginName);
+    return plugin && this.plugins.getTrustedNativeResultPrincipal(plugin);
+  }
+  private nativeRecoveryEligible(task:TaskRecord):boolean {
+    const seen=new Set<string>();
+    for (let current:TaskRecord|undefined=task;current;) {
+      if(seen.has(current.taskId) || this.store.goalOwners?.getBinding(current.taskId) ||
+          this.continuationConfig(current.taskId) || this.store.getTaskReworkBinding(current.taskId) ||
+          this.taskHasReworkBudget(current.taskId) || this.taskReworkPolicy(current.taskId).affinity!=="none") return false;
+      seen.add(current.taskId);
+      const slot=this.store.getChildSlot(current.taskId);
+      if(!slot)break;
+      current=this.store.getTask(slot.parentTaskId);
+      if(!current)return false;
+    }
+    return !!this.store.insertDeliveredResultRecovery && !!this.store.getDeliveredResultRecovery &&
+      !!this.store.updateDeliveredResultRecovery && !!this.store.getAdoptedDeliveredResultRecovery &&
+      !!this.store.deliveredResultRecoveryTransaction &&
+      !!this.nativeReviewer(task) &&
+      !this.isPlanningNode(task.taskId) && !this.store.getChildPlan(task.taskId,task.inputVersion) &&
+      !this.store.goalOwners?.getBinding(task.taskId) && !this.continuationConfig(task.taskId) &&
+      !this.store.getTaskReworkBinding(task.taskId) && !this.taskHasReworkBudget(task.taskId);
+  }
+
+  private recordNativeUnresolvedTx(attempt: AttemptRecord, marker: DeliveredResultReceipt, messageId: string, now: string): boolean {
+    const task = this.store.getTask(attempt.taskId);
+    const packet=safeParseJson<TaskPacket|null>(attempt.packetJson,null);
+    if (!task || !marker.nativeReason || !marker.nativeOperation ||
+        !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(marker.receiptId) ||
+        !packet?.nativeResultRecovery || !packet.nativeResultReviewer ||
+        packet.taskId!==task.taskId || packet.attemptId!==attempt.attemptId ||
+        packet.phase!==attempt.phase || task.phase!==attempt.phase || packet.inputVersion!==marker.inputVersion ||
+        packet.nativeResultReviewer.principalId===attempt.workerId ||
+        this.isAttemptSupersededTx(task,attempt) || this.store.scopedInputs?.quarantined(attempt.attemptId)) return false;
+    const before = this.store.getDeliveredResultRecovery?.(attempt.attemptId);
+    if (before) return false;
+    const error = "Native execution ended; semantic result requires independent review";
+    this.recordDecodeFailureTx(attempt, marker, messageId, error, now);
+    if (!this.store.getDeliveredResultRecovery?.(attempt.attemptId)) return false;
+    const beforeChild = this.store.getChildSlot(task.taskId) ? this.childLifecycle(task.taskId) : null;
+    this.markOutboundAssignProcessedTx(attempt.workerId,attempt.attemptId,now);
+    this.store.updateAttempt(attempt.attemptId,{status:"COMPLETED",error,updatedAt:now});
+    this.store.updateTask(task.taskId,{status:"VERIFYING",activeAttemptId:null,pendingInputRequestJson:null,updatedAt:now});
+    this.insertNotificationTx({idempotencyKey:`native-review:${attempt.attemptId}`,taskId:task.taskId,attemptId:attempt.attemptId,
+      kind:"anomaly",summary:error},now);
+    if (beforeChild) this.captureChildLifecycleTx(task.taskId,beforeChild,now);
+    return true;
+  }
+
+  private nativeReceiptMatches(workerId:string,msg:AttemptStatusMessage|AttemptQueryResponseMessage):boolean {
+    const record=this.store.getDeliveredResultRecovery?.(msg.attemptId), att=this.store.getAttempt(msg.attemptId);
+    if (!record?.binding.nativeReason || !att || att.workerId!==workerId || att.status!=="COMPLETED" ||
+        msg.executionHandle!==att.executionHandle || (msg.type==="attempt.status" ?
+          msg.kind!=="unresolved_result" || msg.taskId!==att.taskId : !msg.found || !msg.querySupported ||
+          msg.state!=="completed" || !!msg.result || msg.inputVersion!==record.binding.inputVersion)) return false;
+    const {taskId,attemptId,workerId:boundWorker,parent,...receipt}=record.binding;
+    return taskId===att.taskId && attemptId===att.attemptId && boundWorker===workerId &&
+      isDeepStrictEqual(receipt,msg.decodeFailureReceipt);
+  }
+
+  private nativeReviewPending(task: TaskRecord): boolean {
+    const last = this.store.listAttemptsByTask(task.taskId).at(-1);
+    const recovery = last && this.store.getDeliveredResultRecovery?.(last.attemptId);
+    return !!recovery?.binding.nativeReason && recovery.binding.inputVersion === task.inputVersion && recovery.status !== "adopted";
+  }
+
   private recordDecodeFailureTx(
     attempt: AttemptRecord, marker: DeliveredResultReceipt, messageId: string, error: string, now: string,
   ): void {
@@ -4245,7 +4351,7 @@ export class RouterService {
         !attempt.executionHandle || attempt.executionHandle !== marker.externalJobId ||
         attempt.resultJson !== null || attempt.dispatchedInputVersion !== marker.inputVersion ||
         attempt.acceptedInputVersion !== marker.inputVersion || task.inputVersion !== marker.inputVersion ||
-        !this.plugins.getWorkPlugin(task.pluginName)?.readDeliveredResult ||
+        (!marker.nativeReason && !this.plugins.getWorkPlugin(task.pluginName)?.readDeliveredResult) ||
         this.store.getDeliveredResultRecovery(attempt.attemptId)) return;
     const slot = this.store.getChildSlot(task.taskId);
     const parent = slot && this.deliveredResultParent(slot);
@@ -4255,8 +4361,10 @@ export class RouterService {
       binding: { ...marker, taskId: task.taskId, attemptId: attempt.attemptId, workerId: attempt.workerId,
         ...(parent ? { parent } : {}) },
       taskSnapshotSha256: this.deliveredResultTaskSnapshot(task),
+      ...(marker.nativeReason ? {nativeReviewer:safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.nativeResultReviewer} : {}),
       originalFailure: { messageId, error, at: now },
       status: "eligible",
+      ...(marker.nativeReason ? {nativeNextAction:"verify_original" as const} : {}),
     });
   }
 
@@ -4266,14 +4374,20 @@ export class RouterService {
     return record;
   }
 
+  getDeliveredResultRecoveryForOperator(taskId:string,attemptId:string,operatorId:string):DeliveredResultRecovery {
+    const record=this.getDeliveredResultRecovery(taskId,attemptId);
+    if(record.binding.nativeReason && record.request && record.request.by!==operatorId) throw new RouterNotFoundError("no eligible delivery recovery");
+    return record;
+  }
+
   private matchDeliveredResultRecovery(record: DeliveredResultRecovery, expectedInputVersion: number) {
     const b = record.binding;
     const task = this.store.getTask(b.taskId);
     const attempt = this.store.getAttempt(b.attemptId);
     const attempts = task && this.store.listAttemptsByTask(b.taskId);
-    if (!task || !attempt || task.status !== "FAILED" || task.activeAttemptId ||
+    if (!task || !attempt || task.status !== (b.nativeReason ? "VERIFYING" : "FAILED") || task.activeAttemptId ||
         task.inputVersion !== expectedInputVersion || b.inputVersion !== expectedInputVersion ||
-        attempt.taskId !== task.taskId || attempt.workerId !== b.workerId || attempt.status !== "FAILED" ||
+        attempt.taskId !== task.taskId || attempt.workerId !== b.workerId || attempt.status !== (b.nativeReason ? "COMPLETED" : "FAILED") ||
         attempt.executionHandle !== b.externalJobId || attempt.resultJson !== null ||
         attempt.error !== record.originalFailure.error || attempt.dispatchedInputVersion !== expectedInputVersion ||
         attempt.acceptedInputVersion !== expectedInputVersion || attempts?.at(-1)?.attemptId !== b.attemptId ||
@@ -4283,7 +4397,20 @@ export class RouterService {
         !this.childParentIsCurrent(slot) || this.childStartWindowClosed(this.childPlanStartBefore(slot))) : b.parent) return;
     if (this.store.getChildPlan(task.taskId, task.inputVersion)) return;
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
-    if (!plugin?.readDeliveredResult) return;
+    if (!plugin || !(b.nativeReason ? plugin.readNativeResult : plugin.readDeliveredResult)) return;
+    if (b.nativeReason) {
+      if (!this.nativeResultRecoveryConfigured || !this.nativeRecoveryEligible(task) || !record.nativeReviewer || !isDeepStrictEqual(record.nativeReviewer,this.nativeReviewer(task))) return;
+      const parent = slot && this.store.getTask(slot.parentTaskId);
+      const actions: DecisionActionKind[] = ["dispatch_phase","reverify_result","complete_task"];
+      for (const record of [task,...(parent ? [parent] : [])]) {
+        const revoked = safeParseJson<DecisionActionKind[]>(record.revokedActionsJson, []);
+        const gate = safeParseJson<TaskApprovalGate | null>(record.approvalGateJson,null);
+        if (actions.some(a=>revoked.includes(a)) ||
+            (gate && actions.some(a=>gate.requiredForActions.includes(a)) &&
+              !safeParseJson<string[]>(record.approvedKeysJson,[]).includes(gate.key))) return;
+      }
+      if (slot && (!parent || this.childBlockers(task,slot).length > 0)) return;
+    }
     return { task, slot, plugin };
   }
 
@@ -4308,18 +4435,24 @@ export class RouterService {
   ): Promise<DeliveredResultRecovery> {
     if (!this.store.updateDeliveredResultRecovery) throw new RouterConflictError("recovery store unavailable");
     const { taskId, attemptId } = initial.binding;
-    const pre = this.store.transaction(() => {
+    const native=!!initial.binding.nativeReason;
+    if(native && !this.store.deliveredResultRecoveryTransaction)throw new RouterConflictError("native recovery transaction unavailable");
+    const transact=<T>(fn:()=>T):T=>native?this.store.deliveredResultRecoveryTransaction!(fn):this.store.transaction(fn);
+    const claimId=crypto.randomUUID();
+    const pre = transact(() => {
       const record = this.getDeliveredResultRecovery(taskId, attemptId);
       if (record.request && (record.request.id !== req.requestId || record.request.by !== operatorId ||
           record.request.reason !== req.reason)) throw new RouterConflictError("conflicting recovery request");
       if (record.status !== "eligible" && record.status !== "pending") return { record };
       const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
       if (!target) throw new RouterConflictError("recovery assignment is no longer current");
+      if (native && record.nativeReviewClaim && record.nativeReviewClaim.expiresAtMs>Date.now()) return {record};
       if (!record.request) {
         record.request = { id: req.requestId, by: operatorId, reason: req.reason, at: this.nowIso() };
         record.status = "pending";
-        this.store.updateDeliveredResultRecovery!(record);
       }
+      if(native) record.nativeReviewClaim={id:claimId,expiresAtMs:Date.now()+6_000};
+      if(native || initial.status==="eligible") this.store.updateDeliveredResultRecovery!(record);
       return { record, target };
     });
     if (!pre.target) return pre.record;
@@ -4332,22 +4465,36 @@ export class RouterService {
     let outcomeReason: string;
     try {
       const check = async () => {
-        const proof = await pre.target!.plugin.readDeliveredResult!(structuredClone(binding), controller.signal);
+        const freshBeforeRead=this.matchDeliveredResultRecovery(pre.record,req.expectedInputVersion);
+        if (!freshBeforeRead || freshBeforeRead.plugin!==pre.target!.plugin) return {reason:"recovery_assignment_changed"};
+        const proof = binding.nativeReason
+          ? await pre.target!.plugin.readNativeResult!(structuredClone(binding),controller.signal)
+          : await pre.target!.plugin.readDeliveredResult!(structuredClone(binding),controller.signal);
         if (controller.signal.aborted) return { reason: "receipt_provider_unavailable" };
-        if (!proof || proof.outcome !== "delivered_decode_failure" || !isDeepStrictEqual(proof.binding, binding) ||
-            !(proof.originalBytes instanceof Uint8Array) || !proof.originalBytes.byteLength ||
+        if (!proof || proof.outcome !== (binding.nativeReason ? "native_unresolved" : "delivered_decode_failure") || !isDeepStrictEqual(proof.binding, binding) ||
+            !(proof.originalBytes instanceof Uint8Array) || (!binding.nativeReason && !proof.originalBytes.byteLength) ||
             proof.originalBytes.byteLength > 1024 * 1024 ||
             crypto.createHash("sha256").update(proof.originalBytes).digest("hex") !== binding.sha256) {
           return { reason: "delivery_proof_mismatch" };
         }
-        const parsed = AttemptResultPayloadSchema.safeParse(proof.result);
-        if (!parsed.success || parsed.data.inputVersion !== binding.inputVersion ||
-            Buffer.byteLength(JSON.stringify(parsed.data)) > 256 * 1024) return { reason: "decoded_result_invalid" };
+        if (binding.nativeReason && !proof.originalBytes.byteLength) return {reason:"original_evidence_missing"};
+        if (Buffer.byteLength(JSON.stringify(proof.result) ?? "") > 256 * 1024) return {reason:"decoded_result_invalid"};
+        let decoded:AttemptResultPayload;
+        if (proof.outcome==="native_unresolved") {
+          const normalized=validateSemanticResultInput(proof.result);
+          if (!normalized.ok) return {reason:"decoded_result_invalid"};
+          decoded=buildAttemptResultPayload(binding.inputVersion,normalized.data,{nativeOutputSha256:binding.sha256,nativeOperation:binding.nativeOperation!});
+        } else {
+          const parsed=AttemptResultPayloadSchema.safeParse(proof.result);
+          if (!parsed.success || parsed.data.inputVersion!==binding.inputVersion) return {reason:"decoded_result_invalid"};
+          decoded=parsed.data;
+        }
+        if (Buffer.byteLength(JSON.stringify(decoded)) > 256*1024) return {reason:"decoded_result_invalid"};
         // Check again before invoking the usual verifier, and after it resolves before saving.
         const target = this.matchDeliveredResultRecovery(pre.record, req.expectedInputVersion);
         if (!target || target.plugin !== pre.target!.plugin) return { reason: "recovery_assignment_changed" };
-        const decision = await this.evaluateVerification(target.task, parsed.data);
-        return { result: parsed.data, verification: decision, reason: decision.status === "verified" ? "verified" : "plugin_did_not_verify" };
+        const decision = await this.evaluateVerification(target.task, decoded, controller.signal);
+        return { result: decoded, verification: decision, reason: decision.status === "verified" ? "verified" : "plugin_did_not_verify" };
       };
       const out = await Promise.race([check(), new Promise<never>((_, reject) => {
         timeout = setTimeout(() => { reject(new Error("recovery timed out")); controller.abort(); }, 5_000);
@@ -4362,9 +4509,11 @@ export class RouterService {
       if (timeout) clearTimeout(timeout);
     }
 
-    return this.store.transaction(() => {
+    return transact(() => {
       const record = this.getDeliveredResultRecovery(taskId, attemptId);
       if (record.status !== "pending") return record;
+      if(native && (record.nativeReviewClaim?.id!==claimId || record.nativeReviewClaim.expiresAtMs<=Date.now()))return record;
+      if(native && !controller.signal.aborted)delete record.nativeReviewClaim;
       const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
       if (!target || target.plugin !== pre.target!.plugin || outcomeReason === "recovery_assignment_changed") {
         record.status = "stale";
@@ -4375,8 +4524,13 @@ export class RouterService {
           record.status = verification?.status === "verified" && result ? "verified" : "rejected";
           record.verification = verification;
           record.result = result;
+          if (binding.nativeReason && record.status==="verified" && result)
+            record.verifiedResultSha256=crypto.createHash("sha256").update(canonicalResultJson(result)).digest("hex");
         }
       }
+      if(native && record.status!=="pending")delete record.nativeReviewClaim;
+      if(binding.nativeReason)record.nativeNextAction=record.status==="verified"?"adopt_verified":
+        record.status==="pending"?"restore_provider_and_retry_same_request":"cancel_or_supersede";
       record.decidedAt = this.nowIso();
       this.store.updateDeliveredResultRecovery!(record);
       return record;
@@ -4387,10 +4541,16 @@ export class RouterService {
     taskId: string, attemptId: string, req: AdoptDeliveredResultRequest, operatorId: string,
   ): DeliveredResultRecovery {
     if (!this.store.updateDeliveredResultRecovery) throw new RouterConflictError("recovery store unavailable");
-    return this.store.transaction(() => {
+    const initial=this.getDeliveredResultRecovery(taskId,attemptId);
+    if(initial.binding.nativeReason && !this.store.deliveredResultRecoveryTransaction)throw new RouterConflictError("native recovery transaction unavailable");
+    const transact=<T>(fn:()=>T):T=>initial.binding.nativeReason?this.store.deliveredResultRecoveryTransaction!(fn):this.store.transaction(fn);
+    return transact(() => {
       const record = this.getDeliveredResultRecovery(taskId, attemptId);
       if (record.request?.id !== req.requestId || record.binding.inputVersion !== req.expectedInputVersion ||
-          record.binding.sha256 !== req.verifiedSha256) throw new RouterConflictError("adoption does not match verified receipt");
+          record.binding.sha256 !== req.verifiedSha256 || (record.binding.nativeReason &&
+            (record.request?.by!==operatorId || !record.result || !record.verifiedResultSha256 ||
+              req.verifiedResultSha256!==record.verifiedResultSha256 ||
+              crypto.createHash("sha256").update(canonicalResultJson(record.result)).digest("hex")!==record.verifiedResultSha256))) throw new RouterConflictError("adoption does not match verified receipt");
       if (record.status === "adopted") {
         if (record.adoption?.by === operatorId && record.adoption.reason === req.reason) return record;
         throw new RouterConflictError("receipt already adopted under a different decision");
@@ -4418,6 +4578,7 @@ export class RouterService {
       const now = this.nowIso();
       const before = this.childLifecycle(taskId);
       record.status = "adopted";
+      if(record.binding.nativeReason)delete record.nativeNextAction;
       record.adoption = { by: operatorId, reason: req.reason, at: now };
       this.store.updateDeliveredResultRecovery!(record);
       this.store.updateTask(taskId, { status: "COMPLETED", activeAttemptId: null, pendingInputRequestJson: null, updatedAt: now });
@@ -6359,6 +6520,7 @@ export class RouterService {
           }),
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
+          ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!} : {}),
           ...(binding?.mode === "pinned"
             ? {
                 priorAttempt: {
@@ -6803,7 +6965,11 @@ export class RouterService {
       taskId,
       attemptId,
       msgType: msg.type,
-      payloadJson: JSON.stringify(msg.type === "message.ack" && this.store.scopedInputs?.byOutbound(msg.targetMessageId)
+      payloadJson: JSON.stringify(attemptId && this.store.getDeliveredResultRecovery?.(attemptId)?.binding.nativeReason &&
+        (msg.type==="attempt.result" || msg.type==="attempt.query_response" && !msg.decodeFailureReceipt?.nativeReason ||
+          msg.type==="attempt.status" && !msg.decodeFailureReceipt?.nativeReason)
+        ? {type:msg.type,messageId:msg.messageId,timestamp:msg.timestamp,attemptId,summary:"native result under protected review"}
+        : msg.type === "message.ack" && this.store.scopedInputs?.byOutbound(msg.targetMessageId)
         ? {...msg,detail:undefined} : msg),
       deliveryState,
       detail,
@@ -7342,6 +7508,10 @@ export class RouterService {
     now: string,
   ): { fresh: true; task: TaskRecord } | { fresh: false; taskId: string | null } {
     const freshTask = this.store.getTask(snapshot.taskId);
+    if (freshTask && this.nativeReviewPending(freshTask)) {
+      this.store.updateEventRouting(event.eventId,"IGNORED",freshTask.taskId);
+      return {fresh:false,taskId:freshTask.taskId};
+    }
     const activeAttempt =
       freshTask?.activeAttemptId
         ? this.store.getAttempt(freshTask.activeAttemptId)
@@ -7478,6 +7648,7 @@ export class RouterService {
       if (!task) {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
+      if (this.nativeReviewPending(task)) throw new RouterConflictError("native result requires protected recovery");
       if (
         task.status === "CANCELLED" ||
         task.status === "COMPLETED" ||
@@ -8377,6 +8548,7 @@ export class RouterService {
       return [];
     }
 
+    if (this.nativeReviewPending(task)) return ["noop"];
     const revoked = new Set(
       safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []),
     );

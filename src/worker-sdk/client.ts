@@ -4,6 +4,8 @@ import {
   type AttemptResultMessage,
   type AttemptResultPayload,
   type EvidenceRef,
+  DeliveredResultReceiptSchema,
+  type DeliveredResultReceipt,
   RouterToWorkerMessageSchema,
   type RouterTerminalAttempt,
   type RouterToWorkerMessage,
@@ -139,6 +141,10 @@ export class WorkerClient {
    * (e.g. after Worker restart or out-of-band adapter trigger).
    * Trusted adapters may optionally bind `options.provenance` at handle creation.
    */
+  getNativeResultDelivery(attemptId:string): "queued"|"recorded"|"unavailable"|undefined {
+    return this.activeAttempts.get(attemptId)?.nativeUnresolvedDelivery;
+  }
+
   getAttemptResultSubmitter(
     attemptId: string,
     options?: SemanticResultSubmitOptions,
@@ -385,6 +391,15 @@ export class WorkerClient {
       }
       const acked = this.outbox.get(msg.targetMessageId);
       this.outbox.delete(msg.targetMessageId);
+      if ((acked?.type === "attempt.status" || acked?.type === "attempt.query_response") && acked.decodeFailureReceipt?.nativeReason) {
+        const entry=this.activeAttempts.get(acked.attemptId);
+        if (entry?.nativeUnresolvedReceipt &&
+            canonicalResultJson(entry.nativeUnresolvedReceipt)===canonicalResultJson(acked.decodeFailureReceipt)) {
+          const confirmed=msg.stage==="processed"||msg.stage==="duplicate";
+          if (confirmed) entry.nativeUnresolvedDelivery="recorded";
+          else if (entry.nativeUnresolvedDelivery!=="recorded") entry.nativeUnresolvedDelivery="unavailable";
+        }
+      }
       // Confirming a query_response that carried resultMessageId + result also
       // confirms the matching pending attempt.result; rejected/received keeps it.
       let confirmedResultId: string | undefined;
@@ -552,12 +567,30 @@ export class WorkerClient {
         return;
       }
       const existing = this.activeAttempts.get(packet.attemptId);
+      if (existing?.nativeUnresolvedReceipt && existing.taskId === packet.taskId &&
+          existing.nativeUnresolvedReceipt.inputVersion === packet.inputVersion) {
+        const marker=existing.nativeUnresolvedReceipt;
+        const pending: WorkerToRouterMessage={messageId:genMsgId("native"),timestamp:new Date().toISOString(),type:"attempt.status",
+          taskId:packet.taskId,attemptId:packet.attemptId,kind:"unresolved_result",executionHandle:marker.externalJobId,decodeFailureReceipt:marker};
+        this.seenInbound.set(msg.messageId,[pending]); await this.enqueueReliable(pending); return;
+      }
       let existingExec: QueryAttemptResult | undefined;
       if (!existing?.terminal && this.adapter.capabilities.supportsQuery && this.adapter.queryAttempt) {
         const lookup = this.adapter.queryAttempt(packet.attemptId, existing?.executionHandle);
         // If the adapter is temporarily unavailable, reuse a known assignment
         // rather than discarding it or restarting an execution.
         existingExec = await (existing ? lookup.catch(() => undefined) : lookup);
+      }
+      if (packet.nativeResultRecovery && existingExec?.found && existingExec.querySupported && existingExec.state === "completed" && existingExec.decodeFailureReceipt?.nativeReason) {
+        const marker = existingExec.decodeFailureReceipt;
+        if (marker.inputVersion === packet.inputVersion && existingExec.executionHandle === marker.externalJobId &&
+            (existingExec.inputVersion === undefined || existingExec.inputVersion === marker.inputVersion)) {
+          const unresolved: WorkerToRouterMessage = {messageId: genMsgId("native"), timestamp: new Date().toISOString(), type: "attempt.status", taskId: packet.taskId, attemptId: packet.attemptId, kind: "unresolved_result", executionHandle: marker.externalJobId, decodeFailureReceipt: marker};
+          this.upsertActiveAttempt(packet.attemptId, {taskId: packet.taskId, executionHandle: marker.externalJobId, terminal: true, inputVersion: marker.inputVersion, latestKnownInputVersion: marker.inputVersion, nativeUnresolvedReceipt: marker, nativeUnresolvedDelivery:"queued", nativeResultRecoveryEnabled:true});
+          this.seenInbound.set(msg.messageId,[unresolved]);
+          await this.enqueueReliable(unresolved);
+          return;
+        }
       }
       if (existingExec?.found && existingExec.querySupported && existingExec.state === "failed") {
         const marker = existingExec.decodeFailureReceipt;
@@ -636,6 +669,7 @@ export class WorkerClient {
           terminal: isTerminal,
           inputVersion: boundVersion,
           latestKnownInputVersion: boundVersion,
+          ...(packet.nativeResultRecovery ? {nativeResultRecoveryEnabled:true as const} : {}),
           ...(existingExec.state === "cancelled" ? { cancelRequested: true } : {}),
           ...(existingExec.state === "failed" ? { failed: true } : {}),
         });
@@ -686,7 +720,7 @@ export class WorkerClient {
         return;
       }
 
-      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion);
+      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion, packet.nativeResultRecovery);
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
       const haveResources = !needs?.length || (snapshot && snapshot.ws === this.ws &&
@@ -697,6 +731,7 @@ export class WorkerClient {
           terminal: false,
           inputVersion: packet.inputVersion,
           latestKnownInputVersion: packet.inputVersion,
+          ...(packet.nativeResultRecovery ? {nativeResultRecoveryEnabled:true as const} : {}),
         });
       }
       const outcome = haveResources ? await this.adapter.startAttempt(packet, callbacks) : {
@@ -747,6 +782,11 @@ export class WorkerClient {
 
     if (msg.type === "attempt.append_input") {
       const entry = this.activeAttempts.get(msg.attemptId);
+      if (entry?.nativeUnresolvedReceipt) {
+        const ack:WorkerToRouterMessage={messageId:genMsgId("ack"),timestamp:new Date().toISOString(),type:"message.ack",
+          targetMessageId:msg.messageId,stage:"rejected",detail:"native output is awaiting independent review",attemptId:msg.attemptId,inputVersion:msg.inputVersion};
+        this.seenInbound.set(msg.messageId,[ack]); await this.enqueueReliable(ack); return;
+      }
       if (entry && msg.substantive) {
         entry.latestKnownInputVersion = Math.max(
           entry.latestKnownInputVersion ?? entry.inputVersion ?? 1,
@@ -833,8 +873,8 @@ export class WorkerClient {
 
     if (msg.type === "attempt.query") {
       if (
-        !this.adapter.capabilities.supportsQuery ||
-        !this.adapter.queryAttempt
+        (!this.adapter.capabilities.supportsQuery || !this.adapter.queryAttempt) &&
+        !this.activeAttempts.get(msg.attemptId)?.nativeUnresolvedReceipt
       ) {
         const resp: WorkerToRouterMessage = {
           messageId: genMsgId("qres"),
@@ -852,10 +892,12 @@ export class WorkerClient {
         return;
       }
 
-      const q = await this.adapter.queryAttempt(
-        msg.attemptId,
-        msg.executionHandle,
-      );
+      const localNative = this.activeAttempts.get(msg.attemptId);
+      const q: QueryAttemptResult = localNative?.nativeUnresolvedReceipt &&
+        localNative.taskId === msg.taskId && (!msg.executionHandle || msg.executionHandle === localNative.executionHandle)
+        ? {found:true,querySupported:true,state:"completed",executionHandle:localNative.executionHandle,
+          inputVersion:localNative.nativeUnresolvedReceipt.inputVersion,decodeFailureReceipt:localNative.nativeUnresolvedReceipt}
+        : this.adapter.queryAttempt ? await this.adapter.queryAttempt(msg.attemptId,msg.executionHandle) : {found:false,querySupported:false};
       const outboxResult = this.findOutboxResult(
         msg.attemptId,
         q.found ? q.inputVersion : undefined,
@@ -920,6 +962,10 @@ export class WorkerClient {
           ),
           ...(q.state === "cancelled" ? { cancelRequested: true } : {}),
           ...(q.state === "failed" ? { failed: true } : {}),
+          ...(q.state === "completed" && q.decodeFailureReceipt?.nativeReason &&
+            q.decodeFailureReceipt.nativeOperation && q.decodeFailureReceipt.externalJobId===handle &&
+            q.inputVersion===q.decodeFailureReceipt.inputVersion && !q.result ?
+              {nativeUnresolvedReceipt:q.decodeFailureReceipt,nativeUnresolvedDelivery:prev?.nativeUnresolvedDelivery??"queued"} : {}),
         });
         if (
           !isTerminal &&
@@ -999,7 +1045,7 @@ export class WorkerClient {
         result: queryResult,
         ...(resultMessageId ? { resultMessageId } : {}),
         decodeFailureReceipt:
-          q.found && q.querySupported && q.state === "failed"
+          q.found && q.querySupported && (q.state === "failed" || (q.state === "completed" && q.decodeFailureReceipt?.nativeReason))
             ? q.decodeFailureReceipt
             : undefined,
       };
@@ -1078,6 +1124,7 @@ export class WorkerClient {
     attemptId: string,
     dispatchedInputVersion?: number,
     submitterInputVersion = dispatchedInputVersion ?? 1,
+    nativeEnabled?: true,
   ): WorkerExecutionCallbacks {
     const resultSubmitter = this.createResultSubmitter(
       taskId,
@@ -1085,6 +1132,15 @@ export class WorkerClient {
       submitterInputVersion,
     );
     return {
+      ...((nativeEnabled || this.activeAttempts.get(attemptId)?.nativeResultRecoveryEnabled) ? {nativeResultRecoveryEnabled:true as const} : {}),
+      assertNativeOutputBinding: (externalJobId) => {
+        const entry=this.activeAttempts.get(attemptId);
+        if (!entry?.nativeResultRecoveryEnabled || entry.taskId!==taskId || entry.executionHandle!==externalJobId ||
+            entry.inputVersion!==submitterInputVersion || entry.latestKnownInputVersion!==submitterInputVersion ||
+            entry.cancelRequested || entry.supersededByAttemptId || entry.failed ||
+            (entry.terminal && !entry.nativeUnresolvedReceipt && !this.findSubmittedResult(attemptId,submitterInputVersion)))
+          throw new Error("native output does not bind the current execution");
+      },
       ...(dispatchedInputVersion === undefined ? {} : {
         readAttemptAdvice: () => this.readAttemptAdvice(taskId, attemptId, dispatchedInputVersion),
       }),
@@ -1139,6 +1195,7 @@ export class WorkerClient {
         });
       },
       deliverResult: async (result: AttemptResultPayload) => {
+        if (this.activeAttempts.get(attemptId)?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
         const messageId = this.getOrCreateResultMessageId(
           taskId,
           attemptId,
@@ -1179,8 +1236,33 @@ export class WorkerClient {
           metadata: result.metadata,
         });
       },
+      reportUnresolvedResult: async (raw) => {
+        const receipt = DeliveredResultReceiptSchema.parse(raw);
+        const entry = this.activeAttempts.get(attemptId);
+        if (entry?.nativeUnresolvedReceipt && entry.taskId === taskId) {
+          if (canonicalResultJson(entry.nativeUnresolvedReceipt) !== canonicalResultJson(receipt))
+            throw new Error("conflicting native delivery receipt");
+          const pending = Array.from(this.outbox.values()).find(m => m.type === "attempt.status" &&
+            m.attemptId === attemptId && m.kind === "unresolved_result");
+          if (pending) await this.trySendOutboxMsg(pending);
+          return entry.nativeUnresolvedDelivery??"queued";
+        }
+        if (!receipt.nativeReason || !receipt.nativeOperation || !entry?.nativeResultRecoveryEnabled || entry.taskId !== taskId || entry.terminal ||
+            entry.cancelRequested || entry.supersededByAttemptId || entry.executionHandle !== receipt.externalJobId ||
+            receipt.inputVersion !== submitterInputVersion || entry.inputVersion !== receipt.inputVersion ||
+            entry.latestKnownInputVersion !== receipt.inputVersion || this.findSubmittedResult(attemptId, receipt.inputVersion))
+          throw new Error("native unresolved result does not bind the current execution");
+        entry.terminal = true;
+        entry.nativeUnresolvedReceipt = receipt;
+        entry.nativeUnresolvedDelivery = "queued";
+        await this.enqueueReliable({messageId: genMsgId("native"), timestamp: new Date().toISOString(),
+          type: "attempt.status", taskId, attemptId, kind: "unresolved_result",
+          executionHandle: receipt.externalJobId, decodeFailureReceipt: receipt});
+        return entry.nativeUnresolvedDelivery??"queued";
+      },
       reportFailed: async (error, decodeFailureReceipt) => {
         const entry = this.activeAttempts.get(attemptId);
+        if (entry?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
         if (entry) {
           entry.terminal = true;
           entry.failed = true;
@@ -1307,7 +1389,7 @@ export class WorkerClient {
       };
     }
 
-    if (entry.failed) {
+    if (entry.failed || entry.nativeUnresolvedReceipt) {
       return {
         ok: false,
         status: "stale",
@@ -1596,6 +1678,9 @@ export class WorkerClient {
       cancelRequested?: boolean;
       supersededByAttemptId?: string;
       failed?: boolean;
+      nativeUnresolvedReceipt?: DeliveredResultReceipt;
+      nativeUnresolvedDelivery?: "queued"|"recorded"|"unavailable";
+      nativeResultRecoveryEnabled?: true;
     },
   ): WorkerActiveAttemptState {
     const prev = this.activeAttempts.get(attemptId);
@@ -1618,6 +1703,9 @@ export class WorkerClient {
       ...(cancelRequested !== undefined ? { cancelRequested } : {}),
       ...(supersededByAttemptId !== undefined ? { supersededByAttemptId } : {}),
       ...(failed !== undefined ? { failed } : {}),
+      ...(update.nativeResultRecoveryEnabled || prev?.nativeResultRecoveryEnabled ? {nativeResultRecoveryEnabled:true as const} : {}),
+      ...(update.nativeUnresolvedDelivery || prev?.nativeUnresolvedDelivery ? {nativeUnresolvedDelivery:update.nativeUnresolvedDelivery??prev?.nativeUnresolvedDelivery} : {}),
+      ...(update.nativeUnresolvedReceipt || prev?.nativeUnresolvedReceipt ? {nativeUnresolvedReceipt:update.nativeUnresolvedReceipt ?? prev?.nativeUnresolvedReceipt} : {}),
     };
     this.activeAttempts.set(attemptId, next);
     return next;
@@ -1655,6 +1743,9 @@ export class WorkerClient {
         ? { supersededByAttemptId: prev.supersededByAttemptId }
         : {}),
       ...(prev?.failed !== undefined ? { failed: prev.failed } : {}),
+      ...(prev?.nativeResultRecoveryEnabled ? {nativeResultRecoveryEnabled:true as const} : {}),
+      ...(prev?.nativeUnresolvedDelivery ? {nativeUnresolvedDelivery:prev.nativeUnresolvedDelivery} : {}),
+      ...(prev?.nativeUnresolvedReceipt ? {nativeUnresolvedReceipt:prev.nativeUnresolvedReceipt} : {}),
     });
     return existingId;
   }

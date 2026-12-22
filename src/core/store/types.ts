@@ -356,11 +356,15 @@ export interface ChildDispatchChoice {
 export interface DeliveredResultRecovery {
   binding: DeliveredResultBinding;
   taskSnapshotSha256: string;
+  nativeReviewer?: {principalId:string;revision:string};
+  nativeReviewClaim?: {id:string;expiresAtMs:number};
+  nativeNextAction?: "verify_original"|"adopt_verified"|"restore_provider_and_retry_same_request"|"cancel_or_supersede";
   originalFailure: { messageId: string; error: string; at: string };
   status: "eligible" | "pending" | "verified" | "rejected" | "stale" | "adopted";
   request?: { id: string; by: string; reason: string; at: string };
   verification?: VerificationDecision;
   result?: AttemptResultPayload;
+  verifiedResultSha256?: string;
   outcomeReason?: string;
   decidedAt?: string;
   adoption?: { by: string; reason: string; at: string };
@@ -679,6 +683,8 @@ export interface Store {
   getAdoptedDeliveredResultRecovery?(taskId: string, inputVersion: number): DeliveredResultRecovery | undefined;
   insertDeliveredResultRecovery?(record: DeliveredResultRecovery): void;
   updateDeliveredResultRecovery?(record: DeliveredResultRecovery): void;
+  /** Serializes protected recovery claim acquisition across live Routers. */
+  deliveredResultRecoveryTransaction?<T>(fn:()=>T):T;
   /** Optional audit capability; stores without it keep FIFO scheduling. */
   recordChildDispatchChoice?(choice: ChildDispatchChoice): void;
   getLatestChildDispatchChoice?(taskId: string): ChildDispatchChoice | undefined;
