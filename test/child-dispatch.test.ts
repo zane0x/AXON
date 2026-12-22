@@ -4,8 +4,8 @@ import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore, type ScopedGoalInputPolicy } from "../src/core/index.js";
 import type { AttemptAssignMessage, WorkerAttemptAdviceResponse, WorkerSyncResponse } from "../src/protocol/index.js";
-import { definePlugin, type ChildTaskSpec, type DeliveredResultBinding, type DeliveredResultProof, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
-import { FileWorkerStateStore, WorkerClient, type QueryAttemptResult, type WorkerAdapter } from "../src/worker-sdk/index.js";
+import { definePlugin, type ChildTaskSpec, type DeliveredResultBinding, type DeliveredResultProof, type NativeResultProof, type WorkPluginAttemptAdviceContext, type ChildDispatchOrderContext, type ChildDispatchPreference, type ChildPlanLimits, type DecisionPolicyContext, type DecisionProposal, type NotificationPayload } from "../src/sdk/index.js";
+import { FileWorkerStateStore, WorkerClient, submitNativeOutput, type QueryAttemptResult, type WorkerAdapter, type WorkerExecutionCallbacks } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const scope = { mode: "read_only", allowedResources: ["repo:axon"], allowedActions: ["read"], forbiddenActions: ["write"] };
@@ -18,7 +18,7 @@ const capabilities = { runtime: "test", resources: ["repo:axon"], supportsAppend
   supportsQuery: false, supportsCancel: false, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 3 };
 const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().toISOString() });
 
-async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPolicy; plan: ChildTaskSpec[]; verifyA: boolean; verifyOrdinary?: boolean; recovery?: { operatorId: string; authToken: string }; readDelivery?: (binding: DeliveredResultBinding, signal: AbortSignal) => DeliveredResultProof | null | Promise<DeliveredResultProof | null>; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
+async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPolicy; plan: ChildTaskSpec[]; verifyA: boolean; verifyOrdinary?: boolean; recovery?: { operatorId: string; authToken: string }; readDelivery?: (binding: DeliveredResultBinding, signal: AbortSignal) => DeliveredResultProof | null | Promise<DeliveredResultProof | null>; readNative?: (binding: DeliveredResultBinding, signal: AbortSignal) => NativeResultProof | null | Promise<NativeResultProof | null>; reviewerRevision?: string; advice?: (ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal) => readonly string[] | Promise<readonly string[]>; rank?: (ctx: ChildDispatchOrderContext) => ChildDispatchPreference; notify?: (payload: NotificationPayload) => Promise<void>; verifyHook?: () => Promise<void>; review?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal>; deferPlan?: boolean; noPlan?: boolean; now?: () => Date; limits?: ChildPlanLimits; requested?: ChildPlanLimits; planChoice?: (ctx: DecisionPolicyContext) => void | Promise<void>; observe?: (ctx: DecisionPolicyContext) => DecisionProposal | Promise<DecisionProposal> }) {
   const store = new SqliteStore(db);
   const plugins = new PluginRegistry();
   await plugins.use(definePlugin({
@@ -32,6 +32,7 @@ async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPol
         ...(choices.rank && { rankReadyChildren: choices.rank }),
         ...(choices.advice && { getAttemptAdvice: choices.advice }),
         ...(choices.readDelivery && { readDeliveredResult: choices.readDelivery }),
+        ...(choices.readNative && { readNativeResult: choices.readNative }),
         createInitialPlan: (event) => ({ childPlanLimits: choices.limits,
           title: event.kind === "ordinary" ? "Ordinary" : "Parent", goal: "Parent", phase: "plan", authScope: scope,
           requiredResources: ["repo:axon"], deliverableSpec: {}, context: { privateParentContext: true } }),
@@ -58,7 +59,7 @@ async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPol
         },
       });
     },
-  }));
+  }), choices.readNative ? {goalPrincipal:{principalId:"native-review-verifier",revision:choices.reviewerRevision??"v1"}} : undefined);
   const router = new RouterService({ store, plugins, allowedWorkers: ["w", "w2"], now: choices.now, scopedGoalInput:choices.scopedGoalInput });
   const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "test-token", resultRecovery: choices.recovery });
   const addr = await server.start();
@@ -84,6 +85,15 @@ async function start(db: string, choices: { scopedGoalInput?: ScopedGoalInputPol
     },
     close: async () => { await server.stop(); store.close(); },
   };
+}
+
+async function nativeWorker(env:Awaited<ReturnType<typeof start>>, handle:string) {
+  let packet:AttemptAssignMessage["packet"]|undefined, callbacks:WorkerExecutionCallbacks|undefined;
+  const worker=new WorkerClient({routerUrl:env.url,workerId:"w",authToken:"test-token",autoReconnect:false,
+    adapter:{capabilities:{...capabilities,maxConcurrency:1},async startAttempt(p,c){packet=p;callbacks=c;return {accepted:true,executionHandle:handle};}}});
+  await worker.connect();
+  await waitUntil(()=>!!packet && env.store.getTask(packet.taskId)?.status==="RUNNING");
+  return {worker,packet:packet!,callbacks:callbacks!};
 }
 
 const receiptOperator = { operatorId: "fixture-operator", authToken: "synthetic-recovery-operator-token-0001" };
@@ -1180,6 +1190,217 @@ describe("one-level child plans through the Router HTTP API", () => {
         .toMatchObject({ status: "FAILED", error: "Original ordinary failure", resultJson: null });
       expect(after.attempts).toHaveLength(2);
     } finally { await env.close(); db.cleanup(); }
+  });
+
+  it.each([
+    ["structured",[{conclusion:"Done"}], "completed","COMPLETED",undefined],
+    ["duplicate",[{conclusion:"Done"},{conclusion:"Done",evidence:[]}], "completed","COMPLETED",undefined],
+    ["text",[], "completed","VERIFYING","invalid_format"],
+    ["file+exit",[{file:"report.txt",exitCode:0}], "completed","VERIFYING","invalid_format"],
+    ["ambiguous",[{conclusion:"one"},{conclusion:"two"}], "completed","VERIFYING","ambiguous"],
+    ["conflict",[{conclusion:"Done",attemptId:"forged"}], "completed","VERIFYING","identity_conflict"],
+    ["failed",[], "failed","FAILED",undefined],
+  ] as const)("normalizes native %s through actual WorkerClient", async (name,candidates,execution,status,reason)=>{
+    const tmp=createTempDbPath("axon-native-worker-");
+    const env=await start(tmp.dbPath,{plan:[],noPlan:true,verifyA:true,verifyOrdinary:true,recovery:receiptOperator,
+      readNative(binding){return {binding,originalBytes,outcome:"native_unresolved",result:{conclusion:"Reviewed"}};}});
+    let callbacks:WorkerExecutionCallbacks|undefined;
+    let assignment:AttemptAssignMessage|undefined;
+    const starts=vi.fn(async(_packet,cb:WorkerExecutionCallbacks)=>{callbacks=cb;return {accepted:true,executionHandle:"native-job"};});
+    const state=new FileWorkerStateStore(join(tmp.dir,"worker.json"));
+    const mk=(drop:boolean)=>new WorkerClient({routerUrl:env.url,workerId:"w",authToken:"test-token",autoReconnect:false,stateStore:state,
+      adapter:{capabilities:{...capabilities,supportsQuery:true},startAttempt:starts,
+        queryAttempt:async()=>({found:false,querySupported:true})},
+      hooks:{onBeforeReceive(msg){if(msg.type==="attempt.assign") assignment??=msg;},
+        onBeforeSend(msg){return !(drop && msg.type==="attempt.status" && msg.kind==="unresolved_result");}}});
+    const first=mk(!!reason);let resumed:WorkerClient|undefined;
+    try{
+      const taskId=(await env.admit("native-"+name)).body.taskId;
+      await first.connect();
+      await waitUntil(()=>env.store.getTask(taskId)?.status==="RUNNING");
+      if(!callbacks||!assignment)throw new Error("not assigned");
+      expect(assignment.packet.nativeResultRecovery).toBe(true);
+      let retained=0;
+      const adapter={extractCandidates:()=>candidates,
+        retainOriginal:async(binding:any,bytes:Uint8Array)=>{
+          retained++; expect(binding.taskId).toBe(taskId);expect(binding.sha256).toBe(receiptSha);
+          expect(Buffer.from(bytes)).toEqual(originalBytes); return "native-evidence";
+        }};
+      const outcome=await submitNativeOutput(callbacks,adapter,{outcome:execution,externalJobId:"native-job",operation:"summary"},originalBytes);
+      if(reason) {
+        expect(outcome).toMatchObject({kind:"unresolved",receipt:{nativeReason:reason},delivery:"queued"});
+        expect(retained).toBe(1);
+        expect(env.store.getTask(taskId)?.status).toBe("RUNNING");
+        await first.stop();
+        resumed=mk(false);await resumed.connect();
+      }else {expect(retained).toBe(0);expect(outcome.kind).toBe(execution==="failed"?"execution_failed":"semantic");}
+      await waitUntil(()=>env.store.getTask(taskId)?.status===status);
+      expect(starts).toHaveBeenCalledTimes(1);
+      if(reason){
+        const {attemptId}=assignment.packet;
+        const saved=await recoveryApi(env,taskId,attemptId);
+        expect(saved.body.binding.nativeReason).toBe(reason);
+        await waitUntil(()=>resumed?.getNativeResultDelivery(attemptId)==="recorded");
+        expect(JSON.stringify(await env.inspect(taskId))).not.toContain("native-evidence");
+        expect((await recoveryApi(env,taskId,attemptId,"verify",recoveryRequest)).body.status).toBe("verified");
+      }
+    }finally{await resumed?.stop();await first.stop();await env.close();tmp.cleanup();}
+  });
+
+  it("recovers native completed evidence from adapter query when original status was never sent",async()=>{
+    const tmp=createTempDbPath("axon-native-query-");
+    const env=await start(tmp.dbPath,{plan:[],noPlan:true,verifyA:true,verifyOrdinary:true,recovery:receiptOperator,
+      readNative(binding){return {binding,originalBytes,outcome:"native_unresolved",result:{conclusion:"Reviewed"}};}});
+    let assignment:AttemptAssignMessage|undefined;
+    const caps={...capabilities,supportsQuery:true};
+    const state=new FileWorkerStateStore(join(tmp.dir,"worker.json"));
+    const starts=vi.fn(async()=>({accepted:true,executionHandle:"native-query-job"}));
+    const first=new WorkerClient({routerUrl:env.url,workerId:"w",authToken:"test-token",autoReconnect:false,stateStore:state,
+      adapter:{capabilities:caps,startAttempt:starts,queryAttempt:async()=>({found:false,querySupported:true})},
+      hooks:{onBeforeReceive(msg){if(msg.type==="attempt.assign")assignment??=msg;}}});
+    let second:WorkerClient|undefined;
+    try{
+      const taskId=(await env.admit("native-query")).body.taskId;await first.connect();
+      await waitUntil(()=>env.store.getTask(taskId)?.status==="RUNNING");
+      if(!assignment)throw Error("assignment missing");
+      const {attemptId,inputVersion}=assignment.packet;
+      const marker={receiptId:"query-receipt",externalJobId:"native-query-job",inputVersion,sha256:receiptSha,nativeReason:"ambiguous" as const,nativeOperation:"summary"};
+      await first.stop();
+      second=new WorkerClient({routerUrl:env.url,workerId:"w",authToken:"test-token",autoReconnect:false,stateStore:state,
+        adapter:{capabilities:caps,startAttempt:starts,queryAttempt:async()=>({found:true,querySupported:true,state:"completed",executionHandle:marker.externalJobId,inputVersion,decodeFailureReceipt:marker})}});
+      await second.connect();
+      await waitUntil(()=>env.store.getTask(taskId)?.status==="VERIFYING");
+      await waitUntil(()=>second?.getNativeResultDelivery(attemptId)==="recorded");
+      expect((await recoveryApi(env,taskId,attemptId)).body.binding).toMatchObject(marker);
+      expect(starts).toHaveBeenCalledTimes(1);
+    }finally{await second?.stop();await first.stop();await env.close();tmp.cleanup();}
+  });
+
+  it.each(["digest","identity","version","revision","unsupported","missing"])("fails closed native recovery %s",async scenario=>{
+    const tmp=createTempDbPath("axon-native-denials-");
+    let reads=0;
+    const choices={plan:[],noPlan:true,verifyA:true,verifyOrdinary:true,recovery:scenario==="unsupported"?undefined:receiptOperator,
+      readNative(binding:DeliveredResultBinding):NativeResultProof {
+        reads++;
+        return {binding,outcome:"native_unresolved",
+          originalBytes:scenario==="digest"?Buffer.from("changed original"):scenario==="missing"?Buffer.alloc(0):originalBytes,
+          result:scenario==="identity"?{conclusion:"Forged",inputVersion:1}:{conclusion:"Reviewed"}};
+      }};
+    let env=await start(tmp.dbPath,choices);let worker:WorkerClient|undefined;
+    try{
+      await env.admit("native-denial-"+scenario);
+      const externalJobId="native-exact";
+      const session=await nativeWorker(env,externalJobId);worker=session.worker;
+      const {taskId,attemptId,inputVersion}=session.packet;
+      const send=(m:object)=>env.api("workers/w/messages",m);
+      const marker={receiptId:"opaque",externalJobId,inputVersion,sha256:scenario==="missing"?crypto.createHash("sha256").update(Buffer.alloc(0)).digest("hex"):receiptSha,
+        nativeReason:scenario==="missing"?"missing_evidence" as const:"ambiguous" as const,nativeOperation:"summary"};
+      const msg={...envelope(),type:"attempt.status",taskId,attemptId,kind:"unresolved_result",executionHandle:externalJobId,decodeFailureReceipt:marker};
+      if(scenario==="unsupported"){
+        expect(session.packet.nativeResultRecovery).toBeUndefined();
+        expect((await send(msg)).body.stage).toBe("rejected");
+        expect((await send(msg)).body.stage).toBe("rejected");
+        expect(env.store.getTask(taskId)?.status).toBe("RUNNING");return;
+      }
+      expect((await send(msg)).body.stage).toBe("rejected");
+      expect(env.store.getTask(taskId)?.status).toBe("RUNNING");
+      await session.callbacks.reportUnresolvedResult!(marker);
+      await waitUntil(()=>worker?.getNativeResultDelivery(attemptId)==="recorded");
+      if(scenario==="version"){
+        expect((await env.api("tasks/"+taskId+"/input",{content:"new version",substantive:true})).status).toBe(200);
+        expect((await recoveryApi(env,taskId,attemptId,"verify",recoveryRequest)).status).toBe(409);expect(reads).toBe(0);
+      }else if(scenario==="revision"){
+        await worker.stop();await env.close();env=await start(tmp.dbPath,{...choices,reviewerRevision:"v2"});
+        expect((await recoveryApi(env,taskId,attemptId,"verify",recoveryRequest)).status).toBe(409);expect(reads).toBe(0);
+      }else{
+        const verify=await recoveryApi(env,taskId,attemptId,"verify",recoveryRequest);
+        expect(verify.body.status).toBe("rejected");
+        expect(verify.body.outcomeReason).toBe(scenario==="digest"?"delivery_proof_mismatch":scenario==="missing"?"original_evidence_missing":"decoded_result_invalid");
+        expect((await recoveryApi(env,taskId,attemptId,"adopt",adoptRequest)).status).toBe(409);
+      }
+      expect((await env.inspect(taskId)).task.status).toBe("VERIFYING");
+      expect((await env.inspect(taskId)).attempts).toHaveLength(1);
+    }finally{await worker?.stop();await env.close();tmp.cleanup();}
+  });
+
+  it("claims native review once across two live Routers and fences a late policy change",async()=>{
+    const tmp=createTempDbPath("axon-native-shared-claim-");
+    let reads=0, release!:()=>void;
+    const wait=new Promise<void>(resolve=>release=resolve);
+    const choices={plan:[],noPlan:true,verifyA:true,verifyOrdinary:true,recovery:receiptOperator,
+      async readNative(binding:DeliveredResultBinding):Promise<NativeResultProof>{reads++;await wait;
+        return {binding,originalBytes,outcome:"native_unresolved",result:{conclusion:"reviewed"}};}};
+    const first=await start(tmp.dbPath,choices);let second:Awaited<ReturnType<typeof start>>|undefined,worker:WorkerClient|undefined;
+    let pending:Promise<any>|undefined;
+    try{
+      await first.admit("shared-native");
+      const session=await nativeWorker(first,"shared-job");worker=session.worker;
+      const {taskId,attemptId,inputVersion}=session.packet;
+      await session.callbacks.reportUnresolvedResult!({receiptId:"shared-one",externalJobId:"shared-job",inputVersion,
+        sha256:receiptSha,nativeReason:"ambiguous",nativeOperation:"summary"});
+      await waitUntil(()=>worker?.getNativeResultDelivery(attemptId)==="recorded");
+      second=await start(tmp.dbPath,choices);
+      pending=recoveryApi(first,taskId,attemptId,"verify",recoveryRequest);
+      await waitUntil(()=>reads===1);
+      const simultaneous=await recoveryApi(second,taskId,attemptId,"verify",recoveryRequest);
+      expect(simultaneous.status).toBe(202);expect(reads).toBe(1);
+      // Installing a new rework policy while the independent callback is in flight
+      // must prevent committing a verdict or bypassing its normal review path.
+      second.store.setTaskReworkPolicy(taskId,{affinity:"same_worker"});
+      release();const final=await pending;pending=undefined;
+      expect(final.body.status).toBe("stale");expect(reads).toBe(1);
+      expect((await first.inspect(taskId)).task.status).toBe("VERIFYING");
+      expect((await first.inspect(taskId)).attempts).toHaveLength(1);
+    }finally{release();await pending?.catch(()=>undefined);await worker?.stop();await second?.close();await first.close();tmp.cleanup();}
+  });
+
+  it.each([false,true])("holds native output for protected review with no rerun (child=%s)", async child => {
+    const tmp=createTempDbPath("axon-native-review-");
+    const plan=[makePlan()[0],makePlan()[2]].map(c=>({...c,approvalPrompt:undefined}));
+    let reads=0;
+    const choices={plan,noPlan:!child,verifyA:true,verifyOrdinary:true,recovery:receiptOperator,
+      readNative(binding:DeliveredResultBinding): NativeResultProof {
+        reads++; expect(binding.nativeReason).toBe("ambiguous");
+        return {binding,originalBytes,outcome:"native_unresolved",result:{conclusion:"Independent decode"}};
+      }};
+    let env=await start(tmp.dbPath,choices);let worker:WorkerClient|undefined;
+    try {
+      await env.admit("native-review");
+      const externalJobId="external-native";
+      const session=await nativeWorker(env,externalJobId);worker=session.worker;
+      const {taskId,attemptId,inputVersion}=session.packet;
+      const send=(m:object)=>env.api("workers/w/messages",m);
+      const marker={receiptId:"native-one",externalJobId,inputVersion,sha256:receiptSha,nativeReason:"ambiguous" as const,nativeOperation:"generate"};
+      const native={...envelope(),type:"attempt.status",taskId,attemptId,kind:"unresolved_result",executionHandle:externalJobId,decodeFailureReceipt:marker};
+      expect((await send(native)).body.stage).toBe("rejected");
+      expect((await send({...native,summary:"PRIVATE_NATIVE_RAW_TEXT",error:"PRIVATE_NATIVE_RAW_ERROR"})).status).toBe(400);
+      const badQuery={...envelope(),type:"attempt.query_response",attemptId,queryId:"query",inReplyTo:"old",found:true,querySupported:true,state:"completed",
+        executionHandle:externalJobId,inputVersion,decodeFailureReceipt:marker,
+        result:{inputVersion,conclusion:"PRIVATE_NATIVE_COMPETING_RESULT",evidence:[],artifacts:[],unresolved:[]}};
+      expect((await send(badQuery)).status).toBe(400);
+      expect((await send({...native,decodeFailureReceipt:undefined,summary:"PRIVATE_NATIVE_NO_MARKER"})).status).toBe(400);
+      await session.callbacks.reportUnresolvedResult!(marker);
+      await waitUntil(()=>worker?.getNativeResultDelivery(attemptId)==="recorded");
+      expect(JSON.stringify(await env.inspect(taskId))).not.toContain("PRIVATE_NATIVE");
+      expect((await send(native)).body.stage).toBe("duplicate");
+      expect((await env.inspect(taskId)).task).toMatchObject({status:"VERIFYING",activeAttemptId:null});
+      expect((await env.inspect(taskId)).attempts[0]).toMatchObject({status:"COMPLETED",resultJson:null});
+      expect((await env.api("tasks/"+taskId+"/retry",{reason:"must not rerun"})).status).toBe(409);
+      expect((await send({...envelope(),type:"attempt.result",taskId,attemptId,inputVersion,conclusion:"unreviewed",evidence:[],artifacts:[],unresolved:[]})).body.stage).toBe("rejected");
+      expect((await recoveryApi(env,taskId,attemptId,"verify",recoveryRequest,"test-token")).status).toBe(401);
+      expect((await recoveryApi(env,taskId,attemptId,"adopt",adoptRequest)).status).toBe(409);
+      const [a,b]=await Promise.all([recoveryApi(env,taskId,attemptId,"verify",recoveryRequest),recoveryApi(env,taskId,attemptId,"verify",recoveryRequest)]);
+      expect(a.body.status).toBe("verified");expect(b.body.status).toBe("verified");expect(reads).toBe(1);
+      expect((await env.inspect(taskId)).task.status).toBe("VERIFYING");
+      await worker.stop();await env.close(); env=await start(tmp.dbPath,choices);
+      const nativeAdopt={...adoptRequest,verifiedResultSha256:a.body.verifiedResultSha256};
+      expect(nativeAdopt.verifiedResultSha256).toMatch(/^[a-f0-9]{64}$/);
+      expect((await recoveryApi(env,taskId,attemptId,"adopt",{...nativeAdopt,verifiedSha256:"f".repeat(64)})).status).toBe(409);
+      expect((await recoveryApi(env,taskId,attemptId,"adopt",{...nativeAdopt,verifiedResultSha256:"f".repeat(64)})).status).toBe(409);
+      expect((await recoveryApi(env,taskId,attemptId,"adopt",nativeAdopt)).body.status).toBe("adopted");
+      expect((await env.inspect(taskId)).task.status).toBe("COMPLETED");
+      expect((await env.inspect(taskId)).attempts).toHaveLength(1);
+    } finally {await worker?.stop();await env.close();tmp.cleanup();}
   });
 
   it.each([false, true])("verifies and explicitly adopts immutable delivery without rerunning or mutating the failed Attempt (child=%s)", async (child) => {

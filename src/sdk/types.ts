@@ -388,6 +388,10 @@ export interface WorkPlugin {
   getAttemptAdvice?(ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal): readonly string[] | Promise<readonly string[]>;
   /** Read and decode the original immutable delivery through a trusted provider only. Never execute or retry the job. */
   readDeliveredResult?(binding: DeliveredResultBinding, signal: AbortSignal): DeliveredResultProof | null | Promise<DeliveredResultProof | null>;
+  /** Separate explicit opt-in for independent native output recovery. The
+   * provider must resolve exactly the immutable receipt and return the
+   * independently normalized result, never invoke the original executor. */
+  readNativeResult?(binding: DeliveredResultBinding, signal: AbortSignal): NativeResultProof | null | Promise<NativeResultProof | null>;
   matches(event: InboundEvent): boolean;
   deriveGroupKey(event: InboundEvent): string | undefined;
   createInitialPlan(event: InboundEvent): TaskPlan;
@@ -437,6 +441,15 @@ export interface DeliveredResultProof {
   binding: DeliveredResultBinding;
   originalBytes: Uint8Array;
   result: AttemptResultPayload;
+}
+
+export interface NativeResultProof {
+  outcome: "native_unresolved";
+  binding: DeliveredResultBinding;
+  originalBytes: Uint8Array;
+  /** Independent normalization emits strict semantic input only. The Router
+   * binds the actual input version and evaluates its usual verifier. */
+  result: unknown;
 }
 
 export type NotificationKind =

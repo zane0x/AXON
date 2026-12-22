@@ -100,6 +100,8 @@ export const TaskPacketSchema = z.object({
   deliverableSpec: DeliverableSpecSchema,
   requiredDynamicResources: DynamicResourceLabelsSchema.optional(),
   priorAttempt: PriorAttemptBindingSchema.optional(),
+  nativeResultRecovery: z.literal(true).optional(),
+  nativeResultReviewer: z.object({principalId:z.string().min(1).max(128),revision:z.string().min(1).max(128)}).strict().optional(),
 });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;
 

@@ -85,6 +85,7 @@ export const AdoptDeliveredResultRequestSchema = z.object({
   requestId: z.string().min(1).max(128),
   expectedInputVersion: z.number().int().positive(),
   verifiedSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  verifiedResultSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   reason: z.string().trim().min(1).max(1_000),
 }).strict();
 export type AdoptDeliveredResultRequest = z.infer<typeof AdoptDeliveredResultRequestSchema>;

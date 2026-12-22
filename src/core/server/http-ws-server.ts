@@ -98,6 +98,7 @@ export class HttpWsServer {
         throw new Error("Dispatch recovery requires a distinct operator credential and operator ID");
       this.dispatchRecovery = { operatorId, authToken };
     }
+    this.router.setNativeResultRecoveryConfigured(!!this.resultRecovery);
     this.tls = opts.tls;
     this.supervisorIntervalMs = opts.supervisorIntervalMs ?? 0;
 
@@ -441,7 +442,7 @@ export class HttpWsServer {
         if (url.search) { sendJson(res, 400, { error: "unexpected recovery query" }); return; }
         const action = recovery[3];
         if (method === "GET" && !action) {
-          sendJson(res, 200, this.router.getDeliveredResultRecovery(taskId, attemptId));
+          sendJson(res, 200, this.router.getDeliveredResultRecoveryForOperator(taskId,attemptId,this.resultRecovery.operatorId));
           return;
         }
         if (method === "POST" && action) {
@@ -583,7 +584,18 @@ export class HttpWsServer {
           ...this.router.describeChildWork(taskId),
           attempts: this.router.store.listAttemptsByTask(taskId),
           artifacts: this.router.store.listArtifactsByTask(taskId),
-          messages: this.router.store.listMessagesByTask(taskId),
+          messages: this.router.store.listMessagesByTask(taskId).map(row => {
+            if (!["attempt.status","attempt.query_response","attempt.result"].includes(row.msgType)) return row;
+            try {
+              const payload=JSON.parse(row.payloadJson);
+              const marker=payload.decodeFailureReceipt;
+              if (marker?.nativeReason || marker?.nativeOperation || payload.kind==="unresolved_result" ||
+                  (row.attemptId && this.router.store.getDeliveredResultRecovery?.(row.attemptId)?.binding.nativeReason)) {
+                return {...row,detail:null,payloadJson:JSON.stringify({type:row.msgType,summary:"Native result under protected review"})};
+              }
+            } catch { /* non-JSON legacy row */ }
+            return row;
+          }),
           notifications: this.router.store.listNotificationsByTask(taskId),
           decisions: this.router.store.listDecisionsByTask(taskId),
         });

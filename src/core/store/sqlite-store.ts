@@ -738,6 +738,8 @@ export class SqliteStore implements Store {
     return row ? JSON.parse(row.details_json) as ChildDispatchChoice : undefined;
   }
 
+  deliveredResultRecoveryTransaction<T>(fn:()=>T):T { return this.db.transaction(fn).immediate(); }
+
   getDeliveredResultRecovery(attemptId: string): DeliveredResultRecovery | undefined {
     const row = this.db.prepare("SELECT record_json FROM delivered_result_recoveries WHERE attempt_id = ?")
       .get(attemptId) as { record_json: string } | undefined;

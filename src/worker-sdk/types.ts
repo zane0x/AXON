@@ -21,6 +21,10 @@ export interface WorkerExecutionCallbacks {
   readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
   /** Attempt-bound semantic result submission handle managed by Worker SDK. */
   readonly resultSubmitter: AttemptResultSubmitter;
+  /** True only when Router opted this exact assignment into protected native recovery. */
+  readonly nativeResultRecoveryEnabled?: true;
+  /** Check the exact active handle and input before extracting or retaining native evidence. */
+  assertNativeOutputBinding?(externalJobId: string): void;
   reportStarted(executionHandle?: string): Promise<void>;
   reportProgress(opts: {
     checkpointId?: string;
@@ -35,6 +39,8 @@ export interface WorkerExecutionCallbacks {
     options?: string[];
   }): Promise<void>;
   deliverResult(result: AttemptResultPayload): Promise<void>;
+  /** Adapter attests execution ended, but no semantic result could be established. */
+  reportUnresolvedResult?(receipt: DeliveredResultReceipt): Promise<"queued"|"recorded"|"unavailable">;
   reportFailed(error: string, decodeFailureReceipt?: DeliveredResultReceipt): Promise<void>;
 }
 
@@ -62,7 +68,7 @@ export interface QueryAttemptResult {
   inputVersion?: number;
   lastCheckpointId?: string;
   result?: AttemptResultPayload;
-  /** Original handoff marker, only for a found, query-supported failed execution. Not proof. */
+  /** Original handoff marker, only for a found, query-supported failed execution, or completed native unresolved execution. Not proof. */
   decodeFailureReceipt?: DeliveredResultReceipt;
 }
 
@@ -88,6 +94,9 @@ export interface WorkerActiveAttemptState {
   cancelRequested?: boolean;
   supersededByAttemptId?: string;
   failed?: boolean;
+  nativeUnresolvedReceipt?: DeliveredResultReceipt;
+  nativeUnresolvedDelivery?: "queued" | "recorded" | "unavailable";
+  nativeResultRecoveryEnabled?: true;
 }
 
 export interface WorkerSubmittedResultRecord {
