@@ -91,6 +91,36 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       );
       expect(exportsOut.trim()).toBe("subpaths ok");
 
+      // Exercise the cross-goal read-only SDK through the actually installed package.
+      const conversationOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ReadOnlyConversationHost,SqliteConversationJournal} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./conversation-smoke.db");
+        try {
+          const goals = [
+            {id:"draft",title:"Draft",phase:"waiting_input",blocker:"input"},
+            {id:"run",title:"Run",phase:"running",blocker:"none"},
+          ];
+          const host = new ReadOnlyConversationHost({journal,
+            readScope:()=>({status:"visible",goals,complete:true}),
+            propose:()=>({kind:"pending"}),
+          });
+          const result=await host.handle({binding:{actorId:"fixture",conversationId:"fixture-chat"},
+            text:"What is waiting?",messageId:"query"},{
+            send:(_binding,reply,_signal,disclosure)=>{
+              assert.deepEqual(disclosure,[goals[0]]);
+              assert.deepEqual(reply.query,{kind:"pending",complete:true});
+              assert.match(reply.text,/Draft: Waiting for input/);
+              assert.doesNotMatch(reply.text,/Run: Running/);
+              return true;
+            },
+          });
+          assert.equal(result.code,"pending");
+          console.log("cross-goal query ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(conversationOut.trim()).toBe("cross-goal query ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,

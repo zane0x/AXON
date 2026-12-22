@@ -22,12 +22,21 @@ export interface ConversationGoal {
   readonly blocker: ConversationBlocker;
 }
 export type ConversationScope = { readonly status: "denied" } |
-  { readonly status: "visible"; readonly goals: readonly ConversationGoal[] };
-export type ConversationProposal = { kind: "overview" } | { kind: "read_only" } |
+  { readonly status: "visible"; readonly goals: readonly ConversationGoal[];
+    /** True only when the bounded snapshot covers every goal visible to this binding. */
+    readonly complete?: boolean };
+export type ConversationProposal = { kind: "overview" } | { kind: "read_only" } | { kind: "pending" } | { kind: "blockers" } |
   { kind: "status" | "blocker" | "decision"; target: { title: string } | { previous: number } };
 export type ConversationReplyCode = "overview" | "status" | "blocker" | "decision" | "empty" | "denied" |
-  "not_found" | "ambiguous" | "read_only" | "unsupported" | "unavailable" | "budget";
-export interface ConversationReply { readonly id: string; readonly code: ConversationReplyCode; readonly text: string }
+  "not_found" | "ambiguous" | "read_only" | "unsupported" | "unavailable" | "budget" |
+  "pending" | "blockers" | "partial";
+export interface ConversationReply {
+  readonly id: string;
+  readonly code: ConversationReplyCode;
+  readonly text: string;
+  /** Fixed query metadata for atomic egress validation of filtered results, including absence. */
+  readonly query?: { readonly kind: "pending" | "blockers"; readonly complete: boolean };
+}
 export type ConversationResult =
   | { status: "delivered"; replyId: string; code: ConversationReplyCode }
   | { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "unavailable" | "uncertain" };
@@ -35,7 +44,9 @@ export interface ConversationTransport {
   /** Acquire the actual egress opportunity, before the SDK obtains fresh disclosure scope. */
   ready?(binding: ConversationBinding, signal: AbortSignal): boolean | Promise<boolean>;
   /** Called once for this claim. Return true ONLY upon definitive delivery; false/throw is uncertain.
-   * If policy can change asynchronously, enforce disclosure authorization atomically with send. */
+   * If policy can change asynchronously, enforce disclosure authorization atomically with send.
+   * For filtered results also check reply.query against the current bounded scope, including
+   * completeness and matching projections, even when disclosure is empty. */
   send(binding: ConversationBinding, reply: ConversationReply, signal: AbortSignal,
     disclosure: readonly ConversationGoal[]): boolean | Promise<boolean>;
 }
@@ -74,7 +85,8 @@ const bounded = (n: number, max: number, name: string) => {
 function proposal(value: unknown): ConversationProposal | undefined {
   if (!value || typeof value !== "object") return;
   const p = value as { kind?: string; target?: { title?: unknown; previous?: unknown } };
-  if ((p.kind === "overview" || p.kind === "read_only") && exact(p, ["kind"])) return p.kind === "overview" ? { kind:"overview" } : { kind:"read_only" };
+  if ((p.kind === "overview" || p.kind === "read_only" || p.kind === "pending" || p.kind === "blockers") &&
+      exact(p, ["kind"])) return { kind:p.kind };
   if (p.kind !== "status" && p.kind !== "blocker" && p.kind !== "decision") return;
   const t = p.target;
   if (!exact(p, ["kind", "target"]) || !t || typeof t !== "object") return;
@@ -83,19 +95,21 @@ function proposal(value: unknown): ConversationProposal | undefined {
       t.previous >= 1 && t.previous <= conversationMaxGoals) return { kind: p.kind, target: { previous: t.previous } };
 }
 
-function projection(scope: ConversationScope): readonly ConversationGoal[] | null {
+function projection(scope: ConversationScope): { goals: readonly ConversationGoal[]; complete: boolean } | null {
   if (scope?.status === "denied") return null;
-  if (scope?.status !== "visible" || !Array.isArray(scope.goals) || scope.goals.length > conversationMaxGoals) {
+  if (scope?.status !== "visible" || !Array.isArray(scope.goals) || scope.goals.length > conversationMaxGoals ||
+      (scope.complete !== undefined && typeof scope.complete !== "boolean")) {
     throw new Error("invalid host scope");
   }
   const seen = new Set();
-  return scope.goals.map(({ id: goalId, title: name, phase, blocker }) => {
+  const goals = scope.goals.map(({ id: goalId, title: name, phase, blocker }) => {
     if (!id(goalId) || seen.has(goalId) || !title(name) || !phases.has(phase) || !blockers.has(blocker)) {
       throw new Error("invalid host goal projection");
     }
     seen.add(goalId);
     return { id: goalId, title: name, phase, blocker };
   });
+  return { goals, complete: scope.complete === true };
 }
 
 const phaseText: Record<ConversationPhase, string> = {
@@ -180,12 +194,29 @@ export class ReadOnlyConversationHost {
       ready = !transport.ready || (await call(() => transport.ready!(binding, abort.signal))) === true;
       if (!ready) return {status:"unavailable"};
 
-      const goals = await read(); // fresh disclosure scope AT egress readiness, before any goal lookup or reply rendering
-      if (!initial || !goals) return await reply("denied", "This conversation does not have access to goal status.");
+      const snapshot = await read(); // fresh disclosure scope AT egress readiness, before any goal lookup or reply rendering
+      if (!initial || !snapshot) return await reply("denied", "This conversation does not have access to goal status.");
       if (writeIntent || plan?.kind === "read_only") {
         return await reply("read_only", "This conversation can only read goal status; it cannot continue or approve work.");
       }
       if (!plan) return await reply("unsupported", "I can only answer supported read-only goal questions.");
+      const { goals, complete } = snapshot;
+      if (plan.kind === "pending" || plan.kind === "blockers") {
+        // Visibility establishes neither input nor approval authority. Report only goal state.
+        const pending = plan.kind === "pending";
+        const matches = goals.filter(goal => pending ?
+          goal.phase === "waiting_input" || goal.phase === "waiting_approval" : goal.blocker !== "none");
+        const heading = pending ? "Visible goals waiting for input or approval (not a statement of your authority):" :
+          "Reported blockers for visible goals:";
+        const items = matches.map(goal => `• ${goal.title}: ${pending ? phaseText[goal.phase] : blockerText[goal.blocker]}`);
+        const prefix = complete ? "" : "Partial result: the host has not confirmed complete coverage of visible goals.\n";
+        const code = complete ? (matches.length === 0 ? "empty" : plan.kind) : "partial";
+        const text = prefix + (matches.length === 0 ?
+          (complete ? "No matching visible goals." : "No matches in the available snapshot.") :
+          [heading, ...items].join("\n"));
+        // These lists intentionally have no ordinal references; only confirmed overviews create them.
+        return await delivery({id:key,code,text,query:Object.freeze({kind:plan.kind,complete})}, matches);
+      }
       if (plan.kind === "overview") {
         if (goals.length === 0) return await reply("empty", "No visible goals.");
         return await reply("overview", goals.map((goal, index) => `${index + 1}. ${goal.title}: ${phaseText[goal.phase]}`).join("\n"),
