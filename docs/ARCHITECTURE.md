@@ -83,3 +83,13 @@ Router-side policies can also propose [recursive child task plans](./child-task-
 See [Dynamic Worker resources](dynamic-worker-resources.md) for expiring availability labels and dispatch rules, and [Recursive child task plans](child-task-plans.md#stateful-rework-affinity-and-prior-attempt-binding) for stateful rework Worker pinning and explicit rebinding.
 
 Embedding hosts may opt into [read-only conversations](./read-only-conversations.md) over their own authorized projections, without a Router endpoint or task dispatch capability.
+
+## Explicit capability grants (ADR: bounded, revocable overlays)
+
+A later authorization is a separate immutable fact, not a rewrite of Task
+scope or historical requirements. For an ordinary eligible root Task, a
+trusted independent policy and distinct operator credential can issue a
+phase/version/source-bound grant; Router reserves it for the exact next
+Attempt, checks current authority before dispatch/acceptance, and records
+revocation separately. The external resource broker must still enforce each
+effect. See [the capability grant ADR and integration contract](./capability-grants.md).

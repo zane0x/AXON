@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CapabilityGrantSchema, CapabilityGrantUseSchema } from "./capability-grants.js";
 
 /**
  * Honest granularity that a worker runtime can report when receiving appended input.
@@ -26,6 +27,7 @@ export const WorkerCapabilitiesSchema = z.object({
   supportsResume: z.boolean(),
   inputAckGranularity: InputAckStageSchema,
   maxConcurrency: z.number().int().positive().default(1),
+  supportsCapabilityGrants: z.literal(true).optional(),
 });
 export type WorkerCapabilities = z.infer<typeof WorkerCapabilitiesSchema>;
 
@@ -100,6 +102,7 @@ export const TaskPacketSchema = z.object({
   deliverableSpec: DeliverableSpecSchema,
   requiredDynamicResources: DynamicResourceLabelsSchema.optional(),
   priorAttempt: PriorAttemptBindingSchema.optional(),
+  capabilityGrants: z.array(CapabilityGrantSchema).min(1).max(16).optional(),
   nativeResultRecovery: z.literal(true).optional(),
   nativeResultReviewer: z.object({principalId:z.string().min(1).max(128),revision:z.string().min(1).max(128)}).strict().optional(),
 });
@@ -115,6 +118,7 @@ export const AttemptResultPayloadSchema = z.object({
   artifacts: z.array(ArtifactRefSchema).default([]),
   unresolved: z.array(z.string()).default([]),
   metadata: z.record(z.unknown()).optional(),
+  capabilityGrantUses: z.array(CapabilityGrantUseSchema).min(1).max(16).optional(),
 });
 export type AttemptResultPayload = z.infer<typeof AttemptResultPayloadSchema>;
 

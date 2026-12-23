@@ -109,6 +109,7 @@ export const AttemptResultMessageSchema = z.object({
   artifacts: AttemptResultPayloadSchema.shape.artifacts,
   unresolved: z.array(z.string()).default([]),
   metadata: z.record(z.unknown()).optional(),
+  capabilityGrantUses: AttemptResultPayloadSchema.shape.capabilityGrantUses,
 });
 
 export const AttemptCancelAckMessageSchema = z.object({

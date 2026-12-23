@@ -222,3 +222,5 @@ await client.connect();
 AXON 基于 [MIT](./LICENSE) 协议开源。
 
 如需启用通知聚合、持久化去重与恢复更新，请参阅[通知决策指南](docs/notification-policy.md)。
+
+已有 Task 的后续受限授权与撤销，见 [Capability Grants](docs/capability-grants.md)（默认关闭；独立授权、验收，原有 scope 与历史记录保持不变）。
