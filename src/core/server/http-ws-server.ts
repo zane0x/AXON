@@ -5,6 +5,7 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   AdoptDeliveredResultRequestSchema,
+  CapabilityGrantRequestSchema, CapabilityGrantCheckSchema, CapabilityGrantRevokeSchema,
   AppendTaskInputRequestSchema,
   ApproveTaskRequestSchema,
   CancelTaskRequestSchema,
@@ -40,6 +41,8 @@ export interface HttpWsServerOptions {
   resultRecovery?: { operatorId: string; authToken: string };
   /** Default off; independent authority for ordinary no-start recovery only. */
   dispatchRecovery?: { operatorId: string; authToken: string };
+  /** Protected grant policy/operator credential; never shared with Workers. */
+  capabilityGrants?: { operatorId:string; authToken:string };
   tls?: {
     key: string | Buffer;
     cert: string | Buffer;
@@ -66,6 +69,7 @@ export class HttpWsServer {
   private readonly authToken: string;
   private readonly resultRecovery?: { operatorId: string; authToken: string };
   private readonly dispatchRecovery?: { operatorId: string; authToken: string };
+  private readonly capabilityGrants?: {operatorId:string;authToken:string};
   private readonly tls?: { key: string | Buffer; cert: string | Buffer };
   private readonly supervisorIntervalMs: number;
 
@@ -97,6 +101,14 @@ export class HttpWsServer {
           authToken === opts.authToken.trim() || authToken === this.resultRecovery?.authToken)
         throw new Error("Dispatch recovery requires a distinct operator credential and operator ID");
       this.dispatchRecovery = { operatorId, authToken };
+    }
+    if(opts.capabilityGrants){
+      const { operatorId,authToken }=opts.capabilityGrants;
+      if(!authToken || authToken!==authToken.trim() || Buffer.byteLength(authToken)<32 ||
+          authToken===opts.authToken.trim() || authToken===this.resultRecovery?.authToken ||
+          authToken===this.dispatchRecovery?.authToken) throw new Error("Capability grants require a distinct operator credential");
+      this.router.configureCapabilityGrantOperator(operatorId);
+      this.capabilityGrants={operatorId,authToken};
     }
     this.router.setNativeResultRecoveryConfigured(!!this.resultRecovery);
     this.tls = opts.tls;
@@ -352,6 +364,7 @@ export class HttpWsServer {
       if (isRegisterOutcome(outcome)) {
         if (this.sockets.get(workerId)?.connToken !== connToken) return;
         this.registeredSockets.add(ws);
+        if(parsed.data.type==="worker.register")this.router.markConnectionRegistered(workerId,connToken,parsed.data.capabilities);
         ws.send(JSON.stringify(outcome.registered));
         for (const msg of outcome.outboundToPush) {
           if (ws.readyState === WebSocket.OPEN) {
@@ -397,6 +410,44 @@ export class HttpWsServer {
         ok: true,
         serverInstanceId: this.router.serverInstanceId,
       });
+      return;
+    }
+
+    const grantPath=/^\/api\/v1\/capability-grants\/tasks\/([^/]+)(?:\/([^/]+)(?:\/(revoke|check))?)?$/.exec(url.pathname);
+    if(grantPath){
+      res.setHeader("Cache-Control","no-store");
+      if(!this.capabilityGrants){sendJson(res,404,{error:"not found"});return;}
+      if(!this.isAuthorized(req,this.capabilityGrants.authToken)){sendJson(res,401,{error:"unauthorized"});return;}
+      const actorId=this.capabilityGrants.operatorId;
+      let taskId:string,id:string|undefined,body:unknown;
+      try{
+        taskId=decodeURIComponent(grantPath[1]);id=grantPath[2]?decodeURIComponent(grantPath[2]):undefined;
+        if(method==="POST")body=await readJsonBody(req,16384);
+      }catch{sendJson(res,400,{error:"invalid grant request"});return;}
+      try{
+        if(method==="POST"&&!id){
+          const parsed=CapabilityGrantRequestSchema.safeParse(body);
+          if(!parsed.success){sendJson(res,400,{error:"invalid grant request"});return;}
+          sendJson(res,200,this.router.issueCapabilityGrant(taskId,parsed.data,actorId));return;
+        }
+        if(method==="GET"&&id&&!grantPath[3]){
+          sendJson(res,200,this.router.getCapabilityGrant(taskId,id,actorId));return;
+        }
+        if(method==="POST"&&id&&grantPath[3]==="revoke"){
+          const parsed=CapabilityGrantRevokeSchema.safeParse(body);
+          if(!parsed.success){sendJson(res,400,{error:"invalid revoke request"});return;}
+          sendJson(res,200,this.router.revokeCapabilityGrant(taskId,id,parsed.data,actorId));return;
+        }
+        if(method==="POST"&&id&&grantPath[3]==="check"){
+          const parsed=CapabilityGrantCheckSchema.safeParse(body);
+          if(!parsed.success){sendJson(res,400,{error:"invalid grant check"});return;}
+          sendJson(res,200,this.router.checkCapabilityGrant(taskId,id,parsed.data,actorId));return;
+        }
+        sendJson(res,404,{error:"not found"});
+      }catch(err){
+        sendJson(res,err instanceof RouterNotFoundError?404:err instanceof RouterAuthError?403:
+          err instanceof RouterConflictError?409:500,{error:"grant unavailable or conflicting"});
+      }
       return;
     }
 
@@ -577,6 +628,7 @@ export class HttpWsServer {
           task,
           dispatchWait: this.router.describeDispatchWait(task),
           ...this.router.describeTaskRework(taskId),
+          ...this.router.describeCapabilityGrants(taskId),
           ...this.router.describeTaskContinuation(taskId),
           ...this.router.describeGoalOwner(taskId),
           ...this.router.describeGoalParentHandoffs(taskId),

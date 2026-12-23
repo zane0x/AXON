@@ -3,6 +3,7 @@ import type {
   AuthScope,
   DeliverableSpec,
   DeliveredResultReceipt,
+  CapabilityGrant,
   EvidenceRef,
 } from "../protocol/index.js";
 
@@ -340,6 +341,10 @@ export interface WorkPluginContext {
   parent?: { taskId: string; inputVersion: number; childKey: string; kind?: "task" | "planning"; path?: string };
   attempts: WorkPluginAttemptView[];
   evidence: EvidenceRef[];
+  /** Router-projected grant leases; not inferred from context. */
+  capabilityGrants?: readonly CapabilityGrant[];
+  /** Exact Router-persisted assignment binding; staged grants have none. */
+  capabilityGrantBindings?: readonly {grantId:string;attemptId:string;workerId:string;boundAt:string;executionHandle?:string}[];
 }
 
 export interface WorkPluginEventProposal {
@@ -380,6 +385,9 @@ export interface VerificationDecision {
 export interface WorkPlugin {
   readonly name: string;
   readonly requiresVerification?: boolean;
+  /** Trusted principal only. Synchronous, pure, fail-closed policy, called again at dispatch and acceptance.
+   * Validate actor, exact permissions, decisionRef, revision and phase against authoritative host state. */
+  authorizeCapabilityGrant?(context: WorkPluginContext, grant: CapabilityGrant): boolean;
   /** Opt in to authenticated axon.child_review events from these source labels. onEvent must accept each review. */
   readonly childReviewSources?: readonly string[];
   /** Synchronous, side-effect-free preference among children the Router currently considers ready. */

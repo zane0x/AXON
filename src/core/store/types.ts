@@ -1,3 +1,4 @@
+import type { CapabilityGrant, CapabilityGrantRevoke } from "../../protocol/index.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputStore } from "../router/conversation-input.js";
 import type {
@@ -610,7 +611,26 @@ export interface DispatchRecoveryStore {
     dependencies: readonly string[]): void;
 }
 
+/** Append-only issuance, reservation and revocation; each fact has its own unique key. */
+export interface CapabilityGrantRecord {
+  grant: CapabilityGrant;
+  binding?: { attemptId:string; workerId:string; boundAt:string };
+  revocation?: { actorId:string; at:string; request:CapabilityGrantRevoke };
+  invalidation?: {kind:"task_permission_revoked";at:string};
+}
+export interface CapabilityGrantStore {
+  transaction<T>(fn:()=>T):T;
+  get(grantId:string):CapabilityGrantRecord|undefined;
+  list(taskId:string):CapabilityGrantRecord[];
+  nominatedTask(attemptId:string):string|undefined;
+  observeClock(taskId:string,nowMs:number):number;
+  insert(grant:CapabilityGrant):void;
+  bind(grantId:string,binding:NonNullable<CapabilityGrantRecord["binding"]>):void;
+  revoke(grantId:string,revocation:NonNullable<CapabilityGrantRecord["revocation"]>):void;
+  invalidate(grantId:string,invalidation:NonNullable<CapabilityGrantRecord["invalidation"]>):void;
+}
 export interface Store {
+  readonly capabilityGrants?: CapabilityGrantStore;
   /** Optional atomic, private no-start rejection recovery; absent capability fails closed. */
   readonly dispatchRecovery?: DispatchRecoveryStore;
   readonly scopedInputs?: ScopedInputStore;

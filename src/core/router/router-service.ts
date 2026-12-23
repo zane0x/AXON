@@ -1,4 +1,9 @@
 import crypto from "node:crypto";
+import {
+  CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
+  type CapabilityGrant, type CapabilityGrantRequest, type CapabilityGrantRevoke, type CapabilityGrantCheck,
+} from "../../protocol/index.js";
+import type { CapabilityGrantRecord } from "../store/types.js";
 import type { ScopedGoalInput, ScopedGoalInputAuthority, ScopedGoalInputPolicy, ScopedGoalInputResult, ScopedInputReceipt } from "./conversation-input.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -492,6 +497,7 @@ export class RouterService {
   private readonly continuationMonotonicNow: () => number;
   private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
+  private readonly registeredGrantConnections=new Map<string,object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
     version: number; expiresAt: number; resources: Set<string>;
@@ -502,6 +508,14 @@ export class RouterService {
   private readonly inFlightReverify = new Map<string, Promise<ReverifyAttemptResult>>();
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
+  private capabilityGrantOperator?: string;
+  private readonly grantEgress = new Set<string>();
+  /** Host-only configuration. Never derive the principal from request bodies. */
+  configureCapabilityGrantOperator(actorId: string): void {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\s\S])/.test(actorId) || this.allowedWorkers.has(actorId) ||
+        !this.store.capabilityGrants || !this.store.dispatchRecovery) throw new Error("Capability grant operator or durable store unavailable");
+    this.capabilityGrantOperator = actorId;
+  }
   private nativeResultRecoveryConfigured = false;
   /** Trusted server enables this only when a distinct protected operator is configured. */
   setNativeResultRecoveryConfigured(enabled: boolean): void { this.nativeResultRecoveryConfigured = enabled; }
@@ -556,6 +570,7 @@ export class RouterService {
   attachConnection(workerId: string, connToken: object): void {
     this.ensureWorkerAllowed(workerId);
     this.dynamicResourceSnapshots.delete(workerId);
+    this.registeredGrantConnections.delete(workerId);
     this.activeConnections.set(workerId, connToken);
   }
 
@@ -568,8 +583,21 @@ export class RouterService {
       return false;
     }
     this.activeConnections.delete(workerId);
+    this.registeredGrantConnections.delete(workerId);
     this.onWorkerDisconnect(workerId);
     return true;
+  }
+
+  /** Trusted server calls only after successful registration on the actual connection. */
+  markConnectionRegistered(workerId:string,connToken:object,capabilities:WorkerCapabilities):void {
+    if(this.activeConnections.get(workerId)!==connToken)return;
+    this.registeredGrantConnections.delete(workerId);
+    if(capabilities.supportsCapabilityGrants===true && capabilities.supportsQuery===true)
+      this.registeredGrantConnections.set(workerId,connToken);
+  }
+  private isGrantConnectionActive(workerId:string,token?:object):boolean {
+    const current=this.activeConnections.get(workerId);
+    return !!current && this.registeredGrantConnections.get(workerId)===current && (!token || current===token);
   }
 
   isConnectionActive(workerId: string): boolean {
@@ -1603,7 +1631,7 @@ export class RouterService {
         const slot = this.store.getChildSlot(row.taskId);
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
-        if (assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
+        if (assign.packet.capabilityGrants?.length || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
         if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
@@ -1674,7 +1702,7 @@ export class RouterService {
         caps,
         req.activeExecutions,
         now,
-        { onlyNeedsReconcile: this.isConnectionActive(workerId) },
+        { onlyNeedsReconcile: this.isConnectionActive(workerId),fromHttpSync:true },
       );
       const terminalAttempts = this.resolveTerminalTrackedAttemptsTx(
         workerId,
@@ -1689,9 +1717,10 @@ export class RouterService {
       );
       const pendingMessages: RouterToWorkerMessage[] = [];
       for (const row of pendingRows) {
+        if(row.attemptId && this.attemptGrantPacket(this.store.getAttempt(row.attemptId)))continue;
         if (row.msgType === "attempt.assign" && row.attemptId) {
           const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
-          if (assign.packet.requiredDynamicResources?.length) continue;
+          if (assign.packet.capabilityGrants?.length || assign.packet.requiredDynamicResources?.length) continue;
           const att = this.store.getAttempt(row.attemptId);
           if (
             !att ||
@@ -1704,7 +1733,7 @@ export class RouterService {
           }
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
-          if ((slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
+          if (assign.packet.capabilityGrants?.length || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
               this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
@@ -1757,7 +1786,7 @@ export class RouterService {
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
               !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
-          const recovered=this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
+          const recovered=!!assignPacket.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
           if (unexposed && !recovered) this.store.setChildDispatchExposure(att.attemptId, true);
           if (row.deliveryState === "pending" && !recovered) {
             this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
@@ -1767,7 +1796,7 @@ export class RouterService {
       });
     }
     response.pendingMessages = this.store.transaction(() => response.pendingMessages.flatMap<RouterToWorkerMessage>(msg => {
-      if (msg.type==="attempt.assign" && this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion))
+      if (msg.type==="attempt.assign" && (msg.packet.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)))
         return this.canDeliverChildAssignment(msg.packet.taskId,msg.packet) ? [msg] : [];
       if (msg.type !== "attempt.append_input") return [msg];
       const envelope = this.scopedInputEnvelope(msg,workerId);
@@ -1900,7 +1929,7 @@ export class RouterService {
     capabilities: WorkerCapabilities,
     activeExecutions: ActiveExecutionSummary[],
     now: string,
-    opts?: { onlyNeedsReconcile?: boolean },
+    opts?: { onlyNeedsReconcile?: boolean;fromHttpSync?:boolean },
   ): {
     reconcileAttemptIds: string[];
     outboundToPush: RouterToWorkerMessage[];
@@ -1921,6 +1950,8 @@ export class RouterService {
     const outboundToPush: RouterToWorkerMessage[] = [];
 
     for (const att of activeAttempts) {
+      const grantBearing=!!this.attemptGrantPacket(att);
+      if(grantBearing && opts?.fromHttpSync)continue;
       if (this.ownerReworkUnexposed(att)) continue;
       if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE") {
         continue;
@@ -1949,7 +1980,12 @@ export class RouterService {
       }
 
       const reported = activeMap.get(att.attemptId);
-      if (reported?.executionHandle && !att.executionHandle) {
+      if(grantBearing && att.status!=="CANCEL_REQUESTED"){
+        this.store.updateAttempt(att.attemptId,{status:"NEEDS_RECONCILE",updatedAt:now});
+        const task=this.store.getTask(att.taskId);
+        if(task?.activeAttemptId===att.attemptId)this.store.updateTask(task.taskId,{status:"NEEDS_RECONCILE",updatedAt:now});
+      }
+      if (!grantBearing && reported?.executionHandle && !att.executionHandle) {
         this.store.updateAttempt(att.attemptId, {
           executionHandle: reported.executionHandle,
           updatedAt: now,
@@ -1972,7 +2008,7 @@ export class RouterService {
             queryId: newId("qry"),
             taskId: att.taskId,
             attemptId: att.attemptId,
-            executionHandle: reported?.executionHandle ?? att.executionHandle ?? undefined,
+            executionHandle: grantBearing ? att.executionHandle ?? undefined : reported?.executionHandle ?? att.executionHandle ?? undefined,
           };
           this.insertOutboundMessageTx(
             workerId,
@@ -1988,6 +2024,11 @@ export class RouterService {
         }
         reconcileAttemptIds.push(att.attemptId);
       } else {
+        if(grantBearing){
+          this.markAttemptUnknownTx(att,"grant-bearing execution requires exact query reconciliation",now);
+          reconcileAttemptIds.push(att.attemptId);
+          continue;
+        }
         // Worker does NOT support query: use credible activeExecutions if available,
         // otherwise transition DISPATCHING/NEEDS_RECONCILE to UNKNOWN (never auto-relaunch).
         if (
@@ -2037,6 +2078,24 @@ export class RouterService {
         (!registeredConnection || this.activeConnections.get(workerId)!==registeredConnection)) {
       return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
         stage:this.nativeReceiptMatches(workerId,msg)?"duplicate":"rejected",detail:"current registered connection required for native receipt"};
+    }
+    const grantAttemptId="attemptId" in msg && msg.attemptId ? msg.attemptId :
+      msg.type==="message.ack" ? this.store.getMessage(msg.targetMessageId)?.attemptId : undefined;
+    const grantAttempt=grantAttemptId ? this.store.getAttempt(grantAttemptId) : undefined;
+    if(this.attemptGrantPacket(grantAttempt) && (!registeredConnection || !this.isGrantConnectionActive(workerId,registeredConnection))){
+      const prior=this.store.getMessage(msg.messageId);
+      const duplicate=prior?.direction==="inbound" && prior.workerId===workerId && prior.deliveryState==="processed" &&
+        isDeepStrictEqual(safeParseJson(prior.payloadJson,null),msg);
+      return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
+        stage:duplicate?"duplicate":"rejected",detail:"grant-bearing attempt requires a current registered connection"};
+    }
+    if(this.attemptGrantPacket(grantAttempt) && this.store.getChildDispatchExposure(grantAttempt!.attemptId)!==true)
+      return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"grant assignment not exposed"};
+    if(msg.type==="message.ack"){
+      const row=this.store.getMessage(msg.targetMessageId);
+      if(row?.attemptId && this.attemptGrantPacket(this.store.getAttempt(row.attemptId)))
+        return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
+          stage:"rejected",detail:"grant lifecycle requires exact accept, query or cancel receipt"};
     }
     const scopedAck = msg.type === "message.ack" && !!this.store.scopedInputs?.byOutbound(msg.targetMessageId);
 
@@ -2091,11 +2150,11 @@ export class RouterService {
 
     // Special async handling for attempt.result and query_response with result
     if (msg.type === "attempt.result") {
-      return this.handleAttemptResult(workerId, msg, now);
+      return this.handleAttemptResult(workerId, msg, now,registeredConnection);
     }
 
     if (msg.type === "attempt.query_response" && msg.result && !msg.decodeFailureReceipt) {
-      return this.handleQueryResponseWithResult(workerId, msg, now);
+      return this.handleQueryResponseWithResult(workerId, msg, now,registeredConnection);
     }
 
     // Dedup inbound messageId
@@ -2103,6 +2162,10 @@ export class RouterService {
     const nativeMessage=(msg.type==="attempt.status"||msg.type==="attempt.query_response") && !!msg.decodeFailureReceipt?.nativeReason;
     const nativeDuplicate=()=> nativeMessage && this.nativeReceiptMatches(workerId,msg as AttemptStatusMessage|AttemptQueryResponseMessage);
     if (existingInbound) {
+      if(this.attemptGrantPacket(grantAttempt) && (existingInbound.direction!=="inbound" ||
+          existingInbound.workerId!==workerId || existingInbound.deliveryState==="rejected" ||
+          !isDeepStrictEqual(safeParseJson(existingInbound.payloadJson,null),msg)))
+        return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"conflicting grant lifecycle replay"};
       return {
         messageId: newId("msg"),
         timestamp: now,
@@ -2180,6 +2243,12 @@ export class RouterService {
             stage: "rejected",
             detail: "attempt belongs to another worker",
           };
+        }
+        const grantError=this.grantLifecycleError(att,msg);
+        if(grantError){
+          if(!(msg.type==="attempt.status" && msg.kind==="heartbeat"))
+            this.insertInboundMessageTx(workerId,att.taskId,attemptId,msg,"rejected",grantError,now);
+          return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:grantError};
         }
         if (this.ownerReworkUnexposed(att)) {
           return { messageId: newId("msg"), timestamp: now, type: "message.ack",
@@ -2362,6 +2431,318 @@ export class RouterService {
     return ack;
   }
 
+  private capabilityRecords(taskId:string,inputVersion:number): CapabilityGrantRecord[] {
+    return (this.store.capabilityGrants?.list(taskId) ?? []).filter(r=>r.grant.request.inputVersion===inputVersion);
+  }
+
+  private attemptGrantPacket(attempt:AttemptRecord|undefined): TaskPacket["capabilityGrants"] {
+    return attempt ? safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.capabilityGrants : undefined;
+  }
+
+  private grantSourceDigest(source:AttemptRecord):string {
+    return crypto.createHash("sha256").update(JSON.stringify([
+      source.attemptId,source.taskId,source.phase,source.dispatchedInputVersion,
+      source.acceptedInputVersion,source.resultJson,source.evidenceJson,source.verificationJson,
+    ])).digest("hex");
+  }
+
+  private grantScopeDigest(task:TaskRecord):string {
+    return crypto.createHash("sha256").update(JSON.stringify([task.authScopeJson,task.deliverableSpecJson,
+      task.requiredResourcesJson,task.requiredCapabilitiesJson])).digest("hex");
+  }
+
+  private grantNow(taskId:string):number {
+    return this.store.capabilityGrants!.observeClock(taskId,this.continuationNow());
+  }
+
+  private grantFactsCurrent(task:TaskRecord, record:CapabilityGrantRecord, nowMs:number):boolean {
+    const grant=record.grant, req=grant.request;
+    if (record.revocation || record.invalidation || grant.taskId!==task.taskId || req.inputVersion!==task.inputVersion ||
+        nowMs<Date.parse(grant.issuedAt) || nowMs>=Date.parse(req.expiresAt) ||
+        grant.actorId!==this.capabilityGrantOperator ||
+        !this.ordinaryDispatchRecovery(task) || this.nativeReviewPending(task) || this.grantScopeDigest(task)!==grant.scopeDigest) return false;
+    const scope=AuthScopeSchema.safeParse(safeParseJson(task.authScopeJson,null));
+    if (!scope.success || req.permissions.some(p=>scope.data.forbiddenActions.includes(p.action) ||
+        scope.data.forbiddenActions.includes("*"))) return false;
+    const source=this.store.getAttempt(req.sourceAttemptId);
+    if (!source || source.taskId!==task.taskId || source.status!=="COMPLETED" ||
+        !source.resultJson || !source.verificationJson || source.dispatchedInputVersion!==req.inputVersion ||
+        this.grantSourceDigest(source)!==grant.sourceDigest) return false;
+    const plugin=this.plugins.getWorkPlugin(task.pluginName);
+    const verifier=plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+    const policy=plugin && this.plugins.getTrustedCapabilityPolicy(plugin);
+    if (!policy || !verifier || !isDeepStrictEqual(verifier,grant.verifier) ||
+        verifier.principalId===grant.actorId || this.allowedWorkers.has(verifier.principalId)) return false;
+    return true;
+  }
+
+  private grantPolicyCurrent(task:TaskRecord,record:CapabilityGrantRecord,observedMs:number):boolean {
+    const grant=record.grant;
+    if(!this.grantFactsCurrent(task,record,Math.max(observedMs,this.grantNow(task.taskId))))return false;
+    const plugin=this.plugins.getWorkPlugin(task.pluginName)!;
+    const policy=this.plugins.getTrustedCapabilityPolicy(plugin)!;
+    const prior=this.store.capabilityGrants!.get(grant.request.grantId);
+    try {
+      const verdict:unknown=policy(this.buildWorkPluginContext(task,false),structuredClone(grant));
+      if(verdict instanceof Promise) void verdict.catch(()=>{});
+      const currentTask=this.store.getTask(task.taskId);
+      const current=this.store.capabilityGrants!.get(grant.request.grantId);
+      return verdict===true && !!currentTask && isDeepStrictEqual(currentTask,task) &&
+        isDeepStrictEqual(current,prior) && this.grantFactsCurrent(currentTask,record,this.grantNow(task.taskId));
+    } catch { return false; }
+  }
+
+  /** Every hook executes before the shared final expiry fence, not after. */
+  private allGrantPoliciesCurrent(task:TaskRecord,records:CapabilityGrantRecord[]):boolean {
+    if(!records.length)return true;
+    if(!records.every(r=>this.grantPolicyCurrent(task,r,this.grantNow(task.taskId))))return false;
+    return this.allGrantFactsCurrent(task,records);
+  }
+  private allGrantFactsCurrent(task:TaskRecord,records:CapabilityGrantRecord[]):boolean {
+    if(!records.length)return true;
+    const now=this.grantNow(task.taskId);
+    return isDeepStrictEqual(this.store.getTask(task.taskId),task) &&
+      isDeepStrictEqual(this.capabilityRecords(task.taskId,task.inputVersion),records) &&
+      records.every(r=>this.grantFactsCurrent(task,r,now));
+  }
+
+  private grantExecutionGates(task:TaskRecord):boolean {
+    const actions:DecisionActionKind[]=["dispatch_phase","complete_task","reverify_result"];
+    const revoked=safeParseJson<DecisionActionKind[]>(task.revokedActionsJson,[]);
+    const gate=safeParseJson<TaskApprovalGate|null>(task.approvalGateJson,null);
+    const approvedKeys=safeParseJson<string[]>(task.approvedKeysJson,[]);
+    return this.capabilityRecords(task.taskId,task.inputVersion).every(r=>r.grant.approvalKeys.every(key=>approvedKeys.includes(key))) &&
+      !actions.some(a=>revoked.includes(a)) && (!gate ||
+      !actions.some(a=>gate.requiredForActions.includes(a)) ||
+      safeParseJson<string[]>(task.approvedKeysJson,[]).includes(gate.key));
+  }
+
+  private grantPacketCurrent(task:TaskRecord,attempt:AttemptRecord, packet:TaskPacket):boolean {
+    const grants=packet.capabilityGrants;
+    if (!grants?.length) return !this.capabilityRecords(task.taskId,packet.inputVersion)
+      .some(r=>r.binding?.attemptId===attempt.attemptId);
+    const records=this.capabilityRecords(task.taskId,packet.inputVersion);
+    return task.status!=="CANCELLED" && task.status!=="COMPLETED" && task.phase===packet.phase &&
+      task.inputVersion===packet.inputVersion && attempt.phase===packet.phase &&
+      attempt.dispatchedInputVersion===packet.inputVersion &&
+      attempt.workerId!==this.capabilityGrantOperator &&
+      this.grantExecutionGates(task) && records.length===grants.length &&
+      records.every((r,i)=>r.binding?.attemptId===attempt.attemptId && r.binding.workerId===attempt.workerId &&
+        r.grant.request.phase===task.phase && r.grant.verifier.principalId!==attempt.workerId &&
+        (!r.grant.request.attemptId || r.grant.request.attemptId===attempt.attemptId) &&
+        isDeepStrictEqual(r.grant,grants[i])) && this.allGrantPoliciesCurrent(task,records);
+  }
+
+  /** Read-back includes immutable records and separate binding/revocation facts. */
+  describeCapabilityGrants(taskId:string) {
+    const task=this.store.getTask(taskId);
+    const records=this.store.capabilityGrants?.list(taskId) ?? [];
+    if (!task || !records.length) return {};
+    const now=this.grantNow(taskId);
+    return {capabilityGrants:records.map(r=>({...r,
+      state:r.revocation || r.invalidation ? "revoked" : now>=Date.parse(r.grant.request.expiresAt) ? "expired" :
+        !this.grantPolicyCurrent(task,r,now) ? "inactive" :
+        r.binding ? (task.activeAttemptId===r.binding.attemptId && this.grantExecutionGates(task) ?
+          (this.store.getChildDispatchExposure(r.binding.attemptId)===true?
+            (task.status==="RUNNING" && this.isGrantConnectionActive(r.binding.workerId)?"active":"inactive"):"reserved") : "spent") : "staged",
+    }))};
+  }
+
+  issueCapabilityGrant(taskId:string,raw:CapabilityGrantRequest,actorId:string):CapabilityGrant {
+    const request=CapabilityGrantRequestSchema.parse(raw);
+    const store=this.store.capabilityGrants;
+    if (!store || actorId!==this.capabilityGrantOperator) throw new RouterAuthError("grant operator unavailable");
+    return store.transaction(()=>{
+      const previous=store.get(request.grantId);
+      if(previous){
+        if(previous.grant.taskId!==taskId || previous.grant.actorId!==actorId ||
+            !isDeepStrictEqual(previous.grant.request,request)) throw new RouterConflictError("grant id already used");
+        return previous.grant;
+      }
+      const task=this.store.getTask(taskId);
+      if (!task) throw new RouterNotFoundError("task not found");
+      const source=this.store.getAttempt(request.sourceAttemptId);
+      const plugin=this.plugins.getWorkPlugin(task.pluginName);
+      const verifier=plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+      const now=new Date(this.grantNow(taskId)).toISOString();
+      const records=this.capabilityRecords(taskId,request.inputVersion);
+      if (!source || !verifier || !["VERIFYING","OPEN","WAITING_INPUT"].includes(task.status) || task.activeAttemptId ||
+          task.inputVersion!==request.inputVersion || source.taskId!==taskId ||
+          this.store.listAttemptsByTask(taskId).some(a=>!["COMPLETED","FAILED","CANCELLED"].includes(a.status)) ||
+          this.store.listAttemptsByTask(taskId).at(-1)?.attemptId!==source.attemptId ||
+          records.length>=16 || records.some(r=>r.binding || r.grant.request.sourceAttemptId!==source.attemptId ||
+            r.grant.request.phase!==request.phase || r.grant.request.attemptId!==request.attemptId) ||
+          (request.attemptId && (this.store.getAttempt(request.attemptId) ||
+            (store.nominatedTask(request.attemptId) && store.nominatedTask(request.attemptId)!==taskId) ||
+            this.store.capabilityGrants!.list(taskId).some(r=>r.grant.request.inputVersion!==request.inputVersion &&
+              r.grant.request.attemptId===request.attemptId))) ||
+          Date.parse(request.expiresAt)-Date.parse(now)>24*60*60*1000) throw new RouterConflictError("grant target or lifetime unavailable");
+      const gate=safeParseJson<TaskApprovalGate|null>(task.approvalGateJson,null);
+      const pinnedKeys=[...new Set([...safeParseJson<string[]>(task.approvedKeysJson,[]),
+        ...(gate ? [gate.key] : [])])].sort();
+      const parsed=CapabilityGrantSchema.safeParse({taskId,actorId,request,verifier,issuedAt:now,
+        sourceDigest:this.grantSourceDigest(source),scopeDigest:this.grantScopeDigest(task),approvalKeys:pinnedKeys});
+      if(!parsed.success)throw new RouterConflictError("grant authority binding unavailable");
+      const grant=parsed.data;
+      if (!this.grantPolicyCurrent(task,{grant},Date.parse(now))) throw new RouterConflictError("grant not authorized by current trusted policy");
+      store.insert(grant);
+      return grant;
+    });
+  }
+
+  getCapabilityGrant(taskId:string,id:string,actorId:string):CapabilityGrantRecord {
+    if (actorId!==this.capabilityGrantOperator) throw new RouterAuthError("grant operator unavailable");
+    const record=this.store.capabilityGrants?.get(id);
+    if (!record || record.grant.taskId!==taskId || record.grant.actorId!==actorId) throw new RouterNotFoundError("grant not found");
+    return record;
+  }
+
+  revokeCapabilityGrant(taskId:string,id:string,raw:CapabilityGrantRevoke,actorId:string) {
+    const request=CapabilityGrantRevokeSchema.parse(raw);
+    const store=this.store.capabilityGrants;
+    if(!store || actorId!==this.capabilityGrantOperator) throw new RouterAuthError("grant operator unavailable");
+    return store.transaction(()=>{
+      const record=this.getCapabilityGrant(taskId,id,actorId);
+      if(record.revocation){
+        if(!isDeepStrictEqual(record.revocation.request,request)) throw new RouterConflictError("conflicting revocation");
+        return record.revocation;
+      }
+      const revocation={actorId,request,at:this.nowIso()};
+      store.revoke(id,revocation);
+      return revocation;
+    });
+  }
+
+  /** A trusted resource broker checks every use, never gives this credential to a Worker.
+   * This is a point-in-time decision, not a bearer token or exactly-once external action. */
+  checkCapabilityGrant(taskId:string,id:string,raw:CapabilityGrantCheck,actorId:string):{allowed:boolean} {
+    const req=CapabilityGrantCheckSchema.parse(raw);
+    return this.store.capabilityGrants!.transaction(()=>{
+      const record=this.getCapabilityGrant(taskId,id,actorId);
+      const task=this.store.getTask(taskId), att=this.store.getAttempt(req.attemptId);
+      const packet=att && safeParseJson<TaskPacket|null>(att.packetJson,null);
+      return {allowed:!!task && !!att && !!packet && att.taskId===taskId &&
+        task.activeAttemptId===att.attemptId && task.status==="RUNNING" && att.status==="RUNNING" &&
+        req.workerId===att.workerId && this.isGrantConnectionActive(att.workerId) && req.executionHandle===att.executionHandle &&
+        req.inputVersion===att.acceptedInputVersion && req.inputVersion===packet.inputVersion &&
+        this.store.getChildDispatchExposure(att.attemptId)===true &&
+        record.binding?.attemptId===att.attemptId && record.grant.request.revision===req.revision &&
+        record.grant.request.permissions.some(p=>isDeepStrictEqual(p,req.permission)) &&
+        this.grantPacketCurrent(task,att,packet)};
+    });
+  }
+
+  private retireInvalidGrantReservationsTx(now:string):void {
+    for(const att of this.store.listAttemptsByStatuses(["DISPATCHING"])){
+      const packet=safeParseJson<TaskPacket|null>(att.packetJson,null);
+      if(!packet?.capabilityGrants?.length || this.store.getChildDispatchExposure(att.attemptId)!==false)continue;
+      const task=this.store.getTask(att.taskId);
+      if(!task || task.activeAttemptId!==att.attemptId || this.grantPacketCurrent(task,att,packet))continue;
+      this.store.updateAttempt(att.attemptId,{status:"CANCELLED",error:"capability_grant_unavailable_before_exposure",updatedAt:now});
+      for(const row of this.store.listPendingOutboundMessages(att.workerId))
+        if(row.msgType==="attempt.assign" && row.attemptId===att.attemptId)
+          this.store.updateMessageDelivery(row.messageId,"rejected","capability grant unavailable",now);
+      this.store.updateTask(task.taskId,{status:"VERIFYING",activeAttemptId:null,updatedAt:now});
+    }
+  }
+
+  private grantLifecycleError(att:AttemptRecord,msg:WorkerToRouterMessage):string|undefined {
+    if(!this.attemptGrantPacket(att))return;
+    const packet=safeParseJson<TaskPacket|null>(att.packetJson,null);
+    const task=this.store.getTask(att.taskId);
+    if(!packet || !task || ("taskId" in msg && msg.taskId!==att.taskId) ||
+      this.store.getChildDispatchExposure(att.attemptId)!==true) return "grant assignment identity mismatch";
+    if(msg.type==="attempt.accept"){
+      const row=this.store.getMessage(msg.inReplyTo);
+      const assignment=row && safeParseJson<AttemptAssignMessage|null>(row.payloadJson,null);
+      if(row?.direction!=="outbound" || row.msgType!=="attempt.assign" || row.workerId!==att.workerId ||
+          row.attemptId!==att.attemptId || row.taskId!==task.taskId || assignment?.messageId!==msg.inReplyTo ||
+          !isDeepStrictEqual(assignment.packet,packet) || !["pending","sent"].includes(row.deliveryState) ||
+          task.activeAttemptId!==att.attemptId || !["DISPATCHING","NEEDS_RECONCILE"].includes(att.status) ||
+          att.acceptedInputVersion!==0 || att.executionHandle!==null ||
+          (msg.accepted ? !msg.executionHandle || msg.executionHandle.length>1024 ||
+             msg.executionHandle!==msg.executionHandle.trim() || /[\p{C}]/u.test(msg.executionHandle)
+            : msg.executionHandle!==undefined)) return "grant acceptance must bind the exact assignment and a fresh execution handle";
+      return;
+    }
+    if(msg.type==="attempt.cancel_ack"){
+      const row=this.store.getMessage(msg.inReplyTo);
+      if(row?.workerId!==att.workerId || row.direction!=="outbound" || row.msgType!=="attempt.cancel" ||
+          row.attemptId!==att.attemptId || row.taskId!==task.taskId || att.status!=="CANCEL_REQUESTED")
+        return "grant cancellation does not bind pending cancel";
+      return;
+    }
+    if(msg.type==="attempt.request_input" || msg.type==="message.ack")return "unsupported grant lifecycle mutation";
+    if(msg.type==="attempt.query_response"){
+      if(!this.isCurrentAttemptQuery(att.workerId,msg) ||
+          (msg.found && (msg.executionHandle!==att.executionHandle || !att.executionHandle ||
+             msg.inputVersion!==packet.inputVersion || att.acceptedInputVersion!==packet.inputVersion)) ||
+          (msg.result && (!msg.found || !msg.querySupported || msg.state!=="completed" || !msg.resultMessageId)) ||
+          msg.decodeFailureReceipt) return "grant query does not bind the original execution";
+      return;
+    }
+    if(msg.type==="attempt.status"){
+      if(!att.executionHandle || att.acceptedInputVersion!==packet.inputVersion ||
+          (msg.executionHandle!==undefined && msg.executionHandle!==att.executionHandle) ||
+          (att.status==="NEEDS_RECONCILE" && ["started","progress","waiting"].includes(msg.kind)) ||
+          msg.decodeFailureReceipt || msg.kind==="unresolved_result" || task.activeAttemptId!==att.attemptId)
+        return "grant lifecycle cannot replace or establish the execution handle";
+      return;
+    }
+    if(msg.type==="attempt.result" && (!att.executionHandle || att.acceptedInputVersion!==packet.inputVersion))
+      return "grant result requires accepted original execution handle";
+  }
+
+  private grantContextBindings(records:CapabilityGrantRecord[]) {
+    return records.flatMap(r=>{
+      if(!r.binding)return [];
+      const attempt=this.store.getAttempt(r.binding.attemptId);
+      return [{grantId:r.grant.request.grantId,...r.binding,
+        ...(attempt?.executionHandle ? {executionHandle:attempt.executionHandle} : {})}];
+    });
+  }
+
+  private grantVerificationSnapshot(task:TaskRecord,attempt:AttemptRecord,context?:WorkPluginContext):string|undefined {
+    if(!this.attemptGrantPacket(attempt))return;
+    const records=this.capabilityRecords(task.taskId,task.inputVersion);
+    // Capture exactly the verifier-visible context, including status, all
+    // attempt checkpoints and aggregate evidence. Heartbeat/timing columns
+    // are not in WorkPluginContext and must not invalidate a live verifier.
+    const visible=context ?? {...this.buildWorkPluginContext(task,false),
+      capabilityGrants:records.map(r=>r.grant),capabilityGrantBindings:this.grantContextBindings(records)};
+    return crypto.createHash("sha256").update(JSON.stringify([
+      visible,task.activeAttemptId,task.authScopeJson,task.deliverableSpecJson,task.approvalGateJson,
+      task.approvedKeysJson,task.revokedActionsJson,task.requiredResourcesJson,task.requiredCapabilitiesJson,
+      attempt.attemptId,attempt.workerId,attempt.executionHandle,attempt.packetJson,
+      attempt.dispatchedInputVersion,attempt.acceptedInputVersion,records,
+    ])).digest("hex");
+  }
+
+  private grantResultDecision(task:TaskRecord,att:AttemptRecord,payload:AttemptResultPayload,
+    decision:VerificationDecision,verifier?:TrustedGoalPrincipal):VerificationDecision {
+    const packet=safeParseJson<TaskPacket|null>(att.packetJson,null);
+    const grants=packet?.capabilityGrants;
+    if (!grants?.length && !this.capabilityRecords(task.taskId,payload.inputVersion).some(r=>r.binding?.attemptId===att.attemptId)) {
+      if(!payload.capabilityGrantUses?.length) return decision;
+    } else if (packet && grants?.length && this.grantPacketCurrent(task,att,packet) &&
+        payload.inputVersion===packet.inputVersion && att.acceptedInputVersion===packet.inputVersion &&
+        (task.activeAttemptId===att.attemptId || (task.status==="VERIFYING" && !task.activeAttemptId &&
+          this.store.listAttemptsByTask(task.taskId).at(-1)?.attemptId===att.attemptId)) &&
+        this.store.getChildDispatchExposure(att.attemptId)===true &&
+        grants.every(g=>isDeepStrictEqual(verifier,g.verifier)) &&
+        payload.capabilityGrantUses?.length===grants.length &&
+        new Set(payload.capabilityGrantUses.map(u=>u.grantId)).size===grants.length &&
+        new Set(payload.evidence.map(e=>e.id)).size===payload.evidence.length &&
+        (packet.deliverableSpec.requiredEvidenceKinds ?? []).every(k=>payload.evidence.some(e=>e.kind===k)) &&
+        grants.every(g=>{
+          const use=payload.capabilityGrantUses!.find(u=>u.grantId===g.request.grantId);
+          if (!use || use.revision!==g.request.revision) return false;
+          const refs=payload.evidence.filter(e=>use.evidenceIds.includes(e.id));
+          return refs.length===use.evidenceIds.length && g.request.requiredEvidenceKinds.every(k=>refs.some(e=>e.kind===k));
+        }) && this.allGrantFactsCurrent(task,this.capabilityRecords(task.taskId,payload.inputVersion))) return decision;
+    return {status:"needs_review",summary:"Capability grant proof or authority is unavailable",reasons:["capability_grant_invalid"]};
+  }
+
   private ordinaryDispatchRecovery(task: TaskRecord): boolean {
     return !this.store.getChildSlot(task.taskId) && !this.isPlanningNode(task.taskId) &&
       !this.store.listChildPlans(task.taskId).length && !this.store.getTaskChildPlanLimits(task.taskId) &&
@@ -2409,7 +2790,7 @@ export class RouterService {
         row.msgType!=="message.ack")) return false;
     const originalContext = safeParseJson<Record<string,unknown>>(task.contextJson,{});
     const generation = originalContext.dispatchGeneration ?? 0;
-    const eligible = this.ordinaryDispatchRecovery(task) && typeof generation==="number" &&
+    const eligible = !this.capabilityRecords(task.taskId,task.inputVersion).length && this.ordinaryDispatchRecovery(task) && typeof generation==="number" &&
       Number.isSafeInteger(generation) && generation>=0 && this.dynamicDispatchAuthorized(task);
     this.applyAttemptAcceptTx(msg,now);
     // This preserves normal rejection behavior even for other task classes, but
@@ -3098,18 +3479,18 @@ export class RouterService {
   private handleAttemptResult(
     workerId: string,
     msg: AttemptResultMessage,
-    now: string,
+    now: string, registeredConnection?:object,
   ): Promise<RouterMessageAck> {
-    const { inputVersion, conclusion, evidence, artifacts, unresolved, metadata } = msg;
-    return this.handleWorkerResult(workerId, msg, { inputVersion, conclusion, evidence, artifacts, unresolved, metadata }, now);
+    const { inputVersion, conclusion, evidence, artifacts, unresolved, metadata, capabilityGrantUses } = msg;
+    return this.handleWorkerResult(workerId, msg, { inputVersion, conclusion, evidence, artifacts, unresolved, metadata, ...(capabilityGrantUses ? {capabilityGrantUses} : {}) }, now,registeredConnection);
   }
 
   private handleQueryResponseWithResult(
     workerId: string,
     msg: AttemptQueryResponseMessage,
-    now: string,
+    now: string, registeredConnection?:object,
   ): Promise<RouterMessageAck> {
-    return this.handleWorkerResult(workerId, msg, msg.result!, now);
+    return this.handleWorkerResult(workerId, msg, msg.result!, now,registeredConnection);
   }
 
   private classifyByResultIdentityTx(
@@ -3154,6 +3535,7 @@ export class RouterService {
               artifacts: parsed.artifacts,
               unresolved: parsed.unresolved,
               metadata: parsed.metadata,
+              capabilityGrantUses:parsed.capabilityGrantUses,
             }),
           ) as AttemptResultPayload;
           return isDeepStrictEqual(recordedPayload, normalized)
@@ -3221,7 +3603,7 @@ export class RouterService {
     workerId: string,
     msg: AttemptResultMessage | AttemptQueryResponseMessage,
     payload: AttemptResultPayload,
-    now: string,
+    now: string, registeredConnection?:object,
   ): Promise<RouterMessageAck> {
     const ack = (stage: RouterMessageAck["stage"], detail?: string): RouterMessageAck => ({
       messageId: newId("msg"), timestamp: now, type: "message.ack",
@@ -3241,6 +3623,10 @@ export class RouterService {
     const readResultTargetTx = () => {
       const recorded = this.store.getMessage(msg.messageId);
       if (recorded) {
+        if(this.attemptGrantPacket(this.store.getAttempt(msg.attemptId)) && (recorded.direction!=="inbound" ||
+            recorded.workerId!==workerId || recorded.deliveryState==="rejected" ||
+            !isDeepStrictEqual(safeParseJson(recorded.payloadJson,null),msg)))
+          return {ack:ack("rejected","conflicting grant result replay")};
         // A rejected late report stays rejected on exact-message replay. Successful replay is unchanged.
         if (recorded.direction === "inbound" && recorded.workerId === workerId &&
             recorded.attemptId === msg.attemptId && recorded.msgType === msg.type &&
@@ -3261,6 +3647,9 @@ export class RouterService {
         return { ack: ack("rejected", detail) };
       }
 
+      if(this.attemptGrantPacket(att) && (!registeredConnection || !this.isGrantConnectionActive(workerId,registeredConnection))){
+        throw new RouterResultVerificationUnavailableError();
+      }
       if (this.ownerReworkUnexposed(att)) return { ack: ack("rejected", "owner rework was not handed off") };
       if (this.store.scopedInputs?.quarantined(att.attemptId)) {
         return {ack:ack("rejected","scoped input outcome is unconfirmed; exact accepted input or explicit reconciliation required")};
@@ -3284,6 +3673,11 @@ export class RouterService {
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
+      const grantError=this.grantLifecycleError(att,msg);
+      if(grantError){
+        this.insertInboundMessageTx(workerId,task.taskId,att.attemptId,msg,"rejected",grantError,now);
+        return {ack:ack("rejected",grantError)};
+      }
       if (query && (!this.isCurrentChildDispatchQuery(workerId, query) ||
           (this.store.getChildDispatchExposure(msg.attemptId) !== null && (!query.found || !query.querySupported)))) {
         const detail = "not a current query result";
@@ -3303,7 +3697,9 @@ export class RouterService {
       if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
       const ownerAuthority = this.store.goalOwners?.getBinding(pre.task.taskId)
         ? this.goalReviewAuthorityBinding(pre.task) : undefined;
-      const { verdict: decision, assertBeforeDeadline, verifier } = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
+      const grantSnapshot=this.grantVerificationSnapshot(pre.task,pre.att);
+      const { verdict, assertBeforeDeadline, verifier } = await this.verifyWorkerResultWithinDeadline(pre.task, payload,
+        grantSnapshot ? {attemptId:pre.att.attemptId,snapshot:grantSnapshot} : undefined);
 
       return this.store.transaction(() => {
         // Other reports, reconciliation, or operator actions may have run while the verifier awaited.
@@ -3311,6 +3707,9 @@ export class RouterService {
         if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
         assertBeforeDeadline();
         const { att, task } = current;
+        const decision=this.grantVerificationSnapshot(task,att)!==grantSnapshot
+          ? {status:"needs_review" as const,summary:"Grant verification snapshot changed",reasons:["capability_grant_snapshot_changed"]}
+          : this.grantResultDecision(task,att,payload,verdict,verifier);
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
         if (query) {
           settleQueryTx();
@@ -3378,7 +3777,8 @@ export class RouterService {
     }
   }
 
-  private async verifyWorkerResultWithinDeadline(task: TaskRecord, payload: AttemptResultPayload) {
+  private async verifyWorkerResultWithinDeadline(task: TaskRecord, payload: AttemptResultPayload,
+    grantGuard?:{attemptId:string;snapshot:string}) {
     const controller = new AbortController();
     const startedAt = performance.now();
     const assertBeforeDeadline = () => {
@@ -3399,7 +3799,7 @@ export class RouterService {
       // cancellation can settle late, but its verdict will never be used.
       let verifier: TrustedGoalPrincipal | undefined;
       const verdict = await Promise.race([deadline, this.evaluateVerification(task, payload, controller.signal,
-        (origin) => { verifier = origin; })]);
+        (origin) => { verifier = origin; },grantGuard)]);
       // Verifier resolution can run ahead of an overdue timer after an event-loop
       // stall. Reject by elapsed monotonic time even if the timer did not fire.
       assertBeforeDeadline();
@@ -3418,6 +3818,7 @@ export class RouterService {
     result: AttemptResultPayload,
     signal?: AbortSignal,
     captureVerifier?: (origin: TrustedGoalPrincipal) => void,
+    grantGuard?:{attemptId:string;snapshot:string},
   ): Promise<VerificationDecision> {
     // Hard stale-input gate enforced by Router regardless of plugin implementation
     if (result.inputVersion < task.inputVersion) {
@@ -3455,8 +3856,16 @@ export class RouterService {
       };
     }
 
+    const grantAttempt=grantGuard ? this.store.getAttempt(grantGuard.attemptId) :
+      task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined;
+    if (grantAttempt && this.attemptGrantPacket(grantAttempt)) {
+      const preflight=this.grantResultDecision(task,grantAttempt,result,{status:"verified",summary:"preflight",reasons:[]},registered);
+      if (preflight.status!=="verified") return preflight;
+    }
     const ctx = this.buildWorkPluginContext(task);
-    const decision = await plugin.verifyResult(ctx, result, task.inputVersion, signal);
+    if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
+      return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
+    const decision = await plugin.verifyResult(ctx, grantGuard ? structuredClone(result) : result, task.inputVersion, signal);
     if (owner && this.plugins.getTrustedVerifierPrincipal(plugin) !== registered) {
       return { status: "needs_review", summary: "The bound verification registration changed", reasons: ["stale_goal_verifier"] };
     }
@@ -3862,6 +4271,7 @@ export class RouterService {
   }
 
   private scopedInputChildCurrent(binding: ScopedGoalInputAuthority, task: TaskRecord): boolean {
+    if(this.attemptGrantPacket(this.store.getAttempt(binding.attemptId)))return false;
     if (this.isPlanningNode(task.taskId) || this.store.getChildPlan(task.taskId,task.inputVersion)) return false;
     const slot = this.store.getChildSlot(task.taskId);
     if (!slot) return binding.child === undefined;
@@ -3960,6 +4370,8 @@ export class RouterService {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
 
+      if (this.attemptGrantPacket(task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined))
+        throw new RouterConflictError("cannot change input of active grant-bearing attempt");
       if (this.nativeReviewPending(task) && !req.substantive) throw new RouterConflictError("native result requires protected recovery");
       const slot = this.store.getChildSlot(taskId);
       const childBefore = slot ? this.childLifecycle(taskId) : null;
@@ -4277,6 +4689,7 @@ export class RouterService {
     return plugin && this.plugins.getTrustedNativeResultPrincipal(plugin);
   }
   private nativeRecoveryEligible(task:TaskRecord):boolean {
+    if(this.capabilityRecords(task.taskId,task.inputVersion).length) return false;
     const seen=new Set<string>();
     for (let current:TaskRecord|undefined=task;current;) {
       if(seen.has(current.taskId) || this.store.goalOwners?.getBinding(current.taskId) ||
@@ -4385,6 +4798,7 @@ export class RouterService {
     const task = this.store.getTask(b.taskId);
     const attempt = this.store.getAttempt(b.attemptId);
     const attempts = task && this.store.listAttemptsByTask(b.taskId);
+    if (this.attemptGrantPacket(attempt)) return;
     if (!task || !attempt || task.status !== (b.nativeReason ? "VERIFYING" : "FAILED") || task.activeAttemptId ||
         task.inputVersion !== expectedInputVersion || b.inputVersion !== expectedInputVersion ||
         attempt.taskId !== task.taskId || attempt.workerId !== b.workerId || attempt.status !== (b.nativeReason ? "COMPLETED" : "FAILED") ||
@@ -4489,7 +4903,7 @@ export class RouterService {
           if (!parsed.success || parsed.data.inputVersion!==binding.inputVersion) return {reason:"decoded_result_invalid"};
           decoded=parsed.data;
         }
-        if (Buffer.byteLength(JSON.stringify(decoded)) > 256*1024) return {reason:"decoded_result_invalid"};
+        if (decoded.capabilityGrantUses?.length || Buffer.byteLength(JSON.stringify(decoded)) > 256*1024) return {reason:"decoded_result_invalid"};
         // Check again before invoking the usual verifier, and after it resolves before saving.
         const target = this.matchDeliveredResultRecovery(pre.record, req.expectedInputVersion);
         if (!target || target.plugin !== pre.target!.plugin) return { reason: "recovery_assignment_changed" };
@@ -4559,7 +4973,7 @@ export class RouterService {
         throw new RouterConflictError("a delivered result has already been adopted at this input version");
       }
       const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
-      if (record.status !== "verified" || !record.result || record.verification?.status !== "verified" || !target) {
+      if (record.status !== "verified" || !record.result || record.result.capabilityGrantUses?.length || record.verification?.status !== "verified" || !target) {
         throw new RouterConflictError("recovery is not verified or no longer current");
       }
       const actions: DecisionActionKind[] = ["dispatch_phase", "reverify_result", "complete_task"];
@@ -4605,6 +5019,7 @@ export class RouterService {
     const now = this.nowIso();
 
     const existing = this.store.getAttempt(req.attemptId);
+    if (this.attemptGrantPacket(existing) || req.result?.capabilityGrantUses?.length) throw new RouterConflictError("grant-bearing attempt requires original Worker result");
     if (!existing || existing.taskId !== taskId) {
       throw new RouterNotFoundError(
         `attempt '${req.attemptId}' not found for task '${taskId}'`,
@@ -4702,6 +5117,8 @@ export class RouterService {
     taskId: string,
     req: ReverifyAttemptRequest,
   ): Promise<ReverifyAttemptResult> {
+    if(this.attemptGrantPacket(this.store.getAttempt(req.attemptId)) || this.capabilityRecords(taskId,req.expectedInputVersion).length ||
+        safeParseJson<AttemptResultPayload|null>(this.store.getAttempt(req.attemptId)?.resultJson ?? null,null)?.capabilityGrantUses?.length) throw new RouterConflictError("grant-bearing task requires original Worker result; no generic reverify");
     const protectedReview = this.store.goalOwners?.getBinding(taskId)?.deferredVerification;
     if (protectedReview && Object.keys(req).some(key => key !== "attemptId" && key !== "expectedInputVersion")) {
       throw new RouterConflictError("protected verification accepts only an attempt and expected input version");
@@ -5826,6 +6243,13 @@ export class RouterService {
 
   private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
     const task = this.store.getTask(taskId);
+    if(packet){
+      const att=this.store.getAttempt(packet.attemptId);
+      if(packet.capabilityGrants?.length || this.attemptGrantPacket(att)){
+        if(!att || !task || att.status!=="DISPATCHING" || task.activeAttemptId!==att.attemptId ||
+            !isDeepStrictEqual(safeParseJson(att.packetJson,null),packet) || !this.grantPacketCurrent(task,att,packet)) return false;
+      }
+    }
     // Recovery-derived reservations cannot bypass later permission changes at
     // any transport handoff (including a delayed or replayed assignment).
     if (packet && this.store.dispatchRecovery?.hasRecoveredInput(taskId,packet.inputVersion)) {
@@ -6392,6 +6816,7 @@ export class RouterService {
     }> = [];
 
     this.store.transaction(() => {
+      this.retireInvalidGrantReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
       this.retireBlockedOwnerReworkReservationsTx(now);
       this.retireStaleDynamicReservationsTx(now);
@@ -6426,6 +6851,13 @@ export class RouterService {
         const pick = group && this.rankNextChild(group);
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
+        const grants=this.capabilityRecords(task.taskId,task.inputVersion);
+        if(grants.length && (!this.grantExecutionGates(task) || grants.some(r=>r.binding ||
+            r.grant.request.phase!==task.phase) || !this.allGrantPoliciesCurrent(task,grants))) continue;
+        const grantWorkers=grants.length ? workers.filter(w=>this.isGrantConnectionActive(w.workerId) &&
+          safeParseJson<WorkerCapabilities|null>(w.capabilitiesJson,null)?.supportsCapabilityGrants===true &&
+          safeParseJson<WorkerCapabilities|null>(w.capabilitiesJson,null)?.supportsQuery===true &&
+          grants.every(r=>r.grant.actorId!==w.workerId && r.grant.verifier.principalId!==w.workerId)) : workers;
         if (this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) &&
             (!this.ordinaryDispatchRecovery(task) || !this.dynamicDispatchAuthorized(task) ||
               !this.recoveredDispatchProofsCurrent(task.taskId,task.inputVersion))) continue;
@@ -6446,7 +6878,7 @@ export class RouterService {
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
         const chosen = this.findEligibleWorkerForTask(
           task,
-          workers,
+          grantWorkers,
           activeCounts,
           excludedWorkers,
         );
@@ -6489,7 +6921,8 @@ export class RouterService {
           continue;
         }
 
-        const attemptId = newId("att");
+        const attemptId = grants[0]?.grant.request.attemptId ?? newId("att");
+        if(grants.length && this.store.getAttempt(attemptId)) continue;
         const dispatchContext = safeParseJson<Record<string, unknown>>(task.contextJson, {});
         if (this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice) {
           const staleOwner = this.store.listDecisionsByTask(task.taskId).filter((entry) =>
@@ -6520,6 +6953,7 @@ export class RouterService {
           }),
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
+          ...(grants.length ? {capabilityGrants:grants.map(r=>r.grant)} : {}),
           ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!} : {}),
           ...(binding?.mode === "pinned"
             ? {
@@ -6565,8 +6999,9 @@ export class RouterService {
         if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
+        for(const r of grants) this.store.capabilityGrants!.bind(r.grant.request.grantId,{attemptId,workerId:chosen.workerId,boundAt:now});
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
+        if (grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
             requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
             (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
@@ -6617,6 +7052,7 @@ export class RouterService {
     let retiredPinnedReservation = false;
 
     this.store.transaction(() => {
+      this.retireInvalidGrantReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
       this.retireBlockedOwnerReworkReservationsTx(now);
       for (const receipt of this.store.scopedInputs?.expired(now) ?? []) this.retireScopedInput(receipt);
@@ -6814,13 +7250,13 @@ export class RouterService {
   private protectedDispatchAssignment(msg:RouterToWorkerMessage): boolean {
     const gate=this.store.dispatchRecovery;
     if (!gate || msg.type!=="attempt.assign") return false;
-    if (gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
+    if (msg.packet.capabilityGrants?.length || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
     const row=this.store.getMessage(msg.messageId);
     // A mismatched claimed task/version cannot declassify a protected
     // reservation identified by the original attempt or assignment ID.
     return [this.store.getAttempt(msg.packet.attemptId),
       row?.attemptId ? this.store.getAttempt(row.attemptId) : undefined].some(attempt=>
-        !!attempt && gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion));
+        !!attempt && (!!this.attemptGrantPacket(attempt)?.length || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
   }
 
   /** Trusted transport calls this at actual egress, including HTTP catch-up.
@@ -6849,13 +7285,15 @@ export class RouterService {
       if (!exactAssignment(msg)) return false;
       const exposure=this.store.getChildDispatchExposure(msg.packet.attemptId);
       if (exposure===null) return false; // a protected reservation must be durable
+      if(msg.packet.capabilityGrants?.length && (!this.isGrantConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
       if (!exposure) {
         if (!this.workerCanExposeChildDispatch(this.store.getAttempt(msg.packet.attemptId)!.workerId,msg.packet.taskId)) return false;
         this.store.setChildDispatchExposure(msg.packet.attemptId,true);
       }
       return true;
     }));
-    return gate.transaction(()=>send(current.filter(msg=>{
+    return gate.transaction(()=>{
+      const allowed=current.filter(msg=>{
       if (!protectedAssign(msg)) return true;
       const attempt=this.store.getAttempt(msg.packet.attemptId);
       const worker=attempt && this.store.getWorker(attempt.workerId);
@@ -6863,11 +7301,25 @@ export class RouterService {
       const caps=worker && safeParseJson<WorkerCapabilities|null>(worker.capabilitiesJson,null);
       return this.store.getChildDispatchExposure(msg.packet.attemptId)===true &&
         exactAssignment(msg) && !!worker?.online && !!task && !!caps &&
+        (!msg.packet.capabilityGrants?.length || (caps.supportsCapabilityGrants===true && this.isGrantConnectionActive(workerId))) &&
         (!this.allowedWorkers || this.allowedWorkers.has(worker.workerId)) &&
         this.workerMatchesTaskRequirements(worker,task) &&
         this.store.listActiveAttemptsForWorker(worker.workerId)
           .filter(a=>this.store.getChildDispatchExposure(a.attemptId)!==false).length<=caps.maxConcurrency;
-    })));
+      });
+      // A nested server transport may revalidate the very same synchronous
+      // handoff, but future timers/sync/reconnect may not replay an exposed grant.
+      const final=allowed.filter(msg=>{
+        if(msg.type!=="attempt.assign" || !msg.packet.capabilityGrants?.length)return true;
+        const task=this.store.getTask(msg.packet.taskId);
+        return !!task && this.allGrantFactsCurrent(task,this.capabilityRecords(task.taskId,task.inputVersion)) &&
+          this.grantExecutionGates(task);
+      });
+      const claimed=final.filter((msg):msg is AttemptAssignMessage=>msg.type==="attempt.assign" &&
+        !!msg.packet.capabilityGrants?.length && !this.grantEgress.has(msg.messageId));
+      for(const msg of claimed)this.grantEgress.add(msg.messageId);
+      try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
+    });
   }
 
   private trySendOutbound(
@@ -7277,7 +7729,7 @@ export class RouterService {
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  private buildWorkPluginContext(task: TaskRecord): WorkPluginContext {
+  private buildWorkPluginContext(task: TaskRecord, includeGrants=true): WorkPluginContext {
     const attempts = this.store.listAttemptsByTask(task.taskId);
     const evidence: EvidenceRef[] = [];
     for (const a of attempts) {
@@ -7305,6 +7757,12 @@ export class RouterService {
         lastCheckpointId: a.lastCheckpointId ?? undefined,
       })),
       evidence,
+      ...(includeGrants ? (() => {
+        const current=this.capabilityRecords(task.taskId,task.inputVersion)
+          .filter(r=>this.grantPolicyCurrent(task,r,this.nowFn().getTime()));
+        return current.length ? {capabilityGrants:current.map(r=>r.grant),
+          capabilityGrantBindings:this.grantContextBindings(current)} : {};
+      })() : {}),
     };
   }
 
@@ -7454,6 +7912,11 @@ export class RouterService {
         ? approvedKeys.filter((k) => !req.approvalKeys!.includes(k))
         : approvedKeys;
 
+      const actions:DecisionActionKind[]=["dispatch_phase","complete_task","reverify_result"];
+      for(const r of this.capabilityRecords(taskId,task.inputVersion))
+        if(req.approvalKeys?.some(key=>r.grant.approvalKeys.includes(key)) ||
+            req.actions?.some(action=>actions.includes(action as DecisionActionKind)))
+          this.store.capabilityGrants!.invalidate(r.grant.request.grantId,{kind:"task_permission_revoked",at:now});
       const contextObj = safeParseJson<Record<string, unknown>>(
         task.contextJson,
         {},
@@ -7508,6 +7971,11 @@ export class RouterService {
     now: string,
   ): { fresh: true; task: TaskRecord } | { fresh: false; taskId: string | null } {
     const freshTask = this.store.getTask(snapshot.taskId);
+    if (freshTask && proposalAction==="update_input" &&
+        this.capabilityRecords(freshTask.taskId,freshTask.inputVersion).length) {
+      this.store.updateEventRouting(event.eventId,"IGNORED",freshTask.taskId);
+      return {fresh:false,taskId:freshTask.taskId};
+    }
     if (freshTask && this.nativeReviewPending(freshTask)) {
       this.store.updateEventRouting(event.eventId,"IGNORED",freshTask.taskId);
       return {fresh:false,taskId:freshTask.taskId};
@@ -7600,7 +8068,7 @@ export class RouterService {
       if (!task || !proof || proof.taskId!==taskId || proof.version!==req.expectedInputVersion ||
           proof.generation!==req.expectedDispatchGeneration || task.status!=="WAITING_INPUT" ||
           task.inputVersion!==req.expectedInputVersion || task.activeAttemptId!==null ||
-          !this.ordinaryDispatchRecovery(task) || !this.dynamicDispatchAuthorized(task) ||
+          !this.ordinaryDispatchRecovery(task) || this.capabilityRecords(task.taskId,task.inputVersion).length || !this.dynamicDispatchAuthorized(task) ||
           this.dispatchRecoveryDigest(task)!==proof.blockedTaskSha256) return conflict();
       const ctx = safeParseJson<Record<string,unknown>>(task.contextJson,{});
       const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson,null);
@@ -7649,6 +8117,7 @@ export class RouterService {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
       if (this.nativeReviewPending(task)) throw new RouterConflictError("native result requires protected recovery");
+      if (this.capabilityRecords(taskId,task.inputVersion).length) throw new RouterConflictError("grant-bearing work requires explicit new authorization, not generic retry");
       if (
         task.status === "CANCELLED" ||
         task.status === "COMPLETED" ||
@@ -8549,6 +9018,7 @@ export class RouterService {
     }
 
     if (this.nativeReviewPending(task)) return ["noop"];
+    const grantRecords=this.capabilityRecords(task.taskId,task.inputVersion);
     const revoked = new Set(
       safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []),
     );
@@ -8632,6 +9102,8 @@ export class RouterService {
 
     return candidate.filter(
       (act) => !revoked.has(act) && !gateLockedActions.has(act) &&
+        !(grantRecords.length && (["dispatch_children","rework","complete_task","reverify_result","wait_approval"].includes(act) ||
+          (act==="dispatch_phase" && grantRecords.some(r=>r.binding)))) &&
         !(parentPlan && (act === "complete_task" || act === "reverify_result")) &&
         !(planning && (act === "complete_task" || act === "dispatch_phase" || act === "rework")),
     );
@@ -10637,6 +11109,10 @@ export class RouterService {
           break;
 
         case "wait_approval": {
+          if(this.capabilityRecords(freshTask.taskId,freshTask.inputVersion).length){
+            rejectPayload("capability_grant_gate_locked","Cannot replace an approval gate on grant-bearing work");
+            return {outcome:"done" as const,needSchedule:false};
+          }
           if (!proposal.approvalPrompt) {
             rejectPayload(
               "missing_approval_prompt",
@@ -10712,6 +11188,15 @@ export class RouterService {
             );
             return { outcome: "done" as const, needSchedule: false };
           }
+          const grants=this.capabilityRecords(freshTask.taskId,freshTask.inputVersion);
+          if(grants.length && (!this.grantExecutionGates(freshTask) || !this.allGrantPoliciesCurrent(freshTask,grants) ||
+              grants.some(g=>g.binding || g.grant.request.phase!==proposal.nextPhase!.phase) ||
+              (proposal.nextPhase.authScope && !isDeepStrictEqual(AuthScopeSchema.parse(JSON.parse(freshTask.authScopeJson)),proposal.nextPhase.authScope)) ||
+              (proposal.nextPhase.deliverableSpec && !isDeepStrictEqual(DeliverableSpecSchema.parse(JSON.parse(freshTask.deliverableSpecJson)),proposal.nextPhase.deliverableSpec)) ||
+              (proposal.nextPhase.requiredResources && !isDeepStrictEqual(safeParseJson(freshTask.requiredResourcesJson,[]),proposal.nextPhase.requiredResources)))){
+            rejectPayload("capability_grant_phase_conflict","Grant phase must retain existing scope and deliverable");
+            return {outcome:"done" as const,needSchedule:false};
+          }
           const ctxObj = safeParseJson<Record<string, unknown>>(
             freshTask.contextJson,
             {},
@@ -10726,17 +11211,17 @@ export class RouterService {
           this.store.updateTask(freshTask.taskId, {
             phase: proposal.nextPhase.phase,
             goal: proposal.nextPhase.goal,
-            authScopeJson: proposal.nextPhase.authScope
+            authScopeJson: !grants.length && proposal.nextPhase.authScope
               ? JSON.stringify(proposal.nextPhase.authScope)
               : freshTask.authScopeJson,
-            requiredResourcesJson: proposal.nextPhase.requiredResources
+            requiredResourcesJson: !grants.length && proposal.nextPhase.requiredResources
               ? JSON.stringify(proposal.nextPhase.requiredResources)
               : freshTask.requiredResourcesJson,
-            deliverableSpecJson: proposal.nextPhase.deliverableSpec
+            deliverableSpecJson: !grants.length && proposal.nextPhase.deliverableSpec
               ? JSON.stringify(proposal.nextPhase.deliverableSpec)
               : freshTask.deliverableSpecJson,
             contextJson: JSON.stringify(mergedCtx),
-            approvalGateJson: null,
+            approvalGateJson: grants.length ? freshTask.approvalGateJson : null,
             status: "OPEN",
             updatedAt: now,
           });

@@ -1,3 +1,4 @@
+import type { CapabilityGrantStore } from "./types.js";
 import type { DispatchRecoveryStore, DispatchNoStartProof } from "./types.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
@@ -66,6 +67,18 @@ function readMachineResults(db: Database.Database, after = 0, limit = 100): Retu
 }
 
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS capability_grant_issuances (
+  grant_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, grant_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS capability_grant_task ON capability_grant_issuances(task_id);
+CREATE TABLE IF NOT EXISTS capability_grant_clock (task_id TEXT PRIMARY KEY, observed_ms REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS capability_grant_bindings (
+  grant_id TEXT PRIMARY KEY, binding_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS capability_grant_revocations (
+  grant_id TEXT PRIMARY KEY, revocation_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS capability_grant_invalidations (grant_id TEXT PRIMARY KEY,invalidation_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY,
   source TEXT NOT NULL,
@@ -1113,6 +1126,32 @@ export class SqliteStore implements Store {
       createdAt: String(row.created_at),
     }));
   }
+
+  readonly capabilityGrants: CapabilityGrantStore = {
+    transaction: fn => this.db.transaction(fn).immediate(),
+    get: id => {
+      const row = this.db.prepare(`SELECT i.grant_json,b.binding_json,r.revocation_json,v.invalidation_json
+        FROM capability_grant_issuances i LEFT JOIN capability_grant_bindings b USING(grant_id)
+        LEFT JOIN capability_grant_revocations r USING(grant_id) LEFT JOIN capability_grant_invalidations v USING(grant_id) WHERE i.grant_id=?`).get(id) as
+        {grant_json:string;binding_json:string|null;revocation_json:string|null;invalidation_json:string|null}|undefined;
+      return row ? {grant:JSON.parse(row.grant_json),
+        ...(row.binding_json ? {binding:JSON.parse(row.binding_json)} : {}),
+        ...(row.revocation_json ? {revocation:JSON.parse(row.revocation_json)} : {}),
+        ...(row.invalidation_json ? {invalidation:JSON.parse(row.invalidation_json)} : {})} : undefined;
+    },
+    list: taskId => (this.db.prepare("SELECT grant_id FROM capability_grant_issuances WHERE task_id=? ORDER BY rowid")
+      .all(taskId) as {grant_id:string}[]).map(row=>this.capabilityGrants.get(row.grant_id)!),
+    nominatedTask: attemptId => (this.db.prepare("SELECT task_id FROM capability_grant_issuances WHERE json_extract(grant_json,'$.request.attemptId')=? LIMIT 1")
+      .get(attemptId) as {task_id:string}|undefined)?.task_id,
+    observeClock: (taskId,nowMs) => (this.db.prepare(`INSERT INTO capability_grant_clock VALUES (?,?)
+      ON CONFLICT(task_id) DO UPDATE SET observed_ms=max(observed_ms,excluded.observed_ms) RETURNING observed_ms`)
+      .get(taskId,nowMs) as {observed_ms:number}).observed_ms,
+    insert: grant => { this.db.prepare("INSERT INTO capability_grant_issuances VALUES (?,?,?)")
+      .run(grant.request.grantId,grant.taskId,JSON.stringify(grant)); },
+    bind: (id,binding) => { this.db.prepare("INSERT INTO capability_grant_bindings VALUES (?,?)").run(id,JSON.stringify(binding)); },
+    revoke: (id,revocation) => { this.db.prepare("INSERT INTO capability_grant_revocations VALUES (?,?)").run(id,JSON.stringify(revocation)); },
+    invalidate: (id,invalidation) => { this.db.prepare("INSERT OR IGNORE INTO capability_grant_invalidations VALUES (?,?)").run(id,JSON.stringify(invalidation)); },
+  };
 
   readonly dispatchRecovery: DispatchRecoveryStore = {
     transaction: fn => this.db.transaction(fn).immediate(),

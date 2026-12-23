@@ -227,6 +227,10 @@ async function main(): Promise<void> {
         (!dispatchRecoveryToken || !dispatchRecoveryOperator)) {
       throw new Error("Dispatch recovery requires both AXON_DISPATCH_RECOVERY_OPERATOR_ID and AXON_DISPATCH_RECOVERY_OPERATOR_TOKEN");
     }
+    const grantToken=process.env.AXON_CAPABILITY_GRANT_OPERATOR_TOKEN;
+    const grantOperator=process.env.AXON_CAPABILITY_GRANT_OPERATOR_ID;
+    if((grantToken!==undefined || grantOperator!==undefined) && (!grantToken || !grantOperator))
+      throw new Error("Capability grants require both AXON_CAPABILITY_GRANT_OPERATOR_ID and AXON_CAPABILITY_GRANT_OPERATOR_TOKEN");
     const server = new HttpWsServer({
       router,
       host,
@@ -234,6 +238,7 @@ async function main(): Promise<void> {
       authToken: token,
       ...(recoveryToken && recoveryOperator ? { resultRecovery: { authToken: recoveryToken, operatorId: recoveryOperator } } : {}),
       ...(dispatchRecoveryToken && dispatchRecoveryOperator ? { dispatchRecovery: {authToken:dispatchRecoveryToken,operatorId:dispatchRecoveryOperator} } : {}),
+      ...(grantToken && grantOperator ? {capabilityGrants:{authToken:grantToken,operatorId:grantOperator}} : {}),
       supervisorIntervalMs: 5000,
     });
 

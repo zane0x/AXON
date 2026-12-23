@@ -111,6 +111,7 @@ export class WorkerClient {
             artifacts: m.artifacts,
             unresolved: m.unresolved,
             ...(m.metadata !== undefined ? { metadata: m.metadata } : {}),
+            ...(m.capabilityGrantUses ? {capabilityGrantUses:m.capabilityGrantUses} : {}),
           };
           this.submittedResults.set(key, {
             taskId: m.taskId,
@@ -720,6 +721,15 @@ export class WorkerClient {
         return;
       }
 
+      if(packet.capabilityGrants?.length && (!this.adapter.capabilities.supportsCapabilityGrants ||
+          packet.capabilityGrants.some(g=>Date.now()>=Date.parse(g.request.expiresAt) ||
+            g.taskId!==packet.taskId || g.request.inputVersion!==packet.inputVersion || g.request.phase!==packet.phase ||
+            (g.request.attemptId && g.request.attemptId!==packet.attemptId)))) {
+        const reject:WorkerToRouterMessage={messageId:genMsgId("acc"),timestamp:new Date().toISOString(),
+          type:"attempt.accept",taskId:packet.taskId,attemptId:packet.attemptId,inReplyTo:msg.messageId,
+          accepted:false,reason:"capability grant unavailable"};
+        this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
+      }
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion, packet.nativeResultRecovery);
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
@@ -1234,6 +1244,7 @@ export class WorkerClient {
           artifacts: result.artifacts,
           unresolved: result.unresolved,
           metadata: result.metadata,
+          ...(result.capabilityGrantUses ? {capabilityGrantUses:result.capabilityGrantUses} : {}),
         });
       },
       reportUnresolvedResult: async (raw) => {
