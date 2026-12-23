@@ -28,6 +28,8 @@ export const WorkerCapabilitiesSchema = z.object({
   inputAckGranularity: InputAckStageSchema,
   maxConcurrency: z.number().int().positive().default(1),
   supportsCapabilityGrants: z.literal(true).optional(),
+  /** Opt-in to protected native assignment/handle/query lifecycle. */
+  supportsProtectedNativeResultRecovery: z.literal(true).optional(),
 });
 export type WorkerCapabilities = z.infer<typeof WorkerCapabilitiesSchema>;
 
@@ -104,6 +106,8 @@ export const TaskPacketSchema = z.object({
   priorAttempt: PriorAttemptBindingSchema.optional(),
   capabilityGrants: z.array(CapabilityGrantSchema).min(1).max(16).optional(),
   nativeResultRecovery: z.literal(true).optional(),
+  // Digest of immutable protected-tree authority at dispatch; never an authority claim from the Worker.
+  nativeResultProtectionSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   nativeResultReviewer: z.object({principalId:z.string().min(1).max(128),revision:z.string().min(1).max(128)}).strict().optional(),
 });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;

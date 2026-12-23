@@ -498,6 +498,7 @@ export class RouterService {
   private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
   private readonly registeredGrantConnections=new Map<string,object>();
+  private readonly registeredNativeConnections=new Map<string,object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
     version: number; expiresAt: number; resources: Set<string>;
@@ -571,6 +572,7 @@ export class RouterService {
     this.ensureWorkerAllowed(workerId);
     this.dynamicResourceSnapshots.delete(workerId);
     this.registeredGrantConnections.delete(workerId);
+    this.registeredNativeConnections.delete(workerId);
     this.activeConnections.set(workerId, connToken);
   }
 
@@ -584,6 +586,7 @@ export class RouterService {
     }
     this.activeConnections.delete(workerId);
     this.registeredGrantConnections.delete(workerId);
+    this.registeredNativeConnections.delete(workerId);
     this.onWorkerDisconnect(workerId);
     return true;
   }
@@ -592,12 +595,20 @@ export class RouterService {
   markConnectionRegistered(workerId:string,connToken:object,capabilities:WorkerCapabilities):void {
     if(this.activeConnections.get(workerId)!==connToken)return;
     this.registeredGrantConnections.delete(workerId);
+    this.registeredNativeConnections.delete(workerId);
     if(capabilities.supportsCapabilityGrants===true && capabilities.supportsQuery===true)
       this.registeredGrantConnections.set(workerId,connToken);
+    if(capabilities.supportsProtectedNativeResultRecovery===true && capabilities.supportsQuery===true)
+      this.registeredNativeConnections.set(workerId,connToken);
   }
   private isGrantConnectionActive(workerId:string,token?:object):boolean {
     const current=this.activeConnections.get(workerId);
     return !!current && this.registeredGrantConnections.get(workerId)===current && (!token || current===token);
+  }
+
+  private isProtectedNativeConnectionActive(workerId:string,token?:object):boolean {
+    const active=this.activeConnections.get(workerId);
+    return !!active && this.registeredNativeConnections.get(workerId)===active && (!token || token===active);
   }
 
   isConnectionActive(workerId: string): boolean {
@@ -1631,7 +1642,7 @@ export class RouterService {
         const slot = this.store.getChildSlot(row.taskId);
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
-        if (assign.packet.capabilityGrants?.length || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
+        if (assign.packet.capabilityGrants?.length || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
         if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
@@ -1717,7 +1728,7 @@ export class RouterService {
       );
       const pendingMessages: RouterToWorkerMessage[] = [];
       for (const row of pendingRows) {
-        if(row.attemptId && this.attemptGrantPacket(this.store.getAttempt(row.attemptId)))continue;
+        if(row.attemptId && (this.attemptGrantPacket(this.store.getAttempt(row.attemptId)) || this.protectedNativePacket(this.store.getAttempt(row.attemptId))))continue;
         if (row.msgType === "attempt.assign" && row.attemptId) {
           const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
           if (assign.packet.capabilityGrants?.length || assign.packet.requiredDynamicResources?.length) continue;
@@ -1951,7 +1962,8 @@ export class RouterService {
 
     for (const att of activeAttempts) {
       const grantBearing=!!this.attemptGrantPacket(att);
-      if(grantBearing && opts?.fromHttpSync)continue;
+      const pinnedLifecycle=grantBearing || !!this.protectedNativePacket(att);
+      if(pinnedLifecycle && opts?.fromHttpSync)continue;
       if (this.ownerReworkUnexposed(att)) continue;
       if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE") {
         continue;
@@ -1980,12 +1992,12 @@ export class RouterService {
       }
 
       const reported = activeMap.get(att.attemptId);
-      if(grantBearing && att.status!=="CANCEL_REQUESTED"){
+      if(pinnedLifecycle && att.status!=="CANCEL_REQUESTED"){
         this.store.updateAttempt(att.attemptId,{status:"NEEDS_RECONCILE",updatedAt:now});
         const task=this.store.getTask(att.taskId);
         if(task?.activeAttemptId===att.attemptId)this.store.updateTask(task.taskId,{status:"NEEDS_RECONCILE",updatedAt:now});
       }
-      if (!grantBearing && reported?.executionHandle && !att.executionHandle) {
+      if (!pinnedLifecycle && reported?.executionHandle && !att.executionHandle) {
         this.store.updateAttempt(att.attemptId, {
           executionHandle: reported.executionHandle,
           updatedAt: now,
@@ -2008,7 +2020,7 @@ export class RouterService {
             queryId: newId("qry"),
             taskId: att.taskId,
             attemptId: att.attemptId,
-            executionHandle: grantBearing ? att.executionHandle ?? undefined : reported?.executionHandle ?? att.executionHandle ?? undefined,
+            executionHandle: pinnedLifecycle ? att.executionHandle ?? undefined : reported?.executionHandle ?? att.executionHandle ?? undefined,
           };
           this.insertOutboundMessageTx(
             workerId,
@@ -2024,8 +2036,8 @@ export class RouterService {
         }
         reconcileAttemptIds.push(att.attemptId);
       } else {
-        if(grantBearing){
-          this.markAttemptUnknownTx(att,"grant-bearing execution requires exact query reconciliation",now);
+        if(pinnedLifecycle){
+          this.markAttemptUnknownTx(att,"protected execution requires exact query reconciliation",now);
           reconcileAttemptIds.push(att.attemptId);
           continue;
         }
@@ -2082,6 +2094,14 @@ export class RouterService {
     const grantAttemptId="attemptId" in msg && msg.attemptId ? msg.attemptId :
       msg.type==="message.ack" ? this.store.getMessage(msg.targetMessageId)?.attemptId : undefined;
     const grantAttempt=grantAttemptId ? this.store.getAttempt(grantAttemptId) : undefined;
+    if(this.protectedNativePacket(grantAttempt) && ["attempt.accept","attempt.status","attempt.query_response"].includes(msg.type) &&
+        (!registeredConnection || !this.isProtectedNativeConnectionActive(workerId,registeredConnection))) {
+      const prior=this.store.getMessage(msg.messageId);
+      const duplicate=prior?.direction==="inbound" && prior.workerId===workerId && prior.deliveryState==="processed" &&
+        isDeepStrictEqual(safeParseJson(prior.payloadJson,null),msg);
+      return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
+        stage:duplicate?"duplicate":"rejected",detail:"protected native attempt requires its registered connection"};
+    }
     if(this.attemptGrantPacket(grantAttempt) && (!registeredConnection || !this.isGrantConnectionActive(workerId,registeredConnection))){
       const prior=this.store.getMessage(msg.messageId);
       const duplicate=prior?.direction==="inbound" && prior.workerId===workerId && prior.deliveryState==="processed" &&
@@ -2244,7 +2264,7 @@ export class RouterService {
             detail: "attempt belongs to another worker",
           };
         }
-        const grantError=this.grantLifecycleError(att,msg);
+        const grantError=this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
         if(grantError){
           if(!(msg.type==="attempt.status" && msg.kind==="heartbeat"))
             this.insertInboundMessageTx(workerId,att.taskId,attemptId,msg,"rejected",grantError,now);
@@ -2255,6 +2275,47 @@ export class RouterService {
             targetMessageId: msg.messageId, stage: "rejected", detail: "owner rework was not handed off" };
         }
         taskId = att.taskId;
+        const packet=this.protectedNativePacket(att);
+        const current=this.store.getTask(att.taskId);
+        const slot=this.store.getChildSlot(att.taskId);
+        if(packet && nativeMessage && current &&
+            (current.activeAttemptId!==att.attemptId || current.inputVersion!==packet.inputVersion ||
+              current.phase!==packet.phase || (slot && !this.childParentIsCurrent(slot)))) {
+          const native=msg as AttemptStatusMessage|AttemptQueryResponseMessage;
+          const marker=native.decodeFailureReceipt!;
+          const existing=this.store.getDeliveredResultRecovery?.(att.attemptId);
+          const valid=!!marker.nativeReason && !!marker.nativeOperation && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(marker.receiptId) && this.protectedNativeAcceptance(att,packet) &&
+            native.executionHandle===att.executionHandle && marker.externalJobId===att.executionHandle &&
+            marker.inputVersion===att.dispatchedInputVersion && marker.inputVersion===att.acceptedInputVersion &&
+            !att.resultJson && !this.store.scopedInputs?.quarantined(att.attemptId) &&
+            (native.type==="attempt.status" ? native.kind==="unresolved_result" && native.taskId===att.taskId :
+              native.state==="completed" && native.found && native.querySupported && !native.result &&
+                native.inputVersion===marker.inputVersion && this.isCurrentAttemptQuery(workerId,native));
+          if(existing && this.nativeReceiptMatches(workerId,native))return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"duplicate"};
+          if(valid && !existing && this.store.insertDeliveredResultRecovery){
+            // A late completion cannot reopen a superseded/cancelled task, but the original
+            // opaque proof is retained in the protected audit stream.
+            this.store.insertDeliveredResultRecovery({binding:{...marker,taskId:att.taskId,attemptId:att.attemptId,workerId},
+              taskSnapshotSha256:this.deliveredResultTaskSnapshot(current),nativeReviewer:packet.nativeResultReviewer,
+              nativeProtectionSha256:packet.nativeResultProtectionSha256,originalFailure:{messageId:msg.messageId,error:"Protected native result superseded",at:now},
+              status:"stale",outcomeReason:"recovery_assignment_changed",nativeNextAction:"cancel_or_supersede"});
+            this.insertInboundMessageTx(workerId,att.taskId,att.attemptId,msg,"processed",null,now);
+            // Preserve terminal cancellation/failure history, but close the
+            // old exposed execution slot if its exact completion was delayed.
+            // Never mark a newer active attempt or task complete.
+            if(["RUNNING","WAITING_INPUT","NEEDS_RECONCILE","UNKNOWN","CANCEL_REQUESTED"].includes(att.status)){
+              this.store.updateAttempt(att.attemptId,{status:"COMPLETED",error:"Protected native result superseded",updatedAt:now});
+              if(current.activeAttemptId===att.attemptId){
+                const before=slot?this.childLifecycle(current.taskId):null;
+                this.store.updateTask(current.taskId,{status:current.status==="CANCELLED" || (slot && !this.childParentIsCurrent(slot)) ? "CANCELLED":"VERIFYING",
+                  activeAttemptId:null,pendingInputRequestJson:null,updatedAt:now});
+                if(before)this.captureChildLifecycleTx(current.taskId,before,now);
+              }
+            }
+            if(native.type==="attempt.query_response")this.closeAttemptQueryTx(workerId,native,"native result superseded",now);
+            return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"processed"};
+          }
+        }
         const terminalAttempt = this.toRouterTerminalAttempt(att, workerId, msgTaskId);
         if (att.status === "COMPLETED" && (msg.type === "attempt.status" || msg.type === "attempt.query_response") &&
             msg.decodeFailureReceipt?.nativeReason && this.nativeReceiptMatches(workerId,msg) &&
@@ -2643,6 +2704,22 @@ export class RouterService {
         if(row.msgType==="attempt.assign" && row.attemptId===att.attemptId)
           this.store.updateMessageDelivery(row.messageId,"rejected","capability grant unavailable",now);
       this.store.updateTask(task.taskId,{status:"VERIFYING",activeAttemptId:null,updatedAt:now});
+    }
+  }
+
+  private retireInvalidProtectedNativeReservationsTx(now:string):void {
+    for(const att of this.store.listAttemptsByStatuses(["DISPATCHING"])){
+      const packet=this.protectedNativePacket(att);
+      if(!packet || this.store.getChildDispatchExposure(att.attemptId)!==false)continue;
+      const task=this.store.getTask(att.taskId);
+      if(!task || task.activeAttemptId!==att.attemptId || this.canDeliverChildAssignment(task.taskId,packet))continue;
+      this.store.updateAttempt(att.attemptId,{status:"CANCELLED",error:"protected native authority changed before exposure",updatedAt:now});
+      for(const row of this.store.listPendingOutboundMessages(att.workerId))
+        if(row.msgType==="attempt.assign" && row.attemptId===att.attemptId)
+          this.store.updateMessageDelivery(row.messageId,"rejected","protected native authority changed",now);
+      this.store.updateTask(task.taskId,{status:"VERIFYING",activeAttemptId:null,updatedAt:now});
+      this.insertNotificationTx({idempotencyKey:`native-reservation-stale:${att.attemptId}`,taskId:task.taskId,attemptId:att.attemptId,
+        kind:"anomaly",summary:"Protected execution was not handed off; review current permissions"},now);
     }
   }
 
@@ -3673,7 +3750,7 @@ export class RouterService {
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
-      const grantError=this.grantLifecycleError(att,msg);
+      const grantError=this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
       if(grantError){
         this.insertInboundMessageTx(workerId,task.taskId,att.attemptId,msg,"rejected",grantError,now);
         return {ack:ack("rejected",grantError)};
@@ -3926,7 +4003,7 @@ export class RouterService {
   ): void {
     const task = this.store.getTask(taskId)!;
     const att = this.store.getAttempt(attemptId)!;
-    const protectedReview = this.store.goalOwners?.getBinding(taskId)?.deferredVerification;
+    const protectedReview = this.store.goalOwners?.getBinding(taskId)?.deferredVerification || !!this.adoptedProtectedNative(att);
 
     // Re-delivery with a fresh message ID must not erase an accepted child proof.
     if (this.store.getChildSlot(taskId) &&
@@ -4688,26 +4765,172 @@ export class RouterService {
     const plugin=this.plugins.getWorkPlugin(task.pluginName);
     return plugin && this.plugins.getTrustedNativeResultPrincipal(plugin);
   }
-  private nativeRecoveryEligible(task:TaskRecord):boolean {
-    if(this.capabilityRecords(task.taskId,task.inputVersion).length) return false;
-    const seen=new Set<string>();
-    for (let current:TaskRecord|undefined=task;current;) {
-      if(seen.has(current.taskId) || this.store.goalOwners?.getBinding(current.taskId) ||
-          this.continuationConfig(current.taskId) || this.store.getTaskReworkBinding(current.taskId) ||
-          this.taskHasReworkBudget(current.taskId) || this.taskReworkPolicy(current.taskId).affinity!=="none") return false;
-      seen.add(current.taskId);
-      const slot=this.store.getChildSlot(current.taskId);
-      if(!slot)break;
-      current=this.store.getTask(slot.parentTaskId);
-      if(!current)return false;
+  private protectedNativePacket(attempt?:AttemptRecord):TaskPacket|undefined {
+    const packet=attempt && safeParseJson<TaskPacket|null>(attempt.packetJson,null);
+    return packet?.nativeResultProtectionSha256 ? packet : undefined;
+  }
+
+  private protectedNativeLifecycleError(attempt:AttemptRecord,msg:WorkerToRouterMessage):string|undefined {
+    const packet=this.protectedNativePacket(attempt);
+    if(!packet)return;
+    if(msg.type==="attempt.accept"){
+      const row=this.store.getMessage(msg.inReplyTo);
+      const assign=row && safeParseJson<AttemptAssignMessage|null>(row.payloadJson,null);
+      if(row?.direction!=="outbound" || row.msgType!=="attempt.assign" || row.workerId!==attempt.workerId ||
+          row.attemptId!==attempt.attemptId || row.taskId!==attempt.taskId || !isDeepStrictEqual(assign?.packet,packet) ||
+          !["pending","sent"].includes(row.deliveryState) || msg.taskId!==attempt.taskId ||
+          this.store.getChildDispatchExposure(attempt.attemptId)!==true ||
+          this.store.getTask(attempt.taskId)?.activeAttemptId!==attempt.attemptId ||
+          !["DISPATCHING","NEEDS_RECONCILE"].includes(attempt.status) ||
+          attempt.acceptedInputVersion!==0 || attempt.executionHandle!==null)
+        return "protected native acceptance must bind the original assignment";
     }
+    if(msg.type==="attempt.status" && msg.executionHandle!==undefined && msg.executionHandle!==attempt.executionHandle)
+      return "protected native execution handle is immutable";
+    if(msg.type==="attempt.query_response" && msg.found &&
+        (msg.executionHandle!==attempt.executionHandle || msg.inputVersion!==packet.inputVersion))
+      return "protected native query must bind the original execution";
+    return;
+  }
+
+  private protectedNativeAcceptance(attempt:AttemptRecord,packet:TaskPacket):boolean {
+    if(this.store.getChildDispatchExposure(attempt.attemptId)!==true || !attempt.executionHandle)return false;
+    const messages=this.store.listMessagesByTask(attempt.taskId).filter(m=>m.attemptId===attempt.attemptId);
+    const accepts=messages.filter(m=>m.direction==="inbound" && m.msgType==="attempt.accept" &&
+      m.workerId===attempt.workerId && m.deliveryState==="processed");
+    if(accepts.length!==1)return false;
+    const accept=safeParseJson<AttemptAcceptMessage|null>(accepts[0].payloadJson,null);
+    const assign=accept && this.store.getMessage(accept.inReplyTo);
+    return !!accept?.accepted && accept.taskId===attempt.taskId && accept.attemptId===attempt.attemptId &&
+      accept.executionHandle===attempt.executionHandle && assign?.direction==="outbound" && assign.msgType==="attempt.assign" &&
+      assign.workerId===attempt.workerId && assign.attemptId===attempt.attemptId &&
+      isDeepStrictEqual(safeParseJson<AttemptAssignMessage|null>(assign.payloadJson,null)?.packet,packet);
+  }
+
+  /** The protected path pins all generations/slots/control and host bindings.
+   * No counters are spent by resolving an already-executed result. */
+  private nativeProtectedTree(task:TaskRecord): boolean {
+    return [task.taskId,...this.childSlotChain(task.taskId).map(s=>s.parentTaskId)].some(id=>
+      !!this.store.goalOwners?.getBinding(id) || !!this.continuationConfig(id) ||
+      !!this.store.getTaskReworkBinding(id) || this.taskHasReworkBudget(id) ||
+      this.taskReworkPolicy(id).affinity!=="none");
+  }
+
+  private nativeProtectionSnapshot(task:TaskRecord): string {
+    const slots=this.childSlotChain(task.taskId);
+    const nodes=[task,...slots.map(s=>this.store.getTask(s.parentTaskId))];
+    return crypto.createHash("sha256").update(JSON.stringify([
+      this.goalReviewAuthorityBinding(task),
+      nodes.map(node=>node && [
+        this.deliveredResultTaskSnapshot(node),node.title,node.contextJson,
+        this.store.goalOwners?.getBinding(node.taskId),
+        this.continuationConfig(node.taskId),(() => {
+          const config=this.continuationConfig(node.taskId);
+          const executor=config && this.plugins.getContinuationExecutor(config.policy.executor);
+          return executor && this.plugins.getTrustedOwnerPrincipal(executor);
+        })(),this.store.getTaskReworkPolicy(node.taskId),
+        this.store.getTaskReworkBinding(node.taskId),
+      ]),
+      slots.map(slot=>this.deliveredResultParent(slot)),
+    ])).digest("hex");
+  }
+
+  private nativeProtectedAuthorityCurrent(task:TaskRecord,workerId?:string): boolean {
+    const reviewer=this.nativeReviewer(task);
+    if(!reviewer || reviewer.principalId===workerId) return false;
+    const nodes=[task,...this.childSlotChain(task.taskId).map(s=>this.store.getTask(s.parentTaskId))];
+    const actions:DecisionActionKind[]=["dispatch_phase","reverify_result","complete_task"];
+    for(const node of nodes){
+      if(!node || this.capabilityRecords(node.taskId,node.inputVersion).length) return false;
+      const gate=safeParseJson<TaskApprovalGate|null>(node.approvalGateJson,null);
+      if(actions.some(a=>safeParseJson<DecisionActionKind[]>(node.revokedActionsJson,[]).includes(a)) ||
+          (gate && actions.some(a=>gate.requiredForActions.includes(a)) &&
+          !safeParseJson<string[]>(node.approvedKeysJson,[]).includes(gate.key))) return false;
+      const owner=this.store.goalOwners?.getBinding(node.taskId);
+      const config=this.continuationConfig(node.taskId);
+      if(owner){
+        const plugin=this.plugins.getWorkPlugin(node.pluginName);
+        const verifier=plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+        const exec=this.plugins.getContinuationExecutor(owner.executor);
+        const principal=exec && this.plugins.getTrustedOwnerPrincipal(exec);
+        if(!config || config.policy.executor!==owner.executor || !principal ||
+            principal.principalId!==owner.principalId || principal.revision!==owner.revision ||
+            verifier?.principalId!==owner.verifierPrincipalId || verifier?.revision!==owner.verifierRevision ||
+            reviewer.principalId===owner.principalId || reviewer.principalId===workerId ||
+            this.continuationNow(config.rootTaskId)>=Date.parse(owner.reviewBefore))return false;
+      }
+      if(config){
+        const executor=this.plugins.getContinuationExecutor(config.policy.executor);
+        if(!executor || this.continuationNow(config.rootTaskId)>=Date.parse(config.policy.decideBefore))return false;
+        // For protected Goal Owner the immutable registration is pinned above.
+        // Legacy continuation-only is supported only with host-trusted registration.
+        const trusted=this.plugins.getTrustedOwnerPrincipal(executor);
+        if(!trusted || trusted.principalId===reviewer.principalId || trusted.principalId===workerId)return false;
+      }
+    }
+    const slot=this.store.getChildSlot(task.taskId);
+    return !slot || (this.childParentIsCurrent(slot) && this.childBlockers(task,slot).length===0);
+  }
+
+  private nativeRecoveryEligible(task:TaskRecord,workerId?:string):boolean {
+    const chain=this.childSlotChain(task.taskId);
+    if(new Set([task.taskId,...chain.map(s=>s.parentTaskId)]).size!==chain.length+1 ||
+        [task,...chain.map(s=>this.store.getTask(s.parentTaskId))].some(node=>!node || this.capabilityRecords(node.taskId,node.inputVersion).length) ||
+        this.store.getAdoptedDeliveredResultRecovery?.(task.taskId,task.inputVersion)) return false;
+    const slot=this.store.getChildSlot(task.taskId);
+    if(slot && !this.childParentIsCurrent(slot))return false;
+    const protectedTree=this.nativeProtectedTree(task);
     return !!this.store.insertDeliveredResultRecovery && !!this.store.getDeliveredResultRecovery &&
       !!this.store.updateDeliveredResultRecovery && !!this.store.getAdoptedDeliveredResultRecovery &&
       !!this.store.deliveredResultRecoveryTransaction &&
       !!this.nativeReviewer(task) &&
       !this.isPlanningNode(task.taskId) && !this.store.getChildPlan(task.taskId,task.inputVersion) &&
-      !this.store.goalOwners?.getBinding(task.taskId) && !this.continuationConfig(task.taskId) &&
-      !this.store.getTaskReworkBinding(task.taskId) && !this.taskHasReworkBudget(task.taskId);
+      (!protectedTree || (!!this.store.dispatchRecovery && this.nativeProtectedAuthorityCurrent(task,workerId)));
+  }
+
+  private nativeVerificationSnapshot(task:TaskRecord,attempt:AttemptRecord):string {
+    return crypto.createHash("sha256").update(JSON.stringify([
+      this.nativeProtectionSnapshot(task),this.buildWorkPluginContext(task,false),
+      task.activeAttemptId,attempt.attemptId,attempt.workerId,attempt.executionHandle,attempt.packetJson,
+      attempt.dispatchedInputVersion,attempt.acceptedInputVersion,attempt.resultJson,attempt.verificationJson,
+    ])).digest("hex");
+  }
+
+  private adoptedProtectedNative(attempt:AttemptRecord|undefined):DeliveredResultRecovery|undefined {
+    const record=attempt && this.store.getDeliveredResultRecovery?.(attempt.attemptId);
+    return record?.nativeProtectionSha256 && record.status==="adopted" ? record : undefined;
+  }
+
+  private nativeAdoptionCurrent(task:TaskRecord,attempt:AttemptRecord,record:DeliveredResultRecovery):boolean {
+    const payload=safeParseJson<AttemptResultPayload|null>(attempt.resultJson,null);
+    const packet=this.protectedNativePacket(attempt);
+    return !!packet && !!payload && !!record.result && !!record.verifiedResultSha256 &&
+      record.binding.taskId===task.taskId && record.binding.attemptId===attempt.attemptId &&
+      record.binding.workerId===attempt.workerId && record.binding.externalJobId===attempt.executionHandle &&
+      record.binding.inputVersion===task.inputVersion && attempt.dispatchedInputVersion===task.inputVersion &&
+      attempt.acceptedInputVersion===task.inputVersion && attempt.phase===task.phase &&
+      task.status==="VERIFYING" && !task.activeAttemptId && attempt.status==="COMPLETED" &&
+      this.store.listAttemptsByTask(task.taskId).at(-1)?.attemptId===attempt.attemptId &&
+      !this.store.getChildPlan(task.taskId,task.inputVersion) && this.nativeProtectedAuthorityCurrent(task,attempt.workerId) &&
+      this.nativeResultRecoveryConfigured && isDeepStrictEqual(record.nativeReviewer,this.nativeReviewer(task)) &&
+      packet.nativeResultProtectionSha256===record.nativeProtectionSha256 && this.protectedNativeAcceptance(attempt,packet) &&
+      !payload.capabilityGrantUses?.length &&
+      crypto.createHash("sha256").update(canonicalResultJson(payload)).digest("hex")===record.verifiedResultSha256 &&
+      (safeParseJson<{requiredEvidenceKinds?:string[]}>(task.deliverableSpecJson,{}).requiredEvidenceKinds ?? [])
+        .every(kind=>payload.evidence.some(e=>e.kind===kind)) &&
+      record.nativeAdoptionSnapshotSha256===this.nativeVerificationSnapshot(task,attempt);
+  }
+
+  private nativeAdoptedSourceCurrent(task:TaskRecord,attempt:AttemptRecord):boolean {
+    const record=this.adoptedProtectedNative(attempt);
+    return !record || this.nativeAdoptionCurrent(task,attempt,record);
+  }
+
+  private refreshNativeAdoptionSnapshotTx(task:TaskRecord,attempt:AttemptRecord):void {
+    const record=this.adoptedProtectedNative(attempt);
+    if(!record)return;
+    record.nativeAdoptionSnapshotSha256=this.nativeVerificationSnapshot(task,attempt);
+    this.store.updateDeliveredResultRecovery!(record);
   }
 
   private recordNativeUnresolvedTx(attempt: AttemptRecord, marker: DeliveredResultReceipt, messageId: string, now: string): boolean {
@@ -4718,7 +4941,9 @@ export class RouterService {
         !packet?.nativeResultRecovery || !packet.nativeResultReviewer ||
         packet.taskId!==task.taskId || packet.attemptId!==attempt.attemptId ||
         packet.phase!==attempt.phase || task.phase!==attempt.phase || packet.inputVersion!==marker.inputVersion ||
-        packet.nativeResultReviewer.principalId===attempt.workerId ||
+        packet.nativeResultReviewer.principalId===attempt.workerId || this.attemptGrantPacket(attempt) ||
+        (packet.nativeResultProtectionSha256 && (!this.protectedNativeAcceptance(attempt,packet) ||
+          (packet.priorAttempt && packet.priorAttempt.workerId!==attempt.workerId))) ||
         this.isAttemptSupersededTx(task,attempt) || this.store.scopedInputs?.quarantined(attempt.attemptId)) return false;
     const before = this.store.getDeliveredResultRecovery?.(attempt.attemptId);
     if (before) return false;
@@ -4737,7 +4962,7 @@ export class RouterService {
 
   private nativeReceiptMatches(workerId:string,msg:AttemptStatusMessage|AttemptQueryResponseMessage):boolean {
     const record=this.store.getDeliveredResultRecovery?.(msg.attemptId), att=this.store.getAttempt(msg.attemptId);
-    if (!record?.binding.nativeReason || !att || att.workerId!==workerId || att.status!=="COMPLETED" ||
+    if (!record?.binding.nativeReason || !att || att.workerId!==workerId || (att.status!=="COMPLETED" && !(record.nativeProtectionSha256 && record.status==="stale")) ||
         msg.executionHandle!==att.executionHandle || (msg.type==="attempt.status" ?
           msg.kind!=="unresolved_result" || msg.taskId!==att.taskId : !msg.found || !msg.querySupported ||
           msg.state!=="completed" || !!msg.result || msg.inputVersion!==record.binding.inputVersion)) return false;
@@ -4769,15 +4994,22 @@ export class RouterService {
     const slot = this.store.getChildSlot(task.taskId);
     const parent = slot && this.deliveredResultParent(slot);
     if (slot && (!parent || !this.childParentIsCurrent(slot) ||
+        (!marker.nativeReason || !safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.nativeResultProtectionSha256) &&
         this.childStartWindowClosed(this.childPlanStartBefore(slot)))) return;
+    const packet=safeParseJson<TaskPacket|null>(attempt.packetJson,null);
+    const protection=marker.nativeReason && packet?.nativeResultProtectionSha256;
+    const stale=!!protection && (protection!==this.nativeProtectionSnapshot(task) ||
+      !this.nativeProtectedAuthorityCurrent(task,attempt.workerId) || !isDeepStrictEqual(packet?.nativeResultReviewer,this.nativeReviewer(task)));
     this.store.insertDeliveredResultRecovery({
       binding: { ...marker, taskId: task.taskId, attemptId: attempt.attemptId, workerId: attempt.workerId,
         ...(parent ? { parent } : {}) },
       taskSnapshotSha256: this.deliveredResultTaskSnapshot(task),
-      ...(marker.nativeReason ? {nativeReviewer:safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.nativeResultReviewer} : {}),
+      ...(marker.nativeReason ? {nativeReviewer:safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.nativeResultReviewer,
+        nativeProtectionSha256:safeParseJson<TaskPacket|null>(attempt.packetJson,null)?.nativeResultProtectionSha256} : {}),
       originalFailure: { messageId, error, at: now },
-      status: "eligible",
-      ...(marker.nativeReason ? {nativeNextAction:"verify_original" as const} : {}),
+      status: stale ? "stale" : "eligible",
+      ...(stale ? {outcomeReason:"recovery_assignment_changed"} : {}),
+      ...(marker.nativeReason ? {nativeNextAction:stale?"cancel_or_supersede" as const:"verify_original" as const} : {}),
     });
   }
 
@@ -4789,7 +5021,7 @@ export class RouterService {
 
   getDeliveredResultRecoveryForOperator(taskId:string,attemptId:string,operatorId:string):DeliveredResultRecovery {
     const record=this.getDeliveredResultRecovery(taskId,attemptId);
-    if(record.binding.nativeReason && record.request && record.request.by!==operatorId) throw new RouterNotFoundError("no eligible delivery recovery");
+    if(record.binding.nativeReason && (record.binding.workerId===operatorId || record.request && record.request.by!==operatorId)) throw new RouterNotFoundError("no eligible delivery recovery");
     return record;
   }
 
@@ -4808,12 +5040,21 @@ export class RouterService {
         this.deliveredResultTaskSnapshot(task) !== record.taskSnapshotSha256) return;
     const slot = this.store.getChildSlot(task.taskId);
     if (slot ? (!b.parent || !isDeepStrictEqual(this.deliveredResultParent(slot), b.parent) ||
-        !this.childParentIsCurrent(slot) || this.childStartWindowClosed(this.childPlanStartBefore(slot))) : b.parent) return;
+        !this.childParentIsCurrent(slot) || (!record.nativeProtectionSha256 && this.childStartWindowClosed(this.childPlanStartBefore(slot)))) : b.parent) return;
     if (this.store.getChildPlan(task.taskId, task.inputVersion)) return;
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
     if (!plugin || !(b.nativeReason ? plugin.readNativeResult : plugin.readDeliveredResult)) return;
     if (b.nativeReason) {
-      if (!this.nativeResultRecoveryConfigured || !this.nativeRecoveryEligible(task) || !record.nativeReviewer || !isDeepStrictEqual(record.nativeReviewer,this.nativeReviewer(task))) return;
+      const packet=safeParseJson<TaskPacket|null>(attempt.packetJson,null);
+      if (!this.nativeResultRecoveryConfigured || !this.nativeRecoveryEligible(task,attempt.workerId) ||
+          !record.nativeReviewer || !isDeepStrictEqual(record.nativeReviewer,this.nativeReviewer(task)) ||
+          !packet?.nativeResultRecovery || !isDeepStrictEqual(packet.nativeResultReviewer,record.nativeReviewer) ||
+          packet.nativeResultProtectionSha256!==record.nativeProtectionSha256 ||
+          (this.nativeProtectedTree(task) !== !!record.nativeProtectionSha256) ||
+          (record.nativeProtectionSha256 && (record.nativeProtectionSha256!==this.nativeProtectionSnapshot(task) ||
+            packet.taskId!==task.taskId || packet.attemptId!==attempt.attemptId || packet.phase!==task.phase ||
+            packet.inputVersion!==expectedInputVersion || attempt.phase!==task.phase || !this.protectedNativeAcceptance(attempt,packet) ||
+            (packet.priorAttempt && packet.priorAttempt.workerId!==attempt.workerId)))) return;
       const parent = slot && this.store.getTask(slot.parentTaskId);
       const actions: DecisionActionKind[] = ["dispatch_phase","reverify_result","complete_task"];
       for (const record of [task,...(parent ? [parent] : [])]) {
@@ -4832,7 +5073,7 @@ export class RouterService {
     taskId: string, attemptId: string, req: VerifyDeliveredResultRequest, operatorId: string,
   ): Promise<DeliveredResultRecovery> {
     const record = this.getDeliveredResultRecovery(taskId, attemptId);
-    if (req.expectedInputVersion !== record.binding.inputVersion ||
+    if ((record.binding.nativeReason && operatorId===record.binding.workerId) || req.expectedInputVersion !== record.binding.inputVersion ||
         (record.request && (record.request.id !== req.requestId || record.request.by !== operatorId ||
           record.request.reason !== req.reason))) throw new RouterConflictError("conflicting recovery request");
     const pending = this.runningResultRecoveries.get(attemptId);
@@ -4867,7 +5108,7 @@ export class RouterService {
       }
       if(native) record.nativeReviewClaim={id:claimId,expiresAtMs:Date.now()+6_000};
       if(native || initial.status==="eligible") this.store.updateDeliveredResultRecovery!(record);
-      return { record, target };
+      return { record, target, protectedSnapshot:record.nativeProtectionSha256 ? this.nativeVerificationSnapshot(target.task,this.store.getAttempt(attemptId)!) : undefined };
     });
     if (!pre.target) return pre.record;
 
@@ -4907,7 +5148,19 @@ export class RouterService {
         // Check again before invoking the usual verifier, and after it resolves before saving.
         const target = this.matchDeliveredResultRecovery(pre.record, req.expectedInputVersion);
         if (!target || target.plugin !== pre.target!.plugin) return { reason: "recovery_assignment_changed" };
-        const decision = await this.evaluateVerification(target.task, decoded, controller.signal);
+        if(pre.protectedSnapshot && pre.protectedSnapshot!==this.nativeVerificationSnapshot(target.task,this.store.getAttempt(attemptId)!))
+          return {reason:"recovery_assignment_changed"};
+        const required=JSON.parse(target.task.deliverableSpecJson) as {requiredEvidenceKinds?:string[]};
+        // A missing required evidence kind cannot be laundered into a
+        // provisional semantic result and later accepted by deferred reverify.
+        // Retain the original receipt and allow only the same request to retry
+        // normalization against those original bytes.
+        if(pre.protectedSnapshot && !(required.requiredEvidenceKinds ?? []).every(k=>decoded.evidence.some(e=>e.kind===k)))
+          return {reason:"required_evidence_missing"};
+        let verifier:TrustedGoalPrincipal|undefined;
+        const decision = await this.evaluateVerification(target.task, structuredClone(decoded), controller.signal, origin=>{verifier=origin});
+        if(pre.protectedSnapshot && !isDeepStrictEqual(verifier,pre.record.nativeReviewer))
+          return {reason:"recovery_assignment_changed"};
         return { result: decoded, verification: decision, reason: decision.status === "verified" ? "verified" : "plugin_did_not_verify" };
       };
       const out = await Promise.race([check(), new Promise<never>((_, reject) => {
@@ -4929,22 +5182,26 @@ export class RouterService {
       if(native && (record.nativeReviewClaim?.id!==claimId || record.nativeReviewClaim.expiresAtMs<=Date.now()))return record;
       if(native && !controller.signal.aborted)delete record.nativeReviewClaim;
       const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
-      if (!target || target.plugin !== pre.target!.plugin || outcomeReason === "recovery_assignment_changed") {
+      if (!target || target.plugin !== pre.target!.plugin || outcomeReason === "recovery_assignment_changed" ||
+          (pre.protectedSnapshot && pre.protectedSnapshot!==this.nativeVerificationSnapshot(target.task,this.store.getAttempt(attemptId)!))) {
         record.status = "stale";
         record.outcomeReason = "recovery_assignment_changed";
       } else {
         record.outcomeReason = outcomeReason;
-        if (outcomeReason !== "receipt_provider_unavailable") {
-          record.status = verification?.status === "verified" && result ? "verified" : "rejected";
+        if (outcomeReason !== "receipt_provider_unavailable" && outcomeReason !== "required_evidence_missing") {
+          record.status = verification?.status === "verified" && result ? "verified" :
+            record.nativeProtectionSha256 && result && (verification?.status==="needs_review" || verification?.status==="rejected") ? "reviewed" : "rejected";
           record.verification = verification;
           record.result = result;
-          if (binding.nativeReason && record.status==="verified" && result)
+          if (binding.nativeReason && (record.status==="verified" || record.status==="reviewed") && result) {
             record.verifiedResultSha256=crypto.createHash("sha256").update(canonicalResultJson(result)).digest("hex");
+            if(pre.protectedSnapshot)record.nativeVerificationSnapshotSha256=pre.protectedSnapshot;
+          }
         }
       }
       if(native && record.status!=="pending")delete record.nativeReviewClaim;
       if(binding.nativeReason)record.nativeNextAction=record.status==="verified"?"adopt_verified":
-        record.status==="pending"?"restore_provider_and_retry_same_request":"cancel_or_supersede";
+        record.status==="reviewed"?"adopt_reviewed":record.status==="pending"?"restore_provider_and_retry_same_request":"cancel_or_supersede";
       record.decidedAt = this.nowIso();
       this.store.updateDeliveredResultRecovery!(record);
       return record;
@@ -4958,22 +5215,28 @@ export class RouterService {
     const initial=this.getDeliveredResultRecovery(taskId,attemptId);
     if(initial.binding.nativeReason && !this.store.deliveredResultRecoveryTransaction)throw new RouterConflictError("native recovery transaction unavailable");
     const transact=<T>(fn:()=>T):T=>initial.binding.nativeReason?this.store.deliveredResultRecoveryTransaction!(fn):this.store.transaction(fn);
-    return transact(() => {
+    const committed=transact(() => {
       const record = this.getDeliveredResultRecovery(taskId, attemptId);
       if (record.request?.id !== req.requestId || record.binding.inputVersion !== req.expectedInputVersion ||
           record.binding.sha256 !== req.verifiedSha256 || (record.binding.nativeReason &&
-            (record.request?.by!==operatorId || !record.result || !record.verifiedResultSha256 ||
+            (operatorId===record.binding.workerId || record.request?.by!==operatorId || !record.result || !record.verifiedResultSha256 ||
               req.verifiedResultSha256!==record.verifiedResultSha256 ||
               crypto.createHash("sha256").update(canonicalResultJson(record.result)).digest("hex")!==record.verifiedResultSha256))) throw new RouterConflictError("adoption does not match verified receipt");
       if (record.status === "adopted") {
-        if (record.adoption?.by === operatorId && record.adoption.reason === req.reason) return record;
+        if (record.adoption?.by === operatorId && record.adoption.reason === req.reason) return {record};
         throw new RouterConflictError("receipt already adopted under a different decision");
       }
       if (this.store.getAdoptedDeliveredResultRecovery?.(taskId, req.expectedInputVersion)) {
         throw new RouterConflictError("a delivered result has already been adopted at this input version");
       }
       const target = this.matchDeliveredResultRecovery(record, req.expectedInputVersion);
-      if (record.status !== "verified" || !record.result || record.result.capabilityGrantUses?.length || record.verification?.status !== "verified" || !target) {
+      const protectedPath=!!record.nativeProtectionSha256;
+      const validDecision=record.status==="verified" && record.verification?.status==="verified" ||
+        protectedPath && record.status==="reviewed" && (record.verification?.status==="needs_review" || record.verification?.status==="rejected");
+      if (!validDecision || !record.result || record.result.capabilityGrantUses?.length || !record.verification || !target ||
+          (protectedPath && (record.nativeVerificationSnapshotSha256!==this.nativeVerificationSnapshot(target.task,this.store.getAttempt(attemptId)!) ||
+            !(safeParseJson<{requiredEvidenceKinds?:string[]}>(target.task.deliverableSpecJson,{}).requiredEvidenceKinds ?? [])
+              .every(kind=>record.result!.evidence.some(e=>e.kind===kind))))) {
         throw new RouterConflictError("recovery is not verified or no longer current");
       }
       const actions: DecisionActionKind[] = ["dispatch_phase", "reverify_result", "complete_task"];
@@ -4986,7 +5249,7 @@ export class RouterService {
       };
       const parent = target.slot && this.store.getTask(target.slot.parentTaskId);
       if (!permitted(target.task) || (target.slot && (!parent || !permitted(parent) ||
-          this.childBlockers(target.task, target.slot).length > 0 || this.childStartWindowClosed(this.childPlanStartBefore(target.slot))))) {
+          this.childBlockers(target.task, target.slot).length > 0 || (!protectedPath && this.childStartWindowClosed(this.childPlanStartBefore(target.slot)))))) {
         throw new RouterConflictError("recovery adoption is blocked by approval or execution constraints");
       }
       const now = this.nowIso();
@@ -4995,17 +5258,48 @@ export class RouterService {
       if(record.binding.nativeReason)delete record.nativeNextAction;
       record.adoption = { by: operatorId, reason: req.reason, at: now };
       this.store.updateDeliveredResultRecovery!(record);
+      if(protectedPath){
+        // Re-enter the same semantic lifecycle as an ordinary Worker result.
+        // The receipt, evidence/result, owner/deferred case and parent wake commit atomically.
+        const authority=this.goalReviewAuthorityBinding(target.task);
+        this.applyVerifiedResultTx(taskId,attemptId,record.result,record.verification,now);
+        this.captureDeferredGoalTx(target.task,attemptId,record.verification,authority);
+        const updated=this.store.getTask(taskId)!;
+        record.nativeAdoptionSnapshotSha256=this.nativeVerificationSnapshot(updated,this.store.getAttempt(attemptId)!);
+        this.store.updateDeliveredResultRecovery!(record);
+        const owner=this.store.goalOwners?.getBinding(taskId);
+        const deferred=owner?.deferredVerification && record.verification.status==="needs_review";
+        const source=!owner && this.continuationConfig(taskId) && !target.slot ? this.continuationSource(updated) : null;
+        const trigger=owner ? !deferred && authority===this.goalReviewAuthorityBinding(updated)
+          ? this.enqueueGoalOwnerCaseTx(updated,attemptId,owner,record.nativeReviewer,now) : null
+          : updated.status!=="COMPLETED" && updated.status!=="CANCELLED"
+            ? this.enqueueTriggerTx(taskId,"worker_result",`result_trig:${attemptId}:v${record.result.inputVersion}`,
+              record.result.conclusion,{attemptId,inputVersion:record.result.inputVersion,phase:updated.phase,
+                verificationStatus:record.verification.status,unresolvedCount:record.result.unresolved.length,
+                ...(source ? {continuationSnapshotSha256:source.snapshotSha256} : {})},now) : null;
+        const nativeWake=deferred ? null : this.enqueueParentNativeAfterTerminalTx(taskId,attemptId);
+        return {record,trigger,nativeWake,schedule:!!target.slot};
+      }
       this.store.updateTask(taskId, { status: "COMPLETED", activeAttemptId: null, pendingInputRequestJson: null, updatedAt: now });
       if (before) this.captureChildLifecycleTx(taskId, before, now);
-      // Do not schedule from the recovery route. The normal scheduler may react to the adopted proof.
-      return record;
+      return {record};
     });
+    // A crash before this immediate wake is recovered from the durable trigger ledger.
+    if("trigger" in committed || "nativeWake" in committed || "schedule" in committed) {
+      void (async()=>{
+        if(committed.trigger)await this.evaluateAndApplyTrigger(committed.trigger);
+        if(committed.nativeWake)await this.evaluateGoalParentNativeReview(committed.nativeWake);
+        if(committed.schedule)this.schedulePendingTasks();
+        await this.flushPendingNotifications();
+      })().catch(()=>{ /* Durable trigger remains recoverable. */ });
+    }
+    return committed.record;
   }
 
   private adoptedDeliveredResult(task: TaskRecord): DeliveredResultRecovery | undefined {
     if (task.status !== "COMPLETED" || task.activeAttemptId) return;
     const recovered = this.store.getAdoptedDeliveredResultRecovery?.(task.taskId, task.inputVersion);
-    if (recovered?.binding.inputVersion === task.inputVersion && recovered.verification?.status === "verified" &&
+    if (!recovered?.nativeProtectionSha256 && recovered?.binding.inputVersion === task.inputVersion && recovered.verification?.status === "verified" &&
         recovered.result?.inputVersion === task.inputVersion) return recovered;
   }
 
@@ -5200,7 +5494,8 @@ export class RouterService {
           !currentOwner || currentOwner.principalId !== owner.principalId || currentOwner.revision !== owner.revision ||
           this.continuationNow(config.rootTaskId) >= Date.parse(owner.reviewBefore) ||
           !verifier || verifier.principalId !== owner.verifierPrincipalId || verifier.revision !== owner.verifierRevision ||
-          !this.deferredTargetIsCurrent(task, attempt) || record.snapshot !== this.deferredSnapshot(task, attempt)) {
+          !this.deferredTargetIsCurrent(task, attempt) || record.snapshot !== this.deferredSnapshot(task, attempt) ||
+          !this.nativeAdoptedSourceCurrent(task,attempt)) {
         throw new RouterConflictError("protected verification lease or snapshot is no longer current");
       }
       return { owner, verifier };
@@ -5212,7 +5507,7 @@ export class RouterService {
     });
     if (pre.record.final) return replay(pre);
     const payload = JSON.parse(pre.attempt.resultJson!) as AttemptResultPayload;
-    const evaluated = await this.verifyWorkerResultWithinDeadline(pre.task, payload);
+    const evaluated = await this.verifyWorkerResultWithinDeadline(pre.task, structuredClone(payload));
     const committed = this.store.transaction(() => {
       const fresh = read();
       if (fresh.record.final) return { outcome: replay(fresh), trigger: null, nativeWake: null };
@@ -5236,6 +5531,7 @@ export class RouterService {
       if (childBefore) this.captureChildLifecycleTx(taskId, childBefore, now);
       const updated = this.store.getTask(taskId)!;
       const result = this.store.getAttempt(attempt.attemptId)!;
+      this.refreshNativeAdoptionSnapshotTx(updated,result);
       goals.putDeferredVerification!(attempt.attemptId, {
         snapshot: this.deferredSnapshot(updated, result), final: decision.status,
       });
@@ -5282,6 +5578,10 @@ export class RouterService {
         );
       }
       const persistedResult = JSON.parse(att.resultJson) as AttemptResultPayload;
+      const native=this.adoptedProtectedNative(att);
+      if(native && (req.expectedInputVersion!==native.binding.inputVersion || task.inputVersion!==native.binding.inputVersion ||
+          (task.status!=="COMPLETED" && !this.nativeAdoptionCurrent(task,att,native))))
+        throw new RouterConflictError("protected native review lineage is no longer current");
 
       if (
         task.status === "CANCELLED" ||
@@ -5434,7 +5734,7 @@ export class RouterService {
         kind: "evaluate" as const,
         task,
         att,
-        persistedResult,
+        persistedResult,native,
       };
     });
 
@@ -5448,16 +5748,23 @@ export class RouterService {
       };
     }
 
-    const decision = await this.evaluateVerification(
-      pre.task,
-      pre.persistedResult,
-    );
+    const nativeEvaluation=pre.native ? await this.verifyWorkerResultWithinDeadline(pre.task,structuredClone(pre.persistedResult)) : undefined;
+    const decision = nativeEvaluation?.verdict ?? await this.evaluateVerification(pre.task,pre.persistedResult);
 
     const committed = this.store.transaction(() => {
       const task = this.store.getTask(taskId)!;
       const att = this.store.getAttempt(req.attemptId)!;
 
       if (att.status === "FAILED") throw new RouterConflictError(confirmedFailedAttemptDetail);
+      if(pre.native){
+        nativeEvaluation!.assertBeforeDeadline();
+        const current=this.adoptedProtectedNative(att);
+        if(!current || !isDeepStrictEqual(nativeEvaluation?.verifier,current.nativeReviewer) ||
+            current.nativeAdoptionSnapshotSha256!==pre.native.nativeAdoptionSnapshotSha256 ||
+            !this.nativeAdoptionCurrent(task,att,current) ||
+            !["verified","needs_review","rejected"].includes(decision.status))
+          throw new RouterConflictError("protected native review authority or evidence changed");
+      }
       const childBefore = this.childLifecycle(taskId);
       const slot = this.store.getChildSlot(taskId);
       // A reverify started before a review must not put the newly queued revision back in VERIFYING.
@@ -5641,11 +5948,10 @@ export class RouterService {
           taskId,
           attemptId: att.attemptId,
           kind: notifyKind,
-          summary: decision.summary,
+          summary: pre.native ? "Protected goal verification updated" : decision.summary,
           details: {
             verificationStatus: decision.status,
-            reasons: decision.reasons,
-            unresolved: pre.persistedResult.unresolved,
+            ...(!pre.native ? {reasons: decision.reasons,unresolved:pre.persistedResult.unresolved} : {}),
             inputVersion: pre.persistedResult.inputVersion,
             currentTaskInputVersion: task.inputVersion,
           },
@@ -5654,6 +5960,7 @@ export class RouterService {
       );
 
       const updatedTask = this.store.getTask(taskId)!;
+      if(pre.native)this.refreshNativeAdoptionSnapshotTx(updatedTask,this.store.getAttempt(att.attemptId)!);
       let continuationTrigger: TaskTriggerRecord | null = null;
       if (strategy) {
         const currentSource = this.continuationSource(updatedTask);
@@ -5679,17 +5986,23 @@ export class RouterService {
         }
       }
 
+      const owner=pre.native && this.store.goalOwners?.getBinding(taskId);
+      const ownerTrigger=owner && decision.status!=="verified"
+        ? this.enqueueGoalOwnerCaseTx(updatedTask,att.attemptId,owner,nativeEvaluation?.verifier,now) : null;
+      const nativeWake=pre.native ? this.enqueueParentNativeAfterTerminalTx(taskId,att.attemptId):null;
       return {
         task: updatedTask,
         attempt: this.store.getAttempt(att.attemptId)!,
         decision,
         idempotent: false,
-        continuationTrigger,
+        continuationTrigger,ownerTrigger,nativeWake,
       };
     });
 
-    const { continuationTrigger, ...outcome } = committed;
+    const { continuationTrigger, ownerTrigger, nativeWake, ...outcome } = committed;
     if (continuationTrigger) await this.evaluateAndApplyTrigger(continuationTrigger);
+    if(ownerTrigger)await this.evaluateAndApplyTrigger(ownerTrigger);
+    if(nativeWake)await this.evaluateGoalParentNativeReview(nativeWake);
     if (this.store.getChildSlot(taskId)) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return continuationTrigger ? { ...outcome, task: this.store.getTask(taskId) ?? outcome.task } : outcome;
@@ -6245,6 +6558,13 @@ export class RouterService {
     const task = this.store.getTask(taskId);
     if(packet){
       const att=this.store.getAttempt(packet.attemptId);
+      if(packet.nativeResultProtectionSha256 || this.protectedNativePacket(att)){
+        if(!att || !task || att.status!=="DISPATCHING" || task.activeAttemptId!==att.attemptId ||
+            !isDeepStrictEqual(safeParseJson(att.packetJson,null),packet) ||
+            !this.nativeRecoveryEligible(task,att.workerId) ||
+            packet.nativeResultProtectionSha256!==this.nativeProtectionSnapshot(task) ||
+            !isDeepStrictEqual(packet.nativeResultReviewer,this.nativeReviewer(task)))return false;
+      }
       if(packet.capabilityGrants?.length || this.attemptGrantPacket(att)){
         if(!att || !task || att.status!=="DISPATCHING" || task.activeAttemptId!==att.attemptId ||
             !isDeepStrictEqual(safeParseJson(att.packetJson,null),packet) || !this.grantPacketCurrent(task,att,packet)) return false;
@@ -6275,6 +6595,7 @@ export class RouterService {
     if (!slot || !this.childParentIsCurrent(slot) || task.status !== "VERIFYING" || task.activeAttemptId) return null;
     const snapshot = this.currentChildPlanSource(task);
     const attempt = snapshot && this.store.getAttempt(snapshot.attemptId);
+    if(attempt && !this.nativeAdoptedSourceCurrent(task,attempt))return null;
     const status = attempt && safeParseJson<VerificationDecision | null>(attempt.verificationJson, null)?.status;
     return status === "needs_review" || status === "rejected" ? snapshot : null;
   }
@@ -6817,6 +7138,7 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireInvalidGrantReservationsTx(now);
+      this.retireInvalidProtectedNativeReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
       this.retireBlockedOwnerReworkReservationsTx(now);
       this.retireStaleDynamicReservationsTx(now);
@@ -6954,7 +7276,7 @@ export class RouterService {
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
           ...(grants.length ? {capabilityGrants:grants.map(r=>r.grant)} : {}),
-          ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!} : {}),
+          ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task,chosen.workerId) && (!this.nativeProtectedTree(task) || this.isProtectedNativeConnectionActive(chosen.workerId)) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!, ...(this.nativeProtectedTree(task) ? {nativeResultProtectionSha256:this.nativeProtectionSnapshot(task)} : {})} : {}),
           ...(binding?.mode === "pinned"
             ? {
                 priorAttempt: {
@@ -7001,7 +7323,7 @@ export class RouterService {
         this.store.insertAttempt(attempt);
         for(const r of grants) this.store.capabilityGrants!.bind(r.grant.request.grantId,{attemptId,workerId:chosen.workerId,boundAt:now});
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
+        if (packet.nativeResultProtectionSha256 || grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
             requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
             (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
@@ -7053,6 +7375,7 @@ export class RouterService {
 
     this.store.transaction(() => {
       this.retireInvalidGrantReservationsTx(now);
+      this.retireInvalidProtectedNativeReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
       this.retireBlockedOwnerReworkReservationsTx(now);
       for (const receipt of this.store.scopedInputs?.expired(now) ?? []) this.retireScopedInput(receipt);
@@ -7250,13 +7573,13 @@ export class RouterService {
   private protectedDispatchAssignment(msg:RouterToWorkerMessage): boolean {
     const gate=this.store.dispatchRecovery;
     if (!gate || msg.type!=="attempt.assign") return false;
-    if (msg.packet.capabilityGrants?.length || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
+    if (msg.packet.capabilityGrants?.length || msg.packet.nativeResultProtectionSha256 || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
     const row=this.store.getMessage(msg.messageId);
     // A mismatched claimed task/version cannot declassify a protected
     // reservation identified by the original attempt or assignment ID.
     return [this.store.getAttempt(msg.packet.attemptId),
       row?.attemptId ? this.store.getAttempt(row.attemptId) : undefined].some(attempt=>
-        !!attempt && (!!this.attemptGrantPacket(attempt)?.length || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
+        !!attempt && (!!this.attemptGrantPacket(attempt)?.length || !!this.protectedNativePacket(attempt) || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
   }
 
   /** Trusted transport calls this at actual egress, including HTTP catch-up.
@@ -7286,6 +7609,7 @@ export class RouterService {
       const exposure=this.store.getChildDispatchExposure(msg.packet.attemptId);
       if (exposure===null) return false; // a protected reservation must be durable
       if(msg.packet.capabilityGrants?.length && (!this.isGrantConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
+      if(msg.packet.nativeResultProtectionSha256 && (!this.isProtectedNativeConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
       if (!exposure) {
         if (!this.workerCanExposeChildDispatch(this.store.getAttempt(msg.packet.attemptId)!.workerId,msg.packet.taskId)) return false;
         this.store.setChildDispatchExposure(msg.packet.attemptId,true);
@@ -7302,6 +7626,7 @@ export class RouterService {
       return this.store.getChildDispatchExposure(msg.packet.attemptId)===true &&
         exactAssignment(msg) && !!worker?.online && !!task && !!caps &&
         (!msg.packet.capabilityGrants?.length || (caps.supportsCapabilityGrants===true && this.isGrantConnectionActive(workerId))) &&
+        (!msg.packet.nativeResultProtectionSha256 || (caps.supportsProtectedNativeResultRecovery===true && caps.supportsQuery===true && this.isProtectedNativeConnectionActive(workerId))) &&
         (!this.allowedWorkers || this.allowedWorkers.has(worker.workerId)) &&
         this.workerMatchesTaskRequirements(worker,task) &&
         this.store.listActiveAttemptsForWorker(worker.workerId)
@@ -7316,7 +7641,7 @@ export class RouterService {
           this.grantExecutionGates(task);
       });
       const claimed=final.filter((msg):msg is AttemptAssignMessage=>msg.type==="attempt.assign" &&
-        !!msg.packet.capabilityGrants?.length && !this.grantEgress.has(msg.messageId));
+        (!!msg.packet.capabilityGrants?.length || !!msg.packet.nativeResultProtectionSha256) && !this.grantEgress.has(msg.messageId));
       for(const msg of claimed)this.grantEgress.add(msg.messageId);
       try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
     });
@@ -8997,7 +9322,9 @@ export class RouterService {
   }
 
   private taskRequiresVerification(task: TaskRecord): boolean {
-    if (this.store.goalOwners?.getBinding(task.taskId)) return true;
+    if (this.store.goalOwners?.getBinding(task.taskId) ||
+        this.store.listAttemptsByTask(task.taskId).some(attempt=>attempt.dispatchedInputVersion===task.inputVersion &&
+          !!this.adoptedProtectedNative(attempt))) return true;
     const ctxObj = safeParseJson<Record<string, unknown>>(task.contextJson, {});
     if (typeof ctxObj.__requiresVerification === "boolean") {
       return ctxObj.__requiresVerification;
@@ -9018,6 +9345,8 @@ export class RouterService {
     }
 
     if (this.nativeReviewPending(task)) return ["noop"];
+    const last=this.store.listAttemptsByTask(task.taskId).at(-1);
+    if(last && last.dispatchedInputVersion===task.inputVersion && !this.nativeAdoptedSourceCurrent(task,last))return ["noop"];
     const grantRecords=this.capabilityRecords(task.taskId,task.inputVersion);
     const revoked = new Set(
       safeParseJson<DecisionActionKind[]>(task.revokedActionsJson, []),
@@ -9378,6 +9707,7 @@ export class RouterService {
     const snapshot = this.currentChildPlanSource(task);
     if (!snapshot) return null;
     const attempt = this.store.getAttempt(snapshot.attemptId);
+    if(attempt && !this.nativeAdoptedSourceCurrent(task,attempt))return null;
     const verification = safeParseJson<VerificationDecision | null>(attempt?.verificationJson, null);
     return verification?.status === "rejected" || verification?.status === "needs_review" ? snapshot : null;
   }
@@ -10039,6 +10369,8 @@ export class RouterService {
 
   private parentNativeAttemptSettled(attempt: AttemptRecord): boolean {
     if (!["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status)) return false;
+    const native=this.store.getDeliveredResultRecovery?.(attempt.attemptId);
+    if(native?.binding.nativeReason && native.status!=="adopted")return false;
     if (attempt.status === "COMPLETED" && this.store.goalOwners?.getBinding(attempt.taskId)?.deferredVerification) {
       // Worker completion releases its slot, but a provisional review does not
       // establish a settled terminal start in an independent parent proof.

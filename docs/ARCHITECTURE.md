@@ -93,3 +93,19 @@ phase/version/source-bound grant; Router reserves it for the exact next
 Attempt, checks current authority before dispatch/acceptance, and records
 revocation separately. The external resource broker must still enforce each
 effect. See [the capability grant ADR and integration contract](./capability-grants.md).
+
+
+### Protected native output review (#122)
+
+[Native output recovery](./native-output-recovery.md) now admits eligible
+protected task executions with host-trusted reviewer and continuation
+registrations, including exact pinned same-worker rework. A delivered
+opaque marker releases execution capacity but is not a terminal proof.
+The separate operator's exact reviewed-result adoption commits the
+original Attempt's result/verdict and normal protected review lifecycle
+atomically, without a second execution, extra start/rework debit or
+direct completion bypass. Provisional review stays within the existing
+deferred/Goal Owner/continuation machinery. The assignment and complete
+ancestor authority, lease, immutable marker, verifier-visible evidence
+snapshot and normalized digest must all still match. Capability-grant
+attempts retain their separately fenced result lifecycle.
