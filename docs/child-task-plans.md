@@ -139,6 +139,13 @@ The Router confirms that exact snapshot is still current when admitting the
 plan, including when a newer Attempt replaces it without changing the input
 version.
 
+### Exclusive write resources and start receipts
+
+For an optional leaf write-resource scheduling contract and immutable
+ancestor-budget/start proof, see [exclusive child write-resource starts](child-write-leases.md).
+The native scheduler reserves resources, budget and assignment together; a
+possibly exposed execution retains its reservation until definitive settlement.
+
 ## Grant starts to an existing plan
 
 A plan can be admitted before execution is authorized, for example with

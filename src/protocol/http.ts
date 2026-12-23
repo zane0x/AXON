@@ -65,6 +65,7 @@ export type CancelTaskRequest = z.infer<typeof CancelTaskRequestSchema>;
 
 export const ReconcileAttemptRequestSchema = z.object({
   attemptId: z.string().min(1),
+  expectedInputVersion: z.number().int().positive().optional(),
   outcome: z.enum(["running", "completed", "failed", "cancelled"]),
   executionHandle: z.string().optional(),
   detail: z.string().optional(),

@@ -615,6 +615,19 @@ export class HttpWsServer {
         return;
       }
 
+      // GET /api/v1/tasks/:taskId/child-starts/:operationId?inputVersion=N
+      const startReceiptMatch = /^\/api\/v1\/tasks\/([^/]+)\/child-starts\/([^/]+)$/.exec(url.pathname);
+      if (method === "GET" && startReceiptMatch) {
+        res.setHeader("Cache-Control","no-store");
+        const versions = url.searchParams.getAll("inputVersion");
+        const version = Number(versions[0]);
+        if (versions.length !== 1 || !Number.isSafeInteger(version) || version < 1) {
+          sendJson(res,400,{error:"positive inputVersion required"}); return;
+        }
+        sendJson(res,200,this.router.childStartOutcome(decodeURIComponent(startReceiptMatch[1]),version,decodeURIComponent(startReceiptMatch[2])));
+        return;
+      }
+
       // GET /api/v1/tasks/:taskId
       const taskGetMatch = /^\/api\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
       if (method === "GET" && taskGetMatch) {

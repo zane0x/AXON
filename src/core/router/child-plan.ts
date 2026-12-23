@@ -51,6 +51,10 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
   ownerHandoffToParent: z.boolean().optional(),
   ownerParentStopHandoff: z.boolean().optional(),
   metadata: ChildTaskMetadataSchema.optional(),
+  exclusiveWriteResources: z.object({
+    resources: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/)).min(1).max(16),
+    startBefore: OwnerReviewDeadlineSchema,
+  }).strict().optional(),
   reworkPolicy: TaskReworkPolicySchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),
   childPlanLimits: ChildPlanLimitsSchema.optional(),
@@ -136,7 +140,12 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (authScope.allowedActions.some((act) => authScope.forbiddenActions.includes(act))) {
         throw new Error(`child '${path}' both allows and forbids an action`);
       }
-      const { children: nested, metadata, reworkPolicy, ...rest } = child;
+      const { children: nested, metadata, reworkPolicy, exclusiveWriteResources, ...rest } = child;
+      if (exclusiveWriteResources && (kind !== "task" || authScope.mode !== "write_scoped" ||
+          !exclusiveWriteResources.resources.every((resource) => authScope.allowedResources.includes(resource)) ||
+          new Set(exclusiveWriteResources.resources).size !== exclusiveWriteResources.resources.length)) {
+        throw new Error(`child '${path}' has an invalid exclusive write-resource declaration`);
+      }
       let normalizedMetadata: ChildTaskSpec["metadata"];
       if (metadata !== undefined) {
         const parsed = ChildTaskMetadataSchema.safeParse(metadata);
@@ -157,6 +166,9 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
         : undefined;
       return {
         ...rest,
+        ...(exclusiveWriteResources ? { exclusiveWriteResources: {
+          resources: sorted(exclusiveWriteResources.resources), startBefore: exclusiveWriteResources.startBefore,
+        } } : {}),
         ...(normalizedMetadata !== undefined ? { metadata: normalizedMetadata } : {}),
         ...(normalizedReworkPolicy !== undefined ? { reworkPolicy: normalizedReworkPolicy } : {}),
         kind,

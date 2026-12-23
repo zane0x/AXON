@@ -5,7 +5,7 @@ import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversatio
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { ChildPlanLimits, ContinuationRecovery, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
+import type { ChildStartReceipt, ChildPlanLimits, ContinuationRecovery, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
 import type {
   ArtifactRecord,
   AttemptRecord,
@@ -164,6 +164,20 @@ CREATE TABLE IF NOT EXISTS child_dispatch_exposure (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
   exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1))
 );
+
+CREATE TABLE IF NOT EXISTS child_start_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), highwater INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS child_start_receipts (
+  operation_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  receipt_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_child_start_receipt_task ON child_start_receipts(task_id);
+CREATE TABLE IF NOT EXISTS child_write_resources (
+  operation_id TEXT NOT NULL REFERENCES child_start_receipts(operation_id) ON DELETE CASCADE,
+  resource TEXT NOT NULL,
+  PRIMARY KEY (operation_id, resource)
+);
+CREATE INDEX IF NOT EXISTS idx_child_write_resource ON child_write_resources(resource);
 
 CREATE TABLE IF NOT EXISTS delivered_result_recoveries (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
@@ -789,6 +803,43 @@ export class SqliteStore implements Store {
   setChildDispatchExposure(attemptId: string, exposed: boolean): void {
     this.db.prepare("UPDATE child_dispatch_exposure SET exposed = ? WHERE attempt_id = ?").run(exposed ? 1 : 0, attemptId);
   }
+
+  readonly childStarts = {
+    transaction: <T>(fn: () => T): T => this.db.transaction(fn).immediate(),
+    insert: (receipt: ChildStartReceipt): void => {
+      this.db.prepare("INSERT INTO child_start_receipts VALUES (?, ?, ?)").run(
+        receipt.operationId, receipt.taskId, JSON.stringify(receipt));
+      for (const resource of receipt.writeLease?.resources ?? []) {
+        this.db.prepare("INSERT INTO child_write_resources VALUES (?, ?)").run(receipt.operationId, resource);
+      }
+    },
+    get: (operationId: string): ChildStartReceipt | undefined => {
+      const row = this.db.prepare("SELECT receipt_json FROM child_start_receipts WHERE operation_id=?").get(operationId) as {receipt_json:string}|undefined;
+      return row ? JSON.parse(row.receipt_json) : undefined;
+    },
+    list: (taskId: string): ChildStartReceipt[] => {
+      const rows = this.db.prepare("SELECT receipt_json FROM child_start_receipts WHERE task_id=? ORDER BY rowid").all(taskId) as {receipt_json:string}[];
+      return rows.map(row=>JSON.parse(row.receipt_json));
+    },
+    clock: (now: number, observe = false): number => {
+      if (observe) this.db.prepare("INSERT INTO child_start_clock VALUES(1, ?) ON CONFLICT(singleton) DO UPDATE SET highwater=max(highwater, excluded.highwater)").run(now);
+      const row = this.db.prepare("SELECT highwater FROM child_start_clock WHERE singleton=1").get() as {highwater:number}|undefined;
+      return Math.max(now, row?.highwater ?? now);
+    },
+    conflicts: (resources: string[], includeUnleased = false): string[] => resources.filter(resource => {
+      const leased = this.db.prepare(
+        `SELECT 1 FROM child_write_resources r JOIN attempts a ON a.attempt_id=r.operation_id
+         WHERE r.resource=? AND a.status NOT IN ('FAILED','COMPLETED','CANCELLED') LIMIT 1`).get(resource);
+      if (leased || !includeUnleased) return !!leased;
+      // A legacy write-scoped child may write any authorized resource. It
+      // doesn't acquire a new lease implicitly, but cannot overlap a lease.
+      return !!this.db.prepare(`SELECT 1 FROM attempts a JOIN child_slots c ON c.task_id=a.task_id
+        JOIN json_each(a.packet_json, '$.authScope.allowedResources') r
+        WHERE r.value=? AND json_extract(a.packet_json, '$.authScope.mode')='write_scoped'
+        AND json_extract(a.packet_json, '$.childWriteLease') IS NULL
+        AND a.status NOT IN ('FAILED','COMPLETED','CANCELLED') LIMIT 1`).get(resource);
+    }),
+  };
 
   getChildSlot(taskId: string): ChildSlotRecord | undefined {
     return this.db.prepare(`SELECT parent_task_id AS parentTaskId, parent_input_version AS parentInputVersion,
