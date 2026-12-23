@@ -8,6 +8,7 @@ import {
   type NotificationPayload, type Notifier, type GoalParentDecisionHandler, type GoalParentDecisionInput, type GoalParentLocalDecision, type GoalArbiter, type GoalArbitrationInput, type GoalArbitrationVerdict, type DecisionPolicy, type DecisionPolicyContext, type NotificationDecisionContext, type NotificationPolicy,
   type PluginContext, type VerificationDecision, type WorkPlugin,
 } from "../src/sdk/index.js";
+import { WorkerClient, type WorkerExecutionCallbacks, submitNativeOutput } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const startTime = Date.parse("2026-03-01T00:00:00.000Z");
@@ -44,6 +45,15 @@ async function start(
     ownerRevision?: string;
     verifierRevision?: string;
     deferredVerification?: boolean;
+    nativeRecovery?: boolean;
+    nativeAffinity?: boolean;
+    nativeMaxReworks?: number;
+    nativeStartBefore?: string;
+    nativeRequiredEvidence?: string[];
+    nativeOrdinaryContinuation?: boolean;
+    nativePureBudget?: boolean;
+    nativeCompletePolicy?: boolean;
+    nativeRead?: WorkPlugin["readNativeResult"];
     applyApprovalKey?: string;
     dispatchIntent?: () => string | undefined;
     handoffUnresolved?: boolean;
@@ -102,11 +112,11 @@ async function start(
       title: String(event.payload.title), goal: String(event.payload.title), phase: "inspect",
       authScope: scope, requiredResources: ["repo"],
       ...(opts.noVerification ? { requiresVerification: false } : {}),
-      ...(opts.parentNative?.omitOwnCap ? { childPlanLimits: { maxStarts: 2 } } : {}),
-      context: { unrelatedOwnerInput: "should not be exposed" }, deliverableSpec: {},
-      continuation: { executor: "owner-label", maxCalls: opts.maxCalls ?? 4, decideBefore: new Date(startTime + 60_000).toISOString() },
-      ...(opts.applyApprovalKey !== undefined ? { reworkPolicy: { affinity: "none" as const, maxReworks: 1 } } : {}),
-      goalOwner: {
+      ...(opts.nativeStartBefore ? {childPlanLimits:{maxStarts:1,startBefore:opts.nativeStartBefore}} : opts.parentNative?.omitOwnCap ? { childPlanLimits: { maxStarts: 2 } } : {}),
+      context: { unrelatedOwnerInput: "should not be exposed" }, deliverableSpec: opts.nativeRequiredEvidence ? {requiredEvidenceKinds:opts.nativeRequiredEvidence} : {},
+      ...(!opts.nativePureBudget ? {continuation: { executor: "owner-label", maxCalls: opts.maxCalls ?? 4, decideBefore: new Date(startTime + 60_000).toISOString() }} : {}),
+      ...(opts.nativeAffinity ? {reworkPolicy:{affinity:"same_worker" as const,maxReworks:opts.nativeMaxReworks??0}} : opts.applyApprovalKey !== undefined ? { reworkPolicy: { affinity: "none" as const, maxReworks: 1 } } : {}),
+      ...(!opts.nativeOrdinaryContinuation && !opts.nativePureBudget ? {goalOwner: {
         executor: "owner-label",
         principalId: opts.combinedPrincipal ? verifierPrincipal.principalId : ownerPrincipal.principalId,
         reviewBefore: new Date(startTime + 40_000).toISOString(),
@@ -128,8 +138,9 @@ async function start(
           requireWorkerPrincipal: opts.arbitration.requireWorkerPrincipal,
         } } : {}),
         ...(opts.applyApprovalKey !== undefined ? { applyAdvice: { approvalKey: opts.applyApprovalKey, useChildApprovalGate: opts.childApproval } } : {}),
-      },
+      }} : {}),
     }),
+    ...(opts.nativeRecovery ? {readNativeResult:opts.nativeRead ?? (binding=>({outcome:"native_unresolved",binding,originalBytes:Buffer.from("fixture native bytes"),result:{conclusion:"Normalized fixture", evidence:[{id:"native-proof",kind:"sample",source:"fixture",excerpt:"independent fixture"}]}}))} : {}),
     verifyResult: opts.verify ?? (() => finding),
     onEvent: () => ({ action: "attach_evidence", summary: "Untrusted legacy label" }),
   };
@@ -183,6 +194,7 @@ async function start(
         name: "legacy-planner",
         decide(context) {
           const common = { expectedInputVersion: context.task.inputVersion, reason: "fixture" };
+          if(opts.nativeCompletePolicy && context.trigger.kind==="worker_result")return {...common,action:"complete_task"};
           const intent = context.trigger.kind === "user_directive" && opts.dispatchIntent?.();
           if (intent) return { ...common, action: "dispatch_phase", nextPhase: { phase: "inspect", goal: intent, deliverableSpec: { desired: intent } } };
           if (context.trigger.kind === "task_created" && context.task.title === "native-tree") {
@@ -209,6 +221,7 @@ async function start(
                 key, title: key, goal: key, phase: "inspect", authScope: scope, deliverableSpec: {},
                 ownerReviewBefore: new Date(startTime + (opts.childDeadlineMs ?? 20_000)).toISOString(),
                 ...(key === "designated" && opts.handoffEdge ? { ownerHandoffToParent: true } : {}),
+                ...(opts.nativeAffinity ? {reworkPolicy:{affinity:"same_worker" as const,maxReworks:opts.nativeMaxReworks??0}} : {}),
               })),
             }] };
           }
@@ -1886,4 +1899,375 @@ describe("protected deferred verifier pulls", () => {
       expect(env.calls).toHaveLength(0);
     } finally { env.close(); tmp.cleanup(); }
   });
+});
+
+
+describe("protected native-result recovery (#122)",()=>{
+  const operator={operatorId:"fixture-recovery",authToken:"fixture-recovery-token-separate-2026"};
+  const bytes=Buffer.from("fixture native bytes");
+  const sha=crypto.createHash("sha256").update(bytes).digest("hex");
+  const verified:VerificationDecision={status:"verified",summary:"Independent review accepted",reasons:[]};
+  async function serve(env:Awaited<ReturnType<typeof start>>,configured=operator) {
+    const server=new HttpWsServer({router:env.router,host:"127.0.0.1",port:0,authToken:"test-token",resultRecovery:configured});
+    const {url}=await server.start();
+    const api=async(path:string,body?:object,token=operator.authToken)=>{
+      const response=await fetch(url+"/api/v1/"+path,{headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+        ...(body ? {method:"POST",body:JSON.stringify(body)} : {})});
+      return {status:response.status,body:await response.json()};
+    };
+    return {server,url,api};
+  }
+  async function workerAt(env:Awaited<ReturnType<typeof start>>,url:string,target:string) {
+    let packet:AttemptAssignMessage["packet"]|undefined,callbacks:WorkerExecutionCallbacks|undefined,starts=0;
+    const worker=new WorkerClient({routerUrl:url,workerId:"w",authToken:"test-token",autoReconnect:false,
+      adapter:{capabilities:{...caps,maxConcurrency:1,supportsProtectedNativeResultRecovery:true},async startAttempt(p,c){
+        starts++;
+        packet=p;callbacks=c;return {accepted:true,executionHandle:"fixture-handle:"+p.attemptId};
+      }}});
+    await worker.connect();
+    await waitUntil(()=>!!packet && env.store.getTask(packet.taskId)?.status==="RUNNING");
+    expect(packet!.taskId).toBe(target);
+    expect(packet!.nativeResultProtectionSha256).toMatch(/^[a-f0-9]{64}$/);
+    return {worker,packet:packet!,callbacks:callbacks!,starts:()=>starts};
+  }
+  async function unresolved(env:Awaited<ReturnType<typeof start>>,session:Awaited<ReturnType<typeof workerAt>>){
+    const {taskId,attemptId,inputVersion}=session.packet;
+    const result=await submitNativeOutput(session.callbacks,{extractCandidates:()=>[{conclusion:"one"},{conclusion:"two"}],
+      retainOriginal:()=> "fixture-opaque-receipt"}, {outcome:"completed",externalJobId:"fixture-handle:"+attemptId,operation:"fixture"},bytes);
+    expect(result.kind).toBe("unresolved");
+    await waitUntil(()=>session.worker.getNativeResultDelivery(attemptId)==="recorded");
+    expect(env.store.getTask(taskId)?.status).toBe("VERIFYING");
+    expect(env.store.getAttempt(attemptId)).toMatchObject({status:"COMPLETED",resultJson:null,verificationJson:null});
+    return {taskId,attemptId,inputVersion,path:"recovery/tasks/"+taskId+"/attempts/"+attemptId,
+      request:{requestId:"fixture-verify",expectedInputVersion:inputVersion,reason:"Inspect original"}};
+  }
+  it.each([false,true])("adopts protected reviewed root through normal lifecycle and restart (affinity=%s)",async affinity=>{
+    const tmp=createTempDbPath("axon-protected-native-root");
+    const opts={nativeRecovery:true,nativeAffinity:affinity,verify:()=>verified,maxCalls:0};
+    let env=await start(tmp.dbPath,opts),http=await serve(env),session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const task=await env.admit("protected-native");
+      session=await workerAt(env,http.url,task);
+      const r=await unresolved(env,session);
+      expect((await http.api(r.path+"/verify",r.request,"test-token")).status).toBe(401);
+      expect((await http.api("tasks/"+task+"/retry",{reason:"No rerun"},"test-token")).status).toBe(409);
+      const [a,b]=await Promise.all([http.api(r.path+"/verify",r.request),http.api(r.path+"/verify",r.request)]);
+      expect(a.body.status).toBe("verified");expect(b.body.status).toBe("verified");
+      const adopt={...r.request,verifiedSha256:sha,verifiedResultSha256:a.body.verifiedResultSha256,reason:"Accept review"};
+      await session.worker.stop();await http.server.stop();env.close();
+      env=await start(tmp.dbPath,opts);http=await serve(env);
+      expect((await http.api(r.path)).body).toMatchObject({status:"verified",binding:{attemptId:r.attemptId}});
+      expect((await http.api(r.path+"/adopt",{...adopt,verifiedResultSha256:"0".repeat(64)})).status).toBe(409);
+      expect((await http.api(r.path+"/adopt",adopt)).body.status).toBe("adopted");
+      expect((await http.api(r.path+"/adopt",adopt)).body.status).toBe("adopted");
+      expect(env.store.getTask(task)?.status).toBe("COMPLETED");
+      const attempt=env.store.getAttempt(r.attemptId)!;
+      expect(JSON.parse(attempt.resultJson!).conclusion).toBe("Normalized fixture");
+      expect(JSON.parse(attempt.verificationJson!).status).toBe("verified");
+      expect(JSON.parse(attempt.evidenceJson)).toContainEqual(expect.objectContaining({id:"native-proof"}));
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+      expect(env.store.continuation.countContinuationCalls(task)).toBe(0);
+      expect(env.store.countAppliedReworks(task)).toBe(0);
+      if(affinity)expect(env.store.getTaskReworkPolicy(task)).toMatchObject({affinity:"same_worker",maxReworks:0});
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("normalizes a nested protected leaf, preserves deferred review, and resumes its exact independent verifier",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-deferred");
+    let accept=false;
+    const opts={nativeRecovery:true,nativeAffinity:true,deferredVerification:true,verify:()=>accept?verified:finding};
+    let env=await start(tmp.dbPath,opts),http=await serve(env),session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const root=await env.admit("handoff-tree");
+      const branch=env.store.listChildSlots(root,1)[0].taskId;
+      const leaf=env.store.listChildSlots(branch,1)[0].taskId;
+      session=await workerAt(env,http.url,leaf);
+      const r=await unresolved(env,session);
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("reviewed");
+      expect(review.body.nativeNextAction).toBe("adopt_reviewed");
+      expect(review.body.verification.status).toBe("needs_review");
+      const adopt={...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply review, not approval"};
+      expect((await http.api(r.path+"/adopt",adopt)).body.status).toBe("adopted");
+      expect(env.store.getTask(leaf)?.status).toBe("VERIFYING");
+      expect(env.store.goalOwners.getDeferredVerification(r.attemptId)?.final).toBe(null);
+      expect(env.store.goalOwners.getLatestCase(leaf)).toBeUndefined();
+      expect(env.store.continuation.countContinuationCalls(root)).toBe(0);
+      expect(env.store.countAppliedReworks(leaf)).toBe(0);
+      await session.worker.stop();await http.server.stop();env.close();
+      env=await start(tmp.dbPath,opts);http=await serve(env);
+      accept=true;
+      const result=await env.router.reverifyAttempt(leaf,{attemptId:r.attemptId,expectedInputVersion:r.inputVersion});
+      expect(result.task.status).toBe("COMPLETED");
+      expect(env.store.goalOwners.getDeferredVerification(r.attemptId)?.final).toBe("verified");
+      expect(env.store.listAttemptsByTask(leaf)).toHaveLength(1);
+      expect(env.store.continuation.countContinuationCalls(root)).toBe(0);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it.each(["owner-registration","deadline","ancestor-authority"])("fences protected receipt when %s changes",async change=>{
+    const tmp=createTempDbPath("axon-protected-native-stale");
+    const clock={wall:startTime,mono:0};
+    let reviewCalls=0;
+    const opts={clock,nativeRecovery:true,verify:()=>{reviewCalls++;return verified;}};
+    let env=await start(tmp.dbPath,opts),http=await serve(env),session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const root=await env.admit("handoff-tree");
+      const branch=env.store.listChildSlots(root,1)[0].taskId;
+      const leaf=env.store.listChildSlots(branch,1)[0].taskId;
+      session=await workerAt(env,http.url,leaf);
+      const r=await unresolved(env,session);
+      if(change==="owner-registration"){
+        await session.worker.stop();await http.server.stop();env.close();
+        env=await start(tmp.dbPath,{...opts,ownerRevision:"v2"});http=await serve(env);
+      }else if(change==="deadline")clock.wall+=30_000;
+      else env.store.updateTask(root,{revokedActionsJson:'["complete_task"]'});
+      expect((await http.api(r.path+"/verify",r.request)).status).toBe(409);
+      expect((await http.api(r.path)).body.binding.attemptId).toBe(r.attemptId);
+      expect(reviewCalls).toBe(0);
+      expect(env.store.getTask(leaf)?.status).toBe("VERIFYING");
+      expect(env.store.listAttemptsByTask(leaf)).toHaveLength(1);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("recovers the actual pinned same-worker rework at its original exhausted rework budget",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-pin");
+    let accept=false,starts=0;
+    const opts={nativeRecovery:true,nativeAffinity:true,nativeMaxReworks:1,applyApprovalKey:"owner-rework",verify:()=>accept?verified:finding};
+    const env=await start(tmp.dbPath,opts),http=await serve(env);
+    let worker:WorkerClient|undefined;
+    try{
+      const task=await env.admit("protected-pinned");
+      await env.router.approveTask(task,{approvalKey:"owner-rework"});
+      const packets:AttemptAssignMessage["packet"][]=[];
+      const callbacks:WorkerExecutionCallbacks[]=[];
+      worker=new WorkerClient({routerUrl:http.url,workerId:"w",authToken:"test-token",autoReconnect:false,
+        adapter:{capabilities:{...caps,maxConcurrency:1,supportsProtectedNativeResultRecovery:true},async startAttempt(packet,callback){
+          starts++;packets.push(packet);callbacks.push(callback);return {accepted:true,executionHandle:"fixture-handle:"+packet.attemptId};
+        }}});
+      await worker.connect();
+      await waitUntil(()=>packets.length===1 && env.store.getTask(task)?.status==="RUNNING");
+      await callbacks[0].deliverResult({inputVersion:packets[0].inputVersion,conclusion:"First independent finding",evidence:[],artifacts:[],unresolved:[]});
+      await waitUntil(()=>packets.length===2 && env.store.getTask(task)?.status==="RUNNING");
+      expect(packets[1]).toMatchObject({inputVersion:2,priorAttempt:{attemptId:packets[0].attemptId,workerId:"w",inputVersion:1}});
+      expect(packets[1].nativeResultProtectionSha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(env.store.getTaskReworkBinding(task)).toMatchObject({mode:"pinned",targetWorkerId:"w",priorAttemptId:packets[0].attemptId});
+      expect(env.store.countAppliedReworks(task)).toBe(1);
+      const r=await unresolved(env,{worker,packet:packets[1],callbacks:callbacks[1],starts:()=>starts});
+      expect(env.store.getTaskReworkBinding(task)).toBeDefined();
+      accept=true;
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("verified");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTaskReworkBinding(task)).toBeUndefined();
+      expect(env.store.getTask(task)?.status).toBe("COMPLETED");
+      expect(env.store.countAppliedReworks(task)).toBe(1);
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(2);
+      expect(starts).toBe(2);
+    }finally{await worker?.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("normalizes continuation-only root into the ordinary bounded policy path, without fake completion",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-continuation");
+    const opts={nativeRecovery:true,nativeOrdinaryContinuation:true,maxCalls:0,verify:()=>finding};
+    const env=await start(tmp.dbPath,opts),http=await serve(env);
+    let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const task=await env.admit("protected-continuation");
+      session=await workerAt(env,http.url,task);
+      const r=await unresolved(env,session);
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("reviewed");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTask(task)?.status).toBe("VERIFYING");
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+      expect(env.store.continuation.countContinuationCalls(task)).toBe(0);
+      expect(JSON.parse(env.store.getAttempt(r.attemptId)!.verificationJson!).status).toBe("needs_review");
+      expect(env.store.getTriggerByDedupKey(`result_trig:${r.attemptId}:v1`)).toBeDefined();
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("fences a late verifier if visible evidence changes after review starts",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-async");
+    let entered=false,release!:()=>void;
+    const gate=new Promise<void>(resolve=>release=resolve);
+    const opts={nativeRecovery:true,verify:async()=>{entered=true;await gate;return verified;}};
+    const env=await start(tmp.dbPath,opts),http=await serve(env);
+    let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const root=await env.admit("protected-async");
+      session=await workerAt(env,http.url,root);
+      const r=await unresolved(env,session);
+      const review=http.api(r.path+"/verify",r.request);
+      await waitUntil(()=>entered);
+      // Embedding-store evidence mutation simulates an administrative change
+      // independent of the provider; the stale callback must not publish.
+      env.store.updateAttempt(r.attemptId,{evidenceJson:JSON.stringify([{id:"changed",kind:"sample",source:"fixture",excerpt:"changed"}])});
+      release();
+      expect((await review).body.status).toBe("stale");
+      expect(env.store.getTask(root)?.status).toBe("VERIFYING");
+      expect(env.store.getAttempt(r.attemptId)?.resultJson).toBe(null);
+      expect(env.store.listAttemptsByTask(root)).toHaveLength(1);
+    }finally{release();await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+
+  it("recovers a protected result after query/reconnect without another start",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-query");
+    const env=await start(tmp.dbPath,{nativeRecovery:true,verify:()=>verified}),http=await serve(env);
+    let first:Awaited<ReturnType<typeof workerAt>>|undefined,second:WorkerClient|undefined,duplicateStarts=0;
+    try{
+      const id=await env.admit("native-query-protected");
+      first=await workerAt(env,http.url,id);
+      const {taskId,attemptId,inputVersion}=first.packet;
+      await first.worker.stop();
+      const marker={receiptId:"original-query-receipt",externalJobId:"fixture-handle:"+attemptId,inputVersion,sha256:sha,nativeReason:"ambiguous" as const,nativeOperation:"fixture"};
+      second=new WorkerClient({routerUrl:http.url,workerId:"w",authToken:"test-token",autoReconnect:false,
+        adapter:{capabilities:{...caps,supportsProtectedNativeResultRecovery:true},async startAttempt(){duplicateStarts++;return {accepted:false};},
+          async queryAttempt(){return {found:true,querySupported:true,state:"completed",executionHandle:marker.externalJobId,inputVersion,decodeFailureReceipt:marker};}}});
+      await second.connect();
+      await waitUntil(()=>env.store.getTask(id)?.status==="VERIFYING");
+      await waitUntil(()=>second?.getNativeResultDelivery(attemptId)==="recorded");
+      const path="recovery/tasks/"+taskId+"/attempts/"+attemptId;
+      expect((await http.api(path)).body.binding).toMatchObject(marker);
+      expect(duplicateStarts).toBe(0);
+      const request={requestId:"query-review",expectedInputVersion:inputVersion,reason:"Review original"};
+      const review=await http.api(path+"/verify",request);
+      expect(review.body.status).toBe("verified");
+      expect((await http.api(path+"/adopt",{...request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTask(id)?.status).toBe("COMPLETED");
+      expect(env.store.listAttemptsByTask(id)).toHaveLength(1);
+    }finally{await first?.worker.stop();await second?.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("retains a fenced original receipt even when an ancestor permission was revoked after exposure",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-revocation");
+    const env=await start(tmp.dbPath,{nativeRecovery:true,verify:()=>verified}),http=await serve(env);
+    let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const root=await env.admit("handoff-tree"),branch=env.store.listChildSlots(root,1)[0].taskId;
+      const leaf=env.store.listChildSlots(branch,1)[0].taskId;
+      session=await workerAt(env,http.url,leaf);
+      env.router.revokePermission(root,{actions:["complete_task"],reason:"Revoke while running"});
+      const r=await unresolved(env,session);
+      const saved=(await http.api(r.path)).body;
+      expect(saved.status).toBe("stale");
+      expect(saved.nativeNextAction).toBe("cancel_or_supersede");
+      expect((await http.api(r.path+"/verify",r.request)).body.status).toBe("stale");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:"0".repeat(64)})).status).toBe(409);
+      expect(env.store.listAttemptsByTask(leaf)).toHaveLength(1);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("independently adopts a leaf executed before the exhausted start window",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-start-cutoff"),clock={wall:startTime,mono:0};
+    const env=await start(tmp.dbPath,{clock,nativeRecovery:true,nativeStartBefore:new Date(startTime+1000).toISOString(),verify:()=>verified});
+    const http=await serve(env);
+    let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const root=await env.admit("children"),leaf=env.store.listChildSlots(root,1)[0].taskId;
+      session=await workerAt(env,http.url,leaf);
+      clock.wall+=2000;
+      const r=await unresolved(env,session);
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("verified");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTask(leaf)?.status).toBe("COMPLETED");
+      expect(env.store.listAttemptsByTask(leaf)).toHaveLength(1);
+      expect(env.store.listChildSlots(root,1).map(s=>env.store.listAttemptsByTask(s.taskId).length)).toEqual([1,0]);
+      expect(env.store.continuation.countContinuationCalls(root)).toBe(0);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+
+  it("keeps missing required evidence out of deferred reverify and retries only original normalization",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-required");
+    let withProof=false,verifyCalls=0;
+    const env=await start(tmp.dbPath,{nativeRecovery:true,deferredVerification:true,nativeRequiredEvidence:["proof"],
+      nativeRead:binding=>({outcome:"native_unresolved",binding,originalBytes:bytes,result:{conclusion:"Fixture",
+        evidence:withProof?[{id:"p",kind:"proof",source:"immutable",excerpt:"proof"}]:[]}}),
+      verify:()=>{verifyCalls++;return verified;}});
+    const http=await serve(env);
+    let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const id=await env.admit("protected-required");
+      session=await workerAt(env,http.url,id);
+      const r=await unresolved(env,session);
+      const first=await http.api(r.path+"/verify",r.request);
+      expect(first.status).toBe(202);expect(first.body.status).toBe("pending");
+      expect(first.body.outcomeReason).toBe("required_evidence_missing");
+      expect(verifyCalls).toBe(0);
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:"0".repeat(64),reason:"Apply"})).status).toBe(409);
+      await expect(env.router.reverifyAttempt(id,{attemptId:r.attemptId,expectedInputVersion:r.inputVersion})).rejects.toThrow();
+      expect(env.store.goalOwners.getDeferredVerification(r.attemptId)).toBeUndefined();
+      expect(env.store.getTask(id)?.status).toBe("VERIFYING");
+      withProof=true;
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("verified");expect(verifyCalls).toBe(1);
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTask(id)?.status).toBe("COMPLETED");
+      expect(env.store.listAttemptsByTask(id)).toHaveLength(1);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+
+  it.each(["revoke","replace-verifier","lease","deferred-revoke","no-change"] as const)("fences adopted native pending lineage on reverify (%s)",async scenario=>{
+    const tmp=createTempDbPath("axon-protected-adopted-lineage"),clock={wall:startTime,mono:0};
+    let accept=false;
+    const opts={clock,nativeRecovery:true,nativeOrdinaryContinuation:scenario!=="deferred-revoke",deferredVerification:scenario==="deferred-revoke",
+      maxCalls:0,verify:()=>accept?verified:finding};
+    let env=await start(tmp.dbPath,opts),http=await serve(env),session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const task=await env.admit("protected-adopted-lineage");
+      session=await workerAt(env,http.url,task);
+      const r=await unresolved(env,session);
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("reviewed");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      expect(env.store.getTask(task)?.status).toBe("VERIFYING");
+      if(scenario==="revoke" || scenario==="deferred-revoke")
+        env.router.revokePermission(task,{actions:["complete_task","reverify_result"],reason:"Revoke after independent review"});
+      if(scenario==="lease")clock.wall+=61_000;
+      if(scenario==="replace-verifier"){
+        await session.worker.stop();await http.server.stop();env.close();
+        env=await start(tmp.dbPath,{...opts,verifierRevision:"v2"});http=await serve(env);
+      }
+      accept=true;
+      if(scenario==="no-change"){
+        expect((await env.router.reverifyAttempt(task,{attemptId:r.attemptId,expectedInputVersion:r.inputVersion})).task.status).toBe("COMPLETED");
+      }else{
+        await expect(env.router.reverifyAttempt(task,{attemptId:r.attemptId,expectedInputVersion:r.inputVersion})).rejects.toThrow();
+        expect(env.store.getTask(task)?.status).toBe("VERIFYING");
+      }
+      expect(env.store.listAttemptsByTask(task)).toHaveLength(1);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+  it("does not let a verification-opt-out policy complete an adopted unverified protected native result",async()=>{
+    const tmp=createTempDbPath("axon-protected-native-optout");
+    const env=await start(tmp.dbPath,{nativeRecovery:true,nativePureBudget:true,nativeAffinity:true,noVerification:true,nativeCompletePolicy:true,verify:()=>finding});
+    const http=await serve(env);let session:Awaited<ReturnType<typeof workerAt>>|undefined;
+    try{
+      const id=await env.admit("protected-review-optout");
+      session=await workerAt(env,http.url,id);
+      const r=await unresolved(env,session);
+      const review=await http.api(r.path+"/verify",r.request);
+      expect(review.body.status).toBe("reviewed");
+      expect((await http.api(r.path+"/adopt",{...r.request,verifiedSha256:sha,verifiedResultSha256:review.body.verifiedResultSha256,reason:"Apply"})).body.status).toBe("adopted");
+      await waitUntil(()=>env.store.getTriggerByDedupKey(`result_trig:${r.attemptId}:v1`)?.status==="PROCESSED");
+      expect(env.store.getTask(id)?.status).toBe("VERIFYING");
+      expect(env.store.listDecisionsByTask(id)).toContainEqual(expect.objectContaining({proposedAction:"complete_task",status:"rejected"}));
+      expect(env.store.listAttemptsByTask(id)).toHaveLength(1);
+    }finally{await session?.worker.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+
+  it("preserves the strict semantic path on a legacy Worker without protected-native opt-in",async()=>{
+    const tmp=createTempDbPath("axon-native-legacy-worker");
+    const env=await start(tmp.dbPath,{nativeRecovery:true,verify:()=>verified}),http=await serve(env);
+    let worker:WorkerClient|undefined;
+    try{
+      const id=await env.admit("protected-legacy");
+      let packet:AttemptAssignMessage["packet"]|undefined,callbacks:WorkerExecutionCallbacks|undefined;
+      worker=new WorkerClient({routerUrl:http.url,workerId:"w",authToken:"test-token",autoReconnect:false,
+        adapter:{capabilities:caps,async startAttempt(p,c){packet=p;callbacks=c;return {accepted:true};}}});
+      await worker.connect();
+      await waitUntil(()=>!!packet && env.store.getTask(id)?.status==="RUNNING");
+      expect(packet!.nativeResultRecovery).toBeUndefined();
+      // A legacy executor can acquire a handle after accept, then report its strict semantic result.
+      await callbacks!.reportStarted("late-legacy-handle");
+      await callbacks!.deliverResult({inputVersion:1,conclusion:"Strict result",evidence:[],artifacts:[],unresolved:[]});
+      await waitUntil(()=>env.store.getTask(id)?.status==="COMPLETED");
+      expect(env.store.listAttemptsByTask(id)).toHaveLength(1);
+    }finally{await worker?.stop();await http.server.stop();env.close();tmp.cleanup();}
+  });
+
 });

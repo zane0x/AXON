@@ -31,15 +31,51 @@ the trusted reviewer. Do not share operator credentials with Workers.
 Only a current registered Worker WebSocket connection can first assert a native receipt; the shared HTTP bearer cannot mint one. HTTP can recognize an already committed exact immutable replay without changing state.
 
 The Router advertises `packet.nativeResultRecovery === true` only for
-an eligible ordinary execution or leaf child, and records the trusted
+an eligible execution (ordinary or protected root execution, or a task leaf), and records the trusted
 reviewer's principal/revision in the exact immutable assignment. Check this
 flag **before** selecting native-output mode. If absent, use the existing
 strict semantic result contract; the native helper returns
-`{kind:"unsupported"}` without changing state. Planning nodes, trees with
-Goal Owner/continuation/rework budget or pinned rework policies are
-intentionally not eligible: their separate review/continuation machinery
-must not be bypassed by direct recovery adoption. The bound reviewer and
-operator are administrative host identities, not executor output fields.
+`{kind:"unsupported"}` without changing state. Planning nodes and an active child plan are not Worker executions and do
+not advertise this mode. Capability-grant-bearing attempts are excluded:
+their independent authorization/evidence lifecycle remains separate. The
+bound reviewer and operator are administrative host identities, not
+executor output fields.
+
+### Protected trees (Goal Owner, continuation and bounded rework)
+
+In protected trees the Router additionally pins
+`packet.nativeResultProtectionSha256` to the admitted task and complete
+ancestor chain, immutable plan/control/slots, current authorization,
+owner/continuation executor registrations and rework policy/binding. Only
+the trusted host may register the normal independent verifier and native
+resolver. Where a Goal Owner is configured, the verifier and owner must
+match their admitted independent principal/revision; a continuation-only
+host must also register a distinct trusted continuation executor. The
+same Worker cannot be the trusted reviewer or recovery operator. A
+protected assignment requires explicit Worker capability
+`supportsProtectedNativeResultRecovery:true` and `supportsQuery:true`
+on the live registered WebSocket, durably
+exposed assignment and exact accepted execution handle. Inventory or
+HTTP reports cannot replace the handle or mint a receipt. Use the strict
+semantic contract for legacy HTTP workers, untrusted registrations, or
+unsupported configurations. Query-capable Workers can recover the
+original receipt through the existing exact-query contract; a missing
+query capability or uncertain original handle is not permission to start
+another execution.
+
+An explicitly configured `same_worker` policy (including an actual
+pinned rework attempt) is eligible when the original assignment, target
+Worker and prior attempt binding are current. No rework budget or child
+start quota is spent by resolving the already-executed attempt; an
+exhausted start/rework budget or elapsed *start* cutoff alone does not
+invalidate a delivered protected result. A changed ancestor generation,
+revocation, owner/continuation registration or review deadline does
+invalidate adoption; the receipt remains auditable and a new execution
+is not automatically scheduled. A new task version or explicit
+cancellation is the supported way to supersede an irrecoverably stale
+receipt. One recovery adoption per task/input version remains supported;
+a new semantic phase at the same version uses strict submission rather
+than another native recovery adoption.
 
 After the Router has accepted the execution (with actual external handle),
 the trusted adapter can call:
@@ -118,7 +154,7 @@ Use the protected existing recovery routes (separate credential):
    Trusted reviewer callbacks must be read-only and honor abort; a late
    callback cannot commit after claim expiry/replacement. No new execution
    is triggered.
-3. Only if verified, POST `/adopt` with the same `requestId`, expected
+3. For ordinary recovery, only if verified, POST `/adopt` with the same `requestId`, expected
    input version, receipt `verifiedSha256`, exact returned
    `verifiedResultSha256` (the normalized result digest), and an explicit
    reason. The same currently authenticated operator identity is required.
@@ -126,6 +162,40 @@ Use the protected existing recovery routes (separate credential):
    and approval constraints. Adoption never re-dispatches. A replacement
    reviewer revision, old input, wrong result digest or insufficient
    authority is not accepted.
+
+For a protected receipt, `verify` may also return `status:"reviewed"`,
+`nativeNextAction:"adopt_reviewed"` when normalization succeeded but the
+independent semantic verifier returned `needs_review` or `rejected`.
+This is **not** verification or approval. The returned
+`verifiedResultSha256` field retains its existing wire name and binds
+the exact reviewed normalized bytes, not a successful verdict. POST the
+same digest-bound adoption request to commit the reviewed semantic result
+and its actual verdict to the original Attempt. The Router enters the
+same protected semantic completion path as a normal Worker result:
+verified evidence satisfies that exact attempt, a provisional deferred
+Goal Owner verdict creates its existing durable pending record, and
+other current nonverified verdicts create the normal bounded Goal Owner
+case/continuation or child-review path. Existing approval keys, budgets,
+required evidence, parent-native terminal-proof rules and continuation
+leases remain authoritative; no new execution is implied by normalization
+or the adoption operation itself. Any later rework is solely through
+the existing independently authorized bounded policy. The existing
+`/api/v1/tasks/<taskId>/reverify` can continue an admitted deferred
+or ordinary bounded semantic review after adoption, only under the
+exact post-adoption lineage, required evidence and original current
+trusted verifier/owner/continuation bindings. A later revocation, changed
+registration or expired review lease cannot turn the prior normalized
+result into completion. Even a task normally opting out of verification
+requires independent verified proof for this protected native lineage.
+The receipt and lifecycle records commit in one transaction; startup
+replays any durable pending policy/wake, not the Worker execution.
+The original bytes and receipt remain immutable; replaying the original
+operation is idempotent even after restart.
+
+Protected normalization that omits a required evidence kind remains pending
+with `required_evidence_missing`: it cannot enter the deferred verifier or
+be adopted. Restore the required evidence from the same immutable original
+and retry the identical request, or explicitly supersede the receipt.
 
 If no evidence can be established, verification is pending/unavailable or
 rejected, never an implicit verified result. The protected `nativeNextAction`

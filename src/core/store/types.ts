@@ -358,10 +358,15 @@ export interface DeliveredResultRecovery {
   binding: DeliveredResultBinding;
   taskSnapshotSha256: string;
   nativeReviewer?: {principalId:string;revision:string};
+  /** Protected native handoff uses normal semantic result lifecycle on adoption. */
+  nativeProtectionSha256?: string;
+  nativeVerificationSnapshotSha256?: string;
+  /** Exact post-adoption semantic context for every later nonterminal review. */
+  nativeAdoptionSnapshotSha256?: string;
   nativeReviewClaim?: {id:string;expiresAtMs:number};
-  nativeNextAction?: "verify_original"|"adopt_verified"|"restore_provider_and_retry_same_request"|"cancel_or_supersede";
+  nativeNextAction?: "verify_original"|"adopt_verified"|"adopt_reviewed"|"restore_provider_and_retry_same_request"|"cancel_or_supersede";
   originalFailure: { messageId: string; error: string; at: string };
-  status: "eligible" | "pending" | "verified" | "rejected" | "stale" | "adopted";
+  status: "eligible" | "pending" | "verified" | "reviewed" | "rejected" | "stale" | "adopted";
   request?: { id: string; by: string; reason: string; at: string };
   verification?: VerificationDecision;
   result?: AttemptResultPayload;

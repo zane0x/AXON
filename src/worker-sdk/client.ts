@@ -730,6 +730,13 @@ export class WorkerClient {
           accepted:false,reason:"capability grant unavailable"};
         this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
       }
+      if(packet.nativeResultProtectionSha256 && (!this.adapter.capabilities.supportsProtectedNativeResultRecovery ||
+          !this.adapter.capabilities.supportsQuery)) {
+        const reject:WorkerToRouterMessage={messageId:genMsgId("acc"),timestamp:new Date().toISOString(),
+          type:"attempt.accept",taskId:packet.taskId,attemptId:packet.attemptId,inReplyTo:msg.messageId,
+          accepted:false,reason:"protected native recovery capability unavailable"};
+        this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
+      }
       const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion, packet.nativeResultRecovery);
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
