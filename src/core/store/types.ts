@@ -12,6 +12,7 @@ import type {
 } from "../../protocol/index.js";
 import type {
   ChildPlanLimits,
+  ChildStartReceipt,
   DecisionTriggerKind,
   DeliveredResultBinding,
   NotificationKind,
@@ -715,6 +716,15 @@ export interface Store {
   getLatestChildDispatchChoice?(taskId: string): ChildDispatchChoice | undefined;
   getChildDispatchExposure(attemptId: string): boolean | null;
   setChildDispatchExposure(attemptId: string, exposed: boolean): void;
+  /** Optional durable child-start receipt and exclusive scheduling capability. */
+  childStarts?: {
+    transaction<T>(fn: () => T): T;
+    insert(receipt: ChildStartReceipt): void;
+    get(operationId: string): ChildStartReceipt | undefined;
+    list(taskId: string): ChildStartReceipt[];
+    conflicts(resources: string[], includeUnleased?: boolean): string[];
+    clock(now: number, observe?: boolean): number;
+  };
   getChildSlot(taskId: string): ChildSlotRecord | undefined;
   listChildSlots(parentTaskId: string, parentInputVersion: number): ChildSlotRecord[];
   insertChildSlot(slot: ChildSlotRecord): void;

@@ -721,6 +721,18 @@ export class WorkerClient {
         return;
       }
 
+      if (packet.childWriteLease && (!this.adapter.capabilities.supportsChildWriteLeases ||
+          !this.adapter.capabilities.supportsQuery || packet.childWriteLease.operationId !== packet.attemptId ||
+          Date.now() >= Date.parse(packet.childWriteLease.startBefore) ||
+          packet.authScope.mode !== "write_scoped" ||
+          !packet.childWriteLease.resources.every(resource =>
+            packet.authScope.allowedResources.includes(resource) && this.adapter.capabilities.resources.includes(resource)))) {
+        const reject: WorkerToRouterMessage = {messageId:genMsgId("acc"),timestamp:new Date().toISOString(),
+          type:"attempt.accept",taskId:packet.taskId,attemptId:packet.attemptId,inReplyTo:msg.messageId,
+          accepted:false,preExecutionRejected:true,reason:"write-resource start contract unavailable"};
+        this.abortedAttempts.add(packet.attemptId);
+        this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
+      }
       if(packet.capabilityGrants?.length && (!this.adapter.capabilities.supportsCapabilityGrants ||
           packet.capabilityGrants.some(g=>Date.now()>=Date.parse(g.request.expiresAt) ||
             g.taskId!==packet.taskId || g.request.inputVersion!==packet.inputVersion || g.request.phase!==packet.phase ||

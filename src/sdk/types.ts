@@ -579,6 +579,8 @@ export interface DecisionPolicyChildView {
   /** Leaf: current result independently verified. Planning: every child satisfied. */
   satisfied: boolean;
   activeAttemptId: string | null;
+  startReceipts?: ChildStartReceipt[];
+  writeResources?: ChildWriteResources;
   inputRequestId: string | null;
   approvalPending: boolean;
   verification: {
@@ -657,6 +659,38 @@ export interface ChildTaskMetadata {
   evidenceContract?: string;
 }
 
+/** Exact canonical resource IDs, plus the latest safe assignment start time.
+ * Potentially exposed work holds the reservation until a definitive terminal
+ * outcome even after this deadline. */
+export interface ChildWriteResources {
+  resources: string[];
+  startBefore: string;
+}
+
+export interface ChildStartBudgetProof {
+  parentTaskId: string;
+  parentInputVersion: number;
+  planSha256: string;
+  limits: ChildPlanLimits;
+  startsUsed: number;
+  startsRemaining: number | null;
+  concurrencyUsed: number;
+}
+
+/** Immutable receipt of an atomic assignment reservation, not a claim that external work started. */
+export interface ChildStartReceipt {
+  operationId: string;
+  taskId: string;
+  attemptId: string;
+  inputVersion: number;
+  workerId: string;
+  assignmentId: string;
+  reservedAt: string;
+  outcome: "reserved";
+  budgets: ChildStartBudgetProof[];
+  writeLease?: ChildWriteResources;
+}
+
 export interface ChildTaskSpec {
   key: string;
   title: string;
@@ -674,6 +708,8 @@ export interface ChildTaskSpec {
   /** Planning edge only: explicitly approve review of an exhausted local start cap and one next-parent note. */
   ownerParentStopHandoff?: boolean;
   metadata?: ChildTaskMetadata;
+  /** Optional exclusive write-resource start contract (leaf only). */
+  exclusiveWriteResources?: ChildWriteResources;
   reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
   children?: ChildTaskSpec[];

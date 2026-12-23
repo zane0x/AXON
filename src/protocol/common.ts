@@ -28,6 +28,8 @@ export const WorkerCapabilitiesSchema = z.object({
   inputAckGranularity: InputAckStageSchema,
   maxConcurrency: z.number().int().positive().default(1),
   supportsCapabilityGrants: z.literal(true).optional(),
+  /** Adapter opts into child exclusive resource assignment and reliable terminal reporting. */
+  supportsChildWriteLeases: z.literal(true).optional(),
   /** Opt-in to protected native assignment/handle/query lifecycle. */
   supportsProtectedNativeResultRecovery: z.literal(true).optional(),
 });
@@ -104,6 +106,11 @@ export const TaskPacketSchema = z.object({
   deliverableSpec: DeliverableSpecSchema,
   requiredDynamicResources: DynamicResourceLabelsSchema.optional(),
   priorAttempt: PriorAttemptBindingSchema.optional(),
+  childWriteLease: z.object({
+    resources: z.array(z.string().min(1).max(128)).min(1).max(16),
+    startBefore: z.string().datetime({offset:true}),
+    operationId: z.string().min(1),
+  }).strict().optional(),
   capabilityGrants: z.array(CapabilityGrantSchema).min(1).max(16).optional(),
   nativeResultRecovery: z.literal(true).optional(),
   // Digest of immutable protected-tree authority at dispatch; never an authority claim from the Worker.

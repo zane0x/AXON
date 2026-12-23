@@ -66,6 +66,8 @@ import type {
   ChildDispatchOrderContext,
   DeliveredResultBinding,
   ChildTaskMetadata,
+  ChildStartReceipt,
+  ChildWriteResources,
   ChildTaskSpec,
   DecisionActionKind,
   DecisionPolicyChildView,
@@ -1642,7 +1644,7 @@ export class RouterService {
         const slot = this.store.getChildSlot(row.taskId);
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
-        if (assign.packet.capabilityGrants?.length || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
+        if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
         if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
@@ -1744,7 +1746,7 @@ export class RouterService {
           }
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
-          if (assign.packet.capabilityGrants?.length || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
+          if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
               this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
@@ -1797,7 +1799,7 @@ export class RouterService {
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
               !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
-          const recovered=!!assignPacket.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
+          const recovered=!!assignPacket.childWriteLease || !!assignPacket.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
           if (unexposed && !recovered) this.store.setChildDispatchExposure(att.attemptId, true);
           if (row.deliveryState === "pending" && !recovered) {
             this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
@@ -1807,7 +1809,7 @@ export class RouterService {
       });
     }
     response.pendingMessages = this.store.transaction(() => response.pendingMessages.flatMap<RouterToWorkerMessage>(msg => {
-      if (msg.type==="attempt.assign" && (msg.packet.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)))
+      if (msg.type==="attempt.assign" && (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)))
         return this.canDeliverChildAssignment(msg.packet.taskId,msg.packet) ? [msg] : [];
       if (msg.type !== "attempt.append_input") return [msg];
       const envelope = this.scopedInputEnvelope(msg,workerId);
@@ -1962,10 +1964,11 @@ export class RouterService {
 
     for (const att of activeAttempts) {
       const grantBearing=!!this.attemptGrantPacket(att);
-      const pinnedLifecycle=grantBearing || !!this.protectedNativePacket(att);
-      if(pinnedLifecycle && opts?.fromHttpSync)continue;
+      const writeLease=!!this.writeLeasePacket(att);
+      const pinnedLifecycle=grantBearing || !!this.protectedNativePacket(att) || writeLease;
+      if((grantBearing || this.protectedNativePacket(att)) && opts?.fromHttpSync)continue;
       if (this.ownerReworkUnexposed(att)) continue;
-      if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE") {
+      if (opts?.onlyNeedsReconcile && att.status !== "NEEDS_RECONCILE" && !(writeLease && att.status==="UNKNOWN")) {
         continue;
       }
       if (
@@ -1973,7 +1976,8 @@ export class RouterService {
         att.status !== "NEEDS_RECONCILE" &&
         att.status !== "RUNNING" &&
         att.status !== "WAITING_INPUT" &&
-        att.status !== "CANCEL_REQUESTED"
+        att.status !== "CANCEL_REQUESTED" &&
+        !(writeLease && att.status==="UNKNOWN")
       ) {
         continue;
       }
@@ -2113,6 +2117,9 @@ export class RouterService {
       return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"grant assignment not exposed"};
     if(msg.type==="message.ack"){
       const row=this.store.getMessage(msg.targetMessageId);
+      if (row?.msgType==="attempt.assign" && row.attemptId && this.writeLeasePacket(this.store.getAttempt(row.attemptId)))
+        return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
+          stage:"rejected",detail:"write lease needs exact acceptance or query receipt"};
       if(row?.attemptId && this.attemptGrantPacket(this.store.getAttempt(row.attemptId)))
         return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,
           stage:"rejected",detail:"grant lifecycle requires exact accept, query or cancel receipt"};
@@ -2264,7 +2271,7 @@ export class RouterService {
             detail: "attempt belongs to another worker",
           };
         }
-        const grantError=this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
+        const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
         if(grantError){
           if(!(msg.type==="attempt.status" && msg.kind==="heartbeat"))
             this.insertInboundMessageTx(workerId,att.taskId,attemptId,msg,"rejected",grantError,now);
@@ -2913,6 +2920,10 @@ export class RouterService {
     ) {
       return;
     }
+    if (this.writeLeasePacket(att) && !msg.accepted && !msg.preExecutionRejected) {
+      this.markAttemptUnknownTx(att, "write-resource handoff rejection was not a definitive no-start proof", now);
+      return;
+    }
     if (msg.accepted) {
       this.store.updateAttempt(att.attemptId, {
         status: "RUNNING",
@@ -3317,6 +3328,10 @@ export class RouterService {
     }
 
     if (!msg.found) {
+      if (this.writeLeasePacket(att) && this.store.getChildDispatchExposure(att.attemptId) === true) {
+        this.markAttemptUnknownTx(att,"write-resource execution outcome remains unconfirmed",now);
+        return;
+      }
       // Worker reliably supports query and confirmed it does NOT have this execution.
       if (att.status === "CANCEL_REQUESTED") {
         const outboundForWorker = this.store.listPendingOutboundMessages(att.workerId);
@@ -3397,6 +3412,11 @@ export class RouterService {
       return;
     }
 
+    // A leased exact pending query may establish the original execution
+    // handle when acceptance was lost. Never use unsolicited inventory.
+    if (this.writeLeasePacket(att) && !att.executionHandle) {
+      this.store.updateAttempt(att.attemptId,{executionHandle:msg.executionHandle!,acceptedInputVersion:att.dispatchedInputVersion,updatedAt:now});
+    }
     // Found! Mark any pending attempt.assign outbound message as processed
     this.markOutboundAssignProcessedTx(att.workerId, att.attemptId, now);
     const handle = msg.executionHandle ?? att.executionHandle;
@@ -3488,6 +3508,10 @@ export class RouterService {
         );
         break;
       case "completed":
+        if (this.writeLeasePacket(att)) {
+          this.markAttemptUnknownTx(att,"write-resource completion requires original terminal result",now);
+          break;
+        }
         // Completed without inline result: mark VERIFYING and await result or manual review
         this.store.updateAttempt(att.attemptId, {
           status: "COMPLETED",
@@ -3750,7 +3774,7 @@ export class RouterService {
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
-      const grantError=this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
+      const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
       if(grantError){
         this.insertInboundMessageTx(workerId,task.taskId,att.attemptId,msg,"rejected",grantError,now);
         return {ack:ack("rejected",grantError)};
@@ -3789,6 +3813,9 @@ export class RouterService {
           : this.grantResultDecision(task,att,payload,verdict,verifier);
         this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
         if (query) {
+          if (this.writeLeasePacket(att) && !att.executionHandle) {
+            this.store.updateAttempt(att.attemptId,{executionHandle:query.executionHandle!,acceptedInputVersion:att.dispatchedInputVersion,updatedAt:now});
+          }
           settleQueryTx();
           this.markOutboundAssignProcessedTx(workerId, att.attemptId, now);
         }
@@ -4348,7 +4375,7 @@ export class RouterService {
   }
 
   private scopedInputChildCurrent(binding: ScopedGoalInputAuthority, task: TaskRecord): boolean {
-    if(this.attemptGrantPacket(this.store.getAttempt(binding.attemptId)))return false;
+    if(this.attemptGrantPacket(this.store.getAttempt(binding.attemptId)) || this.writeLeasePacket(this.store.getAttempt(binding.attemptId)))return false;
     if (this.isPlanningNode(task.taskId) || this.store.getChildPlan(task.taskId,task.inputVersion)) return false;
     const slot = this.store.getChildSlot(task.taskId);
     if (!slot) return binding.child === undefined;
@@ -4878,7 +4905,9 @@ export class RouterService {
         [task,...chain.map(s=>this.store.getTask(s.parentTaskId))].some(node=>!node || this.capabilityRecords(node.taskId,node.inputVersion).length) ||
         this.store.getAdoptedDeliveredResultRecovery?.(task.taskId,task.inputVersion)) return false;
     const slot=this.store.getChildSlot(task.taskId);
-    if(slot && !this.childParentIsCurrent(slot))return false;
+    // Native recovery is a separate specialized lifecycle. A leased write
+    // must retain exact semantic terminal evidence; don't mix contracts.
+    if(slot && (this.childWriteResources(slot) || !this.childParentIsCurrent(slot)))return false;
     const protectedTree=this.nativeProtectedTree(task);
     return !!this.store.insertDeliveredResultRecovery && !!this.store.getDeliveredResultRecovery &&
       !!this.store.updateDeliveredResultRecovery && !!this.store.getAdoptedDeliveredResultRecovery &&
@@ -5306,6 +5335,21 @@ export class RouterService {
   /**
    * Recover an UNKNOWN or NEEDS_RECONCILE attempt using credible external evidence.
    */
+  private assertChildWriteReconcile(taskId:string, att:AttemptRecord, req:ReconcileAttemptRequest):void {
+    if (!this.writeLeasePacket(att)) return;
+    const task=this.store.getTask(taskId);
+    if (!task || task.activeAttemptId!==att.attemptId || task.inputVersion!==att.dispatchedInputVersion ||
+        req.expectedInputVersion!==att.dispatchedInputVersion || !req.detail?.trim() || att.taskId!==taskId ||
+        this.store.getChildDispatchExposure(att.attemptId)!==true ||
+        !["UNKNOWN","NEEDS_RECONCILE","DISPATCHING","CANCEL_REQUESTED"].includes(att.status) ||
+        (att.status==="CANCEL_REQUESTED" && req.outcome!=="cancelled") ||
+        (att.executionHandle!==null && req.executionHandle!==att.executionHandle) ||
+        ((req.outcome==="running" || req.outcome==="completed") && !req.executionHandle?.trim()) ||
+        (req.outcome==="completed" && req.result?.inputVersion!==att.dispatchedInputVersion)) {
+      throw new RouterConflictError("write-lease reconciliation requires exact current attempt/input, handle and operator evidence");
+    }
+  }
+
   async reconcileAttemptWithEvidence(
     taskId: string,
     req: ReconcileAttemptRequest,
@@ -5330,6 +5374,7 @@ export class RouterService {
       );
     }
 
+    this.assertChildWriteReconcile(taskId,existing,req);
     if (req.outcome === "completed") {
       if (!req.result) {
         throw new RouterConflictError(
@@ -5351,6 +5396,10 @@ export class RouterService {
         if (replay?.stage === "duplicate") return false;
         if (replay) throw new RouterConflictError(replay.detail);
         evaluated?.assertBeforeDeadline();
+        this.assertChildWriteReconcile(taskId,currentAttempt,req);
+        if (this.writeLeasePacket(currentAttempt) && !currentAttempt.executionHandle) {
+          this.store.updateAttempt(currentAttempt.attemptId,{executionHandle:req.executionHandle!,acceptedInputVersion:currentAttempt.dispatchedInputVersion,updatedAt:now});
+        }
         const freed = this.applyResultAndCheckWorkerSlotTx(taskId, req.attemptId, req.result!, decision, now);
         this.captureDeferredGoalTx(currentTask, req.attemptId, decision, authority);
         return freed;
@@ -5361,8 +5410,11 @@ export class RouterService {
     }
 
     this.store.transaction(() => {
+      const current=this.store.getAttempt(req.attemptId)!;
+      this.assertChildWriteReconcile(taskId,current,req);
       if (req.outcome === "running") {
         this.store.updateAttempt(req.attemptId, {
+          ...(this.writeLeasePacket(current) ? {acceptedInputVersion:current.dispatchedInputVersion} : {}),
           status: "RUNNING",
           executionHandle: req.executionHandle ?? existing.executionHandle,
           lastHeartbeatAt: now,
@@ -6182,6 +6234,9 @@ export class RouterService {
     const effectiveOwners = new Map<string, GoalOwnerRecord>();
     const validateLevel = (nodes: NormalizedChildTaskSpec[], ceiling: ChildPlanLimits, parentOwner?: GoalOwnerRecord) => {
       for (const node of nodes) {
+        if (node.exclusiveWriteResources && (!this.store.childStarts || !this.store.dispatchRecovery)) {
+          throw new Error("exclusive write-resource scheduling requires durable child-start receipts");
+        }
         const before = node.ownerReviewBefore;
         if (before && (!parentOwner || Date.parse(before) > Date.parse(parentOwner.reviewBefore))) {
           throw new Error("child may only tighten the inherited goal-owner review deadline");
@@ -6449,9 +6504,111 @@ export class RouterService {
     };
   }
 
+  private childWriteResources(slot: ChildSlotRecord): ChildWriteResources | undefined {
+    const plan = this.store.getChildPlan(slot.parentTaskId, slot.parentInputVersion);
+    return safeParseJson<NormalizedChildTaskSpec[]>(plan?.specJson, [])
+      .find(child => child.key === slot.childKey)?.exclusiveWriteResources;
+  }
+
+  private childWriteBlockers(slot: ChildSlotRecord): string[] {
+    const lease = this.childWriteResources(slot);
+    const store = this.store.childStarts;
+    const task = this.store.getTask(slot.taskId);
+    const scope = safeParseJson<z.infer<typeof AuthScopeSchema> | null>(task?.authScopeJson, null);
+    if (!lease) return store && scope?.mode === "write_scoped"
+      ? store.conflicts(scope.allowedResources).map(resource=>`write_resource_conflict:${resource}`) : [];
+    if (!store) return ["write_resource_store_unavailable"];
+    if (scope?.mode !== "write_scoped" || lease.resources.some(resource => !scope.allowedResources.includes(resource)))
+      return ["write_resource_authorization_changed"];
+    if (store.clock(this.nowFn().getTime()) >= Date.parse(this.childPlanStartBefore(slot)!)) return ["write_resource_start_window_closed"];
+    return store.conflicts(lease.resources,true).map(resource=>`write_resource_conflict:${resource}`);
+  }
+
+  private effectiveChildWriteLease(slot: ChildSlotRecord): ChildWriteResources | undefined {
+    const declaration = this.childWriteResources(slot);
+    return declaration && {resources: declaration.resources, startBefore: this.childPlanStartBefore(slot)!};
+  }
+
+  private childStartProof(slot: ChildSlotRecord, attempt: AttemptRecord, assignmentId: string, now: string): ChildStartReceipt {
+    const writeLease = this.effectiveChildWriteLease(slot);
+    return {
+      operationId: attempt.attemptId, attemptId: attempt.attemptId, assignmentId,
+      taskId: attempt.taskId, inputVersion: attempt.dispatchedInputVersion, workerId: attempt.workerId,
+      reservedAt: now, outcome: "reserved",
+      budgets: this.childSlotChain(slot.taskId).map(link => {
+        const {limits, startsUsed, startsRemaining, concurrencyUsed} = this.childPlanCapacity(link.parentTaskId, link.parentInputVersion);
+        const plan = this.store.getChildPlan(link.parentTaskId, link.parentInputVersion)!;
+        return {parentTaskId: link.parentTaskId, parentInputVersion: link.parentInputVersion,
+          planSha256: this.childPlanSha256(link.parentTaskId, link.parentInputVersion, plan.specJson),
+          limits, startsUsed, startsRemaining, concurrencyUsed};
+      }),
+      ...(writeLease ? {writeLease} : {}),
+    };
+  }
+
+  childStartOutcome(taskId: string, inputVersion: number, operationId: string) {
+    return this.store.transaction(() => {
+      const receipt = this.store.childStarts?.get(operationId);
+      if (!receipt || receipt.taskId !== taskId) throw new RouterNotFoundError("child start operation not found");
+      if (receipt.inputVersion !== inputVersion) throw new RouterConflictError("child start input version mismatch");
+      const attempt = this.store.getAttempt(receipt.attemptId)!;
+      return {receipt, state: {status: attempt.status, exposed: this.store.getChildDispatchExposure(attempt.attemptId)}};
+    });
+  }
+
+  private writeLeasePacket(attempt: AttemptRecord | undefined): TaskPacket["childWriteLease"] {
+    return safeParseJson<TaskPacket | null>(attempt?.packetJson, null)?.childWriteLease;
+  }
+
+  private childWriteLifecycleError(att: AttemptRecord, msg: WorkerToRouterMessage): string | undefined {
+    const lease = this.writeLeasePacket(att);
+    if (!lease) return;
+    const task = this.store.getTask(att.taskId);
+    const receipt = this.store.childStarts?.get(att.attemptId);
+    if (!task || task.activeAttemptId!==att.attemptId || task.inputVersion!==att.dispatchedInputVersion ||
+        receipt?.taskId!==att.taskId || receipt.inputVersion!==att.dispatchedInputVersion ||
+        ("taskId" in msg && msg.taskId !== att.taskId) || this.store.getChildDispatchExposure(att.attemptId) !== true ||
+        ["COMPLETED","FAILED","CANCELLED"].includes(att.status))
+      return "write lease is not current for this execution";
+    if (msg.type === "attempt.accept") {
+      const row = this.store.getMessage(msg.inReplyTo);
+      if (task.activeAttemptId !== att.attemptId || task.inputVersion !== att.dispatchedInputVersion ||
+          att.acceptedInputVersion !== 0 || att.executionHandle !== null ||
+          (!["DISPATCHING","NEEDS_RECONCILE"].includes(att.status) && !(att.status==="UNKNOWN" && msg.accepted)) ||
+          row?.workerId !== att.workerId || row.attemptId !== att.attemptId || row.taskId!==att.taskId ||
+          row.direction !== "outbound" || row.msgType !== "attempt.assign" || row.messageId!==receipt.assignmentId ||
+          !isDeepStrictEqual(safeParseJson<AttemptAssignMessage|null>(row.payloadJson,null)?.packet,safeParseJson(att.packetJson,null)) ||
+          !["pending","sent"].includes(row.deliveryState) ||
+          (msg.accepted ? !msg.executionHandle?.trim() : msg.executionHandle!==undefined)) return "write lease acceptance requires exact assignment";
+    } else if (msg.type === "attempt.query_response") {
+      const row = this.store.getMessage(msg.inReplyTo);
+      const request=safeParseJson<AttemptQueryMessage|null>(row?.payloadJson,null);
+      const canLearnHandle = att.executionHandle===null && att.acceptedInputVersion===0 &&
+        ["DISPATCHING","NEEDS_RECONCILE","UNKNOWN","CANCEL_REQUESTED"].includes(att.status) &&
+        request?.executionHandle===undefined;
+      if (!this.isCurrentAttemptQuery(att.workerId,msg) || row?.taskId!==att.taskId ||
+          request?.taskId!==att.taskId || request.attemptId!==att.attemptId || !msg.querySupported ||
+          (msg.found && (!msg.executionHandle?.trim() || msg.inputVersion!==att.dispatchedInputVersion ||
+            (!canLearnHandle && (msg.executionHandle!==att.executionHandle || att.acceptedInputVersion!==att.dispatchedInputVersion)))) ||
+          (msg.result && (!msg.found || msg.state!=="completed" || !msg.resultMessageId ||
+            msg.result.inputVersion!==att.dispatchedInputVersion)))
+        return "write lease query must bind the original execution";
+    } else if (msg.type === "attempt.cancel_ack") {
+      const row = this.store.getMessage(msg.inReplyTo);
+      if (row?.workerId !== att.workerId || row.attemptId !== att.attemptId || row.direction !== "outbound" ||
+          row.msgType !== "attempt.cancel" || att.status !== "CANCEL_REQUESTED")
+        return "write lease cancellation requires exact pending cancel";
+    } else if (task.activeAttemptId !== att.attemptId || task.inputVersion !== att.dispatchedInputVersion ||
+        !att.executionHandle || att.acceptedInputVersion !== att.dispatchedInputVersion ||
+        ("executionHandle" in msg && msg.executionHandle !== undefined && msg.executionHandle !== att.executionHandle)) {
+      return "write lease report must bind current execution and input";
+    }
+    if (msg.type === "attempt.result" && msg.inputVersion !== att.dispatchedInputVersion) return "write lease result input mismatch";
+  }
+
   private childPlanStartBefore(slot: ChildSlotRecord): string | undefined {
     // The earliest cutoff on any ancestor plan binds the leaf.
-    let earliest: string | undefined;
+    let earliest: string | undefined = this.childWriteResources(slot)?.startBefore;
     for (const link of this.childSlotChain(slot.taskId)) {
       const startBefore = this.store.getChildPlanControl(link.parentTaskId, link.parentInputVersion)?.limits.startBefore;
       if (startBefore && (!earliest || Date.parse(startBefore) < Date.parse(earliest))) earliest = startBefore;
@@ -6464,7 +6621,7 @@ export class RouterService {
   }
 
   private childPlanNewDispatchBlockers(slot: ChildSlotRecord): string[] {
-    const blockers = new Set<string>();
+    const blockers = new Set<string>(this.childWriteBlockers(slot));
     for (const link of this.childSlotChain(slot.taskId)) {
       const control = this.store.getChildPlanControl(link.parentTaskId, link.parentInputVersion);
       if (!control) continue;
@@ -6558,6 +6715,19 @@ export class RouterService {
     const task = this.store.getTask(taskId);
     if(packet){
       const att=this.store.getAttempt(packet.attemptId);
+      if (packet.childWriteLease || this.writeLeasePacket(att)) {
+        const receipt = this.store.childStarts?.get(packet.attemptId);
+        const slot = task && this.store.getChildSlot(taskId);
+        if (!att || !task || !slot || !receipt?.writeLease ||
+            att.status !== "DISPATCHING" || task.status !== "DISPATCHING" || task.activeAttemptId !== att.attemptId ||
+            task.inputVersion !== packet.inputVersion || att.taskId !== taskId ||
+            !isDeepStrictEqual(packet,safeParseJson(att.packetJson,null)) ||
+            !isDeepStrictEqual(receipt.writeLease.resources,this.childWriteResources(slot)?.resources) ||
+            !isDeepStrictEqual(packet.childWriteLease,{...receipt.writeLease,operationId:receipt.operationId}) ||
+            !isDeepStrictEqual(packet.authScope,safeParseJson(task.authScopeJson,null)) ||
+            (this.store.childStarts?.clock(this.nowFn().getTime()) ?? Infinity) >= Math.min(
+              Date.parse(receipt.writeLease.startBefore), Date.parse(this.childPlanStartBefore(slot)!))) return false;
+      }
       if(packet.nativeResultProtectionSha256 || this.protectedNativePacket(att)){
         if(!att || !task || att.status!=="DISPATCHING" || task.activeAttemptId!==att.attemptId ||
             !isDeepStrictEqual(safeParseJson(att.packetJson,null),packet) ||
@@ -6645,7 +6815,7 @@ export class RouterService {
       ...this.childReviewPermissionBlockers(task, parent, source),
       ...(this.describeReworkBudget(task)?.blockers ?? []),
       // Concurrency is a queue condition, whereas an exhausted start budget cannot be exceeded.
-      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit" && !reason.startsWith("write_resource_conflict:")),
     ])];
   }
 
@@ -6822,6 +6992,8 @@ export class RouterService {
         taskId: child.taskId, key: child.childKey, kind, path: this.childNodePath(child.taskId),
         parentTaskId: child.parentTaskId, parentInputVersion: child.parentInputVersion,
         metadata: this.childMetadata(task),
+        ...(this.childWriteResources(child) ? {writeResources:this.childWriteResources(child)} : {}),
+        ...(this.store.childStarts ? {startReceipts:this.store.childStarts.list(task.taskId)} : {}),
         ...(reworkPolicy ? { reworkPolicy } : {}),
         ...(reworkBinding ? { reworkBinding } : {}),
         ...(reworkBudget ? { reworkBudget } : {}),
@@ -6891,6 +7063,8 @@ export class RouterService {
       status: task.status, inputVersion: task.inputVersion,
       dependsOn: this.parseDependencyBindings(slot).map((binding) => binding.ref),
       metadata: this.childMetadata(task),
+      ...(this.childWriteResources(slot) ? {writeResources:this.childWriteResources(slot)} : {}),
+      ...(this.store.childStarts ? {startReceipts:this.store.childStarts.list(task.taskId)} : {}),
       satisfied,
       blockers: satisfied ? [] : [
         ...this.childBlockers(task, slot),
@@ -7024,6 +7198,23 @@ export class RouterService {
 
   private retireExpiredChildReservationsTx(now: string): void {
     const stamp = Date.parse(now);
+    // Only definitely unexposed work can expire without evidence of settlement.
+    for (const att of this.store.listAttemptsByStatuses(["DISPATCHING"])) {
+      const lease = this.writeLeasePacket(att);
+      const slot = this.store.getChildSlot(att.taskId);
+      const liveCutoff = slot && this.childPlanStartBefore(slot);
+      if (!lease || this.store.getChildDispatchExposure(att.attemptId) !== false ||
+          (this.store.childStarts?.clock(stamp) ?? Infinity) < Math.min(Date.parse(lease.startBefore),
+            liveCutoff ? Date.parse(liveCutoff) : Infinity)) continue;
+      const task = this.store.getTask(att.taskId);
+      if (!task || task.activeAttemptId !== att.attemptId) continue;
+      this.store.updateAttempt(att.attemptId,{status:"CANCELLED", error:"write_resource_start_window_closed", updatedAt:now});
+      for (const row of this.store.listPendingOutboundMessages(att.workerId)) {
+        if (row.msgType==="attempt.assign" && row.attemptId===att.attemptId)
+          this.store.updateMessageDelivery(row.messageId,"rejected","write_resource_start_window_closed",now);
+      }
+      this.store.updateTask(task.taskId,{status:"OPEN",activeAttemptId:null,updatedAt:now});
+    }
     for (const plan of this.store.listActiveChildPlans()) {
       const control = this.store.getChildPlanControl(plan.parentTaskId, plan.parentInputVersion);
       if (!this.childStartWindowClosed(control?.limits.startBefore, stamp)) continue;
@@ -7136,7 +7327,8 @@ export class RouterService {
       assignMsg: AttemptAssignMessage;
     }> = [];
 
-    this.store.transaction(() => {
+    this.store.childStarts?.clock(Date.parse(now), true);
+    const reserve = () => {
       this.retireInvalidGrantReservationsTx(now);
       this.retireInvalidProtectedNativeReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
@@ -7244,6 +7436,7 @@ export class RouterService {
         }
 
         const attemptId = grants[0]?.grant.request.attemptId ?? newId("att");
+        const writeLease = slot && this.effectiveChildWriteLease(slot);
         if(grants.length && this.store.getAttempt(attemptId)) continue;
         const dispatchContext = safeParseJson<Record<string, unknown>>(task.contextJson, {});
         if (this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice) {
@@ -7276,6 +7469,7 @@ export class RouterService {
           deliverableSpec: safeParseJson(task.deliverableSpecJson, {}),
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
           ...(grants.length ? {capabilityGrants:grants.map(r=>r.grant)} : {}),
+          ...(writeLease ? {childWriteLease: {...writeLease,operationId:attemptId}} : {}),
           ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task,chosen.workerId) && (!this.nativeProtectedTree(task) || this.isProtectedNativeConnectionActive(chosen.workerId)) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!, ...(this.nativeProtectedTree(task) ? {nativeResultProtectionSha256:this.nativeProtectionSnapshot(task)} : {})} : {}),
           ...(binding?.mode === "pinned"
             ? {
@@ -7318,16 +7512,20 @@ export class RouterService {
 
         const control = slot && this.store.getChildPlanControl(slot.parentTaskId, slot.parentInputVersion);
         // Use the live clock inside the final reservation transaction, not an earlier policy or queue snapshot.
+        if (slot && (this.childPlanNewDispatchBlockers(slot).length || this.childBlockers(task,slot).length)) continue;
         if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
         for(const r of grants) this.store.capabilityGrants!.bind(r.grant.request.grantId,{attemptId,workerId:chosen.workerId,boundAt:now});
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (packet.nativeResultProtectionSha256 || grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
+        if (writeLease || packet.nativeResultProtectionSha256 || grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
             requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
             (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
           this.store.recordChildDispatch(attemptId);
+        }
+        if (slot && this.store.childStarts) {
+          this.store.childStarts.insert(this.childStartProof(slot,attempt,assignMsg.messageId,now));
         }
         this.store.updateTask(task.taskId, {
           status: "DISPATCHING",
@@ -7350,7 +7548,9 @@ export class RouterService {
           assignMsg,
         });
       }
-    });
+    };
+    if (this.store.childStarts) this.store.childStarts.transaction(reserve);
+    else this.store.transaction(reserve);
 
     for (const queued of unexposed) this.trySendOutbound(queued.workerId, queued.message);
     for (const item of dispatched) {
@@ -7365,6 +7565,7 @@ export class RouterService {
    */
   async tickSupervisor(): Promise<void> {
     const nowDate = this.nowFn();
+    this.store.childStarts?.clock(nowDate.getTime(),true);
     const nowMs = nowDate.getTime();
     const now = nowDate.toISOString();
     const queriesToSend: Array<{ workerId: string; msg: AttemptQueryMessage }> =
@@ -7573,13 +7774,13 @@ export class RouterService {
   private protectedDispatchAssignment(msg:RouterToWorkerMessage): boolean {
     const gate=this.store.dispatchRecovery;
     if (!gate || msg.type!=="attempt.assign") return false;
-    if (msg.packet.capabilityGrants?.length || msg.packet.nativeResultProtectionSha256 || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
+    if (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || msg.packet.nativeResultProtectionSha256 || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
     const row=this.store.getMessage(msg.messageId);
     // A mismatched claimed task/version cannot declassify a protected
     // reservation identified by the original attempt or assignment ID.
     return [this.store.getAttempt(msg.packet.attemptId),
       row?.attemptId ? this.store.getAttempt(row.attemptId) : undefined].some(attempt=>
-        !!attempt && (!!this.attemptGrantPacket(attempt)?.length || !!this.protectedNativePacket(attempt) || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
+        !!attempt && (!!this.writeLeasePacket(attempt) || !!this.attemptGrantPacket(attempt)?.length || !!this.protectedNativePacket(attempt) || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
   }
 
   /** Trusted transport calls this at actual egress, including HTTP catch-up.
@@ -7603,12 +7804,15 @@ export class RouterService {
         isDeepStrictEqual(safeParseJson(row.payloadJson,null),msg) &&
         this.canDeliverChildAssignment(msg.packet.taskId,msg.packet);
     };
+    if (messages.some(msg => msg.type==="attempt.assign" && !!msg.packet.childWriteLease))
+      this.store.childStarts?.clock(this.nowFn().getTime(),true);
     const current=gate.transaction(()=>messages.filter(msg=>{
       if (!protectedAssign(msg)) return true;
       if (!exactAssignment(msg)) return false;
       const exposure=this.store.getChildDispatchExposure(msg.packet.attemptId);
       if (exposure===null) return false; // a protected reservation must be durable
       if(msg.packet.capabilityGrants?.length && (!this.isGrantConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
+      if(msg.packet.childWriteLease && exposure && !this.grantEgress.has(msg.messageId)) return false;
       if(msg.packet.nativeResultProtectionSha256 && (!this.isProtectedNativeConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
       if (!exposure) {
         if (!this.workerCanExposeChildDispatch(this.store.getAttempt(msg.packet.attemptId)!.workerId,msg.packet.taskId)) return false;
@@ -7641,7 +7845,7 @@ export class RouterService {
           this.grantExecutionGates(task);
       });
       const claimed=final.filter((msg):msg is AttemptAssignMessage=>msg.type==="attempt.assign" &&
-        (!!msg.packet.capabilityGrants?.length || !!msg.packet.nativeResultProtectionSha256) && !this.grantEgress.has(msg.messageId));
+        (!!msg.packet.childWriteLease || !!msg.packet.capabilityGrants?.length || !!msg.packet.nativeResultProtectionSha256) && !this.grantEgress.has(msg.messageId));
       for(const msg of claimed)this.grantEgress.add(msg.messageId);
       try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
     });
@@ -7668,6 +7872,7 @@ export class RouterService {
             !this.dynamicDispatchAuthorized(task) || !this.workerHasDynamicResources(workerId, required)) return false;
       }
     }
+    if (msg.type==="attempt.assign" && msg.packet.childWriteLease && !this.isConnectionActive(workerId)) return false;
     if (msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg)) {
       return this.withProtectedDispatchEgress([msg],workerId,current=>{
         if (!current.length) return false;
@@ -9141,6 +9346,10 @@ export class RouterService {
     for (const res of requiredResources) {
       if (!caps.resources.includes(res)) return false;
     }
+    const slot = this.store.getChildSlot(task.taskId);
+    const lease = slot && this.childWriteResources(slot);
+    if (lease && (!caps.supportsChildWriteLeases || !caps.supportsQuery ||
+        !lease.resources.every(resource=>caps.resources.includes(resource)))) return false;
     if (requiredCaps.supportsAppendInput && !caps.supportsAppendInput)
       return false;
     if (requiredCaps.supportsQuery && !caps.supportsQuery) return false;
@@ -9673,7 +9882,7 @@ export class RouterService {
     const reviewBlockers = ownerChild ? [
       ...this.childBlockers(task, slot),
       ...this.childReviewPermissionBlockers(task, this.store.getTask(slot.parentTaskId)!),
-      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit"),
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit" && !reason.startsWith("write_resource_conflict:")),
     ] : reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
     if (reviewBlockers.includes("start_budget_exhausted")) return "continuation_budget_exhausted";
     if (context.task.pendingApproval || context.task.revokedActions.some((a) => a === "dispatch_phase" || a === "rework") ||
