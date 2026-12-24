@@ -1,6 +1,7 @@
 import type { CapabilityGrant, CapabilityGrantRevoke } from "../../protocol/index.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputStore } from "../router/conversation-input.js";
+import type { EventTriageStore } from "../router/event-triage.js";
 import type {
   AttemptResultPayload,
   AuthScope,
@@ -640,6 +641,7 @@ export interface Store {
   /** Optional atomic, private no-start rejection recovery; absent capability fails closed. */
   readonly dispatchRecovery?: DispatchRecoveryStore;
   readonly scopedInputs?: ScopedInputStore;
+  readonly eventTriage?: EventTriageStore;
   readonly machineResults?: MachineResultJournal;
   readonly continuation?: ContinuationStore;
   readonly goalOwners?: GoalOwnerStore;

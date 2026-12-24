@@ -2,6 +2,14 @@ import type { CapabilityGrantStore } from "./types.js";
 import type { DispatchRecoveryStore, DispatchNoStartProof } from "./types.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
+import type {
+  EventTriageCycleRecord,
+  EventTriageEvidenceRecord,
+  EventTriageKeyCounters,
+  EventTriageLeaseRecord,
+  EventTriageReceiptRecord,
+  EventTriageStore,
+} from "../router/event-triage.js";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -497,6 +505,106 @@ CREATE TABLE IF NOT EXISTS continuation_progress (
 CREATE INDEX IF NOT EXISTS idx_continuation_calls_budget ON continuation_calls(root_task_id);
 CREATE INDEX IF NOT EXISTS idx_continuation_calls_expiry ON continuation_calls(state, expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_continuation_calls_snapshot ON continuation_calls(task_id, attempt_id, input_version, snapshot_sha256, state);
+
+CREATE TABLE IF NOT EXISTS event_triage_clock (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  highwater_ms REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_triage_keys (
+  scope_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  last_cycle INTEGER NOT NULL DEFAULT 0,
+  last_fencing_token INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_id, fingerprint)
+);
+
+CREATE TABLE IF NOT EXISTS event_triage_cycles (
+  cycle_id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE CASCADE,
+  cycle_number INTEGER NOT NULL,
+  active INTEGER NOT NULL CHECK (active IN (0, 1)),
+  initial_revision_json TEXT,
+  latest_revision_json TEXT,
+  evidence_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT,
+  closed_status TEXT,
+  UNIQUE (scope_id, fingerprint, cycle_number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_triage_one_active
+  ON event_triage_cycles(scope_id, fingerprint) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_event_triage_cycles_lookup
+  ON event_triage_cycles(scope_id, fingerprint, cycle_number DESC);
+
+CREATE TABLE IF NOT EXISTS event_triage_evidence (
+  evidence_id TEXT PRIMARY KEY,
+  cycle_id TEXT NOT NULL REFERENCES event_triage_cycles(cycle_id) ON DELETE CASCADE,
+  scope_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  dedup_key TEXT,
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  summary TEXT,
+  revision_json TEXT,
+  payload_sha256 TEXT NOT NULL,
+  fencing_token INTEGER,
+  holder_id TEXT,
+  recorded_at TEXT NOT NULL,
+  UNIQUE (scope_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_event_triage_evidence_cycle
+  ON event_triage_evidence(cycle_id, recorded_at ASC);
+
+CREATE TABLE IF NOT EXISTS event_triage_receipts (
+  scope_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  dedup_key TEXT,
+  fingerprint TEXT NOT NULL,
+  request_sha256 TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('created', 'adopted')),
+  cycle_id TEXT NOT NULL,
+  cycle_number INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  fencing_token INTEGER,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (scope_id, event_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_triage_receipts_dedup
+  ON event_triage_receipts(scope_id, dedup_key) WHERE dedup_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_event_triage_receipts_scope
+  ON event_triage_receipts(scope_id);
+
+CREATE TABLE IF NOT EXISTS event_triage_leases (
+  cycle_id TEXT PRIMARY KEY REFERENCES event_triage_cycles(cycle_id) ON DELETE CASCADE,
+  scope_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE CASCADE,
+  fencing_token INTEGER NOT NULL,
+  holder_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active', 'released', 'closed')),
+  acquired_at TEXT NOT NULL,
+  renewed_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  expires_at_ms REAL NOT NULL,
+  in_flight_op_id TEXT,
+  in_flight_op_state TEXT,
+  in_flight_attempt_id TEXT,
+  in_flight_op_detail TEXT,
+  last_queried_op_id TEXT,
+  last_queried_outcome TEXT,
+  last_queried_at TEXT,
+  updated_at TEXT NOT NULL
+);
 `;
 
 const continuationColumns = `trigger_id AS triggerId, task_id AS taskId, root_task_id AS rootTaskId,
@@ -990,11 +1098,338 @@ export class SqliteStore implements Store {
       }
     }
     if (sets.length === 0) return;
-    values.push(taskId);
-    this.db
-      .prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE task_id = ?`)
-      .run(...values);
+    const hasStatusPatch = "status" in patch && patch.status !== undefined;
+    const isTerminalStatus =
+      patch.status === "COMPLETED" ||
+      patch.status === "FAILED" ||
+      patch.status === "CANCELLED";
+    this.db.transaction(() => {
+      if (hasStatusPatch && !isTerminalStatus) {
+        const closed = this.db
+          .prepare("SELECT 1 FROM event_triage_cycles WHERE task_id = ? AND active = 0 LIMIT 1")
+          .get(taskId);
+        if (closed) {
+          throw new Error(`cannot transition closed event triage task '${taskId}' to '${patch.status}'`);
+        }
+      }
+      this.db
+        .prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE task_id = ?`)
+        .run(...values, taskId);
+      if (hasStatusPatch && isTerminalStatus) {
+        const closedAt = patch.updatedAt ?? new Date().toISOString();
+        this.db
+          .prepare(
+            `UPDATE event_triage_cycles
+             SET active = 0, closed_at = ?, closed_status = ?, updated_at = ?
+             WHERE task_id = ? AND active = 1`,
+          )
+          .run(closedAt, patch.status, closedAt, taskId);
+        this.db
+          .prepare(
+            `UPDATE event_triage_leases
+             SET state = 'closed', updated_at = ?
+             WHERE task_id = ? AND state != 'closed'`,
+          )
+          .run(closedAt, taskId);
+      }
+    })();
   }
+
+  readonly eventTriage: EventTriageStore = {
+    writeTransaction: <T>(fn: () => T): T => this.db.transaction(fn).immediate(),
+    clock: (nowMs: number, observe: boolean): number => {
+      if (observe) {
+        this.db
+          .prepare(
+            `INSERT INTO event_triage_clock (singleton, highwater_ms) VALUES (1, ?)
+             ON CONFLICT(singleton) DO UPDATE SET highwater_ms = max(highwater_ms, excluded.highwater_ms)`,
+          )
+          .run(nowMs);
+      }
+      const row = this.db
+        .prepare("SELECT highwater_ms FROM event_triage_clock WHERE singleton = 1")
+        .get() as { highwater_ms: number } | undefined;
+      return Math.max(nowMs, row?.highwater_ms ?? nowMs);
+    },
+    getKeyCounters: (scopeId: string, fingerprint: string): EventTriageKeyCounters | undefined => {
+      const row = this.db
+        .prepare(
+          `SELECT scope_id, fingerprint, last_cycle, last_fencing_token, updated_at
+           FROM event_triage_keys WHERE scope_id = ? AND fingerprint = ?`,
+        )
+        .get(scopeId, fingerprint) as Record<string, unknown> | undefined;
+      return row ? mapTriageKeyCounters(row) : undefined;
+    },
+    advanceCycle: (scopeId: string, fingerprint: string, nowIso: string): number => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_keys (scope_id, fingerprint, last_cycle, last_fencing_token, updated_at)
+           VALUES (?, ?, 1, 0, ?)
+           ON CONFLICT(scope_id, fingerprint) DO UPDATE SET
+             last_cycle = last_cycle + 1,
+             updated_at = excluded.updated_at`,
+        )
+        .run(scopeId, fingerprint, nowIso);
+      const row = this.db
+        .prepare("SELECT last_cycle FROM event_triage_keys WHERE scope_id = ? AND fingerprint = ?")
+        .get(scopeId, fingerprint) as { last_cycle: number };
+      return Number(row.last_cycle);
+    },
+    advanceFencingToken: (scopeId: string, fingerprint: string, nowIso: string): number => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_keys (scope_id, fingerprint, last_cycle, last_fencing_token, updated_at)
+           VALUES (?, ?, 0, 1, ?)
+           ON CONFLICT(scope_id, fingerprint) DO UPDATE SET
+             last_fencing_token = last_fencing_token + 1,
+             updated_at = excluded.updated_at`,
+        )
+        .run(scopeId, fingerprint, nowIso);
+      const row = this.db
+        .prepare("SELECT last_fencing_token FROM event_triage_keys WHERE scope_id = ? AND fingerprint = ?")
+        .get(scopeId, fingerprint) as { last_fencing_token: number };
+      return Number(row.last_fencing_token);
+    },
+    getActiveCycle: (scopeId: string, fingerprint: string): EventTriageCycleRecord | undefined => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM event_triage_cycles
+           WHERE scope_id = ? AND fingerprint = ? AND active = 1
+           LIMIT 1`,
+        )
+        .get(scopeId, fingerprint) as Record<string, unknown> | undefined;
+      return row ? mapTriageCycle(row) : undefined;
+    },
+    getLatestCycle: (scopeId: string, fingerprint: string): EventTriageCycleRecord | undefined => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM event_triage_cycles
+           WHERE scope_id = ? AND fingerprint = ?
+           ORDER BY cycle_number DESC LIMIT 1`,
+        )
+        .get(scopeId, fingerprint) as Record<string, unknown> | undefined;
+      return row ? mapTriageCycle(row) : undefined;
+    },
+    getCycleByTaskId: (taskId: string): EventTriageCycleRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM event_triage_cycles WHERE task_id = ? LIMIT 1")
+        .get(taskId) as Record<string, unknown> | undefined;
+      return row ? mapTriageCycle(row) : undefined;
+    },
+    insertCycle: (r: EventTriageCycleRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_cycles (
+            cycle_id, scope_id, fingerprint, task_id, cycle_number, active,
+            initial_revision_json, latest_revision_json, evidence_count,
+            created_at, updated_at, closed_at, closed_status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          r.cycleId,
+          r.scopeId,
+          r.fingerprint,
+          r.taskId,
+          r.cycleNumber,
+          r.active ? 1 : 0,
+          r.initialRevisionJson,
+          r.latestRevisionJson,
+          r.evidenceCount,
+          r.createdAt,
+          r.updatedAt,
+          r.closedAt,
+          r.closedStatus,
+        );
+    },
+    updateCycleEvidence: (
+      cycleId: string,
+      latestRevisionJson: string | null,
+      evidenceCount: number,
+      updatedAt: string,
+    ): void => {
+      this.db
+        .prepare(
+          `UPDATE event_triage_cycles
+           SET latest_revision_json = ?, evidence_count = ?, updated_at = ?
+           WHERE cycle_id = ?`,
+        )
+        .run(latestRevisionJson, evidenceCount, updatedAt, cycleId);
+    },
+    insertEvidence: (r: EventTriageEvidenceRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_evidence (
+            evidence_id, cycle_id, scope_id, fingerprint, task_id,
+            event_id, dedup_key, source, kind, occurred_at, summary,
+            revision_json, payload_sha256, fencing_token, holder_id, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          r.evidenceId,
+          r.cycleId,
+          r.scopeId,
+          r.fingerprint,
+          r.taskId,
+          r.eventId,
+          r.dedupKey,
+          r.source,
+          r.kind,
+          r.occurredAt,
+          r.summary,
+          r.revisionJson,
+          r.payloadSha256,
+          r.fencingToken,
+          r.holderId,
+          r.recordedAt,
+        );
+    },
+    listEvidenceByCycle: (cycleId: string, limit: number): EventTriageEvidenceRecord[] => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM event_triage_evidence
+           WHERE cycle_id = ?
+           ORDER BY rowid ASC LIMIT ?`,
+        )
+        .all(cycleId, limit) as Record<string, unknown>[];
+      return rows.map(mapTriageEvidence);
+    },
+    countReceiptsByScope: (scopeId: string): number => {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM event_triage_receipts WHERE scope_id = ?")
+        .get(scopeId) as { cnt: number };
+      return Number(row.cnt);
+    },
+    getReceiptByEventId: (scopeId: string, eventId: string): EventTriageReceiptRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM event_triage_receipts WHERE scope_id = ? AND event_id = ?")
+        .get(scopeId, eventId) as Record<string, unknown> | undefined;
+      return row ? mapTriageReceipt(row) : undefined;
+    },
+    getReceiptByDedupKey: (scopeId: string, dedupKey: string): EventTriageReceiptRecord | undefined => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM event_triage_receipts WHERE scope_id = ? AND dedup_key = ?",
+        )
+        .get(scopeId, dedupKey) as Record<string, unknown> | undefined;
+      return row ? mapTriageReceipt(row) : undefined;
+    },
+    insertReceipt: (r: EventTriageReceiptRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_receipts (
+            scope_id, event_id, dedup_key, fingerprint, request_sha256, outcome,
+            cycle_id, cycle_number, task_id, evidence_id, input_version, fencing_token, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          r.scopeId,
+          r.eventId,
+          r.dedupKey,
+          r.fingerprint,
+          r.requestSha256,
+          r.outcome,
+          r.cycleId,
+          r.cycleNumber,
+          r.taskId,
+          r.evidenceId,
+          r.inputVersion,
+          r.fencingToken,
+          r.recordedAt,
+        );
+    },
+    getLeaseByCycleId: (cycleId: string): EventTriageLeaseRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM event_triage_leases WHERE cycle_id = ?")
+        .get(cycleId) as Record<string, unknown> | undefined;
+      return row ? mapTriageLease(row) : undefined;
+    },
+    getLeaseByTaskId: (taskId: string): EventTriageLeaseRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM event_triage_leases WHERE task_id = ?")
+        .get(taskId) as Record<string, unknown> | undefined;
+      return row ? mapTriageLease(row) : undefined;
+    },
+    upsertLease: (r: EventTriageLeaseRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO event_triage_leases (
+            cycle_id, scope_id, fingerprint, task_id, fencing_token, holder_id, state,
+            acquired_at, renewed_at, expires_at, expires_at_ms,
+            in_flight_op_id, in_flight_op_state, in_flight_attempt_id, in_flight_op_detail,
+            last_queried_op_id, last_queried_outcome, last_queried_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(cycle_id) DO UPDATE SET
+            fencing_token = excluded.fencing_token,
+            holder_id = excluded.holder_id,
+            state = excluded.state,
+            acquired_at = excluded.acquired_at,
+            renewed_at = excluded.renewed_at,
+            expires_at = excluded.expires_at,
+            expires_at_ms = excluded.expires_at_ms,
+            in_flight_op_id = excluded.in_flight_op_id,
+            in_flight_op_state = excluded.in_flight_op_state,
+            in_flight_attempt_id = excluded.in_flight_attempt_id,
+            in_flight_op_detail = excluded.in_flight_op_detail,
+            last_queried_op_id = excluded.last_queried_op_id,
+            last_queried_outcome = excluded.last_queried_outcome,
+            last_queried_at = excluded.last_queried_at,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          r.cycleId,
+          r.scopeId,
+          r.fingerprint,
+          r.taskId,
+          r.fencingToken,
+          r.holderId,
+          r.state,
+          r.acquiredAt,
+          r.renewedAt,
+          r.expiresAt,
+          r.expiresAtMs,
+          r.inFlightOpId,
+          r.inFlightOpState,
+          r.inFlightAttemptId,
+          r.inFlightOpDetail,
+          r.lastQueriedOpId,
+          r.lastQueriedOutcome,
+          r.lastQueriedAt,
+          r.updatedAt,
+        );
+    },
+    updateLease: (cycleId, patch): void => {
+      const sets: string[] = [];
+      const values: unknown[] = [];
+      const map: Record<string, string> = {
+        fencingToken: "fencing_token",
+        holderId: "holder_id",
+        state: "state",
+        acquiredAt: "acquired_at",
+        renewedAt: "renewed_at",
+        expiresAt: "expires_at",
+        expiresAtMs: "expires_at_ms",
+        inFlightOpId: "in_flight_op_id",
+        inFlightOpState: "in_flight_op_state",
+        inFlightAttemptId: "in_flight_attempt_id",
+        inFlightOpDetail: "in_flight_op_detail",
+        lastQueriedOpId: "last_queried_op_id",
+        lastQueriedOutcome: "last_queried_outcome",
+        lastQueriedAt: "last_queried_at",
+        updatedAt: "updated_at",
+      };
+      for (const [k, col] of Object.entries(map)) {
+        if (k in patch) {
+          sets.push(`${col} = ?`);
+          values.push((patch as Record<string, unknown>)[k]);
+        }
+      }
+      if (sets.length === 0) return;
+      values.push(cycleId);
+      this.db
+        .prepare(`UPDATE event_triage_leases SET ${sets.join(", ")} WHERE cycle_id = ?`)
+        .run(...values);
+    },
+  };
 
   // ── Attempts ───────────────────────────────────────────────────────────────
 
@@ -2098,5 +2533,102 @@ function mapDecision(row: Record<string, unknown>): TaskDecisionRecord {
     payloadJson: String(row.payload_json),
     error: row.error == null ? null : String(row.error),
     createdAt: String(row.created_at),
+  };
+}
+
+function mapTriageKeyCounters(row: Record<string, unknown>): EventTriageKeyCounters {
+  return {
+    scopeId: String(row.scope_id),
+    fingerprint: String(row.fingerprint),
+    lastCycle: Number(row.last_cycle),
+    lastFencingToken: Number(row.last_fencing_token),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTriageCycle(row: Record<string, unknown>): EventTriageCycleRecord {
+  return {
+    cycleId: String(row.cycle_id),
+    scopeId: String(row.scope_id),
+    fingerprint: String(row.fingerprint),
+    taskId: String(row.task_id),
+    cycleNumber: Number(row.cycle_number),
+    active: Boolean(row.active),
+    initialRevisionJson: row.initial_revision_json == null ? null : String(row.initial_revision_json),
+    latestRevisionJson: row.latest_revision_json == null ? null : String(row.latest_revision_json),
+    evidenceCount: Number(row.evidence_count),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    closedAt: row.closed_at == null ? null : String(row.closed_at),
+    closedStatus: row.closed_status == null ? null : String(row.closed_status),
+  };
+}
+
+function mapTriageEvidence(row: Record<string, unknown>): EventTriageEvidenceRecord {
+  return {
+    evidenceId: String(row.evidence_id),
+    cycleId: String(row.cycle_id),
+    scopeId: String(row.scope_id),
+    fingerprint: String(row.fingerprint),
+    taskId: String(row.task_id),
+    eventId: String(row.event_id),
+    dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
+    source: String(row.source),
+    kind: String(row.kind),
+    occurredAt: String(row.occurred_at),
+    summary: row.summary == null ? null : String(row.summary),
+    revisionJson: row.revision_json == null ? null : String(row.revision_json),
+    payloadSha256: String(row.payload_sha256),
+    fencingToken: row.fencing_token == null ? null : Number(row.fencing_token),
+    holderId: row.holder_id == null ? null : String(row.holder_id),
+    recordedAt: String(row.recorded_at),
+  };
+}
+
+function mapTriageReceipt(row: Record<string, unknown>): EventTriageReceiptRecord {
+  return {
+    scopeId: String(row.scope_id),
+    eventId: String(row.event_id),
+    dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
+    fingerprint: String(row.fingerprint),
+    requestSha256: String(row.request_sha256),
+    outcome: String(row.outcome) as EventTriageReceiptRecord["outcome"],
+    cycleId: String(row.cycle_id),
+    cycleNumber: Number(row.cycle_number),
+    taskId: String(row.task_id),
+    evidenceId: String(row.evidence_id),
+    inputVersion: Number(row.input_version),
+    fencingToken: row.fencing_token == null ? null : Number(row.fencing_token),
+    recordedAt: String(row.recorded_at),
+  };
+}
+
+function mapTriageLease(row: Record<string, unknown>): EventTriageLeaseRecord {
+  return {
+    cycleId: String(row.cycle_id),
+    scopeId: String(row.scope_id),
+    fingerprint: String(row.fingerprint),
+    taskId: String(row.task_id),
+    fencingToken: Number(row.fencing_token),
+    holderId: String(row.holder_id),
+    state: String(row.state) as EventTriageLeaseRecord["state"],
+    acquiredAt: String(row.acquired_at),
+    renewedAt: String(row.renewed_at),
+    expiresAt: String(row.expires_at),
+    expiresAtMs: Number(row.expires_at_ms),
+    inFlightOpId: row.in_flight_op_id == null ? null : String(row.in_flight_op_id),
+    inFlightOpState:
+      row.in_flight_op_state == null
+        ? null
+        : (String(row.in_flight_op_state) as EventTriageLeaseRecord["inFlightOpState"]),
+    inFlightAttemptId: row.in_flight_attempt_id == null ? null : String(row.in_flight_attempt_id),
+    inFlightOpDetail: row.in_flight_op_detail == null ? null : String(row.in_flight_op_detail),
+    lastQueriedOpId: row.last_queried_op_id == null ? null : String(row.last_queried_op_id),
+    lastQueriedOutcome:
+      row.last_queried_outcome == null
+        ? null
+        : (String(row.last_queried_outcome) as EventTriageLeaseRecord["lastQueriedOutcome"]),
+    lastQueriedAt: row.last_queried_at == null ? null : String(row.last_queried_at),
+    updatedAt: String(row.updated_at),
   };
 }
