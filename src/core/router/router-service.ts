@@ -2248,6 +2248,9 @@ export class RouterService {
             return { result: { status: "stale_fence" as const, reason: "lease_fence_mismatch" } };
           }
           if (readNowMs >= leaseRecord.expiresAtMs) {
+            // Persist the monotonic high-water clock observation on authorized live
+            // expiry rejection so wall-clock rollback or restart cannot revive the lease.
+            triage.clock(wallNowMs, true);
             return { result: { status: "lease_expired" as const, reason: "lease_expired" } };
           }
         }

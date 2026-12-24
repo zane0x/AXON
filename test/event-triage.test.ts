@@ -1563,4 +1563,124 @@ describe("scoped event triage", () => {
       tmp.cleanup();
     }
   });
+
+  it("persists monotonic clock high-water on live adopt lease_expired rejection across rollback and restart", async () => {
+    const tmp = createTempDbPath();
+    const clock = makeClock("2026-12-24T12:00:00.000Z");
+    let allow = true;
+    const baseEvent = (eventId: string) => ({
+      eventId,
+      source: "sensor:generic",
+      kind: "generic_signal",
+      occurredAt: clock.currentIso(),
+      payload: { seq: eventId },
+    });
+
+    let token1 = 0;
+    let initialHighwater = 0;
+
+    const first = await createRouter({
+      dbPath: tmp.dbPath,
+      clock,
+      eventTriage: defineEventTriagePolicy({
+        authorize: () => allow,
+      }),
+    });
+    try {
+      const created = await first.router.routeEventTriage({
+        scopeId: "scope:expiry",
+        fingerprint: "fp-expiry",
+        event: baseEvent("ev-exp-1"),
+        acquireLease: { holderId: "holder-a", ttlMs: 10_000 },
+      });
+      expect(created.status).toBe("routed");
+      if (created.status !== "routed" || !created.lease) throw new Error("expected lease");
+      token1 = created.lease.fencingToken;
+      initialHighwater = Date.parse(clock.currentIso());
+      expect(countTableRows(tmp.dbPath).clockHighwater).toBe(initialHighwater);
+
+      // Advance past lease expiry (10s TTL)
+      clock.advance(15_000);
+      const expiredTimeMs = Date.parse(clock.currentIso());
+
+      // Zero-write preview must observe expiry WITHOUT persisting clock high-water
+      const previewExpired = first.router.previewEventTriage({
+        scopeId: "scope:expiry",
+        fingerprint: "fp-expiry",
+        event: baseEvent("ev-exp-preview"),
+        leaseFence: { holderId: "holder-a", fencingToken: token1 },
+      });
+      expect(previewExpired).toMatchObject({ status: "preview", decision: "conflict", reason: "lease_expired" });
+      expect(countTableRows(tmp.dbPath).clockHighwater).toBe(initialHighwater);
+
+      // Denied live adopt must NOT advance clock high-water
+      allow = false;
+      expect(
+        await first.router.routeEventTriage({
+          scopeId: "scope:expiry",
+          fingerprint: "fp-expiry",
+          event: baseEvent("ev-exp-denied"),
+          leaseFence: { holderId: "holder-a", fencingToken: token1 },
+        }),
+      ).toEqual({ status: "denied" });
+      expect(countTableRows(tmp.dbPath).clockHighwater).toBe(initialHighwater);
+
+      // Authorized live adopt rejected with lease_expired MUST persist clock high-water
+      allow = true;
+      const rejected = await first.router.routeEventTriage({
+        scopeId: "scope:expiry",
+        fingerprint: "fp-expiry",
+        event: baseEvent("ev-exp-live-1"),
+        leaseFence: { holderId: "holder-a", fencingToken: token1 },
+      });
+      expect(rejected).toEqual({ status: "lease_expired", reason: "lease_expired" });
+      expect(countTableRows(tmp.dbPath).clockHighwater).toBe(expiredTimeMs);
+
+      // Same-process wall-clock rollback must NOT revive the expired lease
+      clock.setIso("2026-12-24T12:00:05.000Z");
+      expect(
+        await first.router.routeEventTriage({
+          scopeId: "scope:expiry",
+          fingerprint: "fp-expiry",
+          event: baseEvent("ev-exp-live-rollback"),
+          leaseFence: { holderId: "holder-a", fencingToken: token1 },
+        }),
+      ).toEqual({ status: "lease_expired", reason: "lease_expired" });
+    } finally {
+      first.close();
+    }
+
+    // Reopen after restart with rolled-back wall clock: lease must remain expired
+    clock.setIso("2026-12-24T12:00:02.000Z");
+    const second = await createRouter({
+      dbPath: tmp.dbPath,
+      clock,
+      eventTriage: defineEventTriagePolicy({
+        authorize: () => true,
+      }),
+    });
+    try {
+      await second.router.startupRecovery();
+      expect(
+        await second.router.routeEventTriage({
+          scopeId: "scope:expiry",
+          fingerprint: "fp-expiry",
+          event: baseEvent("ev-exp-after-restart"),
+          leaseFence: { holderId: "holder-a", fencingToken: token1 },
+        }),
+      ).toEqual({ status: "lease_expired", reason: "lease_expired" });
+      expect(
+        second.router.renewTriageLease({
+          scopeId: "scope:expiry",
+          fingerprint: "fp-expiry",
+          holderId: "holder-a",
+          fencingToken: token1,
+          ttlMs: 10_000,
+        }).status,
+      ).toBe("lease_expired");
+    } finally {
+      second.close();
+      tmp.cleanup();
+    }
+  });
 });
