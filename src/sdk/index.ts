@@ -13,3 +13,5 @@ export * from "./conversation.js";
 export { SqliteConversationJournal } from "./conversation-journal.js";
 export * from "./scoped-input-adapter.js";
 export * from "./event-triage.js";
+
+export * from "./scoped-conversation.js";

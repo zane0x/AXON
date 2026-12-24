@@ -226,3 +226,5 @@ AXON 基于 [MIT](./LICENSE) 协议开源。
 已有 Task 的后续受限授权与撤销，见 [Capability Grants](docs/capability-grants.md)（默认关闭；独立授权、验收，原有 scope 与历史记录保持不变）。
 
 受作用域保护的事件归并、唯一活跃 Goal、不可变证据/版本元数据、持久化 Fencing Lease 与只读预览，见 [Scoped Event Triage](docs/event-triage.md)（外部自动动作 Hook 因安全边界原因明确保留为后续待办）。
+
+可选通用答复、受限只读 Goal 查询与已确认对话上下文，见 [Scoped conversational runtime](docs/scoped-conversations.md)。
