@@ -191,17 +191,23 @@ topicRetention: {
   `model_error`. When `topicRetention` is omitted or disabled, the strict
   default proposal shape rejects any `topic` field (including `null`) as
   `model_error`. Never persist raw transcripts, secrets, or task facts.
-- `authorizeTopic` runs live immediately **before provider exposure** (with the
-  exact captured topic identity — `topic`, originating confirmed `sequence`,
-  `policyGeneration`, and claim-bound `expiresAt` — re-verified via the
-  required journal method `isTopicSnapshotLive`, with no `Date.now()`-only
-  fallback; never substituted with a newer topic or carried into subsequent
-  task-tool rounds where `step > 0`), after transport readiness for any retained
-  topic used or newly proposed topic, and **again** right before retention after
-  confirmed delivery alongside a live membership recheck. Both
-  `isTopicSnapshotLive` and `readLiveTopicState` persist the monotonic
-  high-water clock in `conversation_clock` and scrub expired references, so an
-  observed expiry survives later wall-clock rollbacks.
+- `authorizeTopic` must check live **binding-specific membership and topic
+  permission** at the actual approval boundary. It runs immediately **before
+  provider exposure** followed by a live `authorize` recheck and an exact
+  captured-state liveness check via the required journal method
+  `isTopicSnapshotLive` (no `Date.now()`-only fallback; never substituted with
+  a newer topic or carried into subsequent task-tool rounds where `step > 0`).
+  After transport readiness it runs for any retained topic used or newly
+  proposed topic, followed by a live `authorize` recheck and a final
+  `isTopicSnapshotLive` check before proof construction. After confirmed
+  delivery, retention rechecks live `authorize`, then `authorizeTopic`, then
+  live `authorize` again before persisting. Both `isTopicSnapshotLive` and
+  `readLiveTopicState` persist the monotonic high-water clock in
+  `conversation_clock` and scrub expired references, so an observed expiry
+  survives later wall-clock rollbacks. Because JavaScript callbacks cannot
+  preempt concurrent policy changes, trusted provider and egress adapters must
+  enforce final membership/topic authorization atomically at actual exposure
+  and delivery boundaries.
 - For direct replies that used a retained topic or propose a new topic,
   `ScopedDisclosure` uses `kind: "membership_topic"` containing the sorted
   unique opaque `topics` (1..2 entries), `policyGeneration`, and (when a

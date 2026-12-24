@@ -1651,6 +1651,146 @@ describe("optional scoped conversation runtime",()=>{
             ).status,
           ).toBe("delivered");
           expect(gen2Seen).toContain("topic:rivers");
+
+          // Live-membership race inside async authorizeTopic (returns true while revoking membership):
+          // 1. Before provider exposure -> denies and never invokes provider with retained topic.
+          // 2. After confirmed send (during retention) -> delivers, but journal does NOT promote.
+          const rRace = { actorId: "actor:egress", conversationId: "room:auth-topic-race" };
+          let raceMember = true;
+          let revokeOnTopicAuth = false;
+          let raceProposeCalls = 0;
+          let raceSeenTopic: string | undefined;
+          let raceSendCount = 0;
+          const raceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: async () => {
+                if (revokeOnTopicAuth) {
+                  revokeOnTopicAuth = false;
+                  raceMember = false;
+                }
+                return true;
+              },
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: () => raceMember,
+            readScope: () => visible(alpha),
+            propose: (turn) => {
+              raceProposeCalls++;
+              raceSeenTopic = turn.topic;
+              if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+              return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+            },
+          });
+          const raceSend = (
+            actual: ConversationBinding,
+            _r: ScopedConversationReply,
+            _s: AbortSignal,
+            proof: ScopedDisclosure,
+          ) => {
+            raceSendCount++;
+            const live = j3.readLiveTopicState(actual);
+            return matchesScopedDisclosure(proof, actual, raceMember, undefined, undefined, {
+              authorizedTopics: allowedCatalog,
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          };
+          expect((await raceHost.handle({ binding: rRace, messageId: "atr-seed", text: "seed" }, { send: raceSend })).status).toBe("delivered");
+          // Flip membership false inside authorizeTopic right before exposure
+          const callsBeforeExposureRace = raceProposeCalls;
+          revokeOnTopicAuth = true;
+          expect((await raceHost.handle({ binding: rRace, messageId: "atr-exp", text: "echo" }, { send: raceSend })).status).toBe("denied");
+          expect(raceProposeCalls).toBe(callsBeforeExposureRace);
+          raceMember = true;
+
+          // Flip membership false inside authorizeTopic right after confirmed send (before retention)
+          const rRetainRace = { actorId: "actor:egress", conversationId: "room:auth-retain-race" };
+          let sendSeen = false;
+          let authorizeCalls = 0;
+          const retainRaceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: async () => {
+                // Only revoke during the post-send retention check (after send has definitively completed)
+                if (sendSeen) {
+                  sendSeen = false;
+                  raceMember = false;
+                }
+                return true;
+              },
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: () => {
+              authorizeCalls++;
+              return raceMember;
+            },
+            readScope: () => visible(alpha),
+            propose: (turn) => {
+              raceSeenTopic = turn.topic;
+              if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+              return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+            },
+          });
+          expect(
+            (
+              await retainRaceHost.handle(
+                { binding: rRetainRace, messageId: "arr-1", text: "seed" },
+                {
+                  send: (actual, reply, signal, proof) => {
+                    const ok = raceSend(actual, reply, signal, proof);
+                    sendSeen = true;
+                    return ok;
+                  },
+                },
+              )
+            ).status,
+          ).toBe("delivered");
+          expect(authorizeCalls).toBeGreaterThanOrEqual(4);
+          raceMember = true;
+          expect((await retainRaceHost.handle({ binding: rRetainRace, messageId: "arr-2", text: "echo" }, { send: raceSend })).status).toBe("delivered");
+          expect(raceSeenTopic).toBeUndefined();
+
+          // Readiness race: resetting + re-selecting inside the final authorize() await before proof construction
+          // returns stale without calling transport.send.
+          let mutateOnFinalAuth = false;
+          let authStage = 0;
+          const readyRaceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: () => true,
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: async () => {
+              authStage++;
+              if (mutateOnFinalAuth && authStage === 4) {
+                mutateOnFinalAuth = false;
+                expect((await host3.handle({ binding: rRace, messageId: "arr-reset", text: "reset" }, { send: sendCapture3 })).status).toBe("delivered");
+                expect((await host3.handle({ binding: rRace, messageId: "arr-reseed", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+              }
+              return true;
+            },
+            readScope: () => visible(alpha),
+            propose: (turn) => ({ kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" }),
+          });
+          const sendsBeforeReadyRace = raceSendCount;
+          mutateOnFinalAuth = true;
+          authStage = 0;
+          expect((await readyRaceHost.handle({ binding: rRace, messageId: "arr-ready-stale", text: "echo" }, { send: raceSend })).status).toBe("stale");
+          expect(raceSendCount).toBe(sendsBeforeReadyRace);
         } finally {
           j3.close();
           tmp.cleanup();

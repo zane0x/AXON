@@ -6,8 +6,9 @@ export interface ScopedTopicRetentionOptions {
   readonly enabled: boolean;
   /** Host-approved opaque topic IDs (max 100 entries). Required when `enabled` is true. */
   readonly allowedTopics?: readonly string[];
-  /** Live topic-specific permission check evaluated before every provider exposure and
-   * before retention after confirmed delivery. Required when `enabled` is true. */
+  /** Live binding-specific membership + topic permission check evaluated at the actual approval
+   * boundary before every provider exposure, after transport readiness, and before retention after
+   * confirmed delivery. Required when `enabled` is true. */
   readonly authorizeTopic?: (
     binding: ConversationBinding,
     topicId: string,
@@ -550,13 +551,16 @@ export class ScopedConversationHost {
       if (/^(continue|approve|agree|同意|批准|继续)[。.!！]?$/i.test(text)) answer={code:"read_only",text:readOnlyText};
       for (let step=0; !answer && step<this.rounds;step++) {
         // Never carry retained topic context into subsequent task-tool rounds, and recheck
-        // live topic permission and claim-bound expiry right before provider exposure.
+        // live topic permission, live membership, and exact recorded liveness right before provider exposure.
         let exposedTopic: string | undefined;
         if (step === 0 && facts.length === 0 && capturedTopic !== undefined && isCapturedTopicLive()) {
           const allowedNow = await checkTopic(capturedTopic.topic);
-          if (allowedNow && isCapturedTopicLive()) {
-            exposedTopic = capturedTopic.topic;
-            usedTopicSnapshot = capturedTopic;
+          if (allowedNow) {
+            await authorize();
+            if (isCapturedTopicLive()) {
+              exposedTopic = capturedTopic.topic;
+              usedTopicSnapshot = capturedTopic;
+            }
           }
         }
         const turn=Object.freeze({
@@ -640,8 +644,8 @@ export class ScopedConversationHost {
           for (const topicId of requiredTopics) {
             if (!(await checkTopic(topicId))) return {status:"denied"};
           }
-          if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
           await authorize();
+          if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
           proof=Object.freeze({
             kind:"membership_topic",
             bindingHash,
@@ -682,6 +686,7 @@ export class ScopedConversationHost {
           try {
             stillAuthorized=(await call("authorization_error",()=>this.options.authorize(binding,abort.signal)))===true;
             if (stillAuthorized) stillAllowed=await checkTopic(pendingTopicUpdate);
+            if (stillAllowed) stillAuthorized=(await call("authorization_error",()=>this.options.authorize(binding,abort.signal)))===true;
           } catch {
             stillAuthorized=false;
             stillAllowed=false;
