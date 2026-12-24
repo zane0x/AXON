@@ -60,8 +60,9 @@ export interface ScopedConversationReply {
   readonly facts?: ScopedFactView;
 }
 export type ScopedDisclosure =
-  { readonly kind: "membership"; readonly bindingHash: string } |
-  { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string };
+  | { readonly kind: "membership"; readonly bindingHash: string }
+  | { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string }
+  | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string };
 export type ScopedConversationResult =
   { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
   { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "denied" |
@@ -120,24 +121,80 @@ function snapshotHash(s: Snapshot): string {
   return digest(["axon.scoped-conversation.snapshot.v1", String(s.complete), ...[...s.goals]
     .sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0).map(g=>JSON.stringify([g.id,g.title,g.phase,g.blocker]))]);
 }
+const HEX64 = /^[a-f0-9]{64}(?![\s\S])/;
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+function validateFactView(value: unknown): value is ScopedFactView {
+  if (!isPlainObject(value) || !exact(value, ["complete", "snapshotHash", "observations"])) return false;
+  if (typeof value.complete !== "boolean" || typeof value.snapshotHash !== "string" || !HEX64.test(value.snapshotHash)) return false;
+  if (!Array.isArray(value.observations) || value.observations.length < 1 || value.observations.length > 3) return false;
+  for (const obs of value.observations) {
+    if (!isPlainObject(obs)) return false;
+    if (typeof obs.tool !== "string" || !tools.has(obs.tool as ScopedReadTool)) return false;
+    if (typeof obs.complete !== "boolean" || obs.complete !== value.complete) return false;
+    if (obs.outcome === "found") {
+      if (!exact(obs, ["tool", "outcome", "complete", "goal"])) return false;
+      const g = obs.goal;
+      if (!isPlainObject(g) || !exact(g, ["title", "phase", "blocker"])) return false;
+      if (!safeTitle(g.title) || typeof g.phase !== "string" || !phases.has(g.phase) ||
+          typeof g.blocker !== "string" || !blockers.has(g.blocker)) return false;
+    } else if (obs.outcome === "not_found" || obs.outcome === "ambiguous") {
+      if (!exact(obs, ["tool", "outcome", "complete"])) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+function factViewHash(bindingHash: string, view: ScopedFactView): string {
+  return digest([
+    "axon.scoped-conversation.facts.v1",
+    bindingHash,
+    view.snapshotHash,
+    String(view.complete),
+    ...view.observations.map((obs) =>
+      obs.outcome === "found"
+        ? JSON.stringify([obs.tool, obs.outcome, obs.complete, obs.goal.title, obs.goal.phase, obs.goal.blocker])
+        : JSON.stringify([obs.tool, obs.outcome, obs.complete]),
+    ),
+  ]);
+}
 /** Pure validator for the trusted adapter's atomic delivery check. For direct replies supply
- * live membership only; for a task reply supply the current authorized bounded snapshot.
- * Any new/removed/changed visible card or completeness change invalidates the proof. */
+ * live membership only; for a task reply supply the current authorized bounded snapshot;
+ * for `snapshot_facts` proofs also pass the exact `reply.facts` view.
+ * Any new/removed/changed visible card, completeness change, or tampered/reordered/stripped
+ * observation invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
   authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView): boolean {
   try {
-    if (authorized !== true || !id(binding.actorId) || !id(binding.conversationId) ||
+    if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
-    if (proof.kind === "membership") return facts === undefined;
-    if (proof.kind !== "snapshot" || !scope) return false;
+    if (proof.kind === "membership") return exact(proof, ["kind", "bindingHash"]) && facts === undefined;
+    if (proof.kind === "snapshot") {
+      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || !scope) return false;
+      if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
+      const current = snapshot(scope);
+      return current !== null && proof.snapshotHash === snapshotHash(current);
+    }
+    if (proof.kind !== "snapshot_facts" || !exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"])) return false;
+    if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
+        typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
     const current = snapshot(scope);
     if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
-    if (facts !== undefined) {
-      if (!facts || typeof facts !== "object" || facts.snapshotHash !== proof.snapshotHash ||
-          typeof facts.complete !== "boolean" || facts.complete !== current.complete ||
-          !Array.isArray(facts.observations)) return false;
+    if (!validateFactView(facts)) return false;
+    if (facts.snapshotHash !== proof.snapshotHash || facts.complete !== current.complete) return false;
+    for (const obs of facts.observations) {
+      if (obs.outcome === "found") {
+        const needle = normalize(obs.goal.title);
+        const matched = current.goals.filter((g) => normalize(g.title) === needle);
+        if (matched.length !== 1 || matched[0].title !== obs.goal.title ||
+            matched[0].phase !== obs.goal.phase || matched[0].blocker !== obs.goal.blocker) return false;
+      }
     }
-    return true;
+    return factViewHash(proof.bindingHash, facts) === proof.factsHash;
   } catch { return false; }
 }
 function parse(value: unknown): ScopedModelProposal | undefined {
@@ -311,6 +368,7 @@ export class ScopedConversationHost {
             snapshotHash:hash,
             observations:Object.freeze(observations),
           });
+          proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
         }
       }
       // Membership must also be current after reading the second snapshot.

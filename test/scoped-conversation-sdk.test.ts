@@ -346,6 +346,7 @@ describe("optional scoped conversation runtime",()=>{
       await defaultHost.ask("d-select", "select");
       const defaultRisk = await defaultHost.ask("d-risk", "risk");
       expect(defaultRisk.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(defaultRisk.proof?.kind).toBe("snapshot");
       expect(Object.keys(defaultRisk.reply!).sort()).toEqual(["code", "id", "text"]);
       expect(defaultRisk.reply?.facts).toBeUndefined();
 
@@ -373,12 +374,18 @@ describe("optional scoped conversation runtime",()=>{
               if (turn.text === "inject-direct-after-tool") {
                 return { kind: "direct", text: "injected prose" };
               }
+              if (turn.text === "two-tools" && turn.outcomes.length === 1) {
+                return tool("blocker", { title: "Compile" });
+              }
               return { kind: "finish" };
             }
             if (turn.text === "explain") return { kind: "direct", text: "General term." };
             if (turn.text === "select") return tool("status", { title: "Compile" });
             if (turn.text === "risk" || turn.text === "inject-direct-after-tool") {
               return tool("risk", { selected: true });
+            }
+            if (turn.text === "two-tools") {
+              return tool("status", { title: "Compile" });
             }
             if (turn.text === "missing") return tool("status", { title: "NonExistent" });
             if (turn.text === "hidden") return tool("status", { title: "Secret" });
@@ -431,7 +438,7 @@ describe("optional scoped conversation runtime",()=>{
 
       const risk1 = await askLoc(loc, "z-risk-1", "risk");
       expect(risk1.result).toMatchObject({ status: "delivered", code: "facts" });
-      expect(risk1.proof?.kind).toBe("snapshot");
+      expect(risk1.proof?.kind).toBe("snapshot_facts");
       expect(risk1.reply?.facts).toBeDefined();
       expect(Object.isFrozen(risk1.reply!.facts)).toBe(true);
       expect(Object.isFrozen(risk1.reply!.facts!.observations)).toBe(true);
@@ -442,47 +449,122 @@ describe("optional scoped conversation runtime",()=>{
       expect(JSON.stringify(risk1.reply!.facts)).not.toContain('"id"');
       expect(JSON.stringify(risk1.reply!.facts)).not.toContain(beta.title);
       expect(renderZh(risk1.reply!)).toBe("Compile：排队中 / 等待依赖");
-      // 5-arg matchesScopedDisclosure rejects tampered snapshotHash or complete or membership-only proof
-      if (risk1.proof?.kind !== "snapshot") throw new Error("expected snapshot proof");
+      const turnBefore = JSON.stringify(seenTurns[seenTurns.length - 1]);
+      // 5-arg matchesScopedDisclosure binds exact canonical factsHash and rejects every tampered/stripped shape
+      if (risk1.proof?.kind !== "snapshot_facts") throw new Error("expected snapshot_facts proof");
+      const zhBinding = { actorId: "actor:zh", conversationId: "room:zh" };
+      const validFacts = risk1.reply!.facts!;
+      const validObs = validFacts.observations[0];
+      expect(matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, validFacts)).toBe(true);
+      // Stripped / missing facts rejected for snapshot_facts proof
+      expect(matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope)).toBe(false);
+      // Proof without facts rejects supplied facts
       expect(
         matchesScopedDisclosure(
-          risk1.proof,
-          { actorId: "actor:zh", conversationId: "room:zh" },
+          { kind: "snapshot", bindingHash: risk1.proof.bindingHash, snapshotHash: risk1.proof.snapshotHash },
+          zhBinding,
           true,
           currentScope,
-          risk1.reply!.facts,
-        ),
-      ).toBe(true);
-      expect(
-        matchesScopedDisclosure(
-          risk1.proof,
-          { actorId: "actor:zh", conversationId: "room:zh" },
-          true,
-          currentScope,
-          { ...risk1.reply!.facts!, snapshotHash: "0".repeat(64) },
-        ),
-      ).toBe(false);
-      expect(
-        matchesScopedDisclosure(
-          risk1.proof,
-          { actorId: "actor:zh", conversationId: "room:zh" },
-          true,
-          currentScope,
-          { ...risk1.reply!.facts!, complete: false },
+          validFacts,
         ),
       ).toBe(false);
       expect(
         matchesScopedDisclosure(
           { kind: "membership", bindingHash: risk1.proof.bindingHash },
-          { actorId: "actor:zh", conversationId: "room:zh" },
+          zhBinding,
           true,
           currentScope,
-          risk1.reply!.facts,
+          validFacts,
         ),
+      ).toBe(false);
+      // Tampered proof hashes, complete, empty observations
+      expect(matchesScopedDisclosure({ ...risk1.proof, factsHash: "f".repeat(64) }, zhBinding, true, currentScope, validFacts)).toBe(false);
+      expect(matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, { ...validFacts, snapshotHash: "0".repeat(64) })).toBe(false);
+      expect(matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, { ...validFacts, complete: false })).toBe(false);
+      expect(matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, { ...validFacts, observations: [] })).toBe(false);
+      // Replaced title (injecting unselected visible goal or hidden goal), phase, blocker, tool, outcome
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, goal: { title: beta.title, phase: beta.phase, blocker: beta.blocker } }],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, goal: { title: "Hidden", phase: "running", blocker: "none" } }],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, goal: { ...validObs.goal, phase: "completed" } }],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, goal: { ...validObs.goal, blocker: "none" } }],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, tool: "status" }],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ tool: "risk", outcome: "not_found", complete: true }],
+        }),
+      ).toBe(false);
+      // Extra keys rejected on facts, observation, and goal
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          extra: 1,
+        } as unknown as typeof validFacts),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, extra: true } as unknown as typeof validObs],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(risk1.proof, zhBinding, true, currentScope, {
+          ...validFacts,
+          observations: [{ ...validObs, goal: { ...validObs.goal, id: "a" } } as unknown as typeof validObs],
+        }),
+      ).toBe(false);
+      // Reordered, added, or deleted observations rejected on a 2-tool turn
+      const twoTools = await askLoc(loc, "z-two-tools", "two-tools");
+      expect(twoTools.proof?.kind).toBe("snapshot_facts");
+      if (twoTools.proof?.kind !== "snapshot_facts") throw new Error("expected snapshot_facts proof");
+      const twoFacts = twoTools.reply!.facts!;
+      expect(twoFacts.observations).toHaveLength(2);
+      expect(matchesScopedDisclosure(twoTools.proof, zhBinding, true, currentScope, twoFacts)).toBe(true);
+      expect(
+        matchesScopedDisclosure(twoTools.proof, zhBinding, true, currentScope, {
+          ...twoFacts,
+          observations: [twoFacts.observations[1], twoFacts.observations[0]],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(twoTools.proof, zhBinding, true, currentScope, {
+          ...twoFacts,
+          observations: [twoFacts.observations[0]],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(twoTools.proof, zhBinding, true, currentScope, {
+          ...twoFacts,
+          observations: [...twoFacts.observations, twoFacts.observations[0]],
+        }),
       ).toBe(false);
 
       // Changed state produces distinct structured facts & localized output; model input stays categorical only
-      const turnBefore = JSON.stringify(seenTurns[seenTurns.length - 1]);
       currentScope = visible({ ...alpha, phase: "running", blocker: "none" }, beta);
       const risk2 = await askLoc(loc, "z-risk-2", "risk");
       expect(risk2.result).toMatchObject({ status: "delivered", code: "facts" });

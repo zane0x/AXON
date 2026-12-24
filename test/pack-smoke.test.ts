@@ -145,6 +145,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
             {
               send: (actual, reply, _signal, proof) => {
                 assert.equal(reply.code, "facts");
+                assert.equal(proof.kind, "snapshot_facts");
                 assert.ok(reply.facts);
                 assert.equal(Object.isFrozen(reply.facts), true);
                 assert.equal(reply.facts.complete, true);
@@ -155,6 +156,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
                   complete: true,
                   goal: {title:"Compile",phase:"queued",blocker:"dependency"},
                 }]);
+                assert.equal(matchesScopedDisclosure(proof, actual, true, scope), false);
                 return matchesScopedDisclosure(proof, actual, true, scope, reply.facts);
               },
             },
