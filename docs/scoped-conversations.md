@@ -126,6 +126,42 @@ check at actual delivery, decline rather than deliver stale facts; return
 true only on definitive delivery. Do not queue past the deadline or retry
 an uncertain send.
 
+### Opt-in structured fact view for localized rendering (`exposeFacts`)
+
+Set `exposeFacts: true` on `ScopedConversationOptions` when a trusted channel
+renderer needs to localize the exact facts selected and authorized by AXON
+without parsing English reply prose or rebuilding goal matching:
+
+- When omitted or `false` (default), `reply.facts` is absent and reply keys
+  remain `id`, `code`, and `text`. `ReadOnlyConversationHost` is unchanged.
+- When `true`, `reply.facts` (`ScopedFactView`) is attached **only** on
+  `code: "facts"` deliveries — never on `direct`, `clarify`, `read_only`,
+  `denied`, or `stale` — and `ScopedDisclosure` uses
+  `kind: "snapshot_facts"` carrying a domain-separated canonical `factsHash`
+  over the exact ordered observations (strict discriminated shapes, no extra
+  keys, bounded 1..3 entries, per-observation `complete`).
+- `reply.facts` is deeply frozen and bound to `ScopedDisclosure.snapshotHash`,
+  `ScopedDisclosure.factsHash`, and `complete`. Each entry in `observations`
+  (`ScopedFactObservation`) contains `{ tool, outcome, complete }` plus, only
+  when `outcome === "found"`, safe `{ title, phase, blocker }`
+  (`ScopedSelectedGoalFacts`). Raw goal IDs, unselected goals, raw task records,
+  evidence logs, and action authority are never exposed.
+- Hidden and absent targets produce indistinguishable `outcome: "not_found"`
+  observations; duplicate matching titles produce `outcome: "ambiguous"` with
+  no goal fields; partial scope sets `complete: false` on both `facts` and
+  each observation.
+- Pass `reply.facts` as the 5th argument to
+  `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope, reply.facts)`.
+  A `"snapshot_facts"` proof **requires** the exact matching `facts` view
+  (rejecting stripped/missing views, extra keys, empty arrays, altered fields,
+  injected unselected/hidden goals, or added/deleted/reordered observations).
+  A `"snapshot"` or `"membership"` proof never validates a `ScopedFactView`.
+  Note: `matchesScopedDisclosure` is a pure integrity/freshness validator, not
+  an authentication mechanism by itself.
+- `ScopedModelTurn` is unchanged: the model provider still receives only
+  `text`, `hasSelection`, `allowedTools`, and categorical `outcomes`, and
+  direct explanations still perform zero task reads.
+
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 Only a confirmed delivered fact reply with one unique resolved goal selects

@@ -28,14 +28,41 @@ export type ScopedModelProposal =
   { readonly kind: "finish" } | { readonly kind: "read_only" } | { readonly kind: "clarify" };
 
 export type ScopedConversationReplyCode = "direct" | "facts" | "read_only" | "clarify";
+/** Safe, authorized projection for a matched goal (intentionally omits raw goal IDs). */
+export interface ScopedSelectedGoalFacts {
+  readonly title: string;
+  readonly phase: ConversationGoal["phase"];
+  readonly blocker: ConversationGoal["blocker"];
+}
+export type ScopedFactObservation =
+  | {
+      readonly tool: ScopedReadTool;
+      readonly outcome: "found";
+      readonly complete: boolean;
+      readonly goal: ScopedSelectedGoalFacts;
+    }
+  | {
+      readonly tool: ScopedReadTool;
+      readonly outcome: "not_found" | "ambiguous";
+      readonly complete: boolean;
+    };
+/** Immutable, snapshot-bound structured facts for opt-in localized rendering. */
+export interface ScopedFactView {
+  readonly complete: boolean;
+  readonly snapshotHash: string;
+  readonly observations: readonly ScopedFactObservation[];
+}
 export interface ScopedConversationReply {
   readonly id: string;
   readonly code: ScopedConversationReplyCode;
   readonly text: string;
+  /** Present only when `exposeFacts: true` and `code === "facts"`. */
+  readonly facts?: ScopedFactView;
 }
 export type ScopedDisclosure =
-  { readonly kind: "membership"; readonly bindingHash: string } |
-  { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string };
+  | { readonly kind: "membership"; readonly bindingHash: string }
+  | { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string }
+  | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string };
 export type ScopedConversationResult =
   { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
   { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "denied" |
@@ -59,6 +86,8 @@ export interface ScopedConversationOptions {
    * Untrusted proposal shape is validated; provider must not claim or promise writes. */
   readonly propose: (turn: ScopedModelTurn, signal: AbortSignal) => unknown;
   readonly allowedTools: readonly ScopedReadTool[];
+  /** Opt-in: attach immutable, snapshot-bound `reply.facts` on `code === "facts"` replies. Defaults to false. */
+  readonly exposeFacts?: boolean;
   readonly timeoutMs?: number;
   readonly maxInFlight?: number;
   readonly maxModelTurns?: number;
@@ -92,18 +121,80 @@ function snapshotHash(s: Snapshot): string {
   return digest(["axon.scoped-conversation.snapshot.v1", String(s.complete), ...[...s.goals]
     .sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0).map(g=>JSON.stringify([g.id,g.title,g.phase,g.blocker]))]);
 }
+const HEX64 = /^[a-f0-9]{64}(?![\s\S])/;
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+function validateFactView(value: unknown): value is ScopedFactView {
+  if (!isPlainObject(value) || !exact(value, ["complete", "snapshotHash", "observations"])) return false;
+  if (typeof value.complete !== "boolean" || typeof value.snapshotHash !== "string" || !HEX64.test(value.snapshotHash)) return false;
+  if (!Array.isArray(value.observations) || value.observations.length < 1 || value.observations.length > 3) return false;
+  for (const obs of value.observations) {
+    if (!isPlainObject(obs)) return false;
+    if (typeof obs.tool !== "string" || !tools.has(obs.tool as ScopedReadTool)) return false;
+    if (typeof obs.complete !== "boolean" || obs.complete !== value.complete) return false;
+    if (obs.outcome === "found") {
+      if (!exact(obs, ["tool", "outcome", "complete", "goal"])) return false;
+      const g = obs.goal;
+      if (!isPlainObject(g) || !exact(g, ["title", "phase", "blocker"])) return false;
+      if (!safeTitle(g.title) || typeof g.phase !== "string" || !phases.has(g.phase) ||
+          typeof g.blocker !== "string" || !blockers.has(g.blocker)) return false;
+    } else if (obs.outcome === "not_found" || obs.outcome === "ambiguous") {
+      if (!exact(obs, ["tool", "outcome", "complete"])) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+function factViewHash(bindingHash: string, view: ScopedFactView): string {
+  return digest([
+    "axon.scoped-conversation.facts.v1",
+    bindingHash,
+    view.snapshotHash,
+    String(view.complete),
+    ...view.observations.map((obs) =>
+      obs.outcome === "found"
+        ? JSON.stringify([obs.tool, obs.outcome, obs.complete, obs.goal.title, obs.goal.phase, obs.goal.blocker])
+        : JSON.stringify([obs.tool, obs.outcome, obs.complete]),
+    ),
+  ]);
+}
 /** Pure validator for the trusted adapter's atomic delivery check. For direct replies supply
- * live membership only; for a task reply supply the current authorized bounded snapshot.
- * Any new/removed/changed visible card or completeness change invalidates the proof. */
+ * live membership only; for a task reply supply the current authorized bounded snapshot;
+ * for `snapshot_facts` proofs also pass the exact `reply.facts` view.
+ * Any new/removed/changed visible card, completeness change, or tampered/reordered/stripped
+ * observation invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
-  authorized: boolean, scope?: ConversationScope): boolean {
+  authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView): boolean {
   try {
-    if (authorized !== true || !id(binding.actorId) || !id(binding.conversationId) ||
+    if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
-    if (proof.kind === "membership") return true;
-    if (proof.kind !== "snapshot" || !scope) return false;
+    if (proof.kind === "membership") return exact(proof, ["kind", "bindingHash"]) && facts === undefined;
+    if (proof.kind === "snapshot") {
+      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || !scope) return false;
+      if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
+      const current = snapshot(scope);
+      return current !== null && proof.snapshotHash === snapshotHash(current);
+    }
+    if (proof.kind !== "snapshot_facts" || !exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"])) return false;
+    if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
+        typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
     const current = snapshot(scope);
-    return current !== null && proof.snapshotHash === snapshotHash(current);
+    if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
+    if (!validateFactView(facts)) return false;
+    if (facts.snapshotHash !== proof.snapshotHash || facts.complete !== current.complete) return false;
+    for (const obs of facts.observations) {
+      if (obs.outcome === "found") {
+        const exists = current.goals.some(
+          (g) => g.title === obs.goal.title && g.phase === obs.goal.phase && g.blocker === obs.goal.blocker,
+        );
+        if (!exists) return false;
+      }
+    }
+    return factViewHash(proof.bindingHash, facts) === proof.factsHash;
   } catch { return false; }
 }
 function parse(value: unknown): ScopedModelProposal | undefined {
@@ -149,12 +240,17 @@ export class ScopedConversationHost {
   private readonly limit: number;
   private readonly rounds: number;
   private readonly allowed: readonly ScopedReadTool[];
+  private readonly exposeFacts: boolean;
   private active = 0;
   private callbacks = 0;
   constructor(private readonly options: ScopedConversationOptions) {
     this.timeout = bounded(options.timeoutMs ?? 5000,30_000);
     this.limit = bounded(options.maxInFlight ?? 8,32);
     this.rounds = bounded(options.maxModelTurns ?? 4,4);
+    if (options.exposeFacts !== undefined && typeof options.exposeFacts !== "boolean") {
+      throw new RangeError("Invalid exposeFacts option");
+    }
+    this.exposeFacts = options.exposeFacts === true;
     if (!Array.isArray(options.allowedTools) || options.allowedTools.length>tools.size ||
         new Set(options.allowedTools).size!==options.allowedTools.length || !options.allowedTools.every(t=>tools.has(t))) {
       throw new RangeError("Invalid read-only tool allowlist");
@@ -248,15 +344,36 @@ export class ScopedConversationHost {
       if (transport.ready && await call("unavailable",()=>transport.ready!(binding,abort.signal))!==true) return {status:"unavailable"};
       await authorize();
       let proof: ScopedDisclosure={kind:"membership",bindingHash};
+      let factView: ScopedFactView | undefined;
       if (initial) {
         const fresh=await readFresh();
         const hash=snapshotHash(initial);
         if (snapshotHash(fresh)!==hash) return {status:"stale"};
         proof={kind:"snapshot",bindingHash,snapshotHash:hash};
+        if (this.exposeFacts && answer.code==="facts") {
+          const observations: ScopedFactObservation[]=facts.map(f=>f.outcome==="found" && f.goal ?
+            Object.freeze({
+              tool:f.name,
+              outcome:"found" as const,
+              complete:initial!.complete,
+              goal:Object.freeze({title:f.goal.title,phase:f.goal.phase,blocker:f.goal.blocker}),
+            }) :
+            Object.freeze({
+              tool:f.name,
+              outcome:f.outcome==="ambiguous" ? "ambiguous" as const : "not_found" as const,
+              complete:initial!.complete,
+            }));
+          factView=Object.freeze({
+            complete:initial.complete,
+            snapshotHash:hash,
+            observations:Object.freeze(observations),
+          });
+          proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
+        }
       }
       // Membership must also be current after reading the second snapshot.
       if (initial) await authorize();
-      const reply=Object.freeze({id:key,...answer});
+      const reply=Object.freeze(factView ? {id:key,...answer,facts:factView} : {id:key,...answer});
       try {
         if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
       } catch {return {status:"uncertain"};}

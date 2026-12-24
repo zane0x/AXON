@@ -121,6 +121,52 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(conversationOut.trim()).toBe("cross-goal query ok");
 
+      // Exercise opt-in ScopedConversationHost exposeFacts through the installed package.
+      const scopedFactsOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./scoped-facts-smoke.db");
+        try {
+          const scope = {
+            status: "visible",
+            complete: true,
+            goals: [{id:"g1",title:"Compile",phase:"queued",blocker:"dependency"}],
+          };
+          const host = new ScopedConversationHost({
+            journal,
+            allowedTools: ["status","blocker","risk"],
+            exposeFacts: true,
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => turn.outcomes.length ? {kind:"finish"} : {kind:"tool",name:"risk",target:{title:"Compile"}},
+          });
+          const res = await host.handle(
+            {binding:{actorId:"fixture",conversationId:"fixture-facts"},messageId:"m1",text:"risk"},
+            {
+              send: (actual, reply, _signal, proof) => {
+                assert.equal(reply.code, "facts");
+                assert.equal(proof.kind, "snapshot_facts");
+                assert.ok(reply.facts);
+                assert.equal(Object.isFrozen(reply.facts), true);
+                assert.equal(reply.facts.complete, true);
+                assert.equal(reply.facts.snapshotHash, proof.snapshotHash);
+                assert.deepEqual(reply.facts.observations, [{
+                  tool: "risk",
+                  outcome: "found",
+                  complete: true,
+                  goal: {title:"Compile",phase:"queued",blocker:"dependency"},
+                }]);
+                assert.equal(matchesScopedDisclosure(proof, actual, true, scope), false);
+                return matchesScopedDisclosure(proof, actual, true, scope, reply.facts);
+              },
+            },
+          );
+          assert.equal(res.status, "delivered");
+          console.log("scoped facts ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(scopedFactsOut.trim()).toBe("scoped facts ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
