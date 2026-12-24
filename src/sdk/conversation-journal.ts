@@ -1,33 +1,51 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
-import { conversationMaxGoals, type ConversationJournal } from "./conversation.js";
-import type { ScopedConversationClaim } from "./scoped-conversation.js";
+import { conversationDigest, conversationScopeKey } from "./conversation-reference.js";
+import { conversationMaxGoals, type ConversationBinding, type ConversationJournal } from "./conversation.js";
+import type {
+  ScopedConversationClaim,
+  ScopedConversationTopicSnapshot,
+  ScopedTopicLiveState,
+} from "./scoped-conversation.js";
 
 const token = (value: string) => typeof value === "string" && /^[a-f0-9]{64}(?![\s\S])/.test(value);
+const bindingId = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 160 && !/[\p{C}\s]/u.test(value);
+const opaqueTopicId = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/.test(value);
+const TOPIC_MAX_TTL_MS = 86_400_000;
 const number = (n: number, min: number, max: number) => {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new RangeError("Invalid conversation journal limit");
   return n;
 };
 
-/** Separate SDK journal. Stores opaque hashes and short-lived ordered references, not messages or replies. */
+/** Separate SDK journal. Stores opaque hashes, bounded opt-in monotonic turn counters, and
+ * host-approved opaque topic references — never raw messages, replies, transcripts, or task facts. */
 export class SqliteConversationJournal implements ConversationJournal {
   private readonly db: Database.Database;
   private readonly ttl: number;
   private readonly capacity: number;
   private readonly perScope: number;
+  private readonly now: () => number;
 
-  constructor(file: string, options: { ttlMs?: number; capacity?: number; perScope?: number } = {}) {
+  constructor(file: string, options: { ttlMs?: number; capacity?: number; perScope?: number; now?: () => number } = {}) {
     this.ttl = number(options.ttlMs ?? 86_400_000, 30_000, 604_800_000);
     this.capacity = number(options.capacity ?? 5000, 1, 100_000);
     this.perScope = number(options.perScope ?? Math.min(this.capacity, 100), 1, this.capacity);
+    this.now = options.now ?? (() => Date.now());
     const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
     this.db = new Sqlite(file, { timeout: 0 });
     try {
       this.db.pragma("journal_mode = WAL");
       this.db.exec(`
+        CREATE TABLE IF NOT EXISTS conversation_clock (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          highwater_ms INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS conversation_claims (
           sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
-          message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL
+          message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          claimed_at INTEGER NOT NULL DEFAULT 0, claim_turn INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS conversation_claim_expiry ON conversation_claims(expires_at);
         CREATE INDEX IF NOT EXISTS conversation_claim_scope ON conversation_claims(scope);
@@ -37,24 +55,94 @@ export class SqliteConversationJournal implements ConversationJournal {
         );
         CREATE INDEX IF NOT EXISTS conversation_reply_expiry ON conversation_replies(expires_at);
         CREATE INDEX IF NOT EXISTS conversation_reply_scope_sequence ON conversation_replies(scope, sequence);
+        CREATE TABLE IF NOT EXISTS conversation_topic_state (
+          scope TEXT PRIMARY KEY,
+          claim_count INTEGER NOT NULL DEFAULT 0,
+          sequence INTEGER NOT NULL DEFAULT 0,
+          topic_turn INTEGER NOT NULL DEFAULT 0,
+          policy_generation INTEGER NOT NULL DEFAULT 0,
+          topic TEXT,
+          expires_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS conversation_topic_expiry ON conversation_topic_state(expires_at);
       `);
+      // Migrate pre-existing journal DBs created before claimed_at / claim_turn existed.
+      const cols = this.db.prepare("PRAGMA table_info(conversation_claims)").all() as Array<{ name: string }>;
+      const names = new Set(cols.map((c) => c.name));
+      if (!names.has("claimed_at")) {
+        this.db.exec("ALTER TABLE conversation_claims ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!names.has("claim_turn")) {
+        this.db.exec("ALTER TABLE conversation_claims ADD COLUMN claim_turn INTEGER NOT NULL DEFAULT 0");
+      }
+      const topicCols = this.db.prepare("PRAGMA table_info(conversation_topic_state)").all() as Array<{ name: string }>;
+      const topicNames = new Set(topicCols.map((c) => c.name));
+      if (!topicNames.has("claim_count")) {
+        this.db.exec("ALTER TABLE conversation_topic_state ADD COLUMN claim_count INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!topicNames.has("topic_turn")) {
+        this.db.exec("ALTER TABLE conversation_topic_state ADD COLUMN topic_turn INTEGER NOT NULL DEFAULT 0");
+      }
     } catch (error) { this.db.close(); throw error; }
+  }
+
+  /** Monotonic persisted clock high-water: wall-clock rollbacks never make claims or topics younger. */
+  private observedNow(persist: boolean): number {
+    const raw = this.now();
+    if (!Number.isFinite(raw)) throw new Error("Invalid clock reading");
+    const wall = Math.trunc(raw);
+    if (persist) {
+      this.db
+        .prepare(
+          `INSERT INTO conversation_clock(singleton, highwater_ms) VALUES(1, ?)
+           ON CONFLICT(singleton) DO UPDATE SET highwater_ms = max(highwater_ms, excluded.highwater_ms)`,
+        )
+        .run(wall);
+    }
+    const row = this.db
+      .prepare("SELECT highwater_ms FROM conversation_clock WHERE singleton = 1")
+      .get() as { highwater_ms: number } | undefined;
+    return Math.max(wall, row?.highwater_ms ?? wall);
+  }
+
+  /** Purge expired claims/replies, scrub expired topic values immediately, and collect obsolete
+   * fence rows once no live topic and no live claim remain for that scope. */
+  private purgeExpired(now: number): void {
+    this.db.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(now);
+    this.db.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(now);
+    this.db
+      .prepare(
+        "UPDATE conversation_topic_state SET topic = NULL, expires_at = NULL WHERE topic IS NOT NULL AND (expires_at IS NULL OR expires_at <= ?)",
+      )
+      .run(now);
+    this.db
+      .prepare(
+        `DELETE FROM conversation_topic_state
+         WHERE topic IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM conversation_claims c
+             WHERE c.scope = conversation_topic_state.scope AND c.expires_at > ?
+           )`,
+      )
+      .run(now);
   }
 
   claim(scope: string, key: string, fingerprint: string): ReturnType<ConversationJournal["claim"]> {
     if (![scope, key, fingerprint].every(token)) throw new Error("Invalid conversation journal identity");
     const claim = this.db.transaction((): ReturnType<ConversationJournal["claim"]> => {
-      const now = Date.now();
-      this.db.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(now);
-      this.db.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(now);
+      const now = this.observedNow(true);
+      this.purgeExpired(now);
       const existing = this.db.prepare("SELECT fingerprint FROM conversation_claims WHERE message_key = ?").get(key) as
         { fingerprint: string } | undefined;
       if (existing) return { status: existing.fingerprint === fingerprint ? "duplicate" : "conflict" };
       const total = this.db.prepare("SELECT count(*) as n FROM conversation_claims").get() as { n: number };
       const scoped = this.db.prepare("SELECT count(*) as n FROM conversation_claims WHERE scope = ?").get(scope) as { n: number };
       if (total.n >= this.capacity || scoped.n >= this.perScope) return { status: "budget" };
-      const row = this.db.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at) VALUES(?,?,?,?)")
-        .run(scope, key, fingerprint, now + this.ttl);
+      const row = this.db
+        .prepare(
+          "INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn) VALUES(?,?,?,?,?,0)",
+        )
+        .run(scope, key, fingerprint, now + this.ttl, now);
       return { status: "claimed", sequence: number(Number(row.lastInsertRowid), 1, Number.MAX_SAFE_INTEGER) };
     });
     return claim.immediate();
@@ -62,27 +150,185 @@ export class SqliteConversationJournal implements ConversationJournal {
 
   selection(scope: string, replyId: string, before: number): readonly string[] {
     const row = this.db.prepare("SELECT ids FROM conversation_replies WHERE reply_key = ? AND scope = ? AND sequence < ? AND expires_at > ?")
-      .get(replyId, scope, before, Date.now()) as { ids: string } | undefined;
+      .get(replyId, scope, before, this.observedNow(false)) as { ids: string } | undefined;
     return row ? JSON.parse(row.ids) as string[] : [];
   }
 
-  /** Claim and snapshot prior confirmed selection under one SQLite write transaction.
-   * The legacy quote-only path still uses claim() independently. */
-  claimWithSelection(scope: string, key: string, fingerprint: string): ScopedConversationClaim {
+  /** Claim and snapshot prior confirmed selection (and fenced opaque topic only when opted in)
+   * under one SQLite write transaction. The legacy quote-only path still uses claim() independently. */
+  claimWithSelection(
+    scope: string,
+    key: string,
+    fingerprint: string,
+    options?: { readonly trackTopic?: boolean },
+  ): ScopedConversationClaim {
     const tx = this.db.transaction((): ScopedConversationClaim => {
       // better-sqlite3 nests claim() using a savepoint under this immediate transaction.
       const claim = this.claim(scope, key, fingerprint);
       if (claim.status !== "claimed") return claim;
-      return Object.freeze({...claim, selection:Object.freeze([...this.latestSelection(scope,claim.sequence)])});
+      const now = this.observedNow(false);
+      const selection = Object.freeze([...this.latestSelection(scope, claim.sequence, now)]);
+      if (options?.trackTopic !== true) {
+        return Object.freeze({ ...claim, selection });
+      }
+      const topicRow = this.db
+        .prepare(
+          "SELECT claim_count, sequence, topic_turn, policy_generation, topic, expires_at FROM conversation_topic_state WHERE scope = ?",
+        )
+        .get(scope) as
+        | {
+            claim_count: number;
+            sequence: number;
+            topic_turn: number;
+            policy_generation: number;
+            topic: string | null;
+            expires_at: number | null;
+          }
+        | undefined;
+      if (!topicRow) {
+        const totalTopics = this.db
+          .prepare("SELECT count(*) as n FROM conversation_topic_state")
+          .get() as { n: number };
+        if (totalTopics.n < this.capacity) {
+          this.db
+            .prepare(
+              `INSERT INTO conversation_topic_state(scope, claim_count, sequence, topic_turn, policy_generation, topic, expires_at)
+               VALUES(?, 1, 0, 0, 0, NULL, NULL)`,
+            )
+            .run(scope);
+          this.db
+            .prepare("UPDATE conversation_claims SET claim_turn = 1 WHERE scope = ? AND sequence = ?")
+            .run(scope, claim.sequence);
+        }
+        return Object.freeze({ ...claim, selection });
+      }
+      const nextTurn = topicRow.claim_count + 1;
+      this.db
+        .prepare("UPDATE conversation_topic_state SET claim_count = ? WHERE scope = ?")
+        .run(nextTurn, scope);
+      this.db
+        .prepare("UPDATE conversation_claims SET claim_turn = ? WHERE scope = ? AND sequence = ?")
+        .run(nextTurn, scope, claim.sequence);
+      if (
+        topicRow.sequence > 0 &&
+        topicRow.sequence < claim.sequence &&
+        topicRow.topic !== null &&
+        topicRow.expires_at !== null &&
+        topicRow.expires_at > now
+      ) {
+        const turnsElapsed = nextTurn - topicRow.topic_turn;
+        const topic = Object.freeze({
+          topic: topicRow.topic,
+          sequence: topicRow.sequence,
+          turnsElapsed,
+          policyGeneration: topicRow.policy_generation,
+          expiresAt: topicRow.expires_at,
+        });
+        return Object.freeze({ ...claim, selection, topic });
+      }
+      return Object.freeze({ ...claim, selection });
+    });
+    return tx.immediate();
+  }
+
+  /** Validate that a previously captured topic snapshot still matches the exact confirmed topic
+   * state under the persisted monotonic clock. Durably persists the clock high-water and scrubs
+   * any expired reference so a later wall-clock rollback cannot resurrect an observed expiry. */
+  isTopicSnapshotLive(
+    scope: string,
+    captured: ScopedConversationTopicSnapshot,
+    beforeSequence: number,
+  ): boolean {
+    if (
+      !token(scope) ||
+      !Number.isSafeInteger(beforeSequence) ||
+      beforeSequence < 1 ||
+      !captured ||
+      typeof captured !== "object" ||
+      !opaqueTopicId(captured.topic) ||
+      !Number.isSafeInteger(captured.sequence) ||
+      captured.sequence < 1 ||
+      captured.sequence >= beforeSequence ||
+      !Number.isSafeInteger(captured.policyGeneration) ||
+      captured.policyGeneration < 1 ||
+      !Number.isSafeInteger(captured.expiresAt) ||
+      captured.expiresAt < 1
+    ) {
+      return false;
+    }
+    const tx = this.db.transaction((): boolean => {
+      const now = this.observedNow(true);
+      this.purgeExpired(now);
+      if (captured.expiresAt <= now) return false;
+      const row = this.db
+        .prepare(
+          "SELECT sequence, policy_generation, topic, expires_at FROM conversation_topic_state WHERE scope = ?",
+        )
+        .get(scope) as
+        | {
+            sequence: number;
+            policy_generation: number;
+            topic: string | null;
+            expires_at: number | null;
+          }
+        | undefined;
+      return (
+        row !== undefined &&
+        row.sequence === captured.sequence &&
+        row.policy_generation === captured.policyGeneration &&
+        row.topic === captured.topic &&
+        row.expires_at === captured.expiresAt &&
+        row.expires_at > now
+      );
+    });
+    return tx.immediate();
+  }
+
+  /** Read the current exact live retained topic state and persisted monotonic clock for trusted
+   * egress adapters passing `topicCheck` to `matchesScopedDisclosure`. */
+  readLiveTopicState(binding: ConversationBinding): ScopedTopicLiveState {
+    if (!binding || !bindingId(binding.actorId) || !bindingId(binding.conversationId)) {
+      throw new Error("Invalid conversation binding");
+    }
+    const scope = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(binding)]);
+    const tx = this.db.transaction((): ScopedTopicLiveState => {
+      const now = this.observedNow(true);
+      this.purgeExpired(now);
+      const row = this.db
+        .prepare(
+          "SELECT sequence, policy_generation, topic, expires_at FROM conversation_topic_state WHERE scope = ?",
+        )
+        .get(scope) as
+        | {
+            sequence: number;
+            policy_generation: number;
+            topic: string | null;
+            expires_at: number | null;
+          }
+        | undefined;
+      const retained =
+        row &&
+        row.sequence > 0 &&
+        row.topic !== null &&
+        row.expires_at !== null &&
+        row.expires_at > now
+          ? Object.freeze({
+              topic: row.topic,
+              sequence: row.sequence,
+              policyGeneration: row.policy_generation,
+              expiresAt: row.expires_at,
+            })
+          : null;
+      return Object.freeze({ nowMs: now, retained });
     });
     return tx.immediate();
   }
 
   /** Latest confirmed selection by claim order; separate caller namespaces prevent API cross-talk. */
-  private latestSelection(scope: string, before: number): readonly string[] {
+  private latestSelection(scope: string, before: number, now: number): readonly string[] {
     if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
     const row = this.db.prepare("SELECT ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1")
-      .get(scope, before, Date.now()) as { ids: string } | undefined;
+      .get(scope, before, now) as { ids: string } | undefined;
     return row ? JSON.parse(row.ids) as string[] : [];
   }
 
@@ -91,7 +337,102 @@ export class SqliteConversationJournal implements ConversationJournal {
     this.db.prepare(`
       INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
         SELECT message_key,scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
-    `).run(JSON.stringify(ids), scope, sequence, Date.now());
+    `).run(JSON.stringify(ids), scope, sequence, this.observedNow(true));
+  }
+
+  /** Atomically CAS-advance the single per-scope topic fence/tombstone.
+   * Delayed older confirmations never overwrite or resurrect a newer topic or reset tombstone,
+   * and stale policy generations cannot overwrite newer policy state.
+   * Accepts topic TTL within the API maximum and clamps expiration to the live claim lifetime. */
+  rememberTopic(
+    scope: string,
+    sequence: number,
+    topic: string | null,
+    ttlMs: number,
+    policyGeneration = 1,
+  ): void {
+    if (!token(scope) || !Number.isSafeInteger(sequence) || sequence < 1) {
+      throw new Error("Invalid conversation topic identity");
+    }
+    const boundedTtl = number(ttlMs, 1_000, TOPIC_MAX_TTL_MS);
+    const generation = number(policyGeneration, 1, Number.MAX_SAFE_INTEGER);
+    if (topic !== null && !opaqueTopicId(topic)) {
+      throw new Error("Invalid opaque conversation topic reference");
+    }
+    const tx = this.db.transaction(() => {
+      const now = this.observedNow(true);
+      this.purgeExpired(now);
+      const claimRow = this.db
+        .prepare("SELECT claimed_at, claim_turn, expires_at FROM conversation_claims WHERE scope = ? AND sequence = ?")
+        .get(scope, sequence) as { claimed_at: number; claim_turn: number; expires_at: number } | undefined;
+      if (!claimRow || claimRow.expires_at <= now) return;
+
+      let nextTopic: string | null = null;
+      let nextExpiresAt: number | null = null;
+      if (topic !== null) {
+        const anchoredExpiry = Math.min(claimRow.expires_at, claimRow.claimed_at + boundedTtl);
+        if (anchoredExpiry > now) {
+          nextTopic = topic;
+          nextExpiresAt = anchoredExpiry;
+        }
+      }
+
+      const existing = this.db
+        .prepare("SELECT sequence, policy_generation FROM conversation_topic_state WHERE scope = ?")
+        .get(scope) as { sequence: number; policy_generation: number } | undefined;
+
+      const turn = Math.max(claimRow.claim_turn, 1);
+
+      if (!existing) {
+        if (nextTopic === null) {
+          const earlierLive = this.db
+            .prepare("SELECT 1 FROM conversation_claims WHERE scope = ? AND sequence < ? AND expires_at > ? LIMIT 1")
+            .get(scope, sequence, now);
+          if (!earlierLive) return;
+        }
+        const totalTopics = this.db
+          .prepare("SELECT count(*) as n FROM conversation_topic_state")
+          .get() as { n: number };
+        if (totalTopics.n >= this.capacity) return;
+        this.db
+          .prepare(
+            `INSERT INTO conversation_topic_state(scope, claim_count, sequence, topic_turn, policy_generation, topic, expires_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(scope, turn, sequence, turn, generation, nextTopic, nextExpiresAt);
+        return;
+      }
+
+      // Fence stale policy generations across concurrent host configurations.
+      if (generation < existing.policy_generation) return;
+
+      if (sequence <= existing.sequence) {
+        if (generation > existing.policy_generation) {
+          this.db
+            .prepare(
+              `UPDATE conversation_topic_state
+               SET policy_generation = ?, topic = NULL, expires_at = NULL
+               WHERE scope = ? AND policy_generation < ?`,
+            )
+            .run(generation, scope, generation);
+        }
+        return;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE conversation_topic_state
+           SET claim_count = max(claim_count, ?),
+               sequence = ?,
+               topic_turn = ?,
+               policy_generation = ?,
+               topic = ?,
+               expires_at = ?
+           WHERE scope = ? AND sequence < ? AND policy_generation <= ?`,
+        )
+        .run(turn, sequence, turn, generation, nextTopic, nextExpiresAt, scope, sequence, generation);
+    });
+    tx.immediate();
   }
 
   close(): void { this.db.close(); }

@@ -155,15 +155,97 @@ without parsing English reply prose or rebuilding goal matching:
   A `"snapshot_facts"` proof **requires** the exact matching `facts` view
   (rejecting stripped/missing views, extra keys, empty arrays, altered fields,
   injected unselected/hidden goals, or added/deleted/reordered observations).
-  A `"snapshot"` or `"membership"` proof never validates a `ScopedFactView`.
+  A `"snapshot"`, `"membership"`, or `"membership_topic"` proof never validates a `ScopedFactView`.
   Note: `matchesScopedDisclosure` is a pure integrity/freshness validator, not
   an authentication mechanism by itself.
-- `ScopedModelTurn` is unchanged: the model provider still receives only
-  `text`, `hasSelection`, `allowedTools`, and categorical `outcomes`, and
-  direct explanations still perform zero task reads.
+- `ScopedModelTurn` receives `text`, `hasSelection`, `allowedTools`, and
+  categorical `outcomes` (plus optional `topic` only when
+  `topicRetention.enabled === true`); the model provider still never receives
+  task facts, and direct explanations still perform zero task reads.
 
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
+
+### Opt-in non-goal topic continuity (`topicRetention`)
+
+By default, non-goal explanations retain no topic state (`topicRetention` is
+disabled and `ScopedModelTurn.topic` is omitted). Embedding hosts that want
+follow-ups across confirmed general explanations without selecting a goal may
+configure:
+
+```ts
+topicRetention: {
+  enabled: true,
+  allowedTopics: ["topic:trees", "topic:rivers"], // host-approved opaque IDs (max 100)
+  authorizeTopic: (binding, topicId, signal) => hostAuth.canUseTopic(binding, topicId, signal),
+  policyGeneration: 1, // bump when re-enabling after opt-out to prevent silent revival
+  maxTurns: 6,         // default 6, max 20 claims elapsed (independent of expired claims)
+  ttlMs: 1_800_000,    // default 30 min, range 1s..24h (claim-anchored, monotonic clock)
+}
+```
+
+- Providers may return `{ kind: "direct", text, topic: "topic:trees" }` using
+  only opaque IDs from `allowedTopics` (`/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/`),
+  or `{ kind: "direct", text, topic: null }` to explicitly clear the topic.
+  Arbitrary model plaintext, spaces, newlines, or unlisted IDs are rejected as
+  `model_error`. When `topicRetention` is omitted or disabled, the strict
+  default proposal shape rejects any `topic` field (including `null`) as
+  `model_error`. Never persist raw transcripts, secrets, or task facts.
+- `authorizeTopic` runs live immediately **before provider exposure** (with the
+  exact captured topic identity — `topic`, originating confirmed `sequence`,
+  `policyGeneration`, and claim-bound `expiresAt` — re-verified via the
+  required journal method `isTopicSnapshotLive`, with no `Date.now()`-only
+  fallback; never substituted with a newer topic or carried into subsequent
+  task-tool rounds where `step > 0`), after transport readiness for any retained
+  topic used or newly proposed topic, and **again** right before retention after
+  confirmed delivery alongside a live membership recheck. Both
+  `isTopicSnapshotLive` and `readLiveTopicState` persist the monotonic
+  high-water clock in `conversation_clock` and scrub expired references, so an
+  observed expiry survives later wall-clock rollbacks.
+- For direct replies that used a retained topic or propose a new topic,
+  `ScopedDisclosure` uses `kind: "membership_topic"` containing the sorted
+  unique opaque `topics` (1..2 entries), `policyGeneration`, and (when a
+  retained topic was exposed) exact `source: { topic, sequence, expiresAt }`.
+  Trusted egress adapters must pass `topicCheck: { authorizedTopics,
+  policyGeneration, nowMs, currentTopic }` as the **6th argument** to
+  `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope,
+  reply.facts, topicCheck)` (preserving the 5th `reply.facts` argument for
+  `exposeFacts`; obtain `nowMs` and `currentTopic` atomically from
+  `journal.readLiveTopicState(binding)`). Passing `facts` on a
+  `membership_topic` proof, or omitting `topicCheck`, `policyGeneration`,
+  `nowMs`, or (when `source` is present) the exact matching `currentTopic`,
+  fails closed. `matchesScopedDisclosure` is a pure in-process
+  validator, not a standalone authentication mechanism or atomic external send
+  implementation: if an adapter cannot enforce live topic authorization and
+  exact state atomically at egress, it must decline rather than send stale
+  topic-derived text.
+- `SqliteConversationJournal` uses bounded opt-in storage in
+  `conversation_topic_state` (legacy `ReadOnlyConversationHost` and
+  default-disabled `ScopedConversationHost` never read or insert topic/counter
+  rows). The bounded counter row is created at the first opted-in claim and
+  ticks every tracked claim atomically under global `capacity`, so a slow
+  initial seed confirmation cannot appear younger than intervening claims.
+  When a topic expires, its reference value is scrubbed to `NULL`; fence
+  metadata (`sequence`, `policy_generation`) is kept only while an earlier live
+  claim could still settle and is garbage-collected once no live topic and no
+  live claim remain for that scope, bounded by the journal's global `capacity`.
+  Expired or cleared states never fall back to older rows, and delayed older
+  confirmations cannot resurrect a newer topic or reset tombstone.
+- `rememberTopic` accepts `ttlMs` within the API maximum (`1_000..86_400_000`)
+  and clamps the actual expiration to the live claim lifetime
+  (`min(claim.expires_at, claim.claimed_at + ttlMs)`) under the persisted
+  monotonic clock high-water mark (`conversation_clock`), so wall-clock
+  rollbacks or restarts cannot make history younger. `turnsElapsed` advances
+  via the bounded per-scope `claim_count` while the topic state row is live,
+  independent of expired intervening claims.
+- Setting `enabled: false` (explicit opt-out) never reads or exposes retained
+  topic data and writes a clear tombstone only when a topic row or earlier live
+  claim exists for that scope. Deployments should run a single active host
+  configuration per scope and bump `policyGeneration` when re-enabling after an
+  opt-out period; stale lower `policyGeneration` writes are fenced and cannot
+  overwrite newer policy state.
+- Topics never confer authority, never populate `target: { selected: true }`,
+  and are never updated from task-fact turns or uncertain sends.
 Only a confirmed delivered fact reply with one unique resolved goal selects
 that goal; a confirmed ambiguous/missing/multi-goal fact reply clears selection.
 Any confirmed clarification also clears it, including a clarification without
