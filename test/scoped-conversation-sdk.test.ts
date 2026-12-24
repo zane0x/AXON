@@ -610,6 +610,101 @@ describe("optional scoped conversation runtime",()=>{
       expect(amb.reply?.facts?.observations).toEqual([{ tool: "status", outcome: "ambiguous", complete: true }]);
       expect(renderZh(amb.reply!)).toBe("匹配到多个目标，请澄清");
 
+      // Previously confirmed goal selected by hashed ID still validates when a second goal later shares the same title
+      // Case A: duplicate visible title with different phase/blocker
+      const dupG1: ConversationGoal = { id: "dup-1", title: "Deploy Service", phase: "running", blocker: "none" };
+      const dupG2: ConversationGoal = { id: "dup-2", title: "Deploy Service", phase: "waiting_approval", blocker: "approval" };
+      const dupG3: ConversationGoal = { id: "dup-3", title: "Deploy Service", phase: "running", blocker: "none" };
+      let dupScope: ConversationScope = visible(dupG1);
+      const dupBinding = { actorId: "actor:dup", conversationId: "room:dup-title" };
+      const dupHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status", "blocker", "risk"],
+        exposeFacts: true,
+        authorize: () => true,
+        readScope: () => dupScope,
+        propose: (turn) => {
+          if (turn.outcomes.length) return { kind: "finish" };
+          if (turn.text === "select-deploy") return tool("status", { title: "Deploy Service" });
+          if (turn.text === "selected-risk") return tool("risk", { selected: true });
+          return { kind: "clarify" };
+        },
+      });
+      const askDup = async (messageId: string, text: string) => {
+        let reply: ScopedConversationReply | undefined;
+        let proof: ScopedDisclosure | undefined;
+        const result = await dupHost.handle(
+          { binding: dupBinding, messageId, text },
+          {
+            send: (actual, r, _signal, p) => {
+              reply = r;
+              proof = p;
+              return matchesScopedDisclosure(p, actual, true, dupScope, r.facts);
+            },
+          },
+        );
+        return { result, reply, proof };
+      };
+      expect((await askDup("dup-seed-a", "select-deploy")).result).toMatchObject({ status: "delivered", code: "facts" });
+      dupScope = visible(dupG1, dupG2);
+      const dupSelA = await askDup("dup-sel-a", "selected-risk");
+      expect(dupSelA.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(dupSelA.proof?.kind).toBe("snapshot_facts");
+      expect(dupSelA.reply?.facts?.observations).toEqual([
+        { tool: "risk", outcome: "found", complete: true, goal: { title: "Deploy Service", phase: "running", blocker: "none" } },
+      ]);
+      expect(matchesScopedDisclosure(dupSelA.proof!, dupBinding, true, dupScope, dupSelA.reply!.facts!)).toBe(true);
+      // Tampered view substituting the duplicate goal's phase/blocker must fail validation
+      expect(
+        matchesScopedDisclosure(dupSelA.proof!, dupBinding, true, dupScope, {
+          ...dupSelA.reply!.facts!,
+          observations: [
+            { tool: "risk", outcome: "found", complete: true, goal: { title: "Deploy Service", phase: "waiting_approval", blocker: "approval" } },
+          ],
+        }),
+      ).toBe(false);
+      // Explicit title search must still be ambiguous
+      const dupAmbA = await askDup("dup-amb-a", "select-deploy");
+      expect(dupAmbA.reply?.facts?.observations).toEqual([{ tool: "status", outcome: "ambiguous", complete: true }]);
+      expect(matchesScopedDisclosure(dupAmbA.proof!, dupBinding, true, dupScope, dupAmbA.reply!.facts!)).toBe(true);
+
+      // Case B: duplicate visible title with identical phase/blocker
+      dupScope = visible(dupG1);
+      expect((await askDup("dup-seed-b", "select-deploy")).result).toMatchObject({ status: "delivered", code: "facts" });
+      dupScope = visible(dupG1, dupG3);
+      const dupSelB = await askDup("dup-sel-b", "selected-risk");
+      expect(dupSelB.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(dupSelB.proof?.kind).toBe("snapshot_facts");
+      expect(dupSelB.reply?.facts?.observations).toEqual([
+        { tool: "risk", outcome: "found", complete: true, goal: { title: "Deploy Service", phase: "running", blocker: "none" } },
+      ]);
+      expect(matchesScopedDisclosure(dupSelB.proof!, dupBinding, true, dupScope, dupSelB.reply!.facts!)).toBe(true);
+      const dupAmbB = await askDup("dup-amb-b", "select-deploy");
+      expect(dupAmbB.reply?.facts?.observations).toEqual([{ tool: "status", outcome: "ambiguous", complete: true }]);
+      // Tampered facts (altered phase/blocker, forged title, extra key) remain invalid
+      expect(
+        matchesScopedDisclosure(dupSelB.proof!, dupBinding, true, dupScope, {
+          ...dupSelB.reply!.facts!,
+          observations: [
+            { tool: "risk", outcome: "found", complete: true, goal: { title: "Deploy Service", phase: "failed", blocker: "worker" } },
+          ],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(dupSelB.proof!, dupBinding, true, dupScope, {
+          ...dupSelB.reply!.facts!,
+          observations: [
+            { tool: "risk", outcome: "found", complete: true, goal: { title: "Other Service", phase: "running", blocker: "none" } },
+          ],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(dupSelB.proof!, dupBinding, true, dupScope, {
+          ...dupSelB.reply!.facts!,
+          extra: true,
+        } as unknown as typeof dupSelB.reply.facts),
+      ).toBe(false);
+
       // Partial scope propagates complete: false
       currentScope = { status: "visible", complete: false, goals: [alpha] };
       const part = await askLoc(loc, "z-part", "select");

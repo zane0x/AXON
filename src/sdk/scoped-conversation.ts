@@ -188,10 +188,10 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     if (facts.snapshotHash !== proof.snapshotHash || facts.complete !== current.complete) return false;
     for (const obs of facts.observations) {
       if (obs.outcome === "found") {
-        const needle = normalize(obs.goal.title);
-        const matched = current.goals.filter((g) => normalize(g.title) === needle);
-        if (matched.length !== 1 || matched[0].title !== obs.goal.title ||
-            matched[0].phase !== obs.goal.phase || matched[0].blocker !== obs.goal.blocker) return false;
+        const exists = current.goals.some(
+          (g) => g.title === obs.goal.title && g.phase === obs.goal.phase && g.blocker === obs.goal.blocker,
+        );
+        if (!exists) return false;
       }
     }
     return factViewHash(proof.bindingHash, facts) === proof.factsHash;
