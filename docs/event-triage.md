@@ -2,7 +2,7 @@
 
 Related to Issue #124. This contract adds Router-owned, host-authorized primitives for grouping repeated external events into at most one active Goal per `(scopeId, fingerprint)` without forcing plugins to maintain a competing SQLite database.
 
-> **Status**: Foundational matching, unique active Goal enforcement, immutable evidence & revision metadata, durable receipt replay, persistent monotonic fenced leases with query-before-takeover, atomic Goal-closure synchronization, and strictly read-only preview are implemented. **Automated external idempotent action hooks are intentionally deferred** (see [Deferred TODO](#deferred-todo-idempotent-external-action-hooks)).
+> **Status**: Foundational matching, unique active Goal enforcement, immutable evidence & revision metadata, durable receipt replay, persistent monotonic fenced leases with Router-owned `attemptId`-backed operation query-before-takeover, atomic Goal-closure synchronization, and strictly read-only preview are implemented. **Non-AXON external operation probes and automated external idempotent action hooks are intentionally deferred** (see [Deferred TODO](#5-deferred-todo-non-axon-operation-probes--idempotent-external-action-hooks)).
 
 ---
 
@@ -37,12 +37,6 @@ const router = new RouterService({
       // SQLite transaction (return literal true to allow).
       return hostAuth.isAllowed(ctx.scopeId, ctx.action, ctx);
     },
-    // Optional read-only probe invoked outside SQLite transactions for
-    // in-flight operations not backed by an AXON attemptId.
-    async inspectOperation(ctx) {
-      const outcome = await hostTracker.queryReadOnly(ctx.operationId);
-      return { state: outcome.state, detail: outcome.detail };
-    },
     maxLeaseTtlMs: 24 * 60 * 60 * 1000,
     maxReceiptsPerScope: 100_000,
     maxEvidencePerCycle: 10_000,
@@ -63,8 +57,8 @@ const router = new RouterService({
 | `acquireTriageLease(req)` | Live write | Acquire a lease with a monotonic `fencingToken` when unleased or released; refuses to silently steal expired leases (`expired_requires_takeover`). |
 | `renewTriageLease(req)` | Live write | Extend lease expiry for the exact active `(holderId, fencingToken)`. |
 | `releaseTriageLease(req)` | Live write | Release the lease for the exact `(holderId, fencingToken)` when no unsettled operation is tracked. |
-| `recordTriageOperation(req)` | Live write | Record an `in_flight` operation (optionally linked to an AXON `attemptId`) or settle the exact current operation ID. |
-| `queryTriageOperation(req)` | Read + durable observation | Check authoritative AXON `attempt` status or invoke read-only `policy.inspectOperation` outside SQLite transactions, persisting the query outcome for takeover gating. |
+| `recordTriageOperation(req)` | Live write | Record an `in_flight` operation bound to a required Router-owned AXON `attemptId`, or settle the exact current operation when authoritative attempt state matches. |
+| `queryTriageOperation(req)` | Read + durable observation | Atomically evaluate the authoritative AXON `attempt` status for the lease's tracked operation inside SQLite and persist the query outcome for takeover gating (non-AXON external probes are deferred). |
 | `takeoverTriageLease(req)` | Live write | Take over an expired, released, or explicit same-holder `reconnect` lease with a strictly higher `fencingToken`, enforcing query-before-takeover for tracked operations. |
 
 ---
@@ -100,8 +94,8 @@ const router = new RouterService({
   2. `expectedOperationId === inFlightOpId`,
   3. a prior `queryTriageOperation` observation or definitive settlement (`query_required` otherwise), and
   4. a definitively settled state (`completed`, `failed`, `cancelled`, or `not_started`). Active operations return `operation_in_flight`; indeterminate or failed probes return `operation_unknown` and block takeover.
-- `queryTriageOperation` maps AXON `attemptId`-linked operations from authoritative `attempts` rows, or runs `policy.inspectOperation` **outside** any SQLite transaction and re-verifies live authorization, active goal status, and exact `(holderId, fencingToken, inFlightOpId, inFlightAttemptId)` before persisting the observation (re-reading authoritative attempt state inside the commit transaction).
-- For attempt-bound operations, `recordTriageOperation` forbids mutating `attemptId` under an existing `operationId` and rejects caller-reported settlements while the Router attempt is unsettled or that contradict the authoritative attempt state; `releaseTriageLease` and replacing operations similarly fail closed whenever the linked Router attempt remains unsettled.
+- `queryTriageOperation` evaluates AXON `attemptId`-linked operations atomically from authoritative `attempts` rows inside a single SQLite write transaction (no external probe callbacks; unlinked operation rows fail closed as `unknown` with `takeoverEligible: false`).
+- Operation tracking requires a Router-owned `attemptId` belonging to the triage task (`recordTriageOperation` rejects requests without `attemptId` as `invalid`). `recordTriageOperation` forbids mutating `attemptId` under an existing `operationId`, forbids reopening a settled `operationId`, and rejects caller-reported settlements while the Router attempt is unsettled or that contradict the authoritative attempt state; `releaseTriageLease`, `takeoverTriageLease`, and replacing operations similarly fail closed whenever the linked Router attempt remains unsettled or missing.
 - After takeover (including explicit same-holder `reconnect: true`), the new `fencingToken` is strictly higher and all writes carrying the previous token fail with `stale_fence`.
 
 ### Atomic Goal-Closure & Post-Closure Cycle Isolation
@@ -123,17 +117,19 @@ const router = new RouterService({
 
 ---
 
-## 5. Deferred TODO: Idempotent External Action Hooks
+## 5. Deferred TODO: Non-AXON Operation Probes & Idempotent External Action Hooks
 
-Issue #124 also mentioned idempotent action hooks keyed by `(scope, fingerprint, window, operation/attempt)` so retries, restarts, and late events trigger at most one configured external action.
+Issue #124 also mentioned idempotent external action hooks keyed by `(scope, fingerprint, window, operation/attempt)` so retries, restarts, and late events trigger at most one configured external action. In addition, tracking/probing arbitrary non-AXON external operations on triage leases is deferred.
 
-**This capability is intentionally NOT implemented in this PR** and remains tracked as follow-up work under #124 for these security and correctness reasons:
+**Both capabilities are intentionally NOT implemented in this PR** and remain tracked as follow-up work under #124 for these security and correctness reasons:
 
-1. **No implicit authorization from event ingress**: Receiving or adopting an event into a Goal must never implicitly grant permission to execute an external mutation (e.g., paging, posting, opening tickets, or modifying external systems). Action execution requires a separate, explicit, revocable authorization boundary (distinct from `WorkPlugin` / triage matching and shared Worker bearer tokens), analogous to [capability grants](./capability-grants.md).
-2. **Non-atomicity with SQLite**: Router cannot execute an arbitrary network call inside a SQLite transaction. A crash between committing a hook claim and receiving the remote response leaves an indeterminate outcome that requires a durable pre-egress intent record, target-side idempotency keys, and an explicit read-only outcome-query/reconciliation protocol rather than automatic retries.
-3. **Unverified plugin side effects**: Calling arbitrary plugin-supplied action callbacks directly from the Router dispatch path would widen the trusted computing base and risk duplicating unauthenticated side effects across replays or restarts.
+1. **No unprotected lifetime identity for non-AXON operations**: An optional external probe (`inspectOperation`) keyed only by a caller-reusable `operationId` within a lease cannot prove that a delayed observation belongs to the currently tracked operation lifetime. Non-AXON operations also lack Router-owned authoritative lifecycle state. Tracking them safely requires an immutable, Router-generated operation lifetime/generation ID before any external probe callback is reintroduced.
+2. **No implicit authorization from event ingress**: Receiving or adopting an event into a Goal must never implicitly grant permission to execute an external mutation (e.g., paging, posting, opening tickets, or modifying external systems). Action execution requires a separate, explicit, revocable authorization boundary (distinct from `WorkPlugin` / triage matching and shared Worker bearer tokens), analogous to [capability grants](./capability-grants.md).
+3. **Non-atomicity with SQLite**: Router cannot execute an arbitrary network call inside a SQLite transaction. A crash between committing a hook claim and receiving the remote response leaves an indeterminate outcome that requires a durable pre-egress intent record, target-side idempotency keys, and an explicit read-only outcome-query/reconciliation protocol rather than automatic retries.
+4. **Unverified plugin side effects**: Calling arbitrary plugin-supplied action callbacks directly from the Router dispatch path would widen the trusted computing base and risk duplicating unauthenticated side effects across replays or restarts.
 
 A safe follow-up design should define:
+- Immutable, Router-minted operation lifetime identities for any external (non-AXON) operation probe,
 - An explicit external broker / distinct operator credential boundary with live revocation checks,
 - Immutable action intent receipts keyed by `(scopeId, fingerprint, cycleId, windowKey, actionKey)` written before egress,
 - Strict separation between intent reservation, external idempotency-key delivery, and read-only indeterminate-outcome reconciliation, and

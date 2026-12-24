@@ -23,7 +23,6 @@ import {
   TriageLeaseTakeoverRequestSchema,
   TriageOperationQueryRequestSchema,
   TriageOperationRecordRequestSchema,
-  TriageOperationStateSchema,
   canonicalTriageHash,
   isDefinitiveSettledOperationState,
   type EventTriageAuthorityContext,
@@ -48,7 +47,6 @@ import {
   type TriageLeaseResult,
   type TriageLeaseTakeoverRequest,
   type TriageLeaseView,
-  type TriageOperationInspectContext,
   type TriageOperationObservedState,
   type TriageOperationQueryRequest,
   type TriageOperationQueryResult,
@@ -2834,6 +2832,13 @@ export class RouterService {
         return { status: "stale_fence" as const, lease: view };
       }
       if (existing.inFlightOpId) {
+        if (!existing.inFlightAttemptId) {
+          return {
+            status: "operation_active" as const,
+            reason: "unlinked external operation is unsupported",
+            lease: view,
+          };
+        }
         if (!isDefinitiveSettledOperationState(existing.inFlightOpState)) {
           return {
             status: "operation_active" as const,
@@ -2841,15 +2846,13 @@ export class RouterService {
             lease: view,
           };
         }
-        if (existing.inFlightAttemptId) {
-          const liveAttemptState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
-          if (!isDefinitiveSettledOperationState(liveAttemptState)) {
-            return {
-              status: "operation_active" as const,
-              reason: "cannot release lease while linked attempt is unsettled in router",
-              lease: view,
-            };
-          }
+        const liveAttemptState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
+        if (!isDefinitiveSettledOperationState(liveAttemptState)) {
+          return {
+            status: "operation_active" as const,
+            reason: "cannot release lease while linked attempt is unsettled in router",
+            lease: view,
+          };
         }
       }
       triage.updateLease(cycle.cycleId, {
@@ -2919,11 +2922,24 @@ export class RouterService {
         return { status: "stale_fence" as const, lease: view };
       }
 
-      if (req.attemptId) {
-        const attempt = this.store.getAttempt(req.attemptId);
-        if (!attempt || attempt.taskId !== cycle.taskId) {
-          return { status: "invalid" as const, reason: "attemptId does not belong to triage task" };
+      const attempt = this.store.getAttempt(req.attemptId);
+      if (!attempt || attempt.taskId !== cycle.taskId) {
+        return { status: "invalid" as const, reason: "attemptId does not belong to triage task" };
+      }
+
+      if (existing.inFlightOpId && !existing.inFlightAttemptId) {
+        if (req.state === "in_flight") {
+          return {
+            status: "operation_active" as const,
+            reason: "unlinked external operation is unsupported",
+            lease: view,
+          };
         }
+        return {
+          status: "conflict" as const,
+          reason: "unlinked external operation is unsupported",
+          lease: view,
+        };
       }
 
       const existingLiveAttempt = existing.inFlightAttemptId
@@ -2943,27 +2959,29 @@ export class RouterService {
         ) {
           return { status: "operation_active" as const, lease: view };
         }
-        if (
-          existing.inFlightOpId === req.operationId &&
-          (req.attemptId ?? null) !== existing.inFlightAttemptId
-        ) {
-          return {
-            status: "conflict" as const,
-            reason: "attemptId binding cannot change for an existing operationId",
-            lease: view,
-          };
-        }
-        if (
-          existing.inFlightOpId === req.operationId &&
-          existing.inFlightOpState === "in_flight" &&
-          existing.inFlightAttemptId === (req.attemptId ?? null)
-        ) {
-          return { status: "recorded" as const, lease: view };
+        if (existing.inFlightOpId === req.operationId) {
+          if (req.attemptId !== existing.inFlightAttemptId) {
+            return {
+              status: "conflict" as const,
+              reason: "attemptId binding cannot change for an existing operationId",
+              lease: view,
+            };
+          }
+          if (existing.inFlightOpState === "in_flight") {
+            return { status: "recorded" as const, lease: view };
+          }
+          if (isDefinitiveSettledOperationState(existing.inFlightOpState)) {
+            return {
+              status: "conflict" as const,
+              reason: "cannot reopen settled operationId",
+              lease: view,
+            };
+          }
         }
         triage.updateLease(cycle.cycleId, {
           inFlightOpId: req.operationId,
           inFlightOpState: "in_flight",
-          inFlightAttemptId: req.attemptId ?? null,
+          inFlightAttemptId: req.attemptId,
           inFlightOpDetail: req.detail ?? null,
           lastQueriedOpId: null,
           lastQueriedOutcome: null,
@@ -2981,28 +2999,26 @@ export class RouterService {
             lease: view,
           };
         }
-        if (req.attemptId !== undefined && req.attemptId !== existing.inFlightAttemptId) {
+        if (req.attemptId !== existing.inFlightAttemptId) {
           return {
             status: "conflict" as const,
             reason: "attemptId does not match tracked operation binding",
             lease: view,
           };
         }
-        if (existingLiveAttempt) {
-          if (!isDefinitiveSettledOperationState(existingLiveAttempt.state)) {
-            return {
-              status: "operation_active" as const,
-              reason: "linked attempt is still unsettled in router",
-              lease: view,
-            };
-          }
-          if (req.state !== existingLiveAttempt.state) {
-            return {
-              status: "conflict" as const,
-              reason: "reported state contradicts authoritative router attempt state",
-              lease: view,
-            };
-          }
+        if (!existingLiveAttempt || !isDefinitiveSettledOperationState(existingLiveAttempt.state)) {
+          return {
+            status: "operation_active" as const,
+            reason: "linked attempt is still unsettled in router",
+            lease: view,
+          };
+        }
+        if (req.state !== existingLiveAttempt.state) {
+          return {
+            status: "conflict" as const,
+            reason: "reported state contradicts authoritative router attempt state",
+            lease: view,
+          };
         }
         triage.updateLease(cycle.cycleId, {
           inFlightOpState: req.state,
@@ -3019,8 +3035,9 @@ export class RouterService {
   }
 
   /**
-   * Read the status of a lease's in-flight operation before attempting takeover.
-   * External `policy.inspectOperation` probes always run outside SQLite transactions.
+   * Atomically inspect the authoritative Router-owned attempt status linked to a
+   * triage lease and persist the observation for takeover gating. Non-AXON
+   * external operation probes are intentionally deferred.
    */
   async queryTriageOperation(input: TriageOperationQueryRequest): Promise<TriageOperationQueryResult> {
     const triage = this.store.eventTriage;
@@ -3042,9 +3059,11 @@ export class RouterService {
       return { status: "denied" };
     }
 
-    const snap = this.store.transaction(() => {
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
       const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
-      if (!cycle) return { kind: "not_found" as const };
+      if (!cycle) return { status: "not_found" as const };
       const task = this.store.getTask(cycle.taskId);
       const lease = triage.getLeaseByCycleId(cycle.cycleId);
       if (
@@ -3060,178 +3079,84 @@ export class RouterService {
           operationId: req.operationId ?? lease?.inFlightOpId ?? undefined,
         })
       ) {
-        return { kind: "denied" as const };
+        return { status: "denied" as const };
       }
-      if (!lease) return { kind: "no_lease" as const };
+      if (!lease) return { status: "no_lease" as const };
       if (req.operationId && lease.inFlightOpId !== req.operationId) {
-        return { kind: "conflict" as const, reason: "operationId does not match tracked operation" };
+        return { status: "conflict" as const, reason: "operationId does not match tracked operation" };
       }
-      const nowMs = triage.clock(this.nowFn().getTime(), false);
+
       const goalClosed = !cycle.active || !task || this.isTerminalTaskStatus(task.status);
-      const leaseExpired = lease.state === "active" && nowMs >= lease.expiresAtMs;
-      return { kind: "ok" as const, cycle, lease, goalClosed, leaseExpired };
-    });
-
-    if (snap.kind !== "ok") {
-      return snap.kind === "conflict"
-        ? { status: "conflict", reason: snap.reason }
-        : { status: snap.kind };
-    }
-
-    const { cycle, lease, goalClosed, leaseExpired } = snap;
-    if (!lease.inFlightOpId) {
-      return {
-        status: "ok",
-        scopeId: req.scopeId,
-        fingerprint: req.fingerprint,
-        taskId: cycle.taskId,
-        cycleId: cycle.cycleId,
-        cycleNumber: cycle.cycleNumber,
-        goalClosed,
-        leaseExpired,
-        holderId: lease.holderId,
-        fencingToken: lease.fencingToken,
-        operationId: null,
-        operationState: "none",
-        attemptId: null,
-        takeoverEligible: !goalClosed && (lease.state === "released" || leaseExpired),
-      };
-    }
-
-    let observedState: TriageOperationObservedState = lease.inFlightOpState ?? "unknown";
-    let detail: string | undefined = lease.inFlightOpDetail ?? undefined;
-    let shouldPersistObservation = true;
-
-    if (lease.inFlightAttemptId) {
-      const mapped = this.mapTriageAttemptState(lease.inFlightAttemptId);
-      observedState = mapped.state;
-      detail = mapped.detail ?? detail;
-    } else if (isDefinitiveSettledOperationState(lease.inFlightOpState)) {
-      observedState = lease.inFlightOpState!;
-    } else if (this.eventTriage.inspectOperation) {
-      const probeCtx: TriageOperationInspectContext = Object.freeze({
-        scopeId: req.scopeId,
-        fingerprint: req.fingerprint,
-        taskId: cycle.taskId,
-        cycleId: cycle.cycleId,
-        cycleNumber: cycle.cycleNumber,
-        holderId: lease.holderId,
-        fencingToken: lease.fencingToken,
-        operationId: lease.inFlightOpId,
-        attemptId: lease.inFlightAttemptId,
-        goalClosed,
-        leaseExpired,
-      });
-      try {
-        const probeResult = await this.eventTriage.inspectOperation(probeCtx);
-        const stateParsed = TriageOperationStateSchema.safeParse(probeResult?.state);
-        if (!stateParsed.success) {
-          observedState = "unknown";
-          detail = "operation_probe_invalid_result";
-        } else {
-          observedState = stateParsed.data;
-          detail =
-            typeof probeResult.detail === "string"
-              ? probeResult.detail.slice(0, 1000)
-              : undefined;
-        }
-      } catch {
-        observedState = "unknown";
-        detail = "operation_probe_failed";
+      if (!lease.inFlightOpId) {
+        const nowMs = triage.clock(wallNowMs, false);
+        const leaseExpired = lease.state === "active" && nowMs >= lease.expiresAtMs;
+        return {
+          status: "ok" as const,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          goalClosed,
+          leaseExpired,
+          holderId: lease.holderId,
+          fencingToken: lease.fencingToken,
+          operationId: null,
+          operationState: "none" as const,
+          attemptId: null,
+          takeoverEligible: !goalClosed && (lease.state === "released" || leaseExpired),
+        };
       }
-    } else {
-      shouldPersistObservation = true;
-    }
 
-    let finalGoalClosed = goalClosed;
-    let finalLeaseExpired = leaseExpired;
-    let finalLeaseState = lease.state;
+      const nowMs = triage.clock(wallNowMs, !goalClosed);
+      const leaseExpired = lease.state === "active" && nowMs >= lease.expiresAtMs;
 
-    if (shouldPersistObservation && !goalClosed) {
-      const now = this.nowIso();
-      const wallNowMs = Date.parse(now);
-      const persistOut = triage.writeTransaction(() => {
-        if (
-          !this.authorizeEventTriage({
-            scopeId: req.scopeId,
-            fingerprint: req.fingerprint,
-            action: "query_operation",
-            taskId: cycle.taskId,
-            cycleId: cycle.cycleId,
-            cycleNumber: cycle.cycleNumber,
-            holderId: lease.holderId,
-            fencingToken: lease.fencingToken,
-            operationId: lease.inFlightOpId ?? undefined,
-          })
-        ) {
-          return { status: "denied" as const };
-        }
-        const freshCycle = triage.getCycleByTaskId(cycle.taskId);
-        const freshTask = this.store.getTask(cycle.taskId);
-        const freshLease = triage.getLeaseByCycleId(cycle.cycleId);
-        const observedNowMs = triage.clock(wallNowMs, true);
-        if (!freshCycle || !freshCycle.active || !freshTask || this.isTerminalTaskStatus(freshTask.status)) {
-          finalGoalClosed = true;
-          finalLeaseState = freshLease?.state ?? "closed";
-          finalLeaseExpired = false;
-          return { status: "ok" as const };
-        }
-        if (
-          !freshLease ||
-          freshLease.holderId !== lease.holderId ||
-          freshLease.fencingToken !== lease.fencingToken ||
-          freshLease.inFlightOpId !== lease.inFlightOpId ||
-          freshLease.inFlightAttemptId !== lease.inFlightAttemptId
-        ) {
-          return { status: "conflict" as const, reason: "lease_changed_during_query" };
-        }
-        if (freshLease.inFlightAttemptId) {
-          const liveAttempt = this.mapTriageAttemptState(freshLease.inFlightAttemptId);
-          observedState = liveAttempt.state;
-          detail = liveAttempt.detail ?? detail;
-        }
-        finalLeaseState = freshLease.state;
-        finalLeaseExpired = freshLease.state === "active" && observedNowMs >= freshLease.expiresAtMs;
+      let observedState: TriageOperationObservedState;
+      let detail: string | undefined;
+      if (!lease.inFlightAttemptId) {
+        observedState = "unknown";
+        detail = "unlinked_external_operation_unsupported";
+      } else {
+        const mapped = this.mapTriageAttemptState(lease.inFlightAttemptId);
+        observedState = mapped.state;
+        detail = mapped.detail ?? lease.inFlightOpDetail ?? undefined;
+      }
+
+      if (!goalClosed) {
         triage.updateLease(cycle.cycleId, {
           lastQueriedOpId: lease.inFlightOpId,
           lastQueriedOutcome: observedState,
           lastQueriedAt: now,
-          ...(isDefinitiveSettledOperationState(observedState)
-            ? { inFlightOpState: observedState, inFlightOpDetail: detail ?? freshLease.inFlightOpDetail }
-            : observedState === "unknown"
-              ? { inFlightOpState: "unknown", inFlightOpDetail: detail ?? freshLease.inFlightOpDetail }
-              : {}),
+          inFlightOpState: observedState,
+          inFlightOpDetail: detail ?? lease.inFlightOpDetail,
           updatedAt: now,
         });
-        return { status: "ok" as const };
-      });
-      if (persistOut.status !== "ok") {
-        return persistOut;
       }
-    }
 
-    const takeoverEligible =
-      !finalGoalClosed &&
-      isDefinitiveSettledOperationState(observedState) &&
-      (finalLeaseState === "released" || finalLeaseExpired);
+      const takeoverEligible =
+        !goalClosed &&
+        Boolean(lease.inFlightAttemptId) &&
+        isDefinitiveSettledOperationState(observedState) &&
+        (lease.state === "released" || leaseExpired);
 
-    return {
-      status: "ok",
-      scopeId: req.scopeId,
-      fingerprint: req.fingerprint,
-      taskId: cycle.taskId,
-      cycleId: cycle.cycleId,
-      cycleNumber: cycle.cycleNumber,
-      goalClosed: finalGoalClosed,
-      leaseExpired: finalLeaseExpired,
-      holderId: lease.holderId,
-      fencingToken: lease.fencingToken,
-      operationId: lease.inFlightOpId,
-      operationState: observedState,
-      attemptId: lease.inFlightAttemptId,
-      takeoverEligible,
-      ...(detail !== undefined ? { detail } : {}),
-    };
+      return {
+        status: "ok" as const,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId: cycle.taskId,
+        cycleId: cycle.cycleId,
+        cycleNumber: cycle.cycleNumber,
+        goalClosed,
+        leaseExpired,
+        holderId: lease.holderId,
+        fencingToken: lease.fencingToken,
+        operationId: lease.inFlightOpId,
+        operationState: observedState,
+        attemptId: lease.inFlightAttemptId,
+        takeoverEligible,
+        ...(detail !== undefined ? { detail } : {}),
+      };
+    });
   }
 
   /**
@@ -3319,15 +3244,14 @@ export class RouterService {
             lease: view,
           };
         }
-        let effectiveState: TriageOperationObservedState | null = wasQueried
-          ? (existing.lastQueriedOutcome ?? existing.inFlightOpState)
-          : existing.inFlightOpState;
-        if (existing.inFlightAttemptId) {
-          const liveAttemptState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
-          if (!isDefinitiveSettledOperationState(liveAttemptState)) {
-            effectiveState = liveAttemptState;
-          }
+        if (!existing.inFlightAttemptId) {
+          return {
+            status: "operation_unknown" as const,
+            reason: "unlinked external operation is unsupported",
+            lease: view,
+          };
         }
+        const effectiveState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
         if (effectiveState === "in_flight") {
           return { status: "operation_in_flight" as const, lease: view };
         }

@@ -322,7 +322,7 @@ export const TriageOperationRecordRequestSchema = z
     fencingToken: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     operationId: TriageOperationIdSchema,
     state: z.enum(["in_flight", "completed", "failed", "cancelled", "not_started"]),
-    attemptId: TriageTaskIdSchema.optional(),
+    attemptId: TriageTaskIdSchema,
     detail: z.string().max(1000).optional(),
   })
   .strict();
@@ -379,39 +379,12 @@ export interface EventTriageAuthorityContext {
   readonly dedupKey?: string;
 }
 
-export interface TriageOperationInspectContext {
-  readonly scopeId: string;
-  readonly fingerprint: string;
-  readonly taskId: string;
-  readonly cycleId: string;
-  readonly cycleNumber: number;
-  readonly holderId: string;
-  readonly fencingToken: number;
-  readonly operationId: string;
-  readonly attemptId: string | null;
-  readonly goalClosed: boolean;
-  readonly leaseExpired: boolean;
-}
-
-export interface TriageOperationInspectOutcome {
-  readonly state: TriageOperationObservedState;
-  readonly detail?: string;
-}
-
 export interface EventTriagePolicy {
   /**
    * Synchronous, fail-closed host authority check evaluated on every call
    * (and re-evaluated inside commit transactions). Return literal `true` to allow.
    */
   authorize(ctx: EventTriageAuthorityContext): boolean;
-  /**
-   * Optional read-only operation probe invoked outside SQLite write transactions
-   * when querying an in-flight operation not backed by an AXON attemptId.
-   * Must never trigger side effects or execute/retry work.
-   */
-  inspectOperation?(
-    ctx: TriageOperationInspectContext,
-  ): TriageOperationInspectOutcome | Promise<TriageOperationInspectOutcome>;
   /** Maximum allowed lease TTL in ms (clamped to hard ceiling of 7 days). */
   readonly maxLeaseTtlMs?: number;
   /** Maximum durable receipts retained per scope before returning `capacity`. */
