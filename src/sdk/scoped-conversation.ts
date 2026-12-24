@@ -28,10 +28,36 @@ export type ScopedModelProposal =
   { readonly kind: "finish" } | { readonly kind: "read_only" } | { readonly kind: "clarify" };
 
 export type ScopedConversationReplyCode = "direct" | "facts" | "read_only" | "clarify";
+/** Safe, authorized projection for a matched goal (intentionally omits raw goal IDs). */
+export interface ScopedSelectedGoalFacts {
+  readonly title: string;
+  readonly phase: ConversationGoal["phase"];
+  readonly blocker: ConversationGoal["blocker"];
+}
+export type ScopedFactObservation =
+  | {
+      readonly tool: ScopedReadTool;
+      readonly outcome: "found";
+      readonly complete: boolean;
+      readonly goal: ScopedSelectedGoalFacts;
+    }
+  | {
+      readonly tool: ScopedReadTool;
+      readonly outcome: "not_found" | "ambiguous";
+      readonly complete: boolean;
+    };
+/** Immutable, snapshot-bound structured facts for opt-in localized rendering. */
+export interface ScopedFactView {
+  readonly complete: boolean;
+  readonly snapshotHash: string;
+  readonly observations: readonly ScopedFactObservation[];
+}
 export interface ScopedConversationReply {
   readonly id: string;
   readonly code: ScopedConversationReplyCode;
   readonly text: string;
+  /** Present only when `exposeFacts: true` and `code === "facts"`. */
+  readonly facts?: ScopedFactView;
 }
 export type ScopedDisclosure =
   { readonly kind: "membership"; readonly bindingHash: string } |
@@ -59,6 +85,8 @@ export interface ScopedConversationOptions {
    * Untrusted proposal shape is validated; provider must not claim or promise writes. */
   readonly propose: (turn: ScopedModelTurn, signal: AbortSignal) => unknown;
   readonly allowedTools: readonly ScopedReadTool[];
+  /** Opt-in: attach immutable, snapshot-bound `reply.facts` on `code === "facts"` replies. Defaults to false. */
+  readonly exposeFacts?: boolean;
   readonly timeoutMs?: number;
   readonly maxInFlight?: number;
   readonly maxModelTurns?: number;
@@ -96,14 +124,20 @@ function snapshotHash(s: Snapshot): string {
  * live membership only; for a task reply supply the current authorized bounded snapshot.
  * Any new/removed/changed visible card or completeness change invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
-  authorized: boolean, scope?: ConversationScope): boolean {
+  authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView): boolean {
   try {
     if (authorized !== true || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
-    if (proof.kind === "membership") return true;
+    if (proof.kind === "membership") return facts === undefined;
     if (proof.kind !== "snapshot" || !scope) return false;
     const current = snapshot(scope);
-    return current !== null && proof.snapshotHash === snapshotHash(current);
+    if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
+    if (facts !== undefined) {
+      if (!facts || typeof facts !== "object" || facts.snapshotHash !== proof.snapshotHash ||
+          typeof facts.complete !== "boolean" || facts.complete !== current.complete ||
+          !Array.isArray(facts.observations)) return false;
+    }
+    return true;
   } catch { return false; }
 }
 function parse(value: unknown): ScopedModelProposal | undefined {
@@ -149,12 +183,17 @@ export class ScopedConversationHost {
   private readonly limit: number;
   private readonly rounds: number;
   private readonly allowed: readonly ScopedReadTool[];
+  private readonly exposeFacts: boolean;
   private active = 0;
   private callbacks = 0;
   constructor(private readonly options: ScopedConversationOptions) {
     this.timeout = bounded(options.timeoutMs ?? 5000,30_000);
     this.limit = bounded(options.maxInFlight ?? 8,32);
     this.rounds = bounded(options.maxModelTurns ?? 4,4);
+    if (options.exposeFacts !== undefined && typeof options.exposeFacts !== "boolean") {
+      throw new RangeError("Invalid exposeFacts option");
+    }
+    this.exposeFacts = options.exposeFacts === true;
     if (!Array.isArray(options.allowedTools) || options.allowedTools.length>tools.size ||
         new Set(options.allowedTools).size!==options.allowedTools.length || !options.allowedTools.every(t=>tools.has(t))) {
       throw new RangeError("Invalid read-only tool allowlist");
@@ -248,15 +287,35 @@ export class ScopedConversationHost {
       if (transport.ready && await call("unavailable",()=>transport.ready!(binding,abort.signal))!==true) return {status:"unavailable"};
       await authorize();
       let proof: ScopedDisclosure={kind:"membership",bindingHash};
+      let factView: ScopedFactView | undefined;
       if (initial) {
         const fresh=await readFresh();
         const hash=snapshotHash(initial);
         if (snapshotHash(fresh)!==hash) return {status:"stale"};
         proof={kind:"snapshot",bindingHash,snapshotHash:hash};
+        if (this.exposeFacts && answer.code==="facts") {
+          const observations: ScopedFactObservation[]=facts.map(f=>f.outcome==="found" && f.goal ?
+            Object.freeze({
+              tool:f.name,
+              outcome:"found" as const,
+              complete:initial!.complete,
+              goal:Object.freeze({title:f.goal.title,phase:f.goal.phase,blocker:f.goal.blocker}),
+            }) :
+            Object.freeze({
+              tool:f.name,
+              outcome:f.outcome==="ambiguous" ? "ambiguous" as const : "not_found" as const,
+              complete:initial!.complete,
+            }));
+          factView=Object.freeze({
+            complete:initial.complete,
+            snapshotHash:hash,
+            observations:Object.freeze(observations),
+          });
+        }
       }
       // Membership must also be current after reading the second snapshot.
       if (initial) await authorize();
-      const reply=Object.freeze({id:key,...answer});
+      const reply=Object.freeze(factView ? {id:key,...answer,facts:factView} : {id:key,...answer});
       try {
         if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
       } catch {return {status:"uncertain"};}

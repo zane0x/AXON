@@ -303,4 +303,266 @@ describe("optional scoped conversation runtime",()=>{
       } finally {finish();}
     } finally {release();journal.close();tmp.cleanup();}
   });
+
+  it("exposes opt-in deeply frozen ScopedFactView bound to snapshotHash for localized rendering without widening authority", async () => {
+    const tmp = createTempDbPath();
+    let journal = new SqliteConversationJournal(tmp.dbPath);
+    const localizedPhase: Record<ConversationGoal["phase"], string> = {
+      queued: "排队中",
+      running: "运行中",
+      waiting_input: "等待输入",
+      waiting_approval: "等待审批",
+      verifying: "待验证",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
+    const localizedBlocker: Record<ConversationGoal["blocker"], string> = {
+      none: "无阻塞",
+      worker: "等待执行器",
+      dependency: "等待依赖",
+      input: "需要输入",
+      approval: "需要审批",
+      verification: "等待验证",
+      unknown: "未知阻塞",
+    };
+    const renderZh = (reply: ScopedConversationReply): string => {
+      if (!reply.facts) return reply.text;
+      return reply.facts.observations
+        .map((obs) => {
+          const prefix = obs.complete ? "" : "[部分结果] ";
+          if (obs.outcome === "found") {
+            return `${prefix}${obs.goal.title}：${localizedPhase[obs.goal.phase]} / ${localizedBlocker[obs.goal.blocker]}`;
+          }
+          if (obs.outcome === "ambiguous") return `${prefix}匹配到多个目标，请澄清`;
+          return `${prefix}未找到可见目标`;
+        })
+        .join("\n");
+    };
+
+    try {
+      // Default (exposeFacts omitted) preserves exact legacy reply shape
+      const defaultHost = fixture(journal);
+      await defaultHost.ask("d-select", "select");
+      const defaultRisk = await defaultHost.ask("d-risk", "risk");
+      expect(defaultRisk.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(Object.keys(defaultRisk.reply!).sort()).toEqual(["code", "id", "text"]);
+      expect(defaultRisk.reply?.facts).toBeUndefined();
+
+      // Opt-in exposeFacts: true with localized renderer
+      const seenTurns: unknown[] = [];
+      let currentScope: ConversationScope = visible(
+        { ...alpha, phase: "queued", blocker: "dependency" },
+        beta,
+      );
+      let reads = 0;
+      let sendCount = 0;
+      const makeLocalized = () =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["status", "blocker", "risk"],
+          exposeFacts: true,
+          authorize: () => true,
+          readScope: () => {
+            reads++;
+            return currentScope;
+          },
+          propose: (turn) => {
+            seenTurns.push(turn);
+            if (turn.outcomes.length) {
+              if (turn.text === "inject-direct-after-tool") {
+                return { kind: "direct", text: "injected prose" };
+              }
+              return { kind: "finish" };
+            }
+            if (turn.text === "explain") return { kind: "direct", text: "General term." };
+            if (turn.text === "select") return tool("status", { title: "Compile" });
+            if (turn.text === "risk" || turn.text === "inject-direct-after-tool") {
+              return tool("risk", { selected: true });
+            }
+            if (turn.text === "missing") return tool("status", { title: "NonExistent" });
+            if (turn.text === "hidden") return tool("status", { title: "Secret" });
+            if (turn.text === "ambiguous") return tool("status", { title: "Compile" });
+            if (turn.text === "inject-disallowed") return { kind: "tool", name: "write_goal", target: { title: "Compile" } };
+            if (turn.text === "inject-extra") return { kind: "finish", extra: true };
+            if (turn.text === "change it") return { kind: "read_only" };
+            return { kind: "clarify" };
+          },
+        });
+
+      const askLoc = async (
+        host: ScopedConversationHost,
+        messageId: string,
+        text: string,
+        overrides: Partial<ScopedConversationTransport> = {},
+      ) => {
+        let reply: ScopedConversationReply | undefined;
+        let proof: ScopedDisclosure | undefined;
+        const result = await host.handle(
+          { binding: { actorId: "actor:zh", conversationId: "room:zh" }, messageId, text },
+          {
+            send: (actual, r, _signal, p) => {
+              sendCount++;
+              reply = r;
+              proof = p;
+              return matchesScopedDisclosure(p, actual, true, currentScope, r.facts);
+            },
+            ...overrides,
+          },
+        );
+        return { result, reply, proof };
+      };
+
+      let loc = makeLocalized();
+
+      // Direct explanation: zero task reads, no reply.facts
+      const direct = await askLoc(loc, "z-direct", "explain");
+      expect(direct.result).toMatchObject({ status: "delivered", code: "direct" });
+      expect(reads).toBe(0);
+      expect(direct.reply?.facts).toBeUndefined();
+      expect(direct.proof?.kind).toBe("membership");
+
+      // Confirm selection, restart journal, then query two distinct states
+      const sel = await askLoc(loc, "z-sel", "select");
+      expect(sel.result).toMatchObject({ status: "delivered", code: "facts" });
+      journal.close();
+      journal = new SqliteConversationJournal(tmp.dbPath);
+      loc = makeLocalized();
+
+      const risk1 = await askLoc(loc, "z-risk-1", "risk");
+      expect(risk1.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(risk1.proof?.kind).toBe("snapshot");
+      expect(risk1.reply?.facts).toBeDefined();
+      expect(Object.isFrozen(risk1.reply!.facts)).toBe(true);
+      expect(Object.isFrozen(risk1.reply!.facts!.observations)).toBe(true);
+      expect(Object.isFrozen(risk1.reply!.facts!.observations[0])).toBe(true);
+      if (risk1.reply!.facts!.observations[0].outcome !== "found") throw new Error("expected found");
+      expect(Object.isFrozen(risk1.reply!.facts!.observations[0].goal)).toBe(true);
+      // Must NOT leak raw goal id or unselected sibling goal
+      expect(JSON.stringify(risk1.reply!.facts)).not.toContain('"id"');
+      expect(JSON.stringify(risk1.reply!.facts)).not.toContain(beta.title);
+      expect(renderZh(risk1.reply!)).toBe("Compile：排队中 / 等待依赖");
+      // 5-arg matchesScopedDisclosure rejects tampered snapshotHash or complete or membership-only proof
+      if (risk1.proof?.kind !== "snapshot") throw new Error("expected snapshot proof");
+      expect(
+        matchesScopedDisclosure(
+          risk1.proof,
+          { actorId: "actor:zh", conversationId: "room:zh" },
+          true,
+          currentScope,
+          risk1.reply!.facts,
+        ),
+      ).toBe(true);
+      expect(
+        matchesScopedDisclosure(
+          risk1.proof,
+          { actorId: "actor:zh", conversationId: "room:zh" },
+          true,
+          currentScope,
+          { ...risk1.reply!.facts!, snapshotHash: "0".repeat(64) },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          risk1.proof,
+          { actorId: "actor:zh", conversationId: "room:zh" },
+          true,
+          currentScope,
+          { ...risk1.reply!.facts!, complete: false },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          { kind: "membership", bindingHash: risk1.proof.bindingHash },
+          { actorId: "actor:zh", conversationId: "room:zh" },
+          true,
+          currentScope,
+          risk1.reply!.facts,
+        ),
+      ).toBe(false);
+
+      // Changed state produces distinct structured facts & localized output; model input stays categorical only
+      const turnBefore = JSON.stringify(seenTurns[seenTurns.length - 1]);
+      currentScope = visible({ ...alpha, phase: "running", blocker: "none" }, beta);
+      const risk2 = await askLoc(loc, "z-risk-2", "risk");
+      expect(risk2.result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(renderZh(risk2.reply!)).toBe("Compile：运行中 / 无阻塞");
+      const turnAfter = JSON.stringify(seenTurns[seenTurns.length - 1]);
+      expect(turnAfter).toBe(turnBefore);
+      expect(turnAfter).not.toContain(alpha.title);
+      expect(turnAfter).not.toContain(beta.title);
+
+      // State mutation before delivery yields stale without calling transport.send
+      const sendsBeforeStale = sendCount;
+      const stale = await askLoc(loc, "z-stale", "risk", {
+        ready: () => {
+          currentScope = visible({ ...alpha, phase: "failed", blocker: "worker" }, beta);
+          return true;
+        },
+      });
+      expect(stale.result).toEqual({ status: "stale" });
+      expect(sendCount).toBe(sendsBeforeStale);
+
+      // Revocation before delivery yields denied without calling transport.send
+      const sendsBeforeDeny = sendCount;
+      const denied = await askLoc(loc, "z-deny", "risk", {
+        ready: () => {
+          currentScope = { status: "denied" };
+          return true;
+        },
+      });
+      expect(denied.result).toEqual({ status: "denied" });
+      expect(sendCount).toBe(sendsBeforeDeny);
+
+      // Indistinguishable hidden vs absent targets
+      currentScope = visible(alpha);
+      const absent = await askLoc(loc, "z-absent", "missing");
+      const hidden = await askLoc(loc, "z-hidden", "hidden");
+      expect(absent.reply?.facts?.observations).toEqual(hidden.reply?.facts?.observations);
+      expect(absent.reply?.facts?.observations).toEqual([{ tool: "status", outcome: "not_found", complete: true }]);
+      expect(renderZh(absent.reply!)).toBe("未找到可见目标");
+
+      // Ambiguous duplicate titles disclose no goal fields
+      currentScope = visible(alpha, { ...beta, title: "Compile" });
+      const amb = await askLoc(loc, "z-amb", "ambiguous");
+      expect(amb.reply?.facts?.observations).toEqual([{ tool: "status", outcome: "ambiguous", complete: true }]);
+      expect(renderZh(amb.reply!)).toBe("匹配到多个目标，请澄清");
+
+      // Partial scope propagates complete: false
+      currentScope = { status: "visible", complete: false, goals: [alpha] };
+      const part = await askLoc(loc, "z-part", "select");
+      expect(part.reply?.facts?.complete).toBe(false);
+      expect(part.reply?.facts?.observations[0].complete).toBe(false);
+      expect(renderZh(part.reply!)).toContain("[部分结果]");
+
+      // Read-only refusal and clarify omit facts
+      const ref = await askLoc(loc, "z-ref", "change it");
+      expect(ref.reply?.code).toBe("read_only");
+      expect(ref.reply?.facts).toBeUndefined();
+      const clr = await askLoc(loc, "z-clr", "unclear");
+      expect(clr.reply?.code).toBe("clarify");
+      expect(clr.reply?.facts).toBeUndefined();
+
+      // Tool injection attempts rejected as model_error
+      expect((await askLoc(loc, "z-inj-1", "inject-disallowed")).result).toEqual({ status: "model_error" });
+      expect((await askLoc(loc, "z-inj-2", "inject-extra")).result).toEqual({ status: "model_error" });
+      expect((await askLoc(loc, "z-inj-3", "inject-direct-after-tool")).result).toEqual({ status: "model_error" });
+
+      // Invalid exposeFacts option fails closed at construction
+      expect(
+        () =>
+          new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            authorize: () => true,
+            readScope: () => visible(alpha),
+            propose: () => ({ kind: "clarify" }),
+            exposeFacts: "yes" as unknown as boolean,
+          }),
+      ).toThrow(RangeError);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
 });
