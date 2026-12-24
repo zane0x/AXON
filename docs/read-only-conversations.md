@@ -5,6 +5,11 @@ questions before a goal has been chosen. This is not a Router endpoint,
 SourceAdapter, transport, task/worker API, or task-bound follow-up decision.
 Nothing runs until an embedding host opts in.
 
+For direct general replies, bounded on-demand read-only tool loops, and natural
+follow-up context across intervening explanations, see the optional
+[Read-only conversational agent](./conversational-agent.md) (`ReadOnlyConversationAgent`
+and `SqliteConversationAgentJournal`). This strict typed host remains unchanged.
+
 ```ts
 import { ReadOnlyConversationHost, SqliteConversationJournal } from "axon/sdk";
 

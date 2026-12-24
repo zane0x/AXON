@@ -82,7 +82,7 @@ Router-side policies can also propose [recursive child task plans](./child-task-
 
 See [Dynamic Worker resources](dynamic-worker-resources.md) for expiring availability labels and dispatch rules, and [Recursive child task plans](child-task-plans.md#stateful-rework-affinity-and-prior-attempt-binding) for stateful rework Worker pinning and explicit rebinding.
 
-Embedding hosts may opt into [read-only conversations](./read-only-conversations.md) over their own authorized projections, without a Router endpoint or task dispatch capability.
+Embedding hosts may opt into [read-only conversations](./read-only-conversations.md) over their own authorized projections, or the provider-neutral [read-only conversational agent](./conversational-agent.md) with direct replies, allowlisted read-only tools, and opaque-digest follow-up context, without a Router endpoint or task dispatch capability.
 
 For host-authorized scoped event matching, unique active Goals, immutable evidence/revision tracking without bumping `inputVersion`, persistent monotonic fenced leases, and read-only preview (with external action hooks explicitly deferred), see [Scoped event triage](./event-triage.md).
 

@@ -121,6 +121,40 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(conversationOut.trim()).toBe("cross-goal query ok");
 
+      // Exercise the read-only conversational agent SDK through the actually installed package.
+      const agentOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ReadOnlyConversationAgent,SqliteConversationAgentJournal} from "axon/sdk";
+        const journal = new SqliteConversationAgentJournal("./agent-smoke.db");
+        try {
+          let lookups = 0;
+          const agent = new ReadOnlyConversationAgent({
+            journal,
+            authorizeAccess: () => true,
+            authorizeDisclosure: () => ({ status: "allowed" }),
+            tools: [{
+              name: "read_goal",
+              description: "Read visible goal summary",
+              execute: () => { lookups++; return { data: { status: "running" }, goalIds: ["g-1"], snapshotVersion: "v1" }; },
+            }],
+            provider: (req) => {
+              if (req.text === "explain") return { kind: "reply", text: "Direct answer" };
+              if (req.observations.length === 0) return { kind: "tool_calls", calls: [{ id: "c1", name: "read_goal", args: {} }] };
+              return { kind: "reply", text: "Goal is running" };
+            },
+          });
+          const binding = { actorId: "fixture", conversationId: "fixture-agent" };
+          const d1 = await agent.handle({ binding, messageId: "m1", text: "explain" }, { send: () => true });
+          assert.equal(d1.status, "delivered");
+          assert.equal(lookups, 0);
+          const d2 = await agent.handle({ binding, messageId: "m2", text: "status" }, { send: () => true });
+          assert.equal(d2.status, "delivered");
+          assert.equal(lookups, 1);
+          console.log("conversational agent ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(agentOut.trim()).toBe("conversational agent ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
