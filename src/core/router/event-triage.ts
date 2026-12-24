@@ -4,6 +4,7 @@ import { z } from "zod";
 export const EVENT_TRIAGE_DEFAULT_MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1000;
 export const EVENT_TRIAGE_HARD_MAX_LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const EVENT_TRIAGE_MAX_PAYLOAD_BYTES = 64 * 1024;
+export const EVENT_TRIAGE_MAX_REQUEST_ENVELOPE_BYTES = 128 * 1024;
 export const EVENT_TRIAGE_MAX_RECEIPTS_PER_SCOPE = 100_000;
 export const EVENT_TRIAGE_MAX_EVIDENCE_PER_CYCLE = 10_000;
 export const EVENT_TRIAGE_MAX_INSPECT_EVIDENCE = 200;
@@ -54,6 +55,8 @@ const TriageRevisionAttributeValueSchema = z.union([
   z.null(),
 ]);
 
+const FORBIDDEN_TRIAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export const TriageRevisionMetadataSchema = z
   .object({
     revisionId: z
@@ -71,11 +74,24 @@ export const TriageRevisionMetadataSchema = z
       .optional(),
     observedAt: IsoDateTimeSchema.optional(),
     attributes: z
-      .record(z.string().regex(ATTR_KEY), TriageRevisionAttributeValueSchema)
+      .record(
+        z.string().regex(ATTR_KEY).refine((k) => !FORBIDDEN_TRIAGE_KEYS.has(k), "forbidden attribute key"),
+        TriageRevisionAttributeValueSchema,
+      )
       .refine((obj) => Object.keys(obj).length <= 16, "at most 16 revision attributes allowed")
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((rev, ctx) => {
+    try {
+      canonicalTriageJson(rev, EVENT_TRIAGE_MAX_PAYLOAD_BYTES);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: err instanceof Error ? err.message : "invalid revision metadata",
+      });
+    }
+  });
 export type TriageRevisionMetadata = z.infer<typeof TriageRevisionMetadataSchema>;
 
 /**

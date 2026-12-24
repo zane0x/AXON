@@ -10,7 +10,9 @@ import {
   EVENT_TRIAGE_HARD_MAX_LEASE_TTL_MS,
   EVENT_TRIAGE_MAX_EVIDENCE_PER_CYCLE,
   EVENT_TRIAGE_MAX_INSPECT_EVIDENCE,
+  EVENT_TRIAGE_MAX_PAYLOAD_BYTES,
   EVENT_TRIAGE_MAX_RECEIPTS_PER_SCOPE,
+  EVENT_TRIAGE_MAX_REQUEST_ENVELOPE_BYTES,
   EventTriageInspectRequestSchema,
   EventTriagePreviewRequestSchema,
   EventTriageReceiptQuerySchema,
@@ -1840,20 +1842,49 @@ export class RouterService {
     payload: Record<string, unknown>;
     rawText?: string;
     revision?: TriageRevisionMetadata;
-  }): string {
-    return canonicalTriageHash({
-      scopeId: args.scopeId,
-      fingerprint: args.fingerprint,
-      eventId: args.eventId,
-      source: args.source,
-      kind: args.kind,
-      occurredAt: args.occurredAt,
-      dedupKey: args.dedupKey ?? null,
-      summary: args.summary ?? null,
-      payload: args.payload,
-      rawText: args.rawText ?? null,
-      revision: args.revision ?? null,
-    });
+  }): { requestSha256: string; payloadSha256: string } {
+    const payloadSha256 = canonicalTriageHash(args.payload, EVENT_TRIAGE_MAX_PAYLOAD_BYTES);
+    const requestSha256 = canonicalTriageHash(
+      {
+        scopeId: args.scopeId,
+        fingerprint: args.fingerprint,
+        eventId: args.eventId,
+        source: args.source,
+        kind: args.kind,
+        occurredAt: args.occurredAt,
+        dedupKey: args.dedupKey ?? null,
+        summary: args.summary ?? null,
+        payloadSha256,
+        rawText: args.rawText ?? null,
+        revision: args.revision ?? null,
+      },
+      EVENT_TRIAGE_MAX_REQUEST_ENVELOPE_BYTES,
+    );
+    return { requestSha256, payloadSha256 };
+  }
+
+  private tryComputeTriageHashes(args: {
+    scopeId: string;
+    fingerprint: string;
+    eventId: string;
+    source: string;
+    kind: string;
+    occurredAt: string;
+    dedupKey?: string;
+    summary?: string;
+    payload: Record<string, unknown>;
+    rawText?: string;
+    revision?: TriageRevisionMetadata;
+  }): { ok: true; requestSha256: string; payloadSha256: string } | { ok: false; reason: string } {
+    try {
+      const { requestSha256, payloadSha256 } = this.computeTriageRequestHash(args);
+      return { ok: true, requestSha256, payloadSha256 };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : "invalid triage request payload",
+      };
+    }
   }
 
   /**
@@ -1901,7 +1932,7 @@ export class RouterService {
       if (existing) {
         let sameRequest: boolean;
         if (req.event.eventId && req.event.occurredAt) {
-          const candidateHash = this.computeTriageRequestHash({
+          const hashed = this.tryComputeTriageHashes({
             scopeId: req.scopeId,
             fingerprint: req.fingerprint,
             eventId: req.event.eventId,
@@ -1914,7 +1945,10 @@ export class RouterService {
             rawText: req.event.rawText,
             revision: req.revision,
           });
-          sameRequest = candidateHash === existing.requestSha256;
+          if (!hashed.ok) {
+            return { status: "invalid" as const, reason: hashed.reason };
+          }
+          sameRequest = hashed.requestSha256 === existing.requestSha256;
         } else {
           sameRequest = existing.fingerprint === req.fingerprint;
         }
@@ -2086,7 +2120,7 @@ export class RouterService {
       return { status: "invalid", reason: "lease ttlMs exceeds configured maxLeaseTtlMs" };
     }
 
-    const requestSha256 = this.computeTriageRequestHash({
+    const hashed = this.tryComputeTriageHashes({
       scopeId: req.scopeId,
       fingerprint: req.fingerprint,
       eventId: req.event.eventId,
@@ -2099,7 +2133,10 @@ export class RouterService {
       rawText: req.event.rawText,
       revision: req.revision,
     });
-    const payloadSha256 = canonicalTriageHash(req.event.payload);
+    if (!hashed.ok) {
+      return { status: "invalid", reason: hashed.reason };
+    }
+    const { requestSha256, payloadSha256 } = hashed;
     const now = this.nowIso();
     const wallNowMs = Date.parse(now);
 
@@ -2179,11 +2216,6 @@ export class RouterService {
         return { result: { status: "goal_closed" as const, reason: "no_active_cycle" } };
       }
 
-      // Bounded receipt capacity check (only after replay check so retries still succeed)
-      if (triage.countReceiptsByScope(req.scopeId) >= this.eventTriageMaxReceiptsPerScope()) {
-        return { result: { status: "capacity" as const, reason: "scope_receipt_capacity_reached" } };
-      }
-
       if (activeIsLive && activeCycle && activeTask) {
         if (
           !this.authorizeEventTriage({
@@ -2204,7 +2236,7 @@ export class RouterService {
         if (req.expectedTaskId && req.expectedTaskId !== activeCycle.taskId) {
           return { result: { status: "conflict" as const, reason: "expected_task_mismatch" } };
         }
-        const observedNowMs = triage.clock(wallNowMs, true);
+        const readNowMs = triage.clock(wallNowMs, false);
         let leaseRecord = triage.getLeaseByCycleId(activeCycle.cycleId);
         if (req.leaseFence) {
           if (
@@ -2215,13 +2247,19 @@ export class RouterService {
           ) {
             return { result: { status: "stale_fence" as const, reason: "lease_fence_mismatch" } };
           }
-          if (observedNowMs >= leaseRecord.expiresAtMs) {
+          if (readNowMs >= leaseRecord.expiresAtMs) {
             return { result: { status: "lease_expired" as const, reason: "lease_expired" } };
           }
+        }
+        // Capacity checks execute only after live authorization so denied callers
+        // cannot observe scope/cycle saturation state.
+        if (triage.countReceiptsByScope(req.scopeId) >= this.eventTriageMaxReceiptsPerScope()) {
+          return { result: { status: "capacity" as const, reason: "scope_receipt_capacity_reached" } };
         }
         if (activeCycle.evidenceCount >= this.eventTriageMaxEvidencePerCycle()) {
           return { result: { status: "capacity" as const, reason: "cycle_evidence_capacity_reached" } };
         }
+        const observedNowMs = triage.clock(wallNowMs, true);
 
         const evidenceId = newId("tev");
         const revisionJson = req.revision ? JSON.stringify(req.revision) : null;
@@ -2312,6 +2350,12 @@ export class RouterService {
         })
       ) {
         return { result: { status: "denied" as const } };
+      }
+
+      // Capacity check executes only after live authorization so denied callers
+      // cannot observe scope saturation state (authorized retries replay above).
+      if (triage.countReceiptsByScope(req.scopeId) >= this.eventTriageMaxReceiptsPerScope()) {
+        return { result: { status: "capacity" as const, reason: "scope_receipt_capacity_reached" } };
       }
 
       const candidateEvent: InboundEvent = {

@@ -1233,4 +1233,334 @@ describe("scoped event triage", () => {
       tmp.cleanup();
     }
   });
+
+  it("enforces live authorization before capacity observability on create, adopt, and replay", async () => {
+    const tmp = createTempDbPath();
+    const clock = makeClock();
+    let allow = true;
+    const { router, close } = await createRouter({
+      dbPath: tmp.dbPath,
+      clock,
+      eventTriage: defineEventTriagePolicy({
+        authorize: () => allow,
+        maxReceiptsPerScope: 2,
+        maxEvidencePerCycle: 2,
+      }),
+    });
+    try {
+      const baseEvent = (eventId: string, label: string) => ({
+        eventId,
+        source: "sensor:generic",
+        kind: "generic_signal",
+        occurredAt: clock.currentIso(),
+        payload: { label },
+      });
+
+      // Below cap: denied caller gets denied (not capacity) for create_goal
+      allow = false;
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-denied-below", "denied"),
+        }),
+      ).toEqual({ status: "denied" });
+
+      // Authorized create_goal fills slot 1 of 2
+      allow = true;
+      const created = await router.routeEventTriage({
+        scopeId: "scope:cap",
+        fingerprint: "fp-cap",
+        event: baseEvent("ev-1", "first"),
+      });
+      expect(created).toMatchObject({ status: "routed", outcome: "created", duplicate: false });
+
+      // Below cap: denied caller gets denied for adopt
+      allow = false;
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-denied-adopt-below", "denied"),
+        }),
+      ).toEqual({ status: "denied" });
+
+      // Authorized adopt fills slot 2 of 2 (both scope receipts and cycle evidence at cap)
+      allow = true;
+      const adopted = await router.routeEventTriage({
+        scopeId: "scope:cap",
+        fingerprint: "fp-cap",
+        event: baseEvent("ev-2", "second"),
+      });
+      expect(adopted).toMatchObject({ status: "routed", outcome: "adopted", duplicate: false });
+
+      const rowsAtCap = countTableRows(tmp.dbPath);
+
+      // At cap: denied caller ALWAYS receives denied (never capacity) for create_goal, adopt, and replay
+      allow = false;
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap-new",
+          event: baseEvent("ev-denied-create-at-cap", "denied"),
+        }),
+      ).toEqual({ status: "denied" });
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-denied-adopt-at-cap", "denied"),
+        }),
+      ).toEqual({ status: "denied" });
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-1", "first"),
+        }),
+      ).toEqual({ status: "denied" });
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-2", "second"),
+        }),
+      ).toEqual({ status: "denied" });
+
+      // Authorized caller at cap observes capacity for new create_goal & adopt without mutating state
+      allow = true;
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap-new",
+          event: baseEvent("ev-auth-create-at-cap", "new"),
+        }),
+      ).toEqual({ status: "capacity", reason: "scope_receipt_capacity_reached" });
+      expect(
+        await router.routeEventTriage({
+          scopeId: "scope:cap",
+          fingerprint: "fp-cap",
+          event: baseEvent("ev-auth-adopt-at-cap", "adopt"),
+        }),
+      ).toEqual({ status: "capacity", reason: "scope_receipt_capacity_reached" });
+      expect(countTableRows(tmp.dbPath)).toEqual(rowsAtCap);
+
+      // Authorized exact-request retry still replays durable receipt while at cap
+      const replay = await router.routeEventTriage({
+        scopeId: "scope:cap",
+        fingerprint: "fp-cap",
+        event: baseEvent("ev-1", "first"),
+      });
+      expect(replay).toMatchObject({ status: "routed", outcome: "created", duplicate: true });
+
+      // Separate test for cycle evidence capacity check ordering after authorization
+      // Create a second router with maxReceiptsPerScope > maxEvidencePerCycle
+      const tmp2 = createTempDbPath();
+      const evCap = await createRouter({
+        dbPath: tmp2.dbPath,
+        clock,
+        eventTriage: defineEventTriagePolicy({
+          authorize: () => allow,
+          maxReceiptsPerScope: 10,
+          maxEvidencePerCycle: 1,
+        }),
+      });
+      try {
+        allow = true;
+        expect(
+          await evCap.router.routeEventTriage({
+            scopeId: "scope:evcap",
+            fingerprint: "fp-evcap",
+            event: baseEvent("ev-c1", "first"),
+          }),
+        ).toMatchObject({ status: "routed", outcome: "created", duplicate: false });
+
+        const evCapRowsBefore = countTableRows(tmp2.dbPath);
+        clock.advance(5_000);
+
+        allow = false;
+        expect(
+          await evCap.router.routeEventTriage({
+            scopeId: "scope:evcap",
+            fingerprint: "fp-evcap",
+            event: baseEvent("ev-c2-denied", "second"),
+          }),
+        ).toEqual({ status: "denied" });
+
+        allow = true;
+        expect(
+          await evCap.router.routeEventTriage({
+            scopeId: "scope:evcap",
+            fingerprint: "fp-evcap",
+            event: baseEvent("ev-c2-auth", "second"),
+          }),
+        ).toEqual({ status: "capacity", reason: "cycle_evidence_capacity_reached" });
+        expect(countTableRows(tmp2.dbPath)).toEqual(evCapRowsBefore);
+      } finally {
+        evCap.close();
+        tmp2.cleanup();
+      }
+    } finally {
+      close();
+      tmp.cleanup();
+    }
+  });
+
+  it("handles exact 64 KiB payloads with max metadata and returns invalid (not throwing) on bad inputs", async () => {
+    const tmp = createTempDbPath();
+    const clock = makeClock();
+    const { router, close } = await createRouter({
+      dbPath: tmp.dbPath,
+      clock,
+      eventTriage: defineEventTriagePolicy({
+        authorize: () => true,
+      }),
+    });
+    try {
+      const makeExactPayload = (targetBytes: number) => {
+        const prefix = '{"pad":"';
+        const suffix = '"}';
+        const padLen = targetBytes - Buffer.byteLength(prefix + suffix, "utf8");
+        return { pad: "x".repeat(padLen) };
+      };
+      const exact64KiB = makeExactPayload(65_536);
+      expect(Buffer.byteLength(JSON.stringify(exact64KiB), "utf8")).toBe(65_536);
+
+      const attributes: Record<string, string> = {};
+      for (let i = 0; i < 16; i++) {
+        attributes[`k${String(i).padStart(2, "0")}`] = "a".repeat(256);
+      }
+      const maxRevision = {
+        revisionId: "r".repeat(128),
+        sourceRevision: "s".repeat(128),
+        observedAt: clock.currentIso(),
+        attributes,
+      };
+      const maxEvent = {
+        eventId: "e".repeat(256),
+        source: "sensor:generic",
+        kind: "generic_signal",
+        occurredAt: clock.currentIso(),
+        dedupKey: "d".repeat(256),
+        summary: "m".repeat(1000),
+        payload: exact64KiB,
+        rawText: "t".repeat(8000),
+      };
+      const maxScopeId = `s${"a".repeat(127)}`;
+      const maxFingerprint = "f".repeat(256);
+
+      // Preview start_new_cycle succeeds without throwing
+      const previewStart = router.previewEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: maxEvent,
+        revision: maxRevision,
+      });
+      expect(previewStart).toMatchObject({ status: "preview", decision: "start_new_cycle" });
+
+      // Route create_goal succeeds without throwing
+      const routed = await router.routeEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: maxEvent,
+        revision: maxRevision,
+      });
+      expect(routed).toMatchObject({ status: "routed", outcome: "created", duplicate: false });
+
+      // Preview duplicate_event succeeds without throwing
+      const previewDup = router.previewEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: maxEvent,
+        revision: maxRevision,
+      });
+      expect(previewDup).toMatchObject({ status: "preview", decision: "duplicate_event" });
+
+      // Route exact retry replays duplicate without throwing
+      const routedDup = await router.routeEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: maxEvent,
+        revision: maxRevision,
+      });
+      expect(routedDup).toMatchObject({ status: "routed", outcome: "created", duplicate: true });
+
+      // Preview conflict with mutated summary (same eventId) succeeds without throwing
+      const previewConflict = router.previewEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: { ...maxEvent, summary: "n".repeat(1000) },
+        revision: maxRevision,
+      });
+      expect(previewConflict).toMatchObject({ status: "preview", decision: "conflict" });
+
+      // Preview & route adopt_existing with exact 64 KiB payload + max metadata succeed
+      const adoptEvent = { ...maxEvent, eventId: "g".repeat(256), dedupKey: "h".repeat(256) };
+      const previewAdopt = router.previewEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: adoptEvent,
+        revision: maxRevision,
+      });
+      expect(previewAdopt).toMatchObject({ status: "preview", decision: "adopt_existing" });
+
+      const routedAdopt = await router.routeEventTriage({
+        scopeId: maxScopeId,
+        fingerprint: maxFingerprint,
+        event: adoptEvent,
+        revision: maxRevision,
+      });
+      expect(routedAdopt).toMatchObject({ status: "routed", outcome: "adopted", duplicate: false });
+
+      // Genuinely invalid inputs return typed invalid (never throw) on both preview and route
+      const badPayloads: Array<Record<string, unknown>> = [
+        makeExactPayload(65_537),
+        Object.defineProperty({}, "constructor", { value: "bad", enumerable: true }),
+        Object.defineProperty({}, "prototype", { value: "bad", enumerable: true }),
+        { nonFinite: Number.POSITIVE_INFINITY },
+        { notPlain: new Date() },
+      ];
+      for (const [idx, badPayload] of badPayloads.entries()) {
+        const badReq = {
+          scopeId: "scope:invalid",
+          fingerprint: "fp-invalid",
+          event: {
+            eventId: `bad-${idx}`,
+            source: "sensor:generic",
+            kind: "generic_signal",
+            occurredAt: clock.currentIso(),
+            payload: badPayload,
+          },
+        };
+        expect(router.previewEventTriage(badReq).status).toBe("invalid");
+        expect((await router.routeEventTriage(badReq)).status).toBe("invalid");
+      }
+
+      // Forbidden keys in revision.attributes return typed invalid (never throw)
+      for (const badKey of ["constructor", "prototype", "__proto__"]) {
+        const badAttrs: Record<string, string> = {};
+        Object.defineProperty(badAttrs, badKey, { value: "bad", enumerable: true });
+        const badRevReq = {
+          scopeId: "scope:invalid",
+          fingerprint: "fp-invalid",
+          event: {
+            eventId: `bad-rev-${badKey}`,
+            source: "sensor:generic",
+            kind: "generic_signal",
+            occurredAt: clock.currentIso(),
+            payload: {},
+          },
+          revision: {
+            revisionId: "rev-bad",
+            attributes: badAttrs,
+          },
+        };
+        expect(router.previewEventTriage(badRevReq).status).toBe("invalid");
+        expect((await router.routeEventTriage(badRevReq)).status).toBe("invalid");
+      }
+    } finally {
+      close();
+      tmp.cleanup();
+    }
+  });
 });
