@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { conversationMaxGoals, type ConversationJournal } from "./conversation.js";
+import type { ScopedConversationClaim } from "./scoped-conversation.js";
 
 const token = (value: string) => typeof value === "string" && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const number = (n: number, min: number, max: number) => {
@@ -35,6 +36,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           expires_at INTEGER NOT NULL, ids TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS conversation_reply_expiry ON conversation_replies(expires_at);
+        CREATE INDEX IF NOT EXISTS conversation_reply_scope_sequence ON conversation_replies(scope, sequence);
       `);
     } catch (error) { this.db.close(); throw error; }
   }
@@ -61,6 +63,26 @@ export class SqliteConversationJournal implements ConversationJournal {
   selection(scope: string, replyId: string, before: number): readonly string[] {
     const row = this.db.prepare("SELECT ids FROM conversation_replies WHERE reply_key = ? AND scope = ? AND sequence < ? AND expires_at > ?")
       .get(replyId, scope, before, Date.now()) as { ids: string } | undefined;
+    return row ? JSON.parse(row.ids) as string[] : [];
+  }
+
+  /** Claim and snapshot prior confirmed selection under one SQLite write transaction.
+   * The legacy quote-only path still uses claim() independently. */
+  claimWithSelection(scope: string, key: string, fingerprint: string): ScopedConversationClaim {
+    const tx = this.db.transaction((): ScopedConversationClaim => {
+      // better-sqlite3 nests claim() using a savepoint under this immediate transaction.
+      const claim = this.claim(scope, key, fingerprint);
+      if (claim.status !== "claimed") return claim;
+      return Object.freeze({...claim, selection:Object.freeze([...this.latestSelection(scope,claim.sequence)])});
+    });
+    return tx.immediate();
+  }
+
+  /** Latest confirmed selection by claim order; separate caller namespaces prevent API cross-talk. */
+  private latestSelection(scope: string, before: number): readonly string[] {
+    if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
+    const row = this.db.prepare("SELECT ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1")
+      .get(scope, before, Date.now()) as { ids: string } | undefined;
     return row ? JSON.parse(row.ids) as string[] : [];
   }
 

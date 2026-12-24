@@ -105,3 +105,7 @@ does not cache authorized reply text or resend an uncertain send. The stable
 reply ID can serve as a transport idempotency key; without that guarantee the
 transport should not retry an uncertain send. This is not exactly-once
 external delivery.
+
+For optional general explanations and implicit, freshly revalidated single-goal
+follow-ups, see [Scoped conversational runtime](scoped-conversations.md).
+That separate API does not alter the quote-only reference behavior above.
