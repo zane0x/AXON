@@ -100,7 +100,8 @@ const router = new RouterService({
   2. `expectedOperationId === inFlightOpId`,
   3. a prior `queryTriageOperation` observation or definitive settlement (`query_required` otherwise), and
   4. a definitively settled state (`completed`, `failed`, `cancelled`, or `not_started`). Active operations return `operation_in_flight`; indeterminate or failed probes return `operation_unknown` and block takeover.
-- `queryTriageOperation` maps AXON `attemptId`-linked operations from authoritative `attempts` rows, or runs `policy.inspectOperation` **outside** any SQLite transaction and re-verifies live authorization, active goal status, and exact `(fencingToken, inFlightOpId)` before persisting the observation.
+- `queryTriageOperation` maps AXON `attemptId`-linked operations from authoritative `attempts` rows, or runs `policy.inspectOperation` **outside** any SQLite transaction and re-verifies live authorization, active goal status, and exact `(holderId, fencingToken, inFlightOpId, inFlightAttemptId)` before persisting the observation (re-reading authoritative attempt state inside the commit transaction).
+- For attempt-bound operations, `recordTriageOperation` forbids mutating `attemptId` under an existing `operationId` and rejects caller-reported settlements while the Router attempt is unsettled or that contradict the authoritative attempt state; `releaseTriageLease` and replacing operations similarly fail closed whenever the linked Router attempt remains unsettled.
 - After takeover (including explicit same-holder `reconnect: true`), the new `fencingToken` is strictly higher and all writes carrying the previous token fail with `stale_fence`.
 
 ### Atomic Goal-Closure & Post-Closure Cycle Isolation

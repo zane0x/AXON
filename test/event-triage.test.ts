@@ -1683,4 +1683,230 @@ describe("scoped event triage", () => {
       tmp.cleanup();
     }
   });
+
+  it("fails closed on unsettled/contradictory attempt-bound settlements and changed attempt bindings", async () => {
+    const tmp = createTempDbPath();
+    const clock = makeClock("2026-12-24T12:00:00.000Z");
+    let onProbe: (() => void) | undefined;
+    const env = await createRouter({
+      dbPath: tmp.dbPath,
+      clock,
+      eventTriage: defineEventTriagePolicy({
+        authorize: () => true,
+        inspectOperation: async () => {
+          onProbe?.();
+          return { state: "cancelled", detail: "probe settled" };
+        },
+      }),
+    });
+    try {
+      const routed = await env.router.routeEventTriage({
+        scopeId: "scope:attempt-bind",
+        fingerprint: "fp-bind",
+        event: {
+          eventId: "ev-bind-1",
+          source: "sensor:generic",
+          kind: "generic_signal",
+          occurredAt: clock.currentIso(),
+          payload: { label: "bind-test" },
+        },
+        acquireLease: { holderId: "holder-b", ttlMs: 60_000 },
+      });
+      if (routed.status !== "routed" || !routed.lease) throw new Error("expected routed with lease");
+      const { taskId, cycleId } = routed;
+      const token = routed.lease.fencingToken;
+
+      const makeAttempt = (attemptId: string, status: "DISPATCHED" | "FAILED") => {
+        const now = clock.currentIso();
+        env.store.insertAttempt({
+          attemptId,
+          taskId,
+          workerId: "worker-1",
+          phase: "investigate",
+          status,
+          executionHandle: `exec-${attemptId}`,
+          dispatchedInputVersion: 1,
+          acceptedInputVersion: 1,
+          packetJson: "{}",
+          lastHeartbeatAt: null,
+          lastProgressAt: null,
+          lastCheckpointId: null,
+          evidenceJson: "[]",
+          resultJson: null,
+          verificationJson: null,
+          error: status === "FAILED" ? "synthetic failure" : null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      };
+
+      makeAttempt("att-1", "DISPATCHED");
+      makeAttempt("att-2", "FAILED");
+
+      // Bind op-1 to active attempt att-1
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "in_flight",
+          attemptId: "att-1",
+        }).status,
+      ).toBe("recorded");
+
+      // Changing attemptId binding under the same operationId must fail closed with conflict
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "in_flight",
+          attemptId: "att-2",
+        }).status,
+      ).toBe("conflict");
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "in_flight",
+        }).status,
+      ).toBe("conflict");
+
+      // Settling with a mismatched attemptId must fail closed with conflict
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "failed",
+          attemptId: "att-2",
+        }).status,
+      ).toBe("conflict");
+
+      // Caller-reported definitive settlement while Router attempt att-1 is still DISPATCHED fails closed
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "completed",
+        }).status,
+      ).toBe("operation_active");
+
+      // Even if a stored lease row carries a stale settled state while attempt att-1 is still DISPATCHED,
+      // releaseTriageLease and replacing with a new operationId must both fail closed.
+      env.store.eventTriage!.updateLease(cycleId, {
+        inFlightOpState: "completed",
+        lastQueriedOpId: "op-1",
+        lastQueriedOutcome: "completed",
+        lastQueriedAt: clock.currentIso(),
+        updatedAt: clock.currentIso(),
+      });
+      expect(
+        env.router.releaseTriageLease({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+        }).status,
+      ).toBe("operation_active");
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-2",
+          state: "in_flight",
+        }).status,
+      ).toBe("operation_active");
+
+      // Transition authoritative Router attempt att-1 to FAILED
+      env.store.updateAttempt("att-1", {
+        status: "FAILED",
+        error: "authoritative failure",
+        updatedAt: clock.currentIso(),
+      });
+
+      // Contradictory caller-reported settlement must fail closed with conflict
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "cancelled",
+        }).status,
+      ).toBe("conflict");
+
+      // Matching authoritative state succeeds and allows lease release
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+          operationId: "op-1",
+          state: "failed",
+          attemptId: "att-1",
+        }).status,
+      ).toBe("recorded");
+      expect(
+        env.router.releaseTriageLease({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: token,
+        }).status,
+      ).toBe("released");
+
+      // queryTriageOperation rejects observation if inFlightAttemptId changes mid-query
+      const reacquired = env.router.acquireTriageLease({
+        scopeId: "scope:attempt-bind",
+        fingerprint: "fp-bind",
+        holderId: "holder-b",
+        ttlMs: 60_000,
+      });
+      if (reacquired.status !== "acquired") throw new Error("expected reacquired");
+      expect(
+        env.router.recordTriageOperation({
+          scopeId: "scope:attempt-bind",
+          fingerprint: "fp-bind",
+          holderId: "holder-b",
+          fencingToken: reacquired.lease.fencingToken,
+          operationId: "op-probe",
+          state: "in_flight",
+        }).status,
+      ).toBe("recorded");
+
+      onProbe = () => {
+        // Simulate concurrent attempt-binding change under the same operationId/fencingToken
+        env.store.eventTriage!.updateLease(cycleId, {
+          inFlightAttemptId: "att-2",
+          updatedAt: clock.currentIso(),
+        });
+      };
+      const queried = await env.router.queryTriageOperation({
+        scopeId: "scope:attempt-bind",
+        fingerprint: "fp-bind",
+      });
+      expect(queried).toEqual({ status: "conflict", reason: "lease_changed_during_query" });
+      expect(env.store.eventTriage!.getLeaseByCycleId(cycleId)?.lastQueriedOpId).toBeNull();
+    } finally {
+      env.close();
+      tmp.cleanup();
+    }
+  });
 });

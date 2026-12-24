@@ -2833,15 +2833,24 @@ export class RouterService {
       ) {
         return { status: "stale_fence" as const, lease: view };
       }
-      if (
-        existing.inFlightOpId &&
-        !isDefinitiveSettledOperationState(existing.inFlightOpState)
-      ) {
-        return {
-          status: "operation_active" as const,
-          reason: "cannot release lease while an operation is unsettled",
-          lease: view,
-        };
+      if (existing.inFlightOpId) {
+        if (!isDefinitiveSettledOperationState(existing.inFlightOpState)) {
+          return {
+            status: "operation_active" as const,
+            reason: "cannot release lease while an operation is unsettled",
+            lease: view,
+          };
+        }
+        if (existing.inFlightAttemptId) {
+          const liveAttemptState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
+          if (!isDefinitiveSettledOperationState(liveAttemptState)) {
+            return {
+              status: "operation_active" as const,
+              reason: "cannot release lease while linked attempt is unsettled in router",
+              lease: view,
+            };
+          }
+        }
       }
       triage.updateLease(cycle.cycleId, {
         state: "released",
@@ -2917,6 +2926,10 @@ export class RouterService {
         }
       }
 
+      const existingLiveAttempt = existing.inFlightAttemptId
+        ? this.mapTriageAttemptState(existing.inFlightAttemptId)
+        : undefined;
+
       if (req.state === "in_flight") {
         if (observedNowMs >= existing.expiresAtMs) {
           return { status: "lease_expired" as const, lease: view };
@@ -2924,9 +2937,21 @@ export class RouterService {
         if (
           existing.inFlightOpId &&
           existing.inFlightOpId !== req.operationId &&
-          !isDefinitiveSettledOperationState(existing.inFlightOpState)
+          (!isDefinitiveSettledOperationState(existing.inFlightOpState) ||
+            (existingLiveAttempt !== undefined &&
+              !isDefinitiveSettledOperationState(existingLiveAttempt.state)))
         ) {
           return { status: "operation_active" as const, lease: view };
+        }
+        if (
+          existing.inFlightOpId === req.operationId &&
+          (req.attemptId ?? null) !== existing.inFlightAttemptId
+        ) {
+          return {
+            status: "conflict" as const,
+            reason: "attemptId binding cannot change for an existing operationId",
+            lease: view,
+          };
         }
         if (
           existing.inFlightOpId === req.operationId &&
@@ -2947,13 +2972,37 @@ export class RouterService {
         });
       } else {
         // Settling an operation is allowed for the exact owning (holderId, fencingToken)
-        // on the non-closed cycle even after the lease expiry timestamp.
+        // on the non-closed cycle even after the lease expiry timestamp, provided it
+        // matches the tracked operation identity and authoritative Router attempt state.
         if (existing.inFlightOpId !== req.operationId) {
           return {
             status: "conflict" as const,
             reason: "operationId does not match current tracked operation",
             lease: view,
           };
+        }
+        if (req.attemptId !== undefined && req.attemptId !== existing.inFlightAttemptId) {
+          return {
+            status: "conflict" as const,
+            reason: "attemptId does not match tracked operation binding",
+            lease: view,
+          };
+        }
+        if (existingLiveAttempt) {
+          if (!isDefinitiveSettledOperationState(existingLiveAttempt.state)) {
+            return {
+              status: "operation_active" as const,
+              reason: "linked attempt is still unsettled in router",
+              lease: view,
+            };
+          }
+          if (req.state !== existingLiveAttempt.state) {
+            return {
+              status: "conflict" as const,
+              reason: "reported state contradicts authoritative router attempt state",
+              lease: view,
+            };
+          }
         }
         triage.updateLease(cycle.cycleId, {
           inFlightOpState: req.state,
@@ -3129,10 +3178,17 @@ export class RouterService {
         }
         if (
           !freshLease ||
+          freshLease.holderId !== lease.holderId ||
           freshLease.fencingToken !== lease.fencingToken ||
-          freshLease.inFlightOpId !== lease.inFlightOpId
+          freshLease.inFlightOpId !== lease.inFlightOpId ||
+          freshLease.inFlightAttemptId !== lease.inFlightAttemptId
         ) {
           return { status: "conflict" as const, reason: "lease_changed_during_query" };
+        }
+        if (freshLease.inFlightAttemptId) {
+          const liveAttempt = this.mapTriageAttemptState(freshLease.inFlightAttemptId);
+          observedState = liveAttempt.state;
+          detail = liveAttempt.detail ?? detail;
         }
         finalLeaseState = freshLease.state;
         finalLeaseExpired = freshLease.state === "active" && observedNowMs >= freshLease.expiresAtMs;
