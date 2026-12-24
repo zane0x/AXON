@@ -84,6 +84,8 @@ See [Dynamic Worker resources](dynamic-worker-resources.md) for expiring availab
 
 Embedding hosts may opt into [read-only conversations](./read-only-conversations.md) over their own authorized projections, without a Router endpoint or task dispatch capability.
 
+For host-authorized scoped event matching, unique active Goals, immutable evidence/revision tracking without bumping `inputVersion`, persistent monotonic fenced leases, and read-only preview (with external action hooks explicitly deferred), see [Scoped event triage](./event-triage.md).
+
 ## Explicit capability grants (ADR: bounded, revocable overlays)
 
 A later authorization is a separate immutable fact, not a rewrite of Task

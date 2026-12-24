@@ -5,6 +5,56 @@ import {
 } from "../../protocol/index.js";
 import type { CapabilityGrantRecord } from "../store/types.js";
 import type { ScopedGoalInput, ScopedGoalInputAuthority, ScopedGoalInputPolicy, ScopedGoalInputResult, ScopedInputReceipt } from "./conversation-input.js";
+import {
+  EVENT_TRIAGE_DEFAULT_MAX_LEASE_TTL_MS,
+  EVENT_TRIAGE_HARD_MAX_LEASE_TTL_MS,
+  EVENT_TRIAGE_MAX_EVIDENCE_PER_CYCLE,
+  EVENT_TRIAGE_MAX_INSPECT_EVIDENCE,
+  EVENT_TRIAGE_MAX_RECEIPTS_PER_SCOPE,
+  EventTriageInspectRequestSchema,
+  EventTriagePreviewRequestSchema,
+  EventTriageReceiptQuerySchema,
+  EventTriageRouteRequestSchema,
+  TriageLeaseAcquireRequestSchema,
+  TriageLeaseReleaseRequestSchema,
+  TriageLeaseRenewRequestSchema,
+  TriageLeaseTakeoverRequestSchema,
+  TriageOperationQueryRequestSchema,
+  TriageOperationRecordRequestSchema,
+  TriageOperationStateSchema,
+  canonicalTriageHash,
+  isDefinitiveSettledOperationState,
+  type EventTriageAuthorityContext,
+  type EventTriageCycleRecord,
+  type EventTriageEvidenceRecord,
+  type EventTriageInspectRequest,
+  type EventTriageInspectResult,
+  type EventTriageLeaseRecord,
+  type EventTriagePolicy,
+  type EventTriagePreviewRequest,
+  type EventTriagePreviewResult,
+  type EventTriageReceiptQuery,
+  type EventTriageReceiptRecord,
+  type EventTriageReceiptResult,
+  type EventTriageRouteRequest,
+  type EventTriageRouteResult,
+  type TriageEvidenceView,
+  type TriageGoalSummary,
+  type TriageLeaseAcquireRequest,
+  type TriageLeaseReleaseRequest,
+  type TriageLeaseRenewRequest,
+  type TriageLeaseResult,
+  type TriageLeaseTakeoverRequest,
+  type TriageLeaseView,
+  type TriageOperationInspectContext,
+  type TriageOperationObservedState,
+  type TriageOperationQueryRequest,
+  type TriageOperationQueryResult,
+  type TriageOperationRecordRequest,
+  type TriageOperationRecordResult,
+  type TriageReceiptView,
+  type TriageRevisionMetadata,
+} from "./event-triage.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -78,6 +128,7 @@ import type {
   NotificationPayload,
   RequiredWorkerCapabilities,
   TaskApprovalGate,
+  TaskPlan,
   TaskReworkPolicy,
   VerificationDecision,
   GoalArbitrationInput,
@@ -89,6 +140,7 @@ import type {
   GoalParentNativeReviewInput,
   GoalRootNativeDecisionInput,
   GoalParentNativeHandoffSummary,
+  WorkPlugin,
   WorkPluginAttemptAdviceContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
@@ -344,6 +396,7 @@ const ContinuationProposalSchema = z.discriminatedUnion("action", [
 
 export interface RouterServiceOptions {
   scopedGoalInput?: ScopedGoalInputPolicy;
+  eventTriage?: EventTriagePolicy;
   store: Store;
   plugins: PluginRegistry;
   /** Host opt-in for the local machine result metadata journal. */
@@ -493,6 +546,7 @@ export class RouterService {
 
   private readonly recordMachineResults: boolean;
   private readonly scopedGoalInput?: ScopedGoalInputPolicy;
+  private readonly eventTriage?: EventTriagePolicy;
   private readonly allowedWorkers: Set<string>;
   private readonly nowFn: () => Date;
   private readonly dynamicNowMs: () => number;
@@ -529,6 +583,8 @@ export class RouterService {
     this.store = opts.store;
     this.scopedGoalInput = opts.scopedGoalInput;
     if (this.scopedGoalInput && !opts.store.scopedInputs) throw new Error("Scoped goal input requires transactional receipts");
+    this.eventTriage = opts.eventTriage;
+    if (this.eventTriage && !opts.store.eventTriage) throw new Error("Event triage requires a durable event triage store");
     this.recordMachineResults = opts.recordMachineResults === true;
     if (this.recordMachineResults && !this.store.machineResults) {
       throw new Error("recordMachineResults requires a store with a durable machine-result journal");
@@ -886,6 +942,32 @@ export class RouterService {
       : undefined;
 
     if (subscribedTaskId) {
+      if (this.store.eventTriage?.getCycleByTaskId(subscribedTaskId)) {
+        const outcome = this.store.transaction(() => {
+          const latestEvt = this.store.getEventById(event.eventId);
+          if (latestEvt && latestEvt.routingStatus !== "PENDING") {
+            return {
+              duplicate: true,
+              routingStatus: latestEvt.routingStatus,
+              taskId: latestEvt.taskId,
+            };
+          }
+          this.store.updateEventRouting(event.eventId, "IGNORED", null);
+          return {
+            duplicate: false,
+            routingStatus: "IGNORED" as EventRoutingStatus,
+            taskId: null,
+          };
+        });
+        return {
+          duplicate: outcome.duplicate,
+          routingStatus: outcome.routingStatus,
+          eventId: event.eventId,
+          taskId: outcome.taskId,
+          coalesced: false,
+          routedBySubscription: false,
+        };
+      }
       const task = this.store.getTask(subscribedTaskId);
       if (task) {
         if (task.status === "CANCELLED" || task.status === "COMPLETED") {
@@ -1139,9 +1221,13 @@ export class RouterService {
     }
 
     const derivedGroupKey = event.groupKey ?? plugin.deriveGroupKey(event);
-    const existingGroupedTask = derivedGroupKey
+    const matchedGroupedTask = derivedGroupKey
       ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
       : undefined;
+    const existingGroupedTask =
+      matchedGroupedTask && !this.store.eventTriage?.getCycleByTaskId(matchedGroupedTask.taskId)
+        ? matchedGroupedTask
+        : undefined;
 
     if (existingGroupedTask) {
       const snapshot: TaskEventSnapshot = {
@@ -1371,139 +1457,7 @@ export class RouterService {
         };
       }
 
-      const initialRequiresVerification =
-        plan.requiresVerification ?? plugin.requiresVerification ?? true;
-      const initialContext =
-        initialRequiresVerification === false
-          ? { ...plan.context, __requiresVerification: false }
-          : plan.context;
-
-      this.store.insertTask({
-        taskId: candidateTaskId,
-        pluginName: plugin.name,
-        title: plan.title,
-        goal: plan.goal,
-        phase: plan.phase,
-        status: "OPEN",
-        inputVersion: 1,
-        groupKey: derivedGroupKey ?? null,
-        requiredResourcesJson: JSON.stringify(plan.requiredResources ?? []),
-        requiredCapabilitiesJson: JSON.stringify({
-          ...plan.requiredCapabilities,
-          ...(plan.requiredCapabilities?.dynamicResources !== undefined ? {
-            dynamicResources: DynamicResourceLabelsSchema.parse(plan.requiredCapabilities.dynamicResources),
-          } : {}),
-        }),
-        authScopeJson: JSON.stringify(plan.authScope),
-        contextJson: JSON.stringify(initialContext),
-        deliverableSpecJson: JSON.stringify(plan.deliverableSpec),
-        activeAttemptId: null,
-        pendingInputRequestJson: null,
-        approvalGateJson: plan.approvalGate
-          ? JSON.stringify(plan.approvalGate)
-          : null,
-        approvedKeysJson: "[]",
-        revokedActionsJson: "[]",
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      if (plan.childPlanLimits !== undefined) {
-        this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
-      }
-      if (plan.continuation !== undefined) {
-        if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
-        this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
-      }
-      if (plan.reworkPolicy !== undefined) {
-        this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
-      }
-      if (plan.goalOwner !== undefined) {
-        if (!this.store.goalOwners || !plan.continuation || !initialRequiresVerification) {
-          throw new Error("goal ownership requires a durable continuation budget, owner store, and independent verification");
-        }
-        const owner = GoalOwnerBindingSchema.parse(plan.goalOwner);
-        if (owner.deferredVerification && (!this.store.goalOwners.getDeferredVerification ||
-            !this.store.goalOwners.putDeferredVerification)) {
-          throw new Error("deferred verification requires a durable protected review store");
-        }
-        const evaluator = this.plugins.getContinuationExecutor(owner.executor);
-        const ownerPrincipal = evaluator && this.plugins.getTrustedOwnerPrincipal(evaluator);
-        const verifierPrincipal = this.plugins.getTrustedVerifierPrincipal(plugin);
-        if (!ownerPrincipal || ownerPrincipal.principalId !== owner.principalId || !verifierPrincipal ||
-            verifierPrincipal.principalId === owner.principalId || owner.executor !== plan.continuation.executor) {
-          throw new Error("goal ownership requires distinct host-registered verifier and matching budgeted owner principals");
-        }
-        if (Date.parse(owner.reviewBefore) > Date.parse(plan.continuation.decideBefore)) {
-          throw new Error("goal owner review deadline exceeds continuation budget");
-        }
-        if (owner.handoffUnresolved && !owner.arbitration) {
-          throw new Error("goal handoff requires an independently arbitrated dispute");
-        }
-        let arbiterRevision: string | undefined;
-        if (owner.arbitration) {
-          if (owner.arbitration.requireWorkerPrincipal) {
-            throw new Error("arbiter cannot require producer independence: no authenticated Worker administrative principal is available");
-          }
-          const arbiter = this.plugins.getGoalArbiter(owner.arbitration.arbiter);
-          const principal = arbiter && this.plugins.getTrustedArbiterRegistration(arbiter)?.principal;
-          if (!principal || principal.principalId !== owner.arbitration.principalId ||
-              principal.principalId === owner.principalId || principal.principalId === verifierPrincipal.principalId) {
-            throw new Error("goal arbitration requires a distinct host-registered arbiter principal");
-          }
-          arbiterRevision = principal.revision;
-        }
-        let parentDecisionRevision: string | undefined;
-        if (owner.parentDecision) {
-          if (!owner.handoffUnresolved || !owner.arbitration) {
-            throw new Error("parent-local decision requires trusted handoff and arbitration opt-in");
-          }
-          const handler = this.plugins.getTrustedParentDecisionHandler(owner.parentDecision.handler);
-          const principal = handler?.principal;
-          if (!principal || principal.principalId !== owner.parentDecision.principalId ||
-              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId].includes(principal.principalId)) {
-            throw new Error("parent-local decision requires a distinct host-registered handler principal");
-          }
-          if (owner.parentDecision.acceptNativeAtRoot && (!owner.parentNativeReview || !handler?.invokeNativeRoot)) {
-            throw new Error("root native decisions require parent-native review and an explicit typed root callback");
-          }
-          parentDecisionRevision = principal.revision;
-        }
-        let rootDecisionNotifierRevision: string | undefined;
-        if (owner.rootDecisionNotice) {
-          if (!owner.arbitration) throw new Error("root decision notice requires trusted independent arbitration");
-          const notifier = this.plugins.getTrustedGoalDecisionNotifier(owner.rootDecisionNotice.notifier);
-          const principal = notifier?.principal;
-          if (!principal || principal.principalId !== owner.rootDecisionNotice.principalId ||
-              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
-                owner.parentDecision?.principalId].includes(principal.principalId)) {
-            throw new Error("root decision notice requires a distinct host-registered protected notifier");
-          }
-          rootDecisionNotifierRevision = principal.revision;
-        }
-        let parentNativeRevision: string | undefined;
-        if (owner.parentNativeReview) {
-          if (!owner.parentDecision?.useChildApprovalGate || !owner.handoffUnresolved || !owner.arbitration) {
-            throw new Error("parent-native review requires explicitly approved parent-local decisions and handoff");
-          }
-          const registration = this.plugins.getTrustedParentNativeVerifier(owner.parentNativeReview.verifier);
-          const principal = registration?.principal;
-          if (!principal || principal.principalId !== owner.parentNativeReview.principalId ||
-              [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
-                owner.parentDecision.principalId, owner.rootDecisionNotice?.principalId].includes(principal.principalId)) {
-            throw new Error("parent-native review requires a separate host verifier principal");
-          }
-          parentNativeRevision = principal.revision;
-        }
-        this.store.goalOwners.setBinding(candidateTaskId, {
-          ...owner, revision: ownerPrincipal.revision,
-          verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
-          ...(arbiterRevision ? { arbiterRevision } : {}),
-          ...(parentDecisionRevision ? { parentDecisionRevision } : {}),
-          ...(rootDecisionNotifierRevision ? { rootDecisionNotifierRevision } : {}),
-          ...(parentNativeRevision ? { parentNativeRevision } : {}),
-        });
-      }
+      this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now);
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
       // Register task_id subscription and optional explicit event subscriptionKey
@@ -1574,6 +1528,1737 @@ export class RouterService {
       coalesced: createOutcome.kind === "coalesced",
       routedBySubscription: false,
     };
+  }
+
+  private admitTaskPlanTx(
+    candidateTaskId: string,
+    plugin: WorkPlugin,
+    plan: TaskPlan,
+    groupKey: string | null,
+    now: string,
+  ): void {
+    const initialRequiresVerification =
+      plan.requiresVerification ?? plugin.requiresVerification ?? true;
+    const initialContext =
+      initialRequiresVerification === false
+        ? { ...plan.context, __requiresVerification: false }
+        : plan.context;
+
+    this.store.insertTask({
+      taskId: candidateTaskId,
+      pluginName: plugin.name,
+      title: plan.title,
+      goal: plan.goal,
+      phase: plan.phase,
+      status: "OPEN",
+      inputVersion: 1,
+      groupKey,
+      requiredResourcesJson: JSON.stringify(plan.requiredResources ?? []),
+      requiredCapabilitiesJson: JSON.stringify({
+        ...plan.requiredCapabilities,
+        ...(plan.requiredCapabilities?.dynamicResources !== undefined ? {
+          dynamicResources: DynamicResourceLabelsSchema.parse(plan.requiredCapabilities.dynamicResources),
+        } : {}),
+      }),
+      authScopeJson: JSON.stringify(plan.authScope),
+      contextJson: JSON.stringify(initialContext),
+      deliverableSpecJson: JSON.stringify(plan.deliverableSpec),
+      activeAttemptId: null,
+      pendingInputRequestJson: null,
+      approvalGateJson: plan.approvalGate
+        ? JSON.stringify(plan.approvalGate)
+        : null,
+      approvedKeysJson: "[]",
+      revokedActionsJson: "[]",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    if (plan.childPlanLimits !== undefined) {
+      this.store.setTaskChildPlanLimits(candidateTaskId, ChildPlanLimitsSchema.parse(plan.childPlanLimits));
+    }
+    if (plan.continuation !== undefined) {
+      if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
+      this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
+    }
+    if (plan.reworkPolicy !== undefined) {
+      this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
+    }
+    if (plan.goalOwner !== undefined) {
+      if (!this.store.goalOwners || !plan.continuation || !initialRequiresVerification) {
+        throw new Error("goal ownership requires a durable continuation budget, owner store, and independent verification");
+      }
+      const owner = GoalOwnerBindingSchema.parse(plan.goalOwner);
+      if (owner.deferredVerification && (!this.store.goalOwners.getDeferredVerification ||
+          !this.store.goalOwners.putDeferredVerification)) {
+        throw new Error("deferred verification requires a durable protected review store");
+      }
+      const evaluator = this.plugins.getContinuationExecutor(owner.executor);
+      const ownerPrincipal = evaluator && this.plugins.getTrustedOwnerPrincipal(evaluator);
+      const verifierPrincipal = this.plugins.getTrustedVerifierPrincipal(plugin);
+      if (!ownerPrincipal || ownerPrincipal.principalId !== owner.principalId || !verifierPrincipal ||
+          verifierPrincipal.principalId === owner.principalId || owner.executor !== plan.continuation.executor) {
+        throw new Error("goal ownership requires distinct host-registered verifier and matching budgeted owner principals");
+      }
+      if (Date.parse(owner.reviewBefore) > Date.parse(plan.continuation.decideBefore)) {
+        throw new Error("goal owner review deadline exceeds continuation budget");
+      }
+      if (owner.handoffUnresolved && !owner.arbitration) {
+        throw new Error("goal handoff requires an independently arbitrated dispute");
+      }
+      let arbiterRevision: string | undefined;
+      if (owner.arbitration) {
+        if (owner.arbitration.requireWorkerPrincipal) {
+          throw new Error("arbiter cannot require producer independence: no authenticated Worker administrative principal is available");
+        }
+        const arbiter = this.plugins.getGoalArbiter(owner.arbitration.arbiter);
+        const principal = arbiter && this.plugins.getTrustedArbiterRegistration(arbiter)?.principal;
+        if (!principal || principal.principalId !== owner.arbitration.principalId ||
+            principal.principalId === owner.principalId || principal.principalId === verifierPrincipal.principalId) {
+          throw new Error("goal arbitration requires a distinct host-registered arbiter principal");
+        }
+        arbiterRevision = principal.revision;
+      }
+      let parentDecisionRevision: string | undefined;
+      if (owner.parentDecision) {
+        if (!owner.handoffUnresolved || !owner.arbitration) {
+          throw new Error("parent-local decision requires trusted handoff and arbitration opt-in");
+        }
+        const handler = this.plugins.getTrustedParentDecisionHandler(owner.parentDecision.handler);
+        const principal = handler?.principal;
+        if (!principal || principal.principalId !== owner.parentDecision.principalId ||
+            [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId].includes(principal.principalId)) {
+          throw new Error("parent-local decision requires a distinct host-registered handler principal");
+        }
+        if (owner.parentDecision.acceptNativeAtRoot && (!owner.parentNativeReview || !handler?.invokeNativeRoot)) {
+          throw new Error("root native decisions require parent-native review and an explicit typed root callback");
+        }
+        parentDecisionRevision = principal.revision;
+      }
+      let rootDecisionNotifierRevision: string | undefined;
+      if (owner.rootDecisionNotice) {
+        if (!owner.arbitration) throw new Error("root decision notice requires trusted independent arbitration");
+        const notifier = this.plugins.getTrustedGoalDecisionNotifier(owner.rootDecisionNotice.notifier);
+        const principal = notifier?.principal;
+        if (!principal || principal.principalId !== owner.rootDecisionNotice.principalId ||
+            [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
+              owner.parentDecision?.principalId].includes(principal.principalId)) {
+          throw new Error("root decision notice requires a distinct host-registered protected notifier");
+        }
+        rootDecisionNotifierRevision = principal.revision;
+      }
+      let parentNativeRevision: string | undefined;
+      if (owner.parentNativeReview) {
+        if (!owner.parentDecision?.useChildApprovalGate || !owner.handoffUnresolved || !owner.arbitration) {
+          throw new Error("parent-native review requires explicitly approved parent-local decisions and handoff");
+        }
+        const registration = this.plugins.getTrustedParentNativeVerifier(owner.parentNativeReview.verifier);
+        const principal = registration?.principal;
+        if (!principal || principal.principalId !== owner.parentNativeReview.principalId ||
+            [owner.principalId, verifierPrincipal.principalId, owner.arbitration.principalId,
+              owner.parentDecision.principalId, owner.rootDecisionNotice?.principalId].includes(principal.principalId)) {
+          throw new Error("parent-native review requires a separate host verifier principal");
+        }
+        parentNativeRevision = principal.revision;
+      }
+      this.store.goalOwners.setBinding(candidateTaskId, {
+        ...owner, revision: ownerPrincipal.revision,
+        verifierPrincipalId: verifierPrincipal.principalId, verifierRevision: verifierPrincipal.revision,
+        ...(arbiterRevision ? { arbiterRevision } : {}),
+        ...(parentDecisionRevision ? { parentDecisionRevision } : {}),
+        ...(rootDecisionNotifierRevision ? { rootDecisionNotifierRevision } : {}),
+        ...(parentNativeRevision ? { parentNativeRevision } : {}),
+      });
+    }
+  }
+
+  // ── Scoped Event Triage (Atomic Matching, Evidence & Fenced Leases) ───────
+
+  private authorizeEventTriage(ctx: EventTriageAuthorityContext): boolean {
+    if (!this.eventTriage) return false;
+    try {
+      return this.eventTriage.authorize(Object.freeze({ ...ctx })) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private eventTriageMaxLeaseTtlMs(): number {
+    const configured = this.eventTriage?.maxLeaseTtlMs ?? EVENT_TRIAGE_DEFAULT_MAX_LEASE_TTL_MS;
+    if (!Number.isSafeInteger(configured) || configured < 1) {
+      return EVENT_TRIAGE_DEFAULT_MAX_LEASE_TTL_MS;
+    }
+    return Math.min(configured, EVENT_TRIAGE_HARD_MAX_LEASE_TTL_MS);
+  }
+
+  private eventTriageMaxReceiptsPerScope(): number {
+    const configured = this.eventTriage?.maxReceiptsPerScope ?? EVENT_TRIAGE_MAX_RECEIPTS_PER_SCOPE;
+    return Number.isSafeInteger(configured) && configured >= 1 ? configured : EVENT_TRIAGE_MAX_RECEIPTS_PER_SCOPE;
+  }
+
+  private eventTriageMaxEvidencePerCycle(): number {
+    const configured = this.eventTriage?.maxEvidencePerCycle ?? EVENT_TRIAGE_MAX_EVIDENCE_PER_CYCLE;
+    return Number.isSafeInteger(configured) && configured >= 1 ? configured : EVENT_TRIAGE_MAX_EVIDENCE_PER_CYCLE;
+  }
+
+  private isTerminalTaskStatus(status: TaskStatus): boolean {
+    return status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
+  }
+
+  private mapTriageAttemptState(attemptId: string): { state: TriageOperationObservedState; detail?: string } {
+    const attempt = this.store.getAttempt(attemptId);
+    if (!attempt) return { state: "unknown", detail: "attempt_not_found" };
+    switch (attempt.status) {
+      case "COMPLETED":
+        return { state: "completed" };
+      case "FAILED":
+        return { state: "failed", detail: attempt.error ?? undefined };
+      case "CANCELLED":
+        return { state: "cancelled", detail: attempt.error ?? undefined };
+      case "UNKNOWN":
+        return { state: "unknown", detail: attempt.error ?? undefined };
+      default:
+        return { state: "in_flight", detail: `attempt_status:${attempt.status}` };
+    }
+  }
+
+  private parseTriageRevision(json: string | null): TriageRevisionMetadata | null {
+    return json ? safeParseJson<TriageRevisionMetadata | null>(json, null) : null;
+  }
+
+  private toTriageGoalSummary(cycle: EventTriageCycleRecord): TriageGoalSummary {
+    const task = this.store.getTask(cycle.taskId);
+    return {
+      taskId: cycle.taskId,
+      cycleId: cycle.cycleId,
+      cycleNumber: cycle.cycleNumber,
+      active: cycle.active && (!task || !this.isTerminalTaskStatus(task.status)),
+      taskStatus: task?.status ?? cycle.closedStatus ?? "UNKNOWN",
+      phase: task?.phase ?? "",
+      inputVersion: task?.inputVersion ?? 0,
+      evidenceCount: cycle.evidenceCount,
+      initialRevision: this.parseTriageRevision(cycle.initialRevisionJson),
+      latestRevision: this.parseTriageRevision(cycle.latestRevisionJson),
+      createdAt: cycle.createdAt,
+      updatedAt: cycle.updatedAt,
+      closedAt: cycle.closedAt,
+      closedStatus: cycle.closedStatus ?? (task && this.isTerminalTaskStatus(task.status) ? task.status : null),
+    };
+  }
+
+  private toTriageLeaseView(lease: EventTriageLeaseRecord, observedNowMs: number): TriageLeaseView {
+    const expired = lease.state === "active" && observedNowMs >= lease.expiresAtMs;
+    return {
+      cycleId: lease.cycleId,
+      taskId: lease.taskId,
+      holderId: lease.holderId,
+      fencingToken: lease.fencingToken,
+      state: lease.state,
+      expired,
+      acquiredAt: lease.acquiredAt,
+      renewedAt: lease.renewedAt,
+      expiresAt: lease.expiresAt,
+      inFlightOperation: lease.inFlightOpId
+        ? {
+            operationId: lease.inFlightOpId,
+            state: lease.inFlightOpState ?? "unknown",
+            attemptId: lease.inFlightAttemptId,
+            detail: lease.inFlightOpDetail,
+            lastQueriedOutcome: lease.lastQueriedOutcome,
+            lastQueriedAt: lease.lastQueriedAt,
+          }
+        : null,
+    };
+  }
+
+  private toTriageEvidenceView(ev: EventTriageEvidenceRecord): TriageEvidenceView {
+    return {
+      evidenceId: ev.evidenceId,
+      eventId: ev.eventId,
+      dedupKey: ev.dedupKey,
+      source: ev.source,
+      kind: ev.kind,
+      occurredAt: ev.occurredAt,
+      summary: ev.summary,
+      revision: this.parseTriageRevision(ev.revisionJson),
+      payloadSha256: ev.payloadSha256,
+      fencingToken: ev.fencingToken,
+      holderId: ev.holderId,
+      recordedAt: ev.recordedAt,
+    };
+  }
+
+  private toTriageReceiptView(receipt: EventTriageReceiptRecord): TriageReceiptView {
+    return {
+      scopeId: receipt.scopeId,
+      eventId: receipt.eventId,
+      dedupKey: receipt.dedupKey,
+      fingerprint: receipt.fingerprint,
+      outcome: receipt.outcome,
+      cycleId: receipt.cycleId,
+      cycleNumber: receipt.cycleNumber,
+      taskId: receipt.taskId,
+      evidenceId: receipt.evidenceId,
+      inputVersion: receipt.inputVersion,
+      fencingToken: receipt.fencingToken,
+      recordedAt: receipt.recordedAt,
+    };
+  }
+
+  private resolveTriageCycle(
+    scopeId: string,
+    fingerprint: string,
+    taskId?: string,
+  ): EventTriageCycleRecord | undefined {
+    const triage = this.store.eventTriage!;
+    if (taskId) {
+      const cycle = triage.getCycleByTaskId(taskId);
+      if (!cycle || cycle.scopeId !== scopeId || cycle.fingerprint !== fingerprint) {
+        return undefined;
+      }
+      return cycle;
+    }
+    return triage.getActiveCycle(scopeId, fingerprint) ?? triage.getLatestCycle(scopeId, fingerprint);
+  }
+
+  private assertNotClosedEventTriageTask(taskId: string): void {
+    const cycle = this.store.eventTriage?.getCycleByTaskId(taskId);
+    if (cycle && !cycle.active) {
+      throw new RouterConflictError(`event triage task '${taskId}' belongs to closed cycle ${cycle.cycleNumber}`);
+    }
+  }
+
+  private computeTriageRequestHash(args: {
+    scopeId: string;
+    fingerprint: string;
+    eventId: string;
+    source: string;
+    kind: string;
+    occurredAt: string;
+    dedupKey?: string;
+    summary?: string;
+    payload: Record<string, unknown>;
+    rawText?: string;
+    revision?: TriageRevisionMetadata;
+  }): string {
+    return canonicalTriageHash({
+      scopeId: args.scopeId,
+      fingerprint: args.fingerprint,
+      eventId: args.eventId,
+      source: args.source,
+      kind: args.kind,
+      occurredAt: args.occurredAt,
+      dedupKey: args.dedupKey ?? null,
+      summary: args.summary ?? null,
+      payload: args.payload,
+      rawText: args.rawText ?? null,
+      revision: args.revision ?? null,
+    });
+  }
+
+  /**
+   * Read-only preview of scoped event triage routing.
+   * Performs zero database writes (including clock high-water) and never invokes
+   * WorkPlugin.createInitialPlan, WorkPlugin.onEvent, triggers, or the scheduler.
+   */
+  previewEventTriage(input: EventTriagePreviewRequest): EventTriagePreviewResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) {
+      return { status: "disabled" };
+    }
+    const parsed = EventTriagePreviewRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid preview request" };
+    }
+    const req = parsed.data;
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "preview",
+        taskId: req.expectedTaskId,
+        holderId: req.leaseFence?.holderId,
+        fencingToken: req.leaseFence?.fencingToken,
+        eventId: req.event.eventId,
+        dedupKey: req.event.dedupKey,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    return this.store.transaction(() => {
+      const nowMs = triage.clock(this.nowFn().getTime(), false);
+
+      // 1. Check durable scoped receipts first (read-only)
+      const byEvent = req.event.eventId
+        ? triage.getReceiptByEventId(req.scopeId, req.event.eventId)
+        : undefined;
+      const byDedup =
+        !byEvent && req.event.dedupKey
+          ? triage.getReceiptByDedupKey(req.scopeId, req.event.dedupKey)
+          : undefined;
+      const existing = byEvent ?? byDedup;
+      if (existing) {
+        let sameRequest: boolean;
+        if (req.event.eventId && req.event.occurredAt) {
+          const candidateHash = this.computeTriageRequestHash({
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            eventId: req.event.eventId,
+            source: req.event.source,
+            kind: req.event.kind,
+            occurredAt: req.event.occurredAt,
+            dedupKey: req.event.dedupKey,
+            summary: req.event.summary,
+            payload: req.event.payload,
+            rawText: req.event.rawText,
+            revision: req.revision,
+          });
+          sameRequest = candidateHash === existing.requestSha256;
+        } else {
+          sameRequest = existing.fingerprint === req.fingerprint;
+        }
+        return {
+          status: "preview" as const,
+          mode: "preview" as const,
+          readOnly: true as const,
+          decision: sameRequest ? ("duplicate_event" as const) : ("conflict" as const),
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          wouldCreateGoal: false,
+          wouldIncrementInputVersion: false as const,
+          existingReceipt: sameRequest ? this.toTriageReceiptView(existing) : undefined,
+          reason: sameRequest ? "event_already_recorded" : "receipt_payload_mismatch",
+        };
+      }
+
+      const activeCycle = triage.getActiveCycle(req.scopeId, req.fingerprint);
+      const activeTask = activeCycle ? this.store.getTask(activeCycle.taskId) : undefined;
+      const activeIsLive =
+        Boolean(activeCycle && activeCycle.active && activeTask && !this.isTerminalTaskStatus(activeTask.status));
+
+      if (activeIsLive && activeCycle && activeTask) {
+        const leaseRecord = triage.getLeaseByCycleId(activeCycle.cycleId);
+        const leaseView = leaseRecord ? this.toTriageLeaseView(leaseRecord, nowMs) : undefined;
+        const goalView = this.toTriageGoalSummary(activeCycle);
+
+        if (req.expectedTaskId && req.expectedTaskId !== activeCycle.taskId) {
+          return {
+            status: "preview" as const,
+            mode: "preview" as const,
+            readOnly: true as const,
+            decision: "conflict" as const,
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            wouldCreateGoal: false,
+            wouldIncrementInputVersion: false as const,
+            activeGoal: goalView,
+            lease: leaseView,
+            reason: "expected_task_mismatch",
+          };
+        }
+        if (req.leaseFence) {
+          if (
+            !leaseRecord ||
+            leaseRecord.state !== "active" ||
+            leaseRecord.holderId !== req.leaseFence.holderId ||
+            leaseRecord.fencingToken !== req.leaseFence.fencingToken
+          ) {
+            return {
+              status: "preview" as const,
+              mode: "preview" as const,
+              readOnly: true as const,
+              decision: "conflict" as const,
+              scopeId: req.scopeId,
+              fingerprint: req.fingerprint,
+              wouldCreateGoal: false,
+              wouldIncrementInputVersion: false as const,
+              activeGoal: goalView,
+              lease: leaseView,
+              reason: "stale_fence",
+            };
+          }
+          if (nowMs >= leaseRecord.expiresAtMs) {
+            return {
+              status: "preview" as const,
+              mode: "preview" as const,
+              readOnly: true as const,
+              decision: "conflict" as const,
+              scopeId: req.scopeId,
+              fingerprint: req.fingerprint,
+              wouldCreateGoal: false,
+              wouldIncrementInputVersion: false as const,
+              activeGoal: goalView,
+              lease: leaseView,
+              reason: "lease_expired",
+            };
+          }
+        }
+        return {
+          status: "preview" as const,
+          mode: "preview" as const,
+          readOnly: true as const,
+          decision: "adopt_existing" as const,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          wouldCreateGoal: false,
+          wouldIncrementInputVersion: false as const,
+          activeGoal: goalView,
+          lease: leaseView,
+        };
+      }
+
+      // No active cycle — check caller expectations for an existing goal/lease
+      const latestClosed = triage.getLatestCycle(req.scopeId, req.fingerprint);
+      const previousClosedCycle = latestClosed ? this.toTriageGoalSummary(latestClosed) : undefined;
+      if (req.expectedTaskId || req.leaseFence) {
+        return {
+          status: "preview" as const,
+          mode: "preview" as const,
+          readOnly: true as const,
+          decision: "conflict" as const,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          wouldCreateGoal: false,
+          wouldIncrementInputVersion: false as const,
+          previousClosedCycle,
+          reason: "goal_closed",
+        };
+      }
+
+      const counters = triage.getKeyCounters(req.scopeId, req.fingerprint);
+      const nextCycleNumber = (counters?.lastCycle ?? 0) + 1;
+      const candidateEvent: InboundEvent = {
+        eventId: req.event.eventId ?? "preview",
+        source: req.event.source,
+        kind: req.event.kind,
+        occurredAt: req.event.occurredAt ?? this.nowIso(),
+        dedupKey: req.event.dedupKey,
+        payload: req.event.payload,
+        rawText: req.event.rawText,
+      };
+      const plugin = this.plugins.matchWorkPlugin(candidateEvent);
+      if (!plugin) {
+        return {
+          status: "preview" as const,
+          mode: "preview" as const,
+          readOnly: true as const,
+          decision: "no_matching_plugin" as const,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          wouldCreateGoal: false,
+          wouldIncrementInputVersion: false as const,
+          previousClosedCycle,
+          reason: "no_matching_plugin",
+        };
+      }
+      return {
+        status: "preview" as const,
+        mode: "preview" as const,
+        readOnly: true as const,
+        decision: "start_new_cycle" as const,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        wouldCreateGoal: true,
+        wouldIncrementInputVersion: false as const,
+        nextCycleNumber,
+        previousClosedCycle,
+      };
+    });
+  }
+
+  /**
+   * Atomically match/adopt an incoming event into the single active Goal for
+   * `(scopeId, fingerprint)` without bumping `inputVersion` or creating a duplicate
+   * Goal, or start a fresh isolated cycle when none is active.
+   */
+  async routeEventTriage(input: EventTriageRouteRequest): Promise<EventTriageRouteResult> {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) {
+      return { status: "disabled" };
+    }
+    const parsed = EventTriageRouteRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid route request" };
+    }
+    const req = parsed.data;
+    if (req.acquireLease && req.acquireLease.ttlMs > this.eventTriageMaxLeaseTtlMs()) {
+      return { status: "invalid", reason: "lease ttlMs exceeds configured maxLeaseTtlMs" };
+    }
+
+    const requestSha256 = this.computeTriageRequestHash({
+      scopeId: req.scopeId,
+      fingerprint: req.fingerprint,
+      eventId: req.event.eventId,
+      source: req.event.source,
+      kind: req.event.kind,
+      occurredAt: req.event.occurredAt,
+      dedupKey: req.event.dedupKey,
+      summary: req.event.summary,
+      payload: req.event.payload,
+      rawText: req.event.rawText,
+      revision: req.revision,
+    });
+    const payloadSha256 = canonicalTriageHash(req.event.payload);
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+
+    const txResult = triage.writeTransaction(() => {
+      // 1. Scoped idempotency/conflict check before any state mutation
+      const byEvent = triage.getReceiptByEventId(req.scopeId, req.event.eventId);
+      const byDedup =
+        !byEvent && req.event.dedupKey
+          ? triage.getReceiptByDedupKey(req.scopeId, req.event.dedupKey)
+          : undefined;
+      const existing = byEvent ?? byDedup;
+      if (existing) {
+        const replayAction = existing.outcome === "created" ? "create_goal" : "adopt";
+        if (
+          !this.authorizeEventTriage({
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            action: replayAction,
+            taskId: existing.fingerprint === req.fingerprint ? existing.taskId : undefined,
+            cycleId: existing.fingerprint === req.fingerprint ? existing.cycleId : undefined,
+            cycleNumber: existing.fingerprint === req.fingerprint ? existing.cycleNumber : undefined,
+            holderId: req.leaseFence?.holderId,
+            fencingToken: req.leaseFence?.fencingToken,
+            eventId: req.event.eventId,
+            dedupKey: req.event.dedupKey,
+          })
+        ) {
+          return { result: { status: "denied" as const } };
+        }
+        if (existing.requestSha256 !== requestSha256) {
+          return { result: { status: "conflict" as const, reason: "event_or_dedup_conflict" } };
+        }
+        const existingCycle = triage.getCycleByTaskId(existing.taskId);
+        const existingLease = existingCycle ? triage.getLeaseByCycleId(existingCycle.cycleId) : undefined;
+        const observedNowMs = triage.clock(wallNowMs, false);
+        return {
+          result: {
+            status: "routed" as const,
+            mode: "live" as const,
+            outcome: existing.outcome,
+            duplicate: true,
+            scopeId: existing.scopeId,
+            fingerprint: existing.fingerprint,
+            taskId: existing.taskId,
+            cycleId: existing.cycleId,
+            cycleNumber: existing.cycleNumber,
+            evidenceId: existing.evidenceId,
+            inputVersion: existing.inputVersion,
+            latestRevision: existingCycle ? this.parseTriageRevision(existingCycle.latestRevisionJson) : null,
+            ...(existingLease ? { lease: this.toTriageLeaseView(existingLease, observedNowMs) } : {}),
+          },
+        };
+      }
+
+      // 2. Active cycle lookup (at most one active cycle per (scopeId, fingerprint))
+      const activeCycle = triage.getActiveCycle(req.scopeId, req.fingerprint);
+      const activeTask = activeCycle ? this.store.getTask(activeCycle.taskId) : undefined;
+      const activeIsLive =
+        Boolean(activeCycle && activeCycle.active && activeTask && !this.isTerminalTaskStatus(activeTask.status));
+
+      // Handle callers asserting an existing Goal / lease fence
+      if (!activeIsLive && (req.expectedTaskId || req.leaseFence)) {
+        if (
+          !this.authorizeEventTriage({
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            action: "adopt",
+            taskId: req.expectedTaskId,
+            holderId: req.leaseFence?.holderId,
+            fencingToken: req.leaseFence?.fencingToken,
+            eventId: req.event.eventId,
+            dedupKey: req.event.dedupKey,
+          })
+        ) {
+          return { result: { status: "denied" as const } };
+        }
+        return { result: { status: "goal_closed" as const, reason: "no_active_cycle" } };
+      }
+
+      // Bounded receipt capacity check (only after replay check so retries still succeed)
+      if (triage.countReceiptsByScope(req.scopeId) >= this.eventTriageMaxReceiptsPerScope()) {
+        return { result: { status: "capacity" as const, reason: "scope_receipt_capacity_reached" } };
+      }
+
+      if (activeIsLive && activeCycle && activeTask) {
+        if (
+          !this.authorizeEventTriage({
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            action: "adopt",
+            taskId: activeCycle.taskId,
+            cycleId: activeCycle.cycleId,
+            cycleNumber: activeCycle.cycleNumber,
+            holderId: req.leaseFence?.holderId,
+            fencingToken: req.leaseFence?.fencingToken,
+            eventId: req.event.eventId,
+            dedupKey: req.event.dedupKey,
+          })
+        ) {
+          return { result: { status: "denied" as const } };
+        }
+        if (req.expectedTaskId && req.expectedTaskId !== activeCycle.taskId) {
+          return { result: { status: "conflict" as const, reason: "expected_task_mismatch" } };
+        }
+        const observedNowMs = triage.clock(wallNowMs, true);
+        let leaseRecord = triage.getLeaseByCycleId(activeCycle.cycleId);
+        if (req.leaseFence) {
+          if (
+            !leaseRecord ||
+            leaseRecord.state !== "active" ||
+            leaseRecord.holderId !== req.leaseFence.holderId ||
+            leaseRecord.fencingToken !== req.leaseFence.fencingToken
+          ) {
+            return { result: { status: "stale_fence" as const, reason: "lease_fence_mismatch" } };
+          }
+          if (observedNowMs >= leaseRecord.expiresAtMs) {
+            return { result: { status: "lease_expired" as const, reason: "lease_expired" } };
+          }
+        }
+        if (activeCycle.evidenceCount >= this.eventTriageMaxEvidencePerCycle()) {
+          return { result: { status: "capacity" as const, reason: "cycle_evidence_capacity_reached" } };
+        }
+
+        const evidenceId = newId("tev");
+        const revisionJson = req.revision ? JSON.stringify(req.revision) : null;
+        triage.insertEvidence({
+          evidenceId,
+          cycleId: activeCycle.cycleId,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          taskId: activeCycle.taskId,
+          eventId: req.event.eventId,
+          dedupKey: req.event.dedupKey ?? null,
+          source: req.event.source,
+          kind: req.event.kind,
+          occurredAt: req.event.occurredAt,
+          summary: req.event.summary ?? null,
+          revisionJson,
+          payloadSha256,
+          fencingToken: req.leaseFence?.fencingToken ?? null,
+          holderId: req.leaseFence?.holderId ?? null,
+          recordedAt: now,
+        });
+        const nextLatestRevisionJson = revisionJson ?? activeCycle.latestRevisionJson;
+        triage.updateCycleEvidence(
+          activeCycle.cycleId,
+          nextLatestRevisionJson,
+          activeCycle.evidenceCount + 1,
+          now,
+        );
+        triage.insertReceipt({
+          scopeId: req.scopeId,
+          eventId: req.event.eventId,
+          dedupKey: req.event.dedupKey ?? null,
+          fingerprint: req.fingerprint,
+          requestSha256,
+          outcome: "adopted",
+          cycleId: activeCycle.cycleId,
+          cycleNumber: activeCycle.cycleNumber,
+          taskId: activeCycle.taskId,
+          evidenceId,
+          inputVersion: activeTask.inputVersion,
+          fencingToken: req.leaseFence?.fencingToken ?? null,
+          recordedAt: now,
+        });
+        return {
+          result: {
+            status: "routed" as const,
+            mode: "live" as const,
+            outcome: "adopted" as const,
+            duplicate: false,
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            taskId: activeCycle.taskId,
+            cycleId: activeCycle.cycleId,
+            cycleNumber: activeCycle.cycleNumber,
+            evidenceId,
+            inputVersion: activeTask.inputVersion,
+            latestRevision: this.parseTriageRevision(nextLatestRevisionJson),
+            ...(leaseRecord ? { lease: this.toTriageLeaseView(leaseRecord, observedNowMs) } : {}),
+          },
+        };
+      }
+
+      // 3. No active cycle — start a fresh isolated cycle
+      const counters = triage.getKeyCounters(req.scopeId, req.fingerprint);
+      const nextCycleNumber = (counters?.lastCycle ?? 0) + 1;
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "create_goal",
+          cycleNumber: nextCycleNumber,
+          eventId: req.event.eventId,
+          dedupKey: req.event.dedupKey,
+        })
+      ) {
+        return { result: { status: "denied" as const } };
+      }
+      if (
+        req.acquireLease &&
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "acquire_lease",
+          cycleNumber: nextCycleNumber,
+          holderId: req.acquireLease.holderId,
+          eventId: req.event.eventId,
+          dedupKey: req.event.dedupKey,
+        })
+      ) {
+        return { result: { status: "denied" as const } };
+      }
+
+      const candidateEvent: InboundEvent = {
+        eventId: req.event.eventId,
+        source: req.event.source,
+        kind: req.event.kind,
+        occurredAt: req.event.occurredAt,
+        dedupKey: req.event.dedupKey,
+        payload: req.event.payload,
+        rawText: req.event.rawText,
+      };
+      const plugin = this.plugins.matchWorkPlugin(candidateEvent);
+      if (!plugin) {
+        return { result: { status: "no_matching_plugin" as const } };
+      }
+
+      const plan = plugin.createInitialPlan(candidateEvent);
+      const taskId = newId("tsk");
+      const cycleId = newId("tcy");
+      const evidenceId = newId("tev");
+      const revisionJson = req.revision ? JSON.stringify(req.revision) : null;
+      const observedNowMs = triage.clock(wallNowMs, true);
+
+      // Keep groupKey null and insert NO unscoped subscriptions so legacy
+      // POST /api/v1/events cannot bypass EventTriagePolicy.authorize.
+      this.admitTaskPlanTx(taskId, plugin, plan, null, now);
+      const cycleNumber = triage.advanceCycle(req.scopeId, req.fingerprint, now);
+      triage.insertCycle({
+        cycleId,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId,
+        cycleNumber,
+        active: true,
+        initialRevisionJson: revisionJson,
+        latestRevisionJson: revisionJson,
+        evidenceCount: 1,
+        createdAt: now,
+        updatedAt: now,
+        closedAt: null,
+        closedStatus: null,
+      });
+
+      let leaseRecord: EventTriageLeaseRecord | undefined;
+      if (req.acquireLease) {
+        const fencingToken = triage.advanceFencingToken(req.scopeId, req.fingerprint, now);
+        const expiresAtMs = observedNowMs + req.acquireLease.ttlMs;
+        leaseRecord = {
+          cycleId,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          taskId,
+          fencingToken,
+          holderId: req.acquireLease.holderId,
+          state: "active",
+          acquiredAt: now,
+          renewedAt: now,
+          expiresAt: new Date(expiresAtMs).toISOString(),
+          expiresAtMs,
+          inFlightOpId: null,
+          inFlightOpState: null,
+          inFlightAttemptId: null,
+          inFlightOpDetail: null,
+          lastQueriedOpId: null,
+          lastQueriedOutcome: null,
+          lastQueriedAt: null,
+          updatedAt: now,
+        };
+        triage.upsertLease(leaseRecord);
+      }
+
+      triage.insertEvidence({
+        evidenceId,
+        cycleId,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId,
+        eventId: req.event.eventId,
+        dedupKey: req.event.dedupKey ?? null,
+        source: req.event.source,
+        kind: req.event.kind,
+        occurredAt: req.event.occurredAt,
+        summary: req.event.summary ?? null,
+        revisionJson,
+        payloadSha256,
+        fencingToken: leaseRecord?.fencingToken ?? null,
+        holderId: leaseRecord?.holderId ?? null,
+        recordedAt: now,
+      });
+
+      triage.insertReceipt({
+        scopeId: req.scopeId,
+        eventId: req.event.eventId,
+        dedupKey: req.event.dedupKey ?? null,
+        fingerprint: req.fingerprint,
+        requestSha256,
+        outcome: "created",
+        cycleId,
+        cycleNumber,
+        taskId,
+        evidenceId,
+        inputVersion: 1,
+        fencingToken: leaseRecord?.fencingToken ?? null,
+        recordedAt: now,
+      });
+
+      const trigger = this.enqueueTriggerTx(
+        taskId,
+        "task_created",
+        `task_created:${taskId}`,
+        plan.title,
+        {
+          eventId: req.event.eventId,
+          kind: req.event.kind,
+          source: req.event.source,
+          phase: plan.phase,
+          goal: plan.goal,
+          payload: req.event.payload,
+        },
+        now,
+      );
+
+      return {
+        trigger,
+        result: {
+          status: "routed" as const,
+          mode: "live" as const,
+          outcome: "created" as const,
+          duplicate: false,
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          taskId,
+          cycleId,
+          cycleNumber,
+          evidenceId,
+          inputVersion: 1,
+          latestRevision: this.parseTriageRevision(revisionJson),
+          ...(leaseRecord ? { lease: this.toTriageLeaseView(leaseRecord, observedNowMs) } : {}),
+        },
+      };
+    });
+
+    if (txResult.trigger) {
+      await this.evaluateAndApplyTrigger(txResult.trigger);
+      await this.flushPendingNotifications();
+    }
+    if (
+      txResult.result.status === "routed" &&
+      !txResult.result.duplicate &&
+      txResult.result.outcome === "created"
+    ) {
+      this.schedulePendingTasks();
+    }
+    return txResult.result;
+  }
+
+  /**
+   * Read-only inspection of the active or latest closed triage cycle, lease, and
+   * bounded evidence list for `(scopeId, fingerprint)`. Performs zero DB writes.
+   */
+  inspectEventTriage(input: EventTriageInspectRequest): EventTriageInspectResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = EventTriageInspectRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid inspect request" };
+    }
+    const req = parsed.data;
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "inspect",
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    return this.store.transaction(() => {
+      const nowMs = triage.clock(this.nowFn().getTime(), false);
+      const counters = triage.getKeyCounters(req.scopeId, req.fingerprint);
+      const activeCycle = triage.getActiveCycle(req.scopeId, req.fingerprint);
+      const latestCycle = triage.getLatestCycle(req.scopeId, req.fingerprint);
+      if (!counters && !activeCycle && !latestCycle) {
+        return { status: "not_found" as const };
+      }
+      const focusCycle = activeCycle ?? latestCycle;
+      const leaseRecord = focusCycle ? triage.getLeaseByCycleId(focusCycle.cycleId) : undefined;
+      const evidenceLimit = req.evidenceLimit ?? EVENT_TRIAGE_MAX_INSPECT_EVIDENCE;
+      const evidence =
+        req.includeEvidence !== false && focusCycle
+          ? triage.listEvidenceByCycle(focusCycle.cycleId, evidenceLimit).map((e) => this.toTriageEvidenceView(e))
+          : [];
+      const latestClosed =
+        latestCycle && !latestCycle.active ? this.toTriageGoalSummary(latestCycle) : null;
+      return {
+        status: "ok" as const,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        lastCycle: counters?.lastCycle ?? 0,
+        lastFencingToken: counters?.lastFencingToken ?? 0,
+        activeGoal: activeCycle ? this.toTriageGoalSummary(activeCycle) : null,
+        latestClosedCycle: latestClosed,
+        lease: leaseRecord ? this.toTriageLeaseView(leaseRecord, nowMs) : null,
+        evidence,
+      };
+    });
+  }
+
+  /**
+   * Read-only lookup of a durable scoped triage receipt by `(scopeId, eventId)`
+   * or `(scopeId, dedupKey)`. Performs zero DB writes.
+   */
+  readEventTriageReceipt(input: EventTriageReceiptQuery): EventTriageReceiptResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = EventTriageReceiptQuerySchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid receipt query" };
+    }
+    const req = parsed.data;
+    return this.store.transaction(() => {
+      const receipt = req.eventId
+        ? triage.getReceiptByEventId(req.scopeId, req.eventId)
+        : triage.getReceiptByDedupKey(req.scopeId, req.dedupKey!);
+      if (!receipt) {
+        // Still fail-closed if unauthorized caller probes existence
+        if (
+          !this.authorizeEventTriage({
+            scopeId: req.scopeId,
+            fingerprint: "*",
+            action: "read_receipt",
+            eventId: req.eventId,
+            dedupKey: req.dedupKey,
+          })
+        ) {
+          return { status: "denied" as const };
+        }
+        return { status: "not_found" as const };
+      }
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: receipt.fingerprint,
+          action: "read_receipt",
+          taskId: receipt.taskId,
+          cycleId: receipt.cycleId,
+          cycleNumber: receipt.cycleNumber,
+          eventId: receipt.eventId,
+          dedupKey: receipt.dedupKey ?? undefined,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      return { status: "found" as const, receipt: this.toTriageReceiptView(receipt) };
+    });
+  }
+
+  acquireTriageLease(input: TriageLeaseAcquireRequest): TriageLeaseResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageLeaseAcquireRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid lease acquire request" };
+    }
+    const req = parsed.data;
+    if (req.ttlMs > this.eventTriageMaxLeaseTtlMs()) {
+      return { status: "invalid", reason: "lease ttlMs exceeds configured maxLeaseTtlMs" };
+    }
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "acquire_lease",
+        taskId: req.taskId,
+        holderId: req.holderId,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { status: "not_found" as const };
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "acquire_lease",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: req.holderId,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      const task = this.store.getTask(cycle.taskId);
+      if (!cycle.active || !task || this.isTerminalTaskStatus(task.status)) {
+        return { status: "goal_closed" as const };
+      }
+      const observedNowMs = triage.clock(wallNowMs, true);
+      const existing = triage.getLeaseByCycleId(cycle.cycleId);
+      if (existing && existing.state === "active") {
+        const view = this.toTriageLeaseView(existing, observedNowMs);
+        if (observedNowMs >= existing.expiresAtMs) {
+          return {
+            status: "expired_requires_takeover" as const,
+            reason: "expired lease requires query-before-takeover",
+            lease: view,
+          };
+        }
+        return { status: "held" as const, lease: view };
+      }
+
+      const fencingToken = triage.advanceFencingToken(req.scopeId, req.fingerprint, now);
+      const expiresAtMs = observedNowMs + req.ttlMs;
+      const lease: EventTriageLeaseRecord = {
+        cycleId: cycle.cycleId,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId: cycle.taskId,
+        fencingToken,
+        holderId: req.holderId,
+        state: "active",
+        acquiredAt: now,
+        renewedAt: now,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAtMs,
+        inFlightOpId: null,
+        inFlightOpState: null,
+        inFlightAttemptId: null,
+        inFlightOpDetail: null,
+        lastQueriedOpId: null,
+        lastQueriedOutcome: null,
+        lastQueriedAt: null,
+        updatedAt: now,
+      };
+      triage.upsertLease(lease);
+      return { status: "acquired" as const, lease: this.toTriageLeaseView(lease, observedNowMs) };
+    });
+  }
+
+  renewTriageLease(input: TriageLeaseRenewRequest): TriageLeaseResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageLeaseRenewRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid lease renew request" };
+    }
+    const req = parsed.data;
+    if (req.ttlMs > this.eventTriageMaxLeaseTtlMs()) {
+      return { status: "invalid", reason: "lease ttlMs exceeds configured maxLeaseTtlMs" };
+    }
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "renew_lease",
+        taskId: req.taskId,
+        holderId: req.holderId,
+        fencingToken: req.fencingToken,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { status: "not_found" as const };
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "renew_lease",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: req.holderId,
+          fencingToken: req.fencingToken,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      const task = this.store.getTask(cycle.taskId);
+      if (!cycle.active || !task || this.isTerminalTaskStatus(task.status)) {
+        return { status: "goal_closed" as const };
+      }
+      const observedNowMs = triage.clock(wallNowMs, true);
+      const existing = triage.getLeaseByCycleId(cycle.cycleId);
+      if (!existing) return { status: "no_lease" as const };
+      const view = this.toTriageLeaseView(existing, observedNowMs);
+      if (
+        existing.state !== "active" ||
+        existing.holderId !== req.holderId ||
+        existing.fencingToken !== req.fencingToken
+      ) {
+        return { status: "stale_fence" as const, lease: view };
+      }
+      if (observedNowMs >= existing.expiresAtMs) {
+        return { status: "lease_expired" as const, lease: view };
+      }
+      const expiresAtMs = observedNowMs + req.ttlMs;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      triage.updateLease(cycle.cycleId, {
+        renewedAt: now,
+        expiresAt,
+        expiresAtMs,
+        updatedAt: now,
+      });
+      const updated = triage.getLeaseByCycleId(cycle.cycleId)!;
+      return { status: "renewed" as const, lease: this.toTriageLeaseView(updated, observedNowMs) };
+    });
+  }
+
+  releaseTriageLease(input: TriageLeaseReleaseRequest): TriageLeaseResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageLeaseReleaseRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid lease release request" };
+    }
+    const req = parsed.data;
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "release_lease",
+        taskId: req.taskId,
+        holderId: req.holderId,
+        fencingToken: req.fencingToken,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { status: "not_found" as const };
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "release_lease",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: req.holderId,
+          fencingToken: req.fencingToken,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      const task = this.store.getTask(cycle.taskId);
+      if (!cycle.active || !task || this.isTerminalTaskStatus(task.status)) {
+        return { status: "goal_closed" as const };
+      }
+      const observedNowMs = triage.clock(wallNowMs, true);
+      const existing = triage.getLeaseByCycleId(cycle.cycleId);
+      if (!existing) return { status: "no_lease" as const };
+      const view = this.toTriageLeaseView(existing, observedNowMs);
+      if (
+        existing.state !== "active" ||
+        existing.holderId !== req.holderId ||
+        existing.fencingToken !== req.fencingToken
+      ) {
+        return { status: "stale_fence" as const, lease: view };
+      }
+      if (
+        existing.inFlightOpId &&
+        !isDefinitiveSettledOperationState(existing.inFlightOpState)
+      ) {
+        return {
+          status: "operation_active" as const,
+          reason: "cannot release lease while an operation is unsettled",
+          lease: view,
+        };
+      }
+      triage.updateLease(cycle.cycleId, {
+        state: "released",
+        updatedAt: now,
+      });
+      const updated = triage.getLeaseByCycleId(cycle.cycleId)!;
+      return { status: "released" as const, lease: this.toTriageLeaseView(updated, observedNowMs) };
+    });
+  }
+
+  recordTriageOperation(input: TriageOperationRecordRequest): TriageOperationRecordResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageOperationRecordRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid operation record request" };
+    }
+    const req = parsed.data;
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "record_operation",
+        taskId: req.taskId,
+        holderId: req.holderId,
+        fencingToken: req.fencingToken,
+        operationId: req.operationId,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { status: "not_found" as const };
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "record_operation",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: req.holderId,
+          fencingToken: req.fencingToken,
+          operationId: req.operationId,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      const task = this.store.getTask(cycle.taskId);
+      if (!cycle.active || !task || this.isTerminalTaskStatus(task.status)) {
+        return { status: "goal_closed" as const };
+      }
+      const observedNowMs = triage.clock(wallNowMs, true);
+      const existing = triage.getLeaseByCycleId(cycle.cycleId);
+      if (!existing) return { status: "no_lease" as const };
+      const view = this.toTriageLeaseView(existing, observedNowMs);
+      if (
+        existing.state !== "active" ||
+        existing.holderId !== req.holderId ||
+        existing.fencingToken !== req.fencingToken
+      ) {
+        return { status: "stale_fence" as const, lease: view };
+      }
+
+      if (req.attemptId) {
+        const attempt = this.store.getAttempt(req.attemptId);
+        if (!attempt || attempt.taskId !== cycle.taskId) {
+          return { status: "invalid" as const, reason: "attemptId does not belong to triage task" };
+        }
+      }
+
+      if (req.state === "in_flight") {
+        if (observedNowMs >= existing.expiresAtMs) {
+          return { status: "lease_expired" as const, lease: view };
+        }
+        if (
+          existing.inFlightOpId &&
+          existing.inFlightOpId !== req.operationId &&
+          !isDefinitiveSettledOperationState(existing.inFlightOpState)
+        ) {
+          return { status: "operation_active" as const, lease: view };
+        }
+        if (
+          existing.inFlightOpId === req.operationId &&
+          existing.inFlightOpState === "in_flight" &&
+          existing.inFlightAttemptId === (req.attemptId ?? null)
+        ) {
+          return { status: "recorded" as const, lease: view };
+        }
+        triage.updateLease(cycle.cycleId, {
+          inFlightOpId: req.operationId,
+          inFlightOpState: "in_flight",
+          inFlightAttemptId: req.attemptId ?? null,
+          inFlightOpDetail: req.detail ?? null,
+          lastQueriedOpId: null,
+          lastQueriedOutcome: null,
+          lastQueriedAt: null,
+          updatedAt: now,
+        });
+      } else {
+        // Settling an operation is allowed for the exact owning (holderId, fencingToken)
+        // on the non-closed cycle even after the lease expiry timestamp.
+        if (existing.inFlightOpId !== req.operationId) {
+          return {
+            status: "conflict" as const,
+            reason: "operationId does not match current tracked operation",
+            lease: view,
+          };
+        }
+        triage.updateLease(cycle.cycleId, {
+          inFlightOpState: req.state,
+          inFlightOpDetail: req.detail ?? existing.inFlightOpDetail,
+          lastQueriedOpId: req.operationId,
+          lastQueriedOutcome: req.state,
+          lastQueriedAt: now,
+          updatedAt: now,
+        });
+      }
+      const updated = triage.getLeaseByCycleId(cycle.cycleId)!;
+      return { status: "recorded" as const, lease: this.toTriageLeaseView(updated, observedNowMs) };
+    });
+  }
+
+  /**
+   * Read the status of a lease's in-flight operation before attempting takeover.
+   * External `policy.inspectOperation` probes always run outside SQLite transactions.
+   */
+  async queryTriageOperation(input: TriageOperationQueryRequest): Promise<TriageOperationQueryResult> {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageOperationQueryRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid operation query request" };
+    }
+    const req = parsed.data;
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "query_operation",
+        taskId: req.taskId,
+        operationId: req.operationId,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const snap = this.store.transaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { kind: "not_found" as const };
+      const task = this.store.getTask(cycle.taskId);
+      const lease = triage.getLeaseByCycleId(cycle.cycleId);
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "query_operation",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: lease?.holderId,
+          fencingToken: lease?.fencingToken,
+          operationId: req.operationId ?? lease?.inFlightOpId ?? undefined,
+        })
+      ) {
+        return { kind: "denied" as const };
+      }
+      if (!lease) return { kind: "no_lease" as const };
+      if (req.operationId && lease.inFlightOpId !== req.operationId) {
+        return { kind: "conflict" as const, reason: "operationId does not match tracked operation" };
+      }
+      const nowMs = triage.clock(this.nowFn().getTime(), false);
+      const goalClosed = !cycle.active || !task || this.isTerminalTaskStatus(task.status);
+      const leaseExpired = lease.state === "active" && nowMs >= lease.expiresAtMs;
+      return { kind: "ok" as const, cycle, lease, goalClosed, leaseExpired };
+    });
+
+    if (snap.kind !== "ok") {
+      return snap.kind === "conflict"
+        ? { status: "conflict", reason: snap.reason }
+        : { status: snap.kind };
+    }
+
+    const { cycle, lease, goalClosed, leaseExpired } = snap;
+    if (!lease.inFlightOpId) {
+      return {
+        status: "ok",
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId: cycle.taskId,
+        cycleId: cycle.cycleId,
+        cycleNumber: cycle.cycleNumber,
+        goalClosed,
+        leaseExpired,
+        holderId: lease.holderId,
+        fencingToken: lease.fencingToken,
+        operationId: null,
+        operationState: "none",
+        attemptId: null,
+        takeoverEligible: !goalClosed && (lease.state === "released" || leaseExpired),
+      };
+    }
+
+    let observedState: TriageOperationObservedState = lease.inFlightOpState ?? "unknown";
+    let detail: string | undefined = lease.inFlightOpDetail ?? undefined;
+    let shouldPersistObservation = true;
+
+    if (lease.inFlightAttemptId) {
+      const mapped = this.mapTriageAttemptState(lease.inFlightAttemptId);
+      observedState = mapped.state;
+      detail = mapped.detail ?? detail;
+    } else if (isDefinitiveSettledOperationState(lease.inFlightOpState)) {
+      observedState = lease.inFlightOpState!;
+    } else if (this.eventTriage.inspectOperation) {
+      const probeCtx: TriageOperationInspectContext = Object.freeze({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId: cycle.taskId,
+        cycleId: cycle.cycleId,
+        cycleNumber: cycle.cycleNumber,
+        holderId: lease.holderId,
+        fencingToken: lease.fencingToken,
+        operationId: lease.inFlightOpId,
+        attemptId: lease.inFlightAttemptId,
+        goalClosed,
+        leaseExpired,
+      });
+      try {
+        const probeResult = await this.eventTriage.inspectOperation(probeCtx);
+        const stateParsed = TriageOperationStateSchema.safeParse(probeResult?.state);
+        if (!stateParsed.success) {
+          observedState = "unknown";
+          detail = "operation_probe_invalid_result";
+        } else {
+          observedState = stateParsed.data;
+          detail =
+            typeof probeResult.detail === "string"
+              ? probeResult.detail.slice(0, 1000)
+              : undefined;
+        }
+      } catch {
+        observedState = "unknown";
+        detail = "operation_probe_failed";
+      }
+    } else {
+      shouldPersistObservation = true;
+    }
+
+    let finalGoalClosed = goalClosed;
+    let finalLeaseExpired = leaseExpired;
+    let finalLeaseState = lease.state;
+
+    if (shouldPersistObservation && !goalClosed) {
+      const now = this.nowIso();
+      const wallNowMs = Date.parse(now);
+      const persistOut = triage.writeTransaction(() => {
+        if (
+          !this.authorizeEventTriage({
+            scopeId: req.scopeId,
+            fingerprint: req.fingerprint,
+            action: "query_operation",
+            taskId: cycle.taskId,
+            cycleId: cycle.cycleId,
+            cycleNumber: cycle.cycleNumber,
+            holderId: lease.holderId,
+            fencingToken: lease.fencingToken,
+            operationId: lease.inFlightOpId ?? undefined,
+          })
+        ) {
+          return { status: "denied" as const };
+        }
+        const freshCycle = triage.getCycleByTaskId(cycle.taskId);
+        const freshTask = this.store.getTask(cycle.taskId);
+        const freshLease = triage.getLeaseByCycleId(cycle.cycleId);
+        const observedNowMs = triage.clock(wallNowMs, true);
+        if (!freshCycle || !freshCycle.active || !freshTask || this.isTerminalTaskStatus(freshTask.status)) {
+          finalGoalClosed = true;
+          finalLeaseState = freshLease?.state ?? "closed";
+          finalLeaseExpired = false;
+          return { status: "ok" as const };
+        }
+        if (
+          !freshLease ||
+          freshLease.fencingToken !== lease.fencingToken ||
+          freshLease.inFlightOpId !== lease.inFlightOpId
+        ) {
+          return { status: "conflict" as const, reason: "lease_changed_during_query" };
+        }
+        finalLeaseState = freshLease.state;
+        finalLeaseExpired = freshLease.state === "active" && observedNowMs >= freshLease.expiresAtMs;
+        triage.updateLease(cycle.cycleId, {
+          lastQueriedOpId: lease.inFlightOpId,
+          lastQueriedOutcome: observedState,
+          lastQueriedAt: now,
+          ...(isDefinitiveSettledOperationState(observedState)
+            ? { inFlightOpState: observedState, inFlightOpDetail: detail ?? freshLease.inFlightOpDetail }
+            : observedState === "unknown"
+              ? { inFlightOpState: "unknown", inFlightOpDetail: detail ?? freshLease.inFlightOpDetail }
+              : {}),
+          updatedAt: now,
+        });
+        return { status: "ok" as const };
+      });
+      if (persistOut.status !== "ok") {
+        return persistOut;
+      }
+    }
+
+    const takeoverEligible =
+      !finalGoalClosed &&
+      isDefinitiveSettledOperationState(observedState) &&
+      (finalLeaseState === "released" || finalLeaseExpired);
+
+    return {
+      status: "ok",
+      scopeId: req.scopeId,
+      fingerprint: req.fingerprint,
+      taskId: cycle.taskId,
+      cycleId: cycle.cycleId,
+      cycleNumber: cycle.cycleNumber,
+      goalClosed: finalGoalClosed,
+      leaseExpired: finalLeaseExpired,
+      holderId: lease.holderId,
+      fencingToken: lease.fencingToken,
+      operationId: lease.inFlightOpId,
+      operationState: observedState,
+      attemptId: lease.inFlightAttemptId,
+      takeoverEligible,
+      ...(detail !== undefined ? { detail } : {}),
+    };
+  }
+
+  /**
+   * Take over a fenced triage lease after expiry, release, or explicit same-holder
+   * reconnect. Enforces query-before-takeover whenever an in-flight operation is tracked.
+   */
+  takeoverTriageLease(input: TriageLeaseTakeoverRequest): TriageLeaseResult {
+    const triage = this.store.eventTriage;
+    if (!this.eventTriage || !triage) return { status: "disabled" };
+    const parsed = TriageLeaseTakeoverRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return { status: "invalid", reason: parsed.error.issues[0]?.message ?? "invalid lease takeover request" };
+    }
+    const req = parsed.data;
+    if (req.ttlMs > this.eventTriageMaxLeaseTtlMs()) {
+      return { status: "invalid", reason: "lease ttlMs exceeds configured maxLeaseTtlMs" };
+    }
+    if (
+      !this.authorizeEventTriage({
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        action: "takeover_lease",
+        taskId: req.taskId,
+        holderId: req.newHolderId,
+        fencingToken: req.expectedFencingToken,
+        operationId: req.expectedOperationId,
+      })
+    ) {
+      return { status: "denied" };
+    }
+
+    const now = this.nowIso();
+    const wallNowMs = Date.parse(now);
+    return triage.writeTransaction(() => {
+      const cycle = this.resolveTriageCycle(req.scopeId, req.fingerprint, req.taskId);
+      if (!cycle) return { status: "not_found" as const };
+      if (
+        !this.authorizeEventTriage({
+          scopeId: req.scopeId,
+          fingerprint: req.fingerprint,
+          action: "takeover_lease",
+          taskId: cycle.taskId,
+          cycleId: cycle.cycleId,
+          cycleNumber: cycle.cycleNumber,
+          holderId: req.newHolderId,
+          fencingToken: req.expectedFencingToken,
+          operationId: req.expectedOperationId,
+        })
+      ) {
+        return { status: "denied" as const };
+      }
+      const task = this.store.getTask(cycle.taskId);
+      if (!cycle.active || !task || this.isTerminalTaskStatus(task.status)) {
+        return { status: "goal_closed" as const };
+      }
+      const observedNowMs = triage.clock(wallNowMs, true);
+      const existing = triage.getLeaseByCycleId(cycle.cycleId);
+      if (!existing) return { status: "no_lease" as const };
+      const view = this.toTriageLeaseView(existing, observedNowMs);
+      if (existing.fencingToken !== req.expectedFencingToken) {
+        return { status: "stale_fence" as const, lease: view };
+      }
+      const expired = existing.state === "active" && observedNowMs >= existing.expiresAtMs;
+      const isReconnect =
+        req.reconnect === true &&
+        existing.state === "active" &&
+        req.newHolderId === existing.holderId;
+      if (!expired && existing.state !== "released" && !isReconnect) {
+        return { status: "lease_not_expired" as const, lease: view };
+      }
+
+      if (existing.inFlightOpId) {
+        if (req.expectedOperationId !== existing.inFlightOpId) {
+          return {
+            status: "query_required" as const,
+            reason: "expectedOperationId must match the tracked in-flight operation",
+            lease: view,
+          };
+        }
+        const wasQueried = existing.lastQueriedOpId === existing.inFlightOpId;
+        if (!wasQueried && !isDefinitiveSettledOperationState(existing.inFlightOpState)) {
+          return {
+            status: "query_required" as const,
+            reason: "queryTriageOperation must be run before taking over an in-flight operation",
+            lease: view,
+          };
+        }
+        let effectiveState: TriageOperationObservedState | null = wasQueried
+          ? (existing.lastQueriedOutcome ?? existing.inFlightOpState)
+          : existing.inFlightOpState;
+        if (existing.inFlightAttemptId) {
+          const liveAttemptState = this.mapTriageAttemptState(existing.inFlightAttemptId).state;
+          if (!isDefinitiveSettledOperationState(liveAttemptState)) {
+            effectiveState = liveAttemptState;
+          }
+        }
+        if (effectiveState === "in_flight") {
+          return { status: "operation_in_flight" as const, lease: view };
+        }
+        if (!isDefinitiveSettledOperationState(effectiveState)) {
+          return { status: "operation_unknown" as const, lease: view };
+        }
+      }
+
+      const nextFencingToken = triage.advanceFencingToken(req.scopeId, req.fingerprint, now);
+      const expiresAtMs = observedNowMs + req.ttlMs;
+      const updatedLease: EventTriageLeaseRecord = {
+        cycleId: cycle.cycleId,
+        scopeId: req.scopeId,
+        fingerprint: req.fingerprint,
+        taskId: cycle.taskId,
+        fencingToken: nextFencingToken,
+        holderId: req.newHolderId,
+        state: "active",
+        acquiredAt: now,
+        renewedAt: now,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAtMs,
+        inFlightOpId: null,
+        inFlightOpState: null,
+        inFlightAttemptId: null,
+        inFlightOpDetail: null,
+        lastQueriedOpId: null,
+        lastQueriedOutcome: null,
+        lastQueriedAt: null,
+        updatedAt: now,
+      };
+      triage.upsertLease(updatedLease);
+      return { status: "acquired" as const, lease: this.toTriageLeaseView(updatedLease, observedNowMs) };
+    });
   }
 
   // ── Worker Registration, Reconciliation & Catch-Up Sync ────────────────────
@@ -4473,6 +6158,7 @@ export class RouterService {
       if (!task) {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
+      this.assertNotClosedEventTriageTask(taskId);
 
       if (this.attemptGrantPacket(task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined))
         throw new RouterConflictError("cannot change input of active grant-bearing attempt");
@@ -8309,6 +9995,7 @@ export class RouterService {
       if (!task) {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
+      this.assertNotClosedEventTriageTask(taskId);
       if (task.status === "CANCELLED" || task.status === "COMPLETED") {
         throw new RouterConflictError(
           `cannot approve task '${taskId}' in status '${task.status}'`,
@@ -8594,6 +10281,7 @@ export class RouterService {
         return { receipt:prior.receipt, replay:true };
       }
       const task = this.store.getTask(taskId);
+      this.assertNotClosedEventTriageTask(taskId);
       const proof = gate.proof(req.expectedRejectedAttemptId);
       if (!task || !proof || proof.taskId!==taskId || proof.version!==req.expectedInputVersion ||
           proof.generation!==req.expectedDispatchGeneration || task.status!=="WAITING_INPUT" ||
@@ -8646,6 +10334,7 @@ export class RouterService {
       if (!task) {
         throw new RouterNotFoundError(`task '${taskId}' not found`);
       }
+      this.assertNotClosedEventTriageTask(taskId);
       if (this.nativeReviewPending(task)) throw new RouterConflictError("native result requires protected recovery");
       if (this.capabilityRecords(taskId,task.inputVersion).length) throw new RouterConflictError("grant-bearing work requires explicit new authorization, not generic retry");
       if (

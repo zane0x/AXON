@@ -224,3 +224,5 @@ AXON 基于 [MIT](./LICENSE) 协议开源。
 如需启用通知聚合、持久化去重与恢复更新，请参阅[通知决策指南](docs/notification-policy.md)。
 
 已有 Task 的后续受限授权与撤销，见 [Capability Grants](docs/capability-grants.md)（默认关闭；独立授权、验收，原有 scope 与历史记录保持不变）。
+
+受作用域保护的事件归并、唯一活跃 Goal、不可变证据/版本元数据、持久化 Fencing Lease 与只读预览，见 [Scoped Event Triage](docs/event-triage.md)（外部自动动作 Hook 因安全边界原因明确保留为后续待办）。
