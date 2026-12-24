@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversationHost, matchesScopedDisclosure,
   type ScopedConversationOptions, type ScopedConversationTransport, type ScopedConversationReply,
@@ -737,6 +739,1150 @@ describe("optional scoped conversation runtime",()=>{
             exposeFacts: "yes" as unknown as boolean,
           }),
       ).toThrow(RangeError);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces host-approved opaque topics, live topic auth, CAS tombstones, monotonic expiry, claim-independent maxTurns, and opt-out non-revival", async () => {
+    const tmp = createTempDbPath();
+    let nowMs = 1_766_570_000_000;
+    const now = () => nowMs;
+    let journal = new SqliteConversationJournal(tmp.dbPath, { now, ttlMs: 3_600_000 });
+    const roomA = { actorId: "actor:a", conversationId: "room:trees" };
+    const roomB = { actorId: "actor:a", conversationId: "room:rivers" };
+    const otherActorRoomA = { actorId: "actor:b", conversationId: "room:trees" };
+    const allowedCatalog = ["topic:trees", "topic:rivers"] as const;
+    let topicAuthAllowed = true;
+    const exposedTopicsPerStep: Array<{ step: number; topic?: string }> = [];
+
+    const makeTopicHost = (opts: Partial<ScopedConversationOptions> = {}) => {
+      const base = fixture(journal, {
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => topicAuthAllowed,
+          policyGeneration: 1,
+          maxTurns: 3,
+          ttlMs: 60_000,
+        },
+        propose: (turn) => {
+          exposedTopicsPerStep.push({ step: turn.outcomes.length, topic: turn.topic });
+          if (turn.outcomes.length) return { kind: "finish" };
+          if (turn.text === "explain trees") {
+            return { kind: "direct", text: "Trees absorb CO2.", topic: "topic:trees" };
+          }
+          if (turn.text === "explain rivers") {
+            return { kind: "direct", text: "Rivers flow to the sea.", topic: "topic:rivers" };
+          }
+          if (turn.text === "reset topic") {
+            return { kind: "direct", text: "Topic cleared.", topic: null };
+          }
+          if (turn.text === "Can you explain that with an example?") {
+            return { kind: "direct", text: turn.topic ? `Example for ${turn.topic}.` : "Which topic?" };
+          }
+          if (turn.text === "tool-round") return tool("status", { title: "Compile" });
+          if (turn.text === "risk") return tool("risk", { selected: true });
+          if (turn.text === "plaintext-topic") {
+            return { kind: "direct", text: "ok", topic: "free form secret sentence" };
+          }
+          if (turn.text === "unlisted-topic") {
+            return { kind: "direct", text: "ok", topic: "topic:unapproved" };
+          }
+          if (turn.text === "bad-topic-on-tool") {
+            return { kind: "tool", name: "status", target: { title: "Compile" }, topic: "topic:trees" };
+          }
+          return { kind: "clarify" };
+        },
+        ...opts,
+      });
+      const activeGen = opts.topicRetention?.policyGeneration ?? 1;
+      return {
+        ...base,
+        ask: async (messageId: string, text: string, b: ConversationBinding = binding, overrides: Partial<ScopedConversationTransport> = {}) => {
+          let reply: ScopedConversationReply | undefined;
+          let proof: ScopedDisclosure | undefined;
+          const result = await base.host.handle(
+            { binding: b, messageId, text },
+            {
+              send: (actual, r, _signal, p) => {
+                reply = r;
+                proof = p;
+                if (p.kind === "membership_topic") {
+                  const live = journal.readLiveTopicState(actual);
+                  return matchesScopedDisclosure(p, actual, true, undefined, undefined, {
+                    authorizedTopics: topicAuthAllowed ? allowedCatalog : [],
+                    policyGeneration: activeGen,
+                    nowMs: live.nowMs,
+                    currentTopic: live.retained,
+                  });
+                }
+                return matchesScopedDisclosure(p, actual, true, visible(alpha, beta));
+              },
+              ...overrides,
+            },
+          );
+          return { result, reply, proof };
+        },
+      };
+    };
+
+    try {
+      // Disabled retention (default): never retains/exposes topics and rejects topic metadata strictly
+      const disabledDefault = makeTopicHost({ topicRetention: undefined });
+      expect((await disabledDefault.ask("dis-bad-topic", "explain trees", roomA)).result).toEqual({ status: "model_error" });
+      expect((await disabledDefault.ask("dis-bad-null", "reset topic", roomA)).result).toEqual({ status: "model_error" });
+      expect((await disabledDefault.ask("dis-2", "Can you explain that with an example?", roomA)).reply?.text).toContain("Which topic?");
+      expect(disabledDefault.reads).toBe(0);
+
+      // Distinct host-approved opaque topics in distinct rooms with zero goal reads
+      let f = makeTopicHost();
+      expect((await f.ask("a1", "explain trees", roomA)).result).toMatchObject({ status: "delivered", code: "direct" });
+      expect((await f.ask("b1", "explain rivers", roomB)).result).toMatchObject({ status: "delivered", code: "direct" });
+      expect((await f.ask("a2", "Can you explain that with an example?", roomA)).reply?.text).toContain("Example for topic:trees.");
+      expect((await f.ask("b2", "Can you explain that with an example?", roomB)).reply?.text).toContain("Example for topic:rivers.");
+      // Cross-actor isolation in same room
+      expect((await f.ask("x1", "Can you explain that with an example?", otherActorRoomA)).reply?.text).toContain("Which topic?");
+      expect(f.reads).toBe(0);
+
+      // Retained topic MUST NOT carry into subsequent task-tool rounds (step > 0)
+      exposedTopicsPerStep.length = 0;
+      expect((await f.ask("tr-1", "tool-round", roomA)).result).toMatchObject({ status: "delivered", code: "facts" });
+      expect(exposedTopicsPerStep).toEqual([
+        { step: 0, topic: "topic:trees" },
+        { step: 1, topic: undefined },
+      ]);
+
+      // Arbitrary plaintext, unlisted IDs, and topic on tool proposals rejected as model_error
+      expect((await f.ask("bad-1", "plaintext-topic", roomA)).result).toEqual({ status: "model_error" });
+      expect((await f.ask("bad-2", "unlisted-topic", roomA)).result).toEqual({ status: "model_error" });
+      expect((await f.ask("bad-3", "bad-topic-on-tool", roomA)).result).toEqual({ status: "model_error" });
+
+      // Live authorizeTopic: revoked before exposure omits topic; revoked before send denies;
+      // revoked between send and retention delivers but does NOT retain.
+      topicAuthAllowed = false;
+      expect((await f.ask("ta-1", "Can you explain that with an example?", roomA)).reply?.text).toContain("Which topic?");
+      expect((await f.ask("ta-2", "explain rivers", roomA)).result).toEqual({ status: "denied" });
+      topicAuthAllowed = true;
+      const revRoom = { actorId: "actor:a", conversationId: "room:rev-retain" };
+      expect(
+        (
+          await f.ask("ta-3", "explain rivers", revRoom, {
+            send: () => {
+              topicAuthAllowed = false;
+              return true;
+            },
+          })
+        ).result.status,
+      ).toBe("delivered");
+      topicAuthAllowed = true;
+      expect((await f.ask("ta-4", "Can you explain that with an example?", revRoom)).reply?.text).toContain("Which topic?");
+
+      // Duplicate, conflict, and uncertain sends never advance topic
+      const dupRoom = { actorId: "actor:a", conversationId: "room:dup" };
+      expect((await f.ask("d-seed", "explain trees", dupRoom)).result.status).toBe("delivered");
+      expect((await f.ask("d-seed", "explain trees", dupRoom)).result).toEqual({ status: "duplicate" });
+      expect((await f.ask("d-seed", "explain rivers", dupRoom)).result).toEqual({ status: "conflict" });
+      expect((await f.ask("u1", "explain rivers", dupRoom, { send: () => false })).result).toEqual({ status: "uncertain" });
+      expect((await f.ask("d-check", "Can you explain that with an example?", dupRoom)).reply?.text).toContain("Example for topic:trees.");
+
+      // Topic never acts as goal selection or grants write authority
+      const isolatedRoom = { actorId: "actor:a", conversationId: "room:no-goal" };
+      await f.ask("ng-1", "explain trees", isolatedRoom);
+      expect((await f.ask("ng-2", "risk", isolatedRoom)).reply?.text).toContain("couldn't identify a visible goal");
+      expect((await f.ask("ng-3", "approve", isolatedRoom)).result).toMatchObject({ status: "delivered", code: "read_only" });
+
+      // CAS tombstone + delayed ack + expiry: claim A (trees), claim B resets (null) and confirms,
+      // then delayed A confirms -> CAS ignores A; advancing clock never falls back to A!
+      const fenceRoom = { actorId: "actor:a", conversationId: "room:fence" };
+      let enteredA!: () => void;
+      let releaseA!: () => void;
+      const waitA = new Promise<void>((r) => { enteredA = r; });
+      const gateA = new Promise<void>((r) => { releaseA = r; });
+      const slowA = f.ask("fc-a", "explain trees", fenceRoom, {
+        send: async () => { enteredA(); await gateA; return true; },
+      });
+      await waitA;
+      expect((await f.ask("fc-b", "reset topic", fenceRoom)).result.status).toBe("delivered");
+      releaseA();
+      expect((await slowA).result.status).toBe("delivered");
+      expect((await f.ask("fc-c", "Can you explain that with an example?", fenceRoom)).reply?.text).toContain("Which topic?");
+      nowMs += 120_000;
+      expect((await f.ask("fc-d", "Can you explain that with an example?", fenceRoom)).reply?.text).toContain("Which topic?");
+
+      // Newer short-TTL topic expiring never falls back to an older confirmed topic
+      const shortTtlRoom = { actorId: "actor:a", conversationId: "room:short-ttl" };
+      expect((await f.ask("st-1", "explain trees", shortTtlRoom)).result.status).toBe("delivered");
+      const shortHost = makeTopicHost({
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => true,
+          policyGeneration: 1,
+          maxTurns: 3,
+          ttlMs: 2_000,
+        },
+      });
+      expect((await shortHost.ask("st-2", "explain rivers", shortTtlRoom)).result.status).toBe("delivered");
+      nowMs += 5_000;
+      expect((await f.ask("st-3", "Can you explain that with an example?", shortTtlRoom)).reply?.text).toContain("Which topic?");
+
+      // Delayed ack past claim-anchored TTL does NOT resurrect expired topic
+      const lateClaimRoom = { actorId: "actor:a", conversationId: "room:late-claim" };
+      let enteredLate!: () => void;
+      let releaseLate!: () => void;
+      const waitLate = new Promise<void>((r) => { enteredLate = r; });
+      const gateLate = new Promise<void>((r) => { releaseLate = r; });
+      const lateCall = f.ask("lc-1", "explain trees", lateClaimRoom, {
+        send: async () => { enteredLate(); await gateLate; return true; },
+      });
+      await waitLate;
+      nowMs += 65_000; // past claim-anchored 60s TTL before ack arrives
+      releaseLate();
+      expect((await lateCall).result.status).toBe("delivered");
+      expect((await f.ask("lc-2", "Can you explain that with an example?", lateClaimRoom)).reply?.text).toContain("Which topic?");
+
+      // Monotonic clock high-water + restart: rolled-back clock CANNOT make expired topic younger
+      const rollRoom = { actorId: "actor:a", conversationId: "room:rollback" };
+      const baseTime = nowMs;
+      expect((await f.ask("rb-1", "explain rivers", rollRoom)).result.status).toBe("delivered");
+      nowMs = baseTime + 65_000;
+      expect((await f.ask("rb-2", "Can you explain that with an example?", rollRoom)).reply?.text).toContain("Which topic?");
+      journal.close();
+      nowMs = baseTime + 1_000; // roll clock backward!
+      journal = new SqliteConversationJournal(tmp.dbPath, { now, ttlMs: 3_600_000 });
+      f = makeTopicHost();
+      expect((await f.ask("rb-3", "Can you explain that with an example?", rollRoom)).reply?.text).toContain("Which topic?");
+
+      // Elapsed turns tracked independently of expired intervening claims (journal claim TTL 30s, topic TTL 30s)
+      const tmpTurns = createTempDbPath();
+      let tNow = 1_766_570_000_000;
+      const jTurns = new SqliteConversationJournal(tmpTurns.dbPath, { now: () => tNow, ttlMs: 30_000 });
+      try {
+        const th = fixture(jTurns, {
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => true,
+            policyGeneration: 1,
+            maxTurns: 2,
+            ttlMs: 30_000,
+          },
+          propose: (turn) =>
+            turn.text === "seed"
+              ? { kind: "direct", text: "Seed", topic: "topic:trees" }
+              : { kind: "direct", text: turn.topic ?? "none" },
+        });
+        const askTurns = async (messageId: string, text: string, b: ConversationBinding) => {
+          let reply: ScopedConversationReply | undefined;
+          const result = await th.host.handle(
+            { binding: b, messageId, text },
+            {
+              send: (actual, r, _s, p) => {
+                reply = r;
+                if (p.kind === "membership_topic") {
+                  const live = jTurns.readLiveTopicState(actual);
+                  return matchesScopedDisclosure(p, actual, true, undefined, undefined, {
+                    authorizedTopics: allowedCatalog,
+                    policyGeneration: 1,
+                    nowMs: live.nowMs,
+                    currentTopic: live.retained,
+                  });
+                }
+                return matchesScopedDisclosure(p, actual, true);
+              },
+            },
+          );
+          return { result, reply };
+        };
+        const rT = { actorId: "actor:a", conversationId: "room:turns" };
+        await askTurns("t0", "seed", rT); // claim_turn=1
+        tNow += 10_000;
+        expect((await askTurns("t1", "q", rT)).reply?.text).toContain("topic:trees"); // elapsed=1 <= 2
+        tNow += 10_000;
+        expect((await askTurns("t2", "q", rT)).reply?.text).toContain("topic:trees"); // elapsed=2 <= 2
+        tNow += 5_000;
+        expect((await askTurns("t3", "q", rT)).reply?.text).toContain("none"); // elapsed=3 > 2 (even before TTL)
+      } finally {
+        jTurns.close();
+        tmpTurns.cleanup();
+      }
+
+      // Explicit opt-out writes tombstone & policyGeneration fence prevents silent revival
+      const optRoom = { actorId: "actor:a", conversationId: "room:optout" };
+      expect((await f.ask("op-1", "explain trees", optRoom)).result.status).toBe("delivered");
+      const optedOut = makeTopicHost({ topicRetention: { enabled: false } });
+      expect((await optedOut.ask("op-2", "Can you explain that with an example?", optRoom)).reply?.text).toContain("Which topic?");
+      // Re-enabling same generation after opt-out does NOT revive cleared topic
+      expect((await f.ask("op-3", "Can you explain that with an example?", optRoom)).reply?.text).toContain("Which topic?");
+      // Bumping policyGeneration ignores older-generation persisted topic even without an intervening opt-out turn
+      const genRoom = { actorId: "actor:a", conversationId: "room:gen" };
+      expect((await f.ask("gn-1", "explain rivers", genRoom)).result.status).toBe("delivered");
+      const gen2Host = makeTopicHost({
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => true,
+          policyGeneration: 2,
+          maxTurns: 3,
+          ttlMs: 60_000,
+        },
+      });
+      expect((await gen2Host.ask("gn-2", "Can you explain that with an example?", genRoom)).reply?.text).toContain("Which topic?");
+
+      // Constructor fail-closed validation
+      expect(() =>
+        fixture(journal, { topicRetention: { enabled: true } }),
+      ).toThrow(RangeError);
+      expect(() =>
+        fixture(journal, { topicRetention: { enabled: true, allowedTopics: ["bad topic"] , authorizeTopic: () => true } }),
+      ).toThrow(RangeError);
+      expect(() =>
+        fixture(journal, { topicRetention: { enabled: true, allowedTopics: allowedCatalog } }),
+      ).toThrow(RangeError);
+      expect(() =>
+        fixture(
+          { claimWithSelection: () => ({ status: "budget" }), remember: () => {} },
+          { topicRetention: { enabled: true, allowedTopics: allowedCatalog, authorizeTopic: () => true } },
+        ),
+      ).toThrow(RangeError);
+      expect(() =>
+        fixture(
+          { claimWithSelection: () => ({ status: "budget" }), remember: () => {}, rememberTopic: () => {} },
+          { topicRetention: { enabled: true, allowedTopics: allowedCatalog, authorizeTopic: () => true } },
+        ),
+      ).toThrow(RangeError);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("clamps topic TTL to claim lifetime, bounds/GCs opt-in storage, isolates legacy/disabled hosts, enforces topic egress proofs, and fences stale policy generations", async () => {
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const allowedCatalog = ["topic:trees", "topic:rivers"] as const;
+    const countRows = (dbPath: string, sql: string): number => {
+      const db = new Sqlite(dbPath, { readonly: true });
+      try {
+        return (db.prepare(sql).get() as { n: number }).n;
+      } finally {
+        db.close();
+      }
+    };
+
+    // 1. Default topic TTL (30 min) clamped cleanly to journal claim TTL (30s)
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_580_000_000;
+      const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => nowMs, ttlMs: 30_000 });
+      try {
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => true,
+            // ttlMs omitted => defaults to 1_800_000 (30 min), must clamp to 30s claim TTL
+          },
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: (turn) =>
+            turn.text === "seed"
+              ? { kind: "direct", text: "Trees", topic: "topic:trees" }
+              : { kind: "direct", text: turn.topic ?? "none" },
+        });
+        const send = (actual: ConversationBinding, _r: ScopedConversationReply, _s: AbortSignal, p: ScopedDisclosure) => {
+          if (p.kind === "membership_topic") {
+            const live = journal.readLiveTopicState(actual);
+            return matchesScopedDisclosure(p, actual, true, undefined, undefined, {
+              authorizedTopics: allowedCatalog,
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          }
+          return matchesScopedDisclosure(p, actual, true);
+        };
+        const r = { actorId: "actor:c", conversationId: "room:clamp" };
+        expect((await host.handle({ binding: r, messageId: "c1", text: "seed" }, { send })).status).toBe("delivered");
+        nowMs += 20_000;
+        let seen = "";
+        expect(
+          (
+            await host.handle(
+              { binding: r, messageId: "c2", text: "follow" },
+              {
+                send: (actual, reply, signal, p) => {
+                  seen = reply.text;
+                  return send(actual, reply, signal, p);
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(seen).toContain("topic:trees");
+        nowMs += 15_000; // past 30s claim TTL
+        expect(
+          (
+            await host.handle(
+              { binding: r, messageId: "c3", text: "follow" },
+              {
+                send: (actual, reply, signal, p) => {
+                  seen = reply.text;
+                  return send(actual, reply, signal, p);
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(seen).toContain("none");
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 2. Bounded opt-in storage, GC, zero growth for legacy/disabled, and late ack after compaction
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_581_000_000;
+      const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => nowMs, ttlMs: 30_000, capacity: 4 });
+      try {
+        const legacy = new ReadOnlyConversationHost({
+          journal,
+          readScope: () => visible(alpha),
+          propose: () => ({ kind: "overview" }),
+        });
+        const disabledDefault = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: () => ({ kind: "direct", text: "hi" }),
+        });
+        const disabledExplicit = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: { enabled: false },
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: () => ({ kind: "direct", text: "hi" }),
+        });
+        for (let i = 0; i < 6; i++) {
+          const bLegacy = { actorId: "actor:legacy", conversationId: `room:legacy-${i}` };
+          const bDef = { actorId: "actor:legacy", conversationId: `room:disabled-default-${i}` };
+          const bExp = { actorId: "actor:legacy", conversationId: `room:disabled-explicit-${i}` };
+          expect((await legacy.handle({ binding: bLegacy, messageId: `l-${i}`, text: "list" }, { send: () => true })).status).toBe("delivered");
+          expect((await disabledDefault.handle({ binding: bDef, messageId: `d-${i}`, text: "hi" }, { send: () => true })).status).toBe("delivered");
+          expect((await disabledExplicit.handle({ binding: bExp, messageId: `e-${i}`, text: "hi" }, { send: () => true })).status).toBe("delivered");
+          nowMs += 35_000;
+        }
+        expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBe(0);
+        // Same scope with earlier live claims from another host: explicit opt-out writes a temporary fence,
+        // then GC removes it once all claims expire.
+        const bShared = { actorId: "actor:legacy", conversationId: "room:shared-optout" };
+        expect((await disabledDefault.handle({ binding: bShared, messageId: "sh-1", text: "hi" }, { send: () => true })).status).toBe("delivered");
+        expect((await disabledExplicit.handle({ binding: bShared, messageId: "sh-2", text: "hi" }, { send: () => true })).status).toBe("delivered");
+        expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBe(1);
+        nowMs += 35_000;
+        expect((await disabledDefault.handle({ binding: bShared, messageId: "sh-3", text: "hi" }, { send: () => true })).status).toBe("delivered");
+        expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBe(0);
+        nowMs += 35_000;
+        // No conversation_scope_counters table exists at all
+        expect(
+          countRows(
+            tmp.dbPath,
+            "SELECT count(*) as n FROM sqlite_master WHERE type = 'table' AND name = 'conversation_scope_counters'",
+          ),
+        ).toBe(0);
+
+        // Opt-in host across 10 distinct scopes (> capacity 4) across TTL windows stays bounded and GCs to 0
+        const topicHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => true,
+            policyGeneration: 1,
+            ttlMs: 30_000,
+          },
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: () => ({ kind: "direct", text: "Trees", topic: "topic:trees" }),
+        });
+        const sendOk = (actual: ConversationBinding, _r: ScopedConversationReply, _s: AbortSignal, p: ScopedDisclosure) => {
+          if (p.kind === "membership_topic") {
+            const live = journal.readLiveTopicState(actual);
+            return matchesScopedDisclosure(p, actual, true, undefined, undefined, {
+              authorizedTopics: allowedCatalog,
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          }
+          return matchesScopedDisclosure(p, actual, true);
+        };
+        for (let i = 0; i < 10; i++) {
+          const b = { actorId: "actor:gc", conversationId: `room:gc-${i}` };
+          expect((await topicHost.handle({ binding: b, messageId: `g-${i}`, text: "trees" }, { send: sendOk })).status).toBe("delivered");
+          expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBeLessThanOrEqual(4);
+          nowMs += 35_000;
+        }
+        // Trigger compaction with a fresh opted-in claim after all prior claims/topics expired:
+        // all 10 earlier scopes are GC'd, leaving only the 1 bounded counter row for lateScope.
+        const lateScope = "a".repeat(64);
+        const lateClaim = journal.claimWithSelection(lateScope, "b".repeat(64), "c".repeat(64), { trackTopic: true });
+        expect(lateClaim.status).toBe("claimed");
+        if (lateClaim.status !== "claimed") throw new Error("expected claimed");
+        expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBe(1);
+        // Late rememberTopic ack after claim expired & compacted drops back to 0 rows
+        nowMs += 35_000;
+        journal.rememberTopic(lateScope, lateClaim.sequence, "topic:trees", 60_000, 1);
+        expect(countRows(tmp.dbPath, "SELECT count(*) as n FROM conversation_topic_state")).toBe(0);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 3. Live topic rights cover retained-topic echo (without proposal.topic), transport.ready revocation,
+    // async send revocation/expiry, async authorizeTopic expiry, post-send membership revocation, and
+    // concurrent policy-generation fencing.
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_582_000_000;
+      const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => nowMs, ttlMs: 3_600_000 });
+      try {
+        let memberAuth = true;
+        let topicAuth = true;
+        let advanceDuringTopicAuth = 0;
+        let sendCalls = 0;
+        let lastProof: ScopedDisclosure | undefined;
+        let lastReply: ScopedConversationReply | undefined;
+        let seenTurnTopic: string | undefined;
+
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => {
+              if (advanceDuringTopicAuth > 0) {
+                nowMs += advanceDuringTopicAuth;
+                advanceDuringTopicAuth = 0;
+              }
+              return topicAuth;
+            },
+            policyGeneration: 1,
+            ttlMs: 30_000,
+          },
+          authorize: () => memberAuth,
+          readScope: () => visible(alpha),
+          propose: (turn) => {
+            seenTurnTopic = turn.topic;
+            if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+            // Echo retained topic in direct text WITHOUT setting proposal.topic
+            return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+          },
+        });
+        const r = { actorId: "actor:egress", conversationId: "room:egress" };
+        const sendCapture = (
+          actual: ConversationBinding,
+          reply: ScopedConversationReply,
+          _s: AbortSignal,
+          proof: ScopedDisclosure,
+        ) => {
+          sendCalls++;
+          lastReply = reply;
+          lastProof = proof;
+          if (proof.kind === "membership_topic") {
+            const live = journal.readLiveTopicState(actual);
+            return matchesScopedDisclosure(proof, actual, memberAuth, undefined, undefined, {
+              authorizedTopics: topicAuth ? allowedCatalog : [],
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          }
+          return matchesScopedDisclosure(proof, actual, memberAuth);
+        };
+        expect((await host.handle({ binding: r, messageId: "e-seed", text: "seed" }, { send: sendCapture })).status).toBe("delivered");
+
+        // Echo without proposal.topic yields membership_topic proof with exact source identity;
+        // omitting topicCheck, policyGeneration, nowMs, or currentTopic all fail closed.
+        expect((await host.handle({ binding: r, messageId: "e-echo", text: "echo" }, { send: sendCapture })).status).toBe("delivered");
+        expect(lastReply?.text).toContain("Echo topic:trees");
+        expect(lastProof?.kind).toBe("membership_topic");
+        if (lastProof?.kind !== "membership_topic") throw new Error("expected membership_topic proof");
+        expect(lastProof.source).toBeDefined();
+        const echoLive = journal.readLiveTopicState(r);
+        expect(matchesScopedDisclosure(lastProof, r, true)).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            nowMs: echoLive.nowMs,
+            currentTopic: echoLive.retained,
+          } as unknown as Parameters<typeof matchesScopedDisclosure>[5]),
+        ).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 2,
+            nowMs: echoLive.nowMs,
+            currentTopic: echoLive.retained,
+          }),
+        ).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            currentTopic: echoLive.retained,
+          } as unknown as Parameters<typeof matchesScopedDisclosure>[5]),
+        ).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            nowMs: echoLive.nowMs,
+          }),
+        ).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            nowMs: echoLive.nowMs,
+            currentTopic: null,
+          }),
+        ).toBe(false);
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            nowMs: echoLive.nowMs,
+            currentTopic: echoLive.retained,
+          }),
+        ).toBe(true);
+        // Expired nowMs fails closed
+        expect(
+          matchesScopedDisclosure(lastProof, r, true, undefined, undefined, {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            nowMs: echoLive.nowMs + 60_000,
+            currentTopic: echoLive.retained,
+          }),
+        ).toBe(false);
+
+        // Revocation during transport.ready denies without calling send
+        const beforeReadyDeny = sendCalls;
+        expect(
+          (
+            await host.handle(
+              { binding: r, messageId: "e-ready-deny", text: "echo" },
+              {
+                ready: () => {
+                  topicAuth = false;
+                  return true;
+                },
+                send: sendCapture,
+              },
+            )
+          ).status,
+        ).toBe("denied");
+        expect(sendCalls).toBe(beforeReadyDeny);
+        topicAuth = true;
+
+        // Revocation asynchronously during transport.send fails matchesScopedDisclosure -> uncertain
+        expect(
+          (
+            await host.handle(
+              { binding: r, messageId: "e-send-rev", text: "echo" },
+              {
+                send: (actual, _reply, _s, proof) => {
+                  topicAuth = false;
+                  const live = journal.readLiveTopicState(actual);
+                  return matchesScopedDisclosure(proof, actual, memberAuth, undefined, undefined, {
+                    authorizedTopics: topicAuth ? allowedCatalog : [],
+                    policyGeneration: 1,
+                    nowMs: live.nowMs,
+                    currentTopic: live.retained,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("uncertain");
+        topicAuth = true;
+
+        // Async authorizeTopic advancing clock past captured.expiresAt does NOT pass expired topic,
+        // and persisting the high-water prevents wall-clock rollback (even across restart) from resurrecting it.
+        const rExp = { actorId: "actor:egress", conversationId: "room:async-exp" };
+        const expBase = nowMs;
+        expect((await host.handle({ binding: rExp, messageId: "ae-1", text: "seed" }, { send: sendCapture })).status).toBe("delivered");
+        advanceDuringTopicAuth = 40_000;
+        expect((await host.handle({ binding: rExp, messageId: "ae-2", text: "echo" }, { send: sendCapture })).status).toBe("delivered");
+        expect(seenTurnTopic).toBeUndefined();
+        // Roll wall clock backward before original expiry and verify no resurrection across restart
+        const tmpRbPath = tmp.dbPath;
+        let rbJournal = journal;
+        nowMs = expBase + 5_000;
+        rbJournal.close();
+        rbJournal = new SqliteConversationJournal(tmpRbPath, { now: () => nowMs, ttlMs: 3_600_000 });
+        const rbHost = new ScopedConversationHost({
+          journal: rbJournal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => true,
+            policyGeneration: 1,
+            ttlMs: 30_000,
+          },
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: (turn) => {
+            seenTurnTopic = turn.topic;
+            return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+          },
+        });
+        expect(
+          (
+            await rbHost.handle(
+              { binding: rExp, messageId: "ae-3", text: "echo" },
+              {
+                send: (actual, _reply, _s, proof) => {
+                  const live = rbJournal.readLiveTopicState(actual);
+                  return proof.kind === "membership_topic"
+                    ? matchesScopedDisclosure(proof, actual, true, undefined, undefined, {
+                        authorizedTopics: allowedCatalog,
+                        policyGeneration: 1,
+                        nowMs: live.nowMs,
+                        currentTopic: live.retained,
+                      })
+                    : matchesScopedDisclosure(proof, actual, true);
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(seenTurnTopic).toBeUndefined();
+        // Restore local reference for remaining tests using a fresh sub-journal
+        rbJournal.close();
+        nowMs = expBase + 50_000;
+        const j3 = new SqliteConversationJournal(tmp.dbPath, { now: () => nowMs, ttlMs: 3_600_000 });
+        const sendCapture3 = (
+          actual: ConversationBinding,
+          reply: ScopedConversationReply,
+          _s: AbortSignal,
+          proof: ScopedDisclosure,
+        ) => {
+          sendCalls++;
+          lastReply = reply;
+          lastProof = proof;
+          if (proof.kind === "membership_topic") {
+            const live = j3.readLiveTopicState(actual);
+            return matchesScopedDisclosure(proof, actual, memberAuth, undefined, undefined, {
+              authorizedTopics: topicAuth ? allowedCatalog : [],
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          }
+          return matchesScopedDisclosure(proof, actual, memberAuth);
+        };
+        const host3 = new ScopedConversationHost({
+          journal: j3,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: () => topicAuth,
+            policyGeneration: 1,
+            maxTurns: 3,
+            ttlMs: 30_000,
+          },
+          authorize: () => memberAuth,
+          readScope: () => visible(alpha),
+          propose: (turn) => {
+            seenTurnTopic = turn.topic;
+            if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+            if (turn.text === "reset") return { kind: "direct", text: "Reset", topic: null };
+            if (turn.text === "plain") return { kind: "direct", text: "Plain" };
+            return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+          },
+        });
+        try {
+          // Post-send membership revocation delivers but does NOT persist topic
+          const rMem = { actorId: "actor:egress", conversationId: "room:mem-rev" };
+          expect(
+            (
+              await host3.handle(
+                { binding: rMem, messageId: "mr-1", text: "seed" },
+                {
+                  send: (actual, reply, signal, proof) => {
+                    const ok = sendCapture3(actual, reply, signal, proof);
+                    memberAuth = false;
+                    return ok;
+                  },
+                },
+              )
+            ).status,
+          ).toBe("delivered");
+          memberAuth = true;
+          expect((await host3.handle({ binding: rMem, messageId: "mr-2", text: "echo" }, { send: sendCapture3 })).status).toBe("delivered");
+          expect(seenTurnTopic).toBeUndefined();
+
+          // Item 1 regression: slow initial seed claim pending across > maxTurns intervening opted-in no-topic claims
+          // must NOT reappear younger once it later commits.
+          const rSlowSeed = { actorId: "actor:egress", conversationId: "room:slow-seed" };
+          let seedEntered!: () => void;
+          let seedRelease!: () => void;
+          const seedWait = new Promise<void>((res) => { seedEntered = res; });
+          const seedGate = new Promise<void>((res) => { seedRelease = res; });
+          const slowSeedCall = host3.handle(
+            { binding: rSlowSeed, messageId: "ss-seed", text: "seed" },
+            {
+              send: async () => {
+                seedEntered();
+                await seedGate;
+                return true;
+              },
+            },
+          );
+          await seedWait;
+          for (let k = 1; k <= 4; k++) {
+            expect((await host3.handle({ binding: rSlowSeed, messageId: `ss-mid-${k}`, text: "plain" }, { send: sendCapture3 })).status).toBe("delivered");
+          }
+          seedRelease();
+          expect((await slowSeedCall).status).toBe("delivered");
+          expect((await host3.handle({ binding: rSlowSeed, messageId: "ss-after", text: "echo" }, { send: sendCapture3 })).status).toBe("delivered");
+          expect(seenTurnTopic).toBeUndefined();
+
+          // Item 2 & 3 regression: captured A -> reset -> re-select same ID A invalidates stale captured identity
+          // (both during transport.ready -> stale, and asynchronously inside transport.send -> uncertain).
+          const rResel = { actorId: "actor:egress", conversationId: "room:reset-reselect" };
+          expect((await host3.handle({ binding: rResel, messageId: "rr-seed", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+          expect(
+            (
+              await host3.handle(
+                { binding: rResel, messageId: "rr-ready-stale", text: "echo" },
+                {
+                  ready: async () => {
+                    expect((await host3.handle({ binding: rResel, messageId: "rr-reset-1", text: "reset" }, { send: sendCapture3 })).status).toBe("delivered");
+                    expect((await host3.handle({ binding: rResel, messageId: "rr-reseed-1", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+                    return true;
+                  },
+                  send: sendCapture3,
+                },
+              )
+            ).status,
+          ).toBe("stale");
+          // Now async reset + re-select of SAME ID inside transport.send fails exact source match -> uncertain
+          expect(
+            (
+              await host3.handle(
+                { binding: rResel, messageId: "rr-send-stale", text: "echo" },
+                {
+                  send: async (actual, _reply, _s, proof) => {
+                    expect((await host3.handle({ binding: rResel, messageId: "rr-reset-2", text: "reset" }, { send: sendCapture3 })).status).toBe("delivered");
+                    expect((await host3.handle({ binding: rResel, messageId: "rr-reseed-2", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+                    const live = j3.readLiveTopicState(actual);
+                    return matchesScopedDisclosure(proof, actual, true, undefined, undefined, {
+                      authorizedTopics: allowedCatalog,
+                      policyGeneration: 1,
+                      nowMs: live.nowMs,
+                      currentTopic: live.retained,
+                    });
+                  },
+                },
+              )
+            ).status,
+          ).toBe("uncertain");
+
+          // Concurrent host configuration policy-generation fence: stale gen 1 cannot overwrite gen 2
+          const rGen = { actorId: "actor:egress", conversationId: "room:gen-fence" };
+          const gen2Host = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: () => true,
+              policyGeneration: 2,
+              ttlMs: 30_000,
+            },
+            authorize: () => true,
+            readScope: () => visible(alpha),
+            propose: (turn) =>
+              turn.text === "rivers"
+                ? { kind: "direct", text: "Rivers", topic: "topic:rivers" }
+                : { kind: "direct", text: turn.topic ?? "none" },
+          });
+          const sendGen2 = (actual: ConversationBinding, _r: ScopedConversationReply, _s: AbortSignal, p: ScopedDisclosure) => {
+            if (p.kind === "membership_topic") {
+              const live = j3.readLiveTopicState(actual);
+              return matchesScopedDisclosure(p, actual, true, undefined, undefined, {
+                authorizedTopics: allowedCatalog,
+                policyGeneration: 2,
+                nowMs: live.nowMs,
+                currentTopic: live.retained,
+              });
+            }
+            return matchesScopedDisclosure(p, actual, true);
+          };
+          expect((await gen2Host.handle({ binding: rGen, messageId: "gf-1", text: "rivers" }, { send: sendGen2 })).status).toBe("delivered");
+          // Stale gen 1 host confirms topic:trees -> must be fenced and NOT overwrite gen 2's topic:rivers
+          expect((await host3.handle({ binding: rGen, messageId: "gf-2", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+          let gen2Seen = "";
+          expect(
+            (
+              await gen2Host.handle(
+                { binding: rGen, messageId: "gf-3", text: "check" },
+                {
+                  send: (actual, reply, signal, p) => {
+                    gen2Seen = reply.text;
+                    return sendGen2(actual, reply, signal, p);
+                  },
+                },
+              )
+            ).status,
+          ).toBe("delivered");
+          expect(gen2Seen).toContain("topic:rivers");
+
+          // Live-membership race inside async authorizeTopic (returns true while revoking membership):
+          // 1. Before provider exposure -> denies and never invokes provider with retained topic.
+          // 2. After confirmed send (during retention) -> delivers, but journal does NOT promote.
+          const rRace = { actorId: "actor:egress", conversationId: "room:auth-topic-race" };
+          let raceMember = true;
+          let revokeOnTopicAuth = false;
+          let raceProposeCalls = 0;
+          let raceSeenTopic: string | undefined;
+          let raceSendCount = 0;
+          const raceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: async () => {
+                if (revokeOnTopicAuth) {
+                  revokeOnTopicAuth = false;
+                  raceMember = false;
+                }
+                return true;
+              },
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: () => raceMember,
+            readScope: () => visible(alpha),
+            propose: (turn) => {
+              raceProposeCalls++;
+              raceSeenTopic = turn.topic;
+              if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+              return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+            },
+          });
+          const raceSend = (
+            actual: ConversationBinding,
+            _r: ScopedConversationReply,
+            _s: AbortSignal,
+            proof: ScopedDisclosure,
+          ) => {
+            raceSendCount++;
+            const live = j3.readLiveTopicState(actual);
+            return matchesScopedDisclosure(proof, actual, raceMember, undefined, undefined, {
+              authorizedTopics: allowedCatalog,
+              policyGeneration: 1,
+              nowMs: live.nowMs,
+              currentTopic: live.retained,
+            });
+          };
+          expect((await raceHost.handle({ binding: rRace, messageId: "atr-seed", text: "seed" }, { send: raceSend })).status).toBe("delivered");
+          // Flip membership false inside authorizeTopic right before exposure
+          const callsBeforeExposureRace = raceProposeCalls;
+          revokeOnTopicAuth = true;
+          expect((await raceHost.handle({ binding: rRace, messageId: "atr-exp", text: "echo" }, { send: raceSend })).status).toBe("denied");
+          expect(raceProposeCalls).toBe(callsBeforeExposureRace);
+          raceMember = true;
+
+          // Flip membership false inside authorizeTopic right after confirmed send (before retention)
+          const rRetainRace = { actorId: "actor:egress", conversationId: "room:auth-retain-race" };
+          let sendSeen = false;
+          let authorizeCalls = 0;
+          const retainRaceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: async () => {
+                // Only revoke during the post-send retention check (after send has definitively completed)
+                if (sendSeen) {
+                  sendSeen = false;
+                  raceMember = false;
+                }
+                return true;
+              },
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: () => {
+              authorizeCalls++;
+              return raceMember;
+            },
+            readScope: () => visible(alpha),
+            propose: (turn) => {
+              raceSeenTopic = turn.topic;
+              if (turn.text === "seed") return { kind: "direct", text: "Seed", topic: "topic:trees" };
+              return { kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" };
+            },
+          });
+          expect(
+            (
+              await retainRaceHost.handle(
+                { binding: rRetainRace, messageId: "arr-1", text: "seed" },
+                {
+                  send: (actual, reply, signal, proof) => {
+                    const ok = raceSend(actual, reply, signal, proof);
+                    sendSeen = true;
+                    return ok;
+                  },
+                },
+              )
+            ).status,
+          ).toBe("delivered");
+          expect(authorizeCalls).toBeGreaterThanOrEqual(4);
+          raceMember = true;
+          expect((await retainRaceHost.handle({ binding: rRetainRace, messageId: "arr-2", text: "echo" }, { send: raceSend })).status).toBe("delivered");
+          expect(raceSeenTopic).toBeUndefined();
+
+          // Readiness race: resetting + re-selecting inside the final authorize() await before proof construction
+          // returns stale without calling transport.send.
+          let mutateOnFinalAuth = false;
+          let authStage = 0;
+          const readyRaceHost = new ScopedConversationHost({
+            journal: j3,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics: allowedCatalog,
+              authorizeTopic: () => true,
+              policyGeneration: 1,
+              ttlMs: 30_000,
+            },
+            authorize: async () => {
+              authStage++;
+              if (mutateOnFinalAuth && authStage === 4) {
+                mutateOnFinalAuth = false;
+                expect((await host3.handle({ binding: rRace, messageId: "arr-reset", text: "reset" }, { send: sendCapture3 })).status).toBe("delivered");
+                expect((await host3.handle({ binding: rRace, messageId: "arr-reseed", text: "seed" }, { send: sendCapture3 })).status).toBe("delivered");
+              }
+              return true;
+            },
+            readScope: () => visible(alpha),
+            propose: (turn) => ({ kind: "direct", text: turn.topic ? `Echo ${turn.topic}` : "No topic" }),
+          });
+          const sendsBeforeReadyRace = raceSendCount;
+          mutateOnFinalAuth = true;
+          authStage = 0;
+          expect((await readyRaceHost.handle({ binding: rRace, messageId: "arr-ready-stale", text: "echo" }, { send: raceSend })).status).toBe("stale");
+          expect(raceSendCount).toBe(sendsBeforeReadyRace);
+        } finally {
+          j3.close();
+          tmp.cleanup();
+        }
+        return;
+      } finally {
+        try { journal.close(); } catch { /* closed during restart test */ }
+        tmp.cleanup();
+      }
+    }
+  });
+
+  it("reconciles exposeFacts and topicRetention on one host with strict 6-arg matchesScopedDisclosure", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const allowedCatalog = ["topic:trees", "topic:rivers"] as const;
+      const scope = visible(alpha, beta);
+      const exposedSteps: Array<{ step: number; topic?: string }> = [];
+      let lastProof: ScopedDisclosure | undefined;
+      let lastReply: ScopedConversationReply | undefined;
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status", "risk"],
+        exposeFacts: true,
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => true,
+          policyGeneration: 1,
+          maxTurns: 4,
+          ttlMs: 60_000,
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          exposedSteps.push({ step: turn.outcomes.length, topic: turn.topic });
+          if (turn.outcomes.length) return { kind: "finish" };
+          if (turn.text === "trees") return { kind: "direct", text: "Trees absorb CO2.", topic: "topic:trees" };
+          if (turn.text === "status") return tool("status", { title: "Compile" });
+          return { kind: "direct", text: turn.topic ? `Follow ${turn.topic}` : "None" };
+        },
+      });
+      const r = { actorId: "actor:both", conversationId: "room:both" };
+      const unifiedSend = (
+        actual: ConversationBinding,
+        reply: ScopedConversationReply,
+        _signal: AbortSignal,
+        proof: ScopedDisclosure,
+      ) => {
+        lastReply = reply;
+        lastProof = proof;
+        const live = journal.readLiveTopicState(actual);
+        return matchesScopedDisclosure(proof, actual, true, scope, reply.facts, {
+          authorizedTopics: allowedCatalog,
+          policyGeneration: 1,
+          nowMs: live.nowMs,
+          currentTopic: live.retained,
+        });
+      };
+
+      // 1. Direct topic turn: membership_topic proof, no reply.facts
+      expect((await host.handle({ binding: r, messageId: "cb-1", text: "trees" }, { send: unifiedSend })).status).toBe("delivered");
+      expect(lastReply?.code).toBe("direct");
+      expect(lastReply?.facts).toBeUndefined();
+      expect(lastProof?.kind).toBe("membership_topic");
+
+      // 2. Task lookup turn: snapshot_facts proof, reply.facts present, topic omitted on step > 0
+      exposedSteps.length = 0;
+      expect((await host.handle({ binding: r, messageId: "cb-2", text: "status" }, { send: unifiedSend })).status).toBe("delivered");
+      expect(lastReply?.code).toBe("facts");
+      expect(lastReply?.facts).toBeDefined();
+      expect(lastProof?.kind).toBe("snapshot_facts");
+      expect(exposedSteps).toEqual([
+        { step: 0, topic: "topic:trees" },
+        { step: 1, topic: undefined },
+      ]);
+      const factsForNegativeCheck = lastReply!.facts!;
+
+      // 3. Direct follow-up still sees retained topic; passing facts on membership_topic fails closed
+      expect((await host.handle({ binding: r, messageId: "cb-3", text: "more" }, { send: unifiedSend })).status).toBe("delivered");
+      expect(lastReply?.text).toContain("Follow topic:trees");
+      expect(lastProof?.kind).toBe("membership_topic");
+      const liveAfter = journal.readLiveTopicState(r);
+      expect(
+        matchesScopedDisclosure(lastProof!, r, true, scope, factsForNegativeCheck, {
+          authorizedTopics: allowedCatalog,
+          policyGeneration: 1,
+          nowMs: liveAfter.nowMs,
+          currentTopic: liveAfter.retained,
+        }),
+      ).toBe(false);
     } finally {
       journal.close();
       tmp.cleanup();

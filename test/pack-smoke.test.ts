@@ -167,6 +167,74 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(scopedFactsOut.trim()).toBe("scoped facts ok");
 
+      // Exercise opt-in topicRetention through the installed package.
+      const topicOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./topic-smoke.db");
+        try {
+          let reads = 0;
+          const allowedTopics = ["topic:trees", "topic:rivers"];
+          const host = new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            topicRetention: {
+              enabled: true,
+              allowedTopics,
+              authorizeTopic: () => true,
+              policyGeneration: 1,
+              maxTurns: 4,
+              ttlMs: 60_000,
+            },
+            authorize: () => true,
+            readScope: () => { reads++; return { status: "visible", goals: [] }; },
+            propose: (turn) => {
+              if (turn.text === "trees") return { kind: "direct", text: "About trees.", topic: "topic:trees" };
+              if (turn.text === "rivers") return { kind: "direct", text: "About rivers.", topic: "topic:rivers" };
+              return { kind: "direct", text: "follow:" + (turn.topic ?? "none") };
+            },
+          });
+          const send = (b, reply, _signal, disclosure) => {
+            if (disclosure.kind === "membership_topic") {
+              const live = journal.readLiveTopicState(b);
+              assert.equal(matchesScopedDisclosure(disclosure, b, true), false);
+              assert.equal(matchesScopedDisclosure(disclosure, b, true, undefined, undefined, {
+                authorizedTopics: allowedTopics,
+                nowMs: live.nowMs,
+                currentTopic: live.retained,
+              }), false);
+              assert.equal(matchesScopedDisclosure(disclosure, b, true, undefined, undefined, {
+                authorizedTopics: allowedTopics,
+                policyGeneration: 1,
+                currentTopic: live.retained,
+              }), false);
+              assert.equal(matchesScopedDisclosure(disclosure, b, true, undefined, undefined, {
+                authorizedTopics: allowedTopics,
+                policyGeneration: 1,
+                nowMs: live.nowMs,
+                currentTopic: live.retained,
+              }), true);
+            } else {
+              assert.equal(matchesScopedDisclosure(disclosure, b, true), true);
+            }
+            last = reply.text;
+            return true;
+          };
+          let last = "";
+          const rA = { actorId: "fixture", conversationId: "room-a" };
+          const rB = { actorId: "fixture", conversationId: "room-b" };
+          assert.equal((await host.handle({ binding: rA, messageId: "a1", text: "trees" }, { send })).status, "delivered");
+          assert.equal((await host.handle({ binding: rB, messageId: "b1", text: "rivers" }, { send })).status, "delivered");
+          assert.equal((await host.handle({ binding: rA, messageId: "a2", text: "more?" }, { send })).status, "delivered");
+          assert.match(last, /follow:topic:trees/);
+          assert.equal((await host.handle({ binding: rB, messageId: "b2", text: "more?" }, { send })).status, "delivered");
+          assert.match(last, /follow:topic:rivers/);
+          assert.equal(reads, 0);
+          console.log("topic continuity ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(topicOut.trim()).toBe("topic continuity ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,

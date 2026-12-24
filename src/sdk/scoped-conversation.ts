@@ -2,15 +2,66 @@ import { conversationDigest as digest, conversationScopeKey } from "./conversati
 import { conversationMaxGoals, type ConversationBinding, type ConversationGoal,
   type ConversationJournal, type ConversationScope } from "./conversation.js";
 
+export interface ScopedTopicRetentionOptions {
+  readonly enabled: boolean;
+  /** Host-approved opaque topic IDs (max 100 entries). Required when `enabled` is true. */
+  readonly allowedTopics?: readonly string[];
+  /** Live binding-specific membership + topic permission check evaluated at the actual approval
+   * boundary before every provider exposure, after transport readiness, and before retention after
+   * confirmed delivery. Required when `enabled` is true. */
+  readonly authorizeTopic?: (
+    binding: ConversationBinding,
+    topicId: string,
+    signal: AbortSignal,
+  ) => boolean | Promise<boolean>;
+  /** Monotonic policy generation fence (positive integer, default 1). Bump when re-enabling
+   * after opt-out to prevent silent revival of earlier retained topics. */
+  readonly policyGeneration?: number;
+  /** Max follow-up claims elapsed before an unrefreshed topic expires (default 6, max 20). */
+  readonly maxTurns?: number;
+  /** Claim-anchored topic TTL in ms (default 1_800_000, range 1_000..86_400_000). */
+  readonly ttlMs?: number;
+}
+export interface ScopedConversationTopicSnapshot {
+  readonly topic: string;
+  readonly sequence: number;
+  readonly turnsElapsed: number;
+  readonly policyGeneration: number;
+  readonly expiresAt: number;
+}
 /** Kept separate from the quote-only ReadOnlyConversationHost's namespace. */
 export type ScopedConversationClaim = {
-  readonly status: "claimed"; readonly sequence: number; readonly selection: readonly string[];
+  readonly status: "claimed";
+  readonly sequence: number;
+  readonly selection: readonly string[];
+  readonly topic?: ScopedConversationTopicSnapshot;
 } | Exclude<ReturnType<ConversationJournal["claim"]>, {status:"claimed"}>;
 
 export interface ScopedConversationJournal extends Pick<ConversationJournal, "remember"> {
-  /** Atomically claim the message and snapshot its latest prior confirmed selection.
-   * An explicit empty selection must not fall back to older context. */
-  claimWithSelection(scope: string, key: string, fingerprint: string): ScopedConversationClaim;
+  /** Atomically claim the message and snapshot its latest prior confirmed selection
+   * (and fenced opaque topic when `options?.trackTopic === true`). An explicit empty selection
+   * must not fall back to older context. */
+  claimWithSelection(
+    scope: string,
+    key: string,
+    fingerprint: string,
+    options?: { readonly trackTopic?: boolean },
+  ): ScopedConversationClaim;
+  /** Required when `topicRetention.enabled === true`: validate that a previously captured topic
+   * snapshot still matches the exact confirmed topic state under the persisted monotonic clock. */
+  isTopicSnapshotLive?(
+    scope: string,
+    captured: ScopedConversationTopicSnapshot,
+    beforeSequence: number,
+  ): boolean;
+  /** Optional: CAS-advance or explicitly clear (`null`) the single per-scope topic fence/tombstone. */
+  rememberTopic?(
+    scope: string,
+    sequence: number,
+    topic: string | null,
+    ttlMs: number,
+    policyGeneration?: number,
+  ): void;
 }
 
 export type ScopedReadTool = "status" | "blocker" | "risk";
@@ -21,9 +72,11 @@ export interface ScopedModelTurn {
   readonly allowedTools: readonly ScopedReadTool[];
   /** Outcome categories only. The model never receives goal IDs, task facts, or raw tool payloads. */
   readonly outcomes: readonly ScopedToolOutcome[];
+  /** Present only when `topicRetention.enabled === true` and an unexpired, in-budget confirmed topic exists. */
+  readonly topic?: string;
 }
 export type ScopedModelProposal =
-  { readonly kind: "direct"; readonly text: string } |
+  { readonly kind: "direct"; readonly text: string; readonly topic?: string | null } |
   { readonly kind: "tool"; readonly name: ScopedReadTool; readonly target: { readonly title: string } | { readonly selected: true } } |
   { readonly kind: "finish" } | { readonly kind: "read_only" } | { readonly kind: "clarify" };
 
@@ -59,8 +112,36 @@ export interface ScopedConversationReply {
   /** Present only when `exposeFacts: true` and `code === "facts"`. */
   readonly facts?: ScopedFactView;
 }
+export interface ScopedTopicSourceProof {
+  readonly topic: string;
+  readonly sequence: number;
+  readonly expiresAt: number;
+}
+export interface ScopedTopicCurrentState {
+  readonly topic: string;
+  readonly sequence: number;
+  readonly policyGeneration: number;
+  readonly expiresAt: number;
+}
+export interface ScopedTopicLiveState {
+  readonly nowMs: number;
+  readonly retained: ScopedTopicCurrentState | null;
+}
+export interface ScopedTopicDisclosureCheck {
+  readonly authorizedTopics: readonly string[] | ReadonlySet<string>;
+  readonly policyGeneration: number;
+  readonly nowMs: number;
+  readonly currentTopic?: ScopedTopicCurrentState | null;
+}
 export type ScopedDisclosure =
   | { readonly kind: "membership"; readonly bindingHash: string }
+  | {
+      readonly kind: "membership_topic";
+      readonly bindingHash: string;
+      readonly topics: readonly string[];
+      readonly policyGeneration: number;
+      readonly source?: ScopedTopicSourceProof;
+    }
   | { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string }
   | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string };
 export type ScopedConversationResult =
@@ -88,6 +169,8 @@ export interface ScopedConversationOptions {
   readonly allowedTools: readonly ScopedReadTool[];
   /** Opt-in: attach immutable, snapshot-bound `reply.facts` on `code === "facts"` replies. Defaults to false. */
   readonly exposeFacts?: boolean;
+  /** Opt-in bounded topic continuity across confirmed non-goal direct replies. Disabled by default. */
+  readonly topicRetention?: ScopedTopicRetentionOptions;
   readonly timeoutMs?: number;
   readonly maxInFlight?: number;
   readonly maxModelTurns?: number;
@@ -127,6 +210,8 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 };
+const opaqueTopicId = (v: unknown): v is string =>
+  typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/.test(v);
 function validateFactView(value: unknown): value is ScopedFactView {
   if (!isPlainObject(value) || !exact(value, ["complete", "snapshotHash", "observations"])) return false;
   if (typeof value.complete !== "boolean" || typeof value.snapshotHash !== "string" || !HEX64.test(value.snapshotHash)) return false;
@@ -163,16 +248,73 @@ function factViewHash(bindingHash: string, view: ScopedFactView): string {
   ]);
 }
 /** Pure validator for the trusted adapter's atomic delivery check. For direct replies supply
- * live membership only; for a task reply supply the current authorized bounded snapshot;
- * for `snapshot_facts` proofs also pass the exact `reply.facts` view.
- * Any new/removed/changed visible card, completeness change, or tampered/reordered/stripped
- * observation invalidates the proof. */
+ * live membership only; for `membership_topic` replies pass `topicCheck` as the 6th argument
+ * (fail-closed if omitted or if `facts` is supplied); for task replies supply the current
+ * authorized bounded snapshot; for `snapshot_facts` proofs also pass the exact `reply.facts`
+ * view as the 5th argument. Any new/removed/changed visible card, completeness change,
+ * tampered/reordered/stripped observation, or revoked/expired/replaced topic invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
-  authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView): boolean {
+  authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView,
+  topicCheck?: ScopedTopicDisclosureCheck): boolean {
   try {
     if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
     if (proof.kind === "membership") return exact(proof, ["kind", "bindingHash"]) && facts === undefined;
+    if (proof.kind === "membership_topic") {
+      if (facts !== undefined) return false;
+      const hasSource = Object.hasOwn(proof, "source");
+      if (hasSource
+        ? !exact(proof, ["kind", "bindingHash", "topics", "policyGeneration", "source"])
+        : !exact(proof, ["kind", "bindingHash", "topics", "policyGeneration"])) {
+        return false;
+      }
+      if (!Array.isArray(proof.topics) || proof.topics.length < 1 || proof.topics.length > 2) return false;
+      if (!proof.topics.every(opaqueTopicId)) return false;
+      if (proof.topics.length === 2 && !(proof.topics[0] < proof.topics[1])) return false;
+      if (typeof proof.policyGeneration !== "number" || !Number.isSafeInteger(proof.policyGeneration) ||
+          proof.policyGeneration < 1) return false;
+      let source: ScopedTopicSourceProof | undefined;
+      if (hasSource) {
+        const s = proof.source;
+        if (!isPlainObject(s) || !exact(s, ["topic", "sequence", "expiresAt"])) return false;
+        if (!opaqueTopicId(s.topic) || !proof.topics.includes(s.topic)) return false;
+        if (typeof s.sequence !== "number" || !Number.isSafeInteger(s.sequence) || s.sequence < 1) return false;
+        if (typeof s.expiresAt !== "number" || !Number.isSafeInteger(s.expiresAt) || s.expiresAt < 1) return false;
+        source = s as unknown as ScopedTopicSourceProof;
+      }
+      if (!isPlainObject(topicCheck)) return false;
+      const auth = topicCheck.authorizedTopics;
+      const hasTopic = (t: string): boolean => {
+        if (auth instanceof Set) return auth.has(t);
+        if (Array.isArray(auth)) return auth.includes(t);
+        return false;
+      };
+      if (!(auth instanceof Set) && !Array.isArray(auth)) return false;
+      if (!proof.topics.every(hasTopic)) return false;
+      if (typeof topicCheck.policyGeneration !== "number" || !Number.isSafeInteger(topicCheck.policyGeneration) ||
+          topicCheck.policyGeneration < 1 || topicCheck.policyGeneration !== proof.policyGeneration) {
+        return false;
+      }
+      if (typeof topicCheck.nowMs !== "number" || !Number.isFinite(topicCheck.nowMs) || topicCheck.nowMs < 0) {
+        return false;
+      }
+      if (source !== undefined) {
+        const ct = topicCheck.currentTopic;
+        if (!isPlainObject(ct) || !exact(ct, ["topic", "sequence", "policyGeneration", "expiresAt"])) {
+          return false;
+        }
+        if (
+          ct.topic !== source.topic ||
+          ct.sequence !== source.sequence ||
+          ct.policyGeneration !== proof.policyGeneration ||
+          ct.expiresAt !== source.expiresAt ||
+          topicCheck.nowMs >= source.expiresAt
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
     if (proof.kind === "snapshot") {
       if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || !scope) return false;
       if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
@@ -197,12 +339,19 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     return factViewHash(proof.bindingHash, facts) === proof.factsHash;
   } catch { return false; }
 }
-function parse(value: unknown): ScopedModelProposal | undefined {
+
+function parse(value: unknown, allowTopic: boolean): ScopedModelProposal | undefined {
   if (!value || typeof value !== "object") return;
-  const p = value as {kind?: unknown;text?: unknown;name?: ScopedReadTool;target?: {title?: unknown;selected?: unknown}};
+  const p = value as {kind?: unknown;text?: unknown;topic?: unknown;name?: ScopedReadTool;target?: {title?: unknown;selected?: unknown}};
   if ((p.kind==="finish" || p.kind==="read_only" || p.kind==="clarify") && exact(p,["kind"])) return {kind:p.kind};
-  if (p.kind==="direct" && exact(p,["kind","text"]) && typeof p.text==="string" && p.text.trim() &&
-      Buffer.byteLength(p.text,"utf8")<=2048 && !/[\p{C}]/u.test(p.text.replace(/\n/g,""))) return {kind:"direct",text:p.text.trim()};
+  if (p.kind==="direct" && typeof p.text==="string" && p.text.trim() &&
+      Buffer.byteLength(p.text,"utf8")<=2048 && !/[\p{C}]/u.test(p.text.replace(/\n/g,""))) {
+    if (exact(p,["kind","text"])) return {kind:"direct",text:p.text.trim()};
+    if (allowTopic && exact(p,["kind","text","topic"]) && (p.topic===null || opaqueTopicId(p.topic))) {
+      return {kind:"direct",text:p.text.trim(),topic:p.topic};
+    }
+    return;
+  }
   if (p.kind!=="tool" || !p.name || !tools.has(p.name) || !exact(p,["kind","name","target"]) ||
       !p.target || typeof p.target!=="object") return;
   if (exact(p.target,["title"]) && safeTitle(p.target.title)) return {kind:"tool",name:p.name,target:{title:p.target.title}};
@@ -241,6 +390,12 @@ export class ScopedConversationHost {
   private readonly rounds: number;
   private readonly allowed: readonly ScopedReadTool[];
   private readonly exposeFacts: boolean;
+  private readonly topicEnabled: boolean;
+  private readonly explicitTopicOptOut: boolean;
+  private readonly allowedTopics: ReadonlySet<string>;
+  private readonly topicPolicyGeneration: number;
+  private readonly topicMaxTurns: number;
+  private readonly topicTtlMs: number;
   private active = 0;
   private callbacks = 0;
   constructor(private readonly options: ScopedConversationOptions) {
@@ -256,6 +411,51 @@ export class ScopedConversationHost {
       throw new RangeError("Invalid read-only tool allowlist");
     }
     this.allowed = Object.freeze([...options.allowedTools]);
+    const tr = options.topicRetention;
+    if (tr !== undefined) {
+      if (!tr || typeof tr !== "object" || typeof tr.enabled !== "boolean") {
+        throw new RangeError("Invalid topicRetention option");
+      }
+      this.topicEnabled = tr.enabled;
+      this.explicitTopicOptOut = !tr.enabled;
+      this.topicPolicyGeneration = bounded(tr.policyGeneration ?? 1, Number.MAX_SAFE_INTEGER);
+      this.topicMaxTurns = bounded(tr.maxTurns ?? 6, 20);
+      const ttl = tr.ttlMs ?? 1_800_000;
+      if (!Number.isSafeInteger(ttl) || ttl < 1_000 || ttl > 86_400_000) {
+        throw new RangeError("Invalid topicRetention ttlMs");
+      }
+      this.topicTtlMs = ttl;
+      if (this.topicEnabled) {
+        if (
+          !Array.isArray(tr.allowedTopics) ||
+          tr.allowedTopics.length === 0 ||
+          tr.allowedTopics.length > 100 ||
+          !tr.allowedTopics.every(opaqueTopicId) ||
+          new Set(tr.allowedTopics).size !== tr.allowedTopics.length
+        ) {
+          throw new RangeError("Invalid topicRetention allowedTopics catalog");
+        }
+        if (typeof tr.authorizeTopic !== "function") {
+          throw new RangeError("authorizeTopic callback is required when topicRetention is enabled");
+        }
+        if (typeof options.journal.rememberTopic !== "function") {
+          throw new RangeError("Journal must implement rememberTopic when topicRetention is enabled");
+        }
+        if (typeof options.journal.isTopicSnapshotLive !== "function") {
+          throw new RangeError("Journal must implement isTopicSnapshotLive when topicRetention is enabled");
+        }
+        this.allowedTopics = new Set(tr.allowedTopics);
+      } else {
+        this.allowedTopics = new Set();
+      }
+    } else {
+      this.topicEnabled = false;
+      this.explicitTopicOptOut = false;
+      this.allowedTopics = new Set();
+      this.topicPolicyGeneration = 1;
+      this.topicMaxTurns = 6;
+      this.topicTtlMs = 1_800_000;
+    }
   }
 
   async handle(input: {readonly binding?: ConversationBinding; readonly messageId:string; readonly text:string},
@@ -302,27 +502,91 @@ export class ScopedConversationHost {
     this.active++;
     try {
       await authorize();
-      const claim=this.options.journal.claimWithSelection(scope,key,digest([text]));
+      const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),this.topicEnabled?{trackTopic:true}:undefined);
       if (claim.status!=="claimed") return {status:claim.status};
       const selected=claim.selection;
       if (!Array.isArray(selected) || selected.length>1 || !selected.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v))) {
         throw new TurnFailure("unavailable");
       }
       const previous=selected[0];
+      const rawTopic = claim.topic;
+      const staleGenerationTopicPresent = Boolean(
+        this.topicEnabled &&
+        rawTopic &&
+        typeof rawTopic.policyGeneration === "number" &&
+        Number.isSafeInteger(rawTopic.policyGeneration) &&
+        rawTopic.policyGeneration < this.topicPolicyGeneration,
+      );
+      const capturedTopic: ScopedConversationTopicSnapshot | undefined =
+        this.topicEnabled &&
+        rawTopic &&
+        rawTopic.policyGeneration === this.topicPolicyGeneration &&
+        typeof rawTopic.sequence === "number" &&
+        Number.isSafeInteger(rawTopic.sequence) &&
+        rawTopic.sequence >= 1 &&
+        rawTopic.sequence < claim.sequence &&
+        typeof rawTopic.turnsElapsed === "number" &&
+        Number.isSafeInteger(rawTopic.turnsElapsed) &&
+        rawTopic.turnsElapsed >= 1 &&
+        rawTopic.turnsElapsed <= this.topicMaxTurns &&
+        typeof rawTopic.expiresAt === "number" &&
+        Number.isSafeInteger(rawTopic.expiresAt) &&
+        rawTopic.expiresAt >= 1 &&
+        this.allowedTopics.has(rawTopic.topic)
+          ? rawTopic
+          : undefined;
+      const isCapturedTopicLive = (): boolean =>
+        capturedTopic !== undefined &&
+        this.options.journal.isTopicSnapshotLive!(scope, capturedTopic, claim.sequence) === true;
+      const checkTopic = async (topicId: string): Promise<boolean> => {
+        if (!this.topicEnabled || !this.allowedTopics.has(topicId)) return false;
+        return (await call("authorization_error", () => this.options.topicRetention!.authorizeTopic!(binding, topicId, abort.signal))) === true;
+      };
+      let usedTopicSnapshot: ScopedConversationTopicSnapshot | undefined;
+      let pendingTopicUpdate: string | null | undefined;
       const facts: Fact[]=[];
       let initial: Snapshot | undefined;
       let answer: {code:ScopedConversationReplyCode;text:string}|undefined;
       // Narrow deterministic refusal for common assent. The provider must classify other action requests.
       if (/^(continue|approve|agree|同意|批准|继续)[。.!！]?$/i.test(text)) answer={code:"read_only",text:readOnlyText};
       for (let step=0; !answer && step<this.rounds;step++) {
-        const turn=Object.freeze({text,hasSelection:previous!==undefined,allowedTools:this.allowed,
-          outcomes:Object.freeze(facts.map(f=>f.outcome))});
-        const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal)));
+        // Never carry retained topic context into subsequent task-tool rounds, and recheck
+        // live topic permission, live membership, and exact recorded liveness right before provider exposure.
+        let exposedTopic: string | undefined;
+        if (step === 0 && facts.length === 0 && capturedTopic !== undefined && isCapturedTopicLive()) {
+          const allowedNow = await checkTopic(capturedTopic.topic);
+          if (allowedNow) {
+            await authorize();
+            if (isCapturedTopicLive()) {
+              exposedTopic = capturedTopic.topic;
+              usedTopicSnapshot = capturedTopic;
+            }
+          }
+        }
+        const turn=Object.freeze({
+          text,
+          hasSelection:previous!==undefined,
+          allowedTools:this.allowed,
+          outcomes:Object.freeze(facts.map(f=>f.outcome)),
+          ...(exposedTopic!==undefined ? {topic:exposedTopic} : {}),
+        });
+        const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal),this.topicEnabled));
         if (!plan) throw new TurnFailure("model_error");
         if (plan.kind==="read_only") { answer={code:"read_only",text:readOnlyText}; break; }
-        if (plan.kind==="clarify") { answer={code:"clarify",text:clarifyText}; break; }
+        if (plan.kind==="clarify") {
+          if (this.topicEnabled) pendingTopicUpdate=null;
+          answer={code:"clarify",text:clarifyText};
+          break;
+        }
         if (plan.kind==="direct") {
           if (facts.length) throw new TurnFailure("model_error");
+          if (this.topicEnabled && plan.topic!==undefined) {
+            if (plan.topic!==null) {
+              if (!this.allowedTopics.has(plan.topic)) throw new TurnFailure("model_error");
+              if (!(await checkTopic(plan.topic))) throw new TurnFailure("denied");
+            }
+            pendingTopicUpdate=plan.topic;
+          }
           answer={code:"direct",text:"General provider explanation (this run performed no task lookup or action):\n"+plan.text}; break;
         }
         if (plan.kind==="finish") {
@@ -370,6 +634,34 @@ export class ScopedConversationHost {
           });
           proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
         }
+      } else if (this.topicEnabled && answer.code==="direct") {
+        if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
+        const requiredTopics=[...new Set([
+          ...(usedTopicSnapshot!==undefined ? [usedTopicSnapshot.topic] : []),
+          ...(typeof pendingTopicUpdate==="string" ? [pendingTopicUpdate] : []),
+        ])].sort((a,b)=>a<b?-1:a>b?1:0);
+        if (requiredTopics.length>0) {
+          for (const topicId of requiredTopics) {
+            if (!(await checkTopic(topicId))) return {status:"denied"};
+          }
+          await authorize();
+          if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
+          proof=Object.freeze({
+            kind:"membership_topic",
+            bindingHash,
+            topics:Object.freeze(requiredTopics),
+            policyGeneration:this.topicPolicyGeneration,
+            ...(usedTopicSnapshot!==undefined
+              ? {
+                  source:Object.freeze({
+                    topic:usedTopicSnapshot.topic,
+                    sequence:usedTopicSnapshot.sequence,
+                    expiresAt:usedTopicSnapshot.expiresAt,
+                  }),
+                }
+              : {}),
+          });
+        }
       }
       // Membership must also be current after reading the second snapshot.
       if (initial) await authorize();
@@ -383,6 +675,33 @@ export class ScopedConversationHost {
         // Only a confirmed single-goal reply selects; any confirmed clarification clears.
         // General explanations and plain refusals preserve the previous selection.
         try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
+      }
+      if (this.topicEnabled && pendingTopicUpdate!==undefined) {
+        // Promote or clear non-goal topic only after definitive delivery and live membership + topic recheck.
+        if (pendingTopicUpdate===null) {
+          try { this.options.journal.rememberTopic!(scope,claim.sequence,null,this.topicTtlMs,this.topicPolicyGeneration); } catch {/* delivery already definitive */}
+        } else {
+          let stillAuthorized=false;
+          let stillAllowed=false;
+          try {
+            stillAuthorized=(await call("authorization_error",()=>this.options.authorize(binding,abort.signal)))===true;
+            if (stillAuthorized) stillAllowed=await checkTopic(pendingTopicUpdate);
+            if (stillAllowed) stillAuthorized=(await call("authorization_error",()=>this.options.authorize(binding,abort.signal)))===true;
+          } catch {
+            stillAuthorized=false;
+            stillAllowed=false;
+          }
+          if (stillAuthorized && stillAllowed) {
+            try { this.options.journal.rememberTopic!(scope,claim.sequence,pendingTopicUpdate,this.topicTtlMs,this.topicPolicyGeneration); } catch {/* delivery already definitive */}
+          }
+        }
+      } else if (
+        (this.explicitTopicOptOut || staleGenerationTopicPresent) &&
+        typeof this.options.journal.rememberTopic==="function"
+      ) {
+        // Write a clear tombstone on explicit opt-out or when superseding a stale generation so
+        // re-enabling or delayed older acks cannot silently revive old topics.
+        try { this.options.journal.rememberTopic(scope,claim.sequence,null,this.topicTtlMs,this.topicPolicyGeneration); } catch {/* delivery already definitive */}
       }
       return {status:"delivered",replyId:key,code:answer.code};
     } catch(error) {
