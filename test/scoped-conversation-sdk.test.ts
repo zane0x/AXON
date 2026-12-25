@@ -4978,5 +4978,66 @@ describe("optional scoped conversation runtime",()=>{
         tmp.cleanup();
       }
     }
+
+    // 4. Mixed-mode pending A + default unresolved B + opt-in C (no confirmed reply yet)
+    // + late ACK A + B/C both expire before D: D must NOT return [A], while clean B resolution
+    // must leave no false lasting fence and allow D to return [A].
+    for (const resolveB of [false, true] as const) {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_820_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const s = "d".repeat(64);
+        const fp = "f".repeat(64);
+        const aId = "e".repeat(64);
+
+        // Default 180s: claim A and leave it pending (no reply yet)
+        const aClaim = journal.claimWithSelection(s, "1".repeat(64), fp);
+        expect(aClaim.status).toBe("claimed");
+        if (aClaim.status !== "claimed") throw new Error("expected claimed");
+        journal.close();
+
+        // +1s with 30s retention: default claim B, leave unresolved initially
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        const bClaim = journal.claimWithSelection(s, "2".repeat(64), fp);
+        expect(bClaim.status).toBe("claimed");
+        if (bClaim.status !== "claimed") throw new Error("expected claimed");
+
+        // +2s: opt-in claim C sees no confirmed selection yet; confirm clean general reply via resolveClaim(C)
+        nowMs += 1_000;
+        const cClaim = journal.claimWithSelection(s, "3".repeat(64), fp, { requireResolvedSelection: true });
+        expect(cClaim).toMatchObject({ status: "claimed", selection: [] });
+        if (cClaim.status !== "claimed") throw new Error("expected claimed");
+        journal.resolveClaim(s, cClaim.sequence);
+
+        if (resolveB) {
+          journal.resolveClaim(s, bClaim.sequence);
+        }
+
+        // Late ACK A while A/B/C are all still live
+        journal.remember(s, aClaim.sequence, [aId]);
+        journal.close();
+
+        // +33s: both B (expires +31s) and C (expires +32s) expired while A (+180s) is still live
+        nowMs += 31_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        const dClaim = journal.claimWithSelection(s, "4".repeat(64), fp, { requireResolvedSelection: true });
+        if (resolveB) {
+          expect(dClaim).toMatchObject({ status: "claimed", selection: [aId] });
+          expect(countFences(tmp.dbPath)).toBe(0);
+        } else {
+          expect(dClaim).toMatchObject({ status: "claimed", selection: [], selectionClarificationRequired: true });
+          expect(countFences(tmp.dbPath)).toBe(1);
+          // After A itself expires (>180s), fence GCs to 0
+          nowMs += 155_000;
+          journal.claimWithSelection(s, "5".repeat(64), fp, { requireResolvedSelection: true });
+          expect(countFences(tmp.dbPath)).toBe(0);
+        }
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
   });
 });

@@ -290,9 +290,18 @@ export class SqliteConversationJournal implements ConversationJournal {
       if (claim.status !== "claimed") return claim;
       const enforceFence = options?.requireResolvedSelection === true;
       if (enforceFence) {
+        // Mark this opted-in claim AND any earlier live unresolved claims in this scope
+        // as selection_fenced = 1, even when no confirmed reply exists yet. If an intervening
+        // default claim later expires still unresolved (even after this opted-in claim expires),
+        // purgeExpired persists the bounded fence for delayed ACKs of older pending claims;
+        // if it resolves cleanly via resolveClaim/remember, no false lasting fence remains.
         this.db
-          .prepare("UPDATE conversation_claims SET selection_fenced = 1 WHERE scope = ? AND sequence = ?")
-          .run(scope, claim.sequence);
+          .prepare(
+            `UPDATE conversation_claims
+             SET selection_fenced = 1
+             WHERE scope = ? AND sequence <= ? AND resolved = 0 AND expires_at > ?`,
+          )
+          .run(scope, claim.sequence, now);
       }
       const latest = this.latestSelectionEntry(scope, claim.sequence, now, enforceFence);
       let selection: readonly string[] = latest ? Object.freeze([...latest.ids]) : Object.freeze([]);
@@ -332,16 +341,6 @@ export class SqliteConversationJournal implements ConversationJournal {
           )
           .get(scope, latest.sequence, claim.sequence, now);
         if (unresolved) {
-          // Mark live unresolved intervening claims as selection_fenced instead of eagerly
-          // writing a fence row: if B resolves cleanly via resolveClaim, A stays usable;
-          // if B expires still unresolved, purgeExpired persists the bounded fence until A expires.
-          this.db
-            .prepare(
-              `UPDATE conversation_claims
-               SET selection_fenced = 1
-               WHERE scope = ? AND sequence > ? AND sequence < ? AND resolved = 0 AND expires_at > ?`,
-            )
-            .run(scope, latest.sequence, claim.sequence, now);
           selection = Object.freeze([]);
           selectionClarificationRequired = true;
         } else {
