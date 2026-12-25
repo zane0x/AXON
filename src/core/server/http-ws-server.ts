@@ -13,7 +13,6 @@ import {
   IngestEventRequestSchema,
   MonetaryAuthorizationReviseRequestSchema,
   MonetaryAuthorizationRevokeRequestSchema,
-  MonetaryReserveRequestSchema,
   MonetarySettlementRequestSchema,
   RebindTaskRequestSchema,
   ReconcileAttemptRequestSchema,
@@ -514,13 +513,6 @@ export class HttpWsServer {
           const parsed = MonetaryAuthorizationRevokeRequestSchema.safeParse(body);
           if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary authorization revocation" }); return; }
           sendJson(res, 200, this.router.revokeMonetaryAuthorization(rootTaskId, parsed.data, actorId));
-          return;
-        }
-        if (method === "POST" && sub === "reservations" && !third && !fourth) {
-          const parsed = MonetaryReserveRequestSchema.safeParse(body);
-          if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary reservation request" }); return; }
-          const out = this.router.reserveMonetarySpend(rootTaskId, parsed.data, actorId);
-          sendJson(res, out.idempotent ? 200 : 201, out);
           return;
         }
         if (method === "GET" && sub === "reservations" && third && !fourth && !url.search) {

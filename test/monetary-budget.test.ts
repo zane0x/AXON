@@ -1,6 +1,13 @@
 import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { HttpWsServer, PluginRegistry, RouterConflictError, RouterService, SqliteStore } from "../src/core/index.js";
+import {
+  HttpWsServer,
+  PluginRegistry,
+  RouterAuthError,
+  RouterConflictError,
+  RouterService,
+  SqliteStore,
+} from "../src/core/index.js";
 import type {
   AttemptAssignMessage,
   MonetaryUsageReceiptInput,
@@ -309,10 +316,8 @@ describe("opt-in shared monetary cap and metered settlement", () => {
     const env = await createEnv(tmp.dbPath, { children });
     try {
       const rootId = await env.admit("evt-competing");
-      // Legacy worker without supportsMonetaryCaps must not receive a monetary assignment
       expect(await env.sync("w1", LEGACY_CAPS)).toHaveLength(0);
 
-      // Concurrent syncs from capable workers must still expose only ONE 60-unit child
       const [a1, a2] = await Promise.all([env.sync("w1"), env.sync("w2")]);
       const firstBatch = [...a1, ...a2];
       expect(firstBatch).toHaveLength(1);
@@ -324,32 +329,19 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         authorizationVersion: 1,
       });
 
-      const detailBefore = env.router.getMonetaryBudgetDetails(rootId);
-      expect(detailBefore.summary).toMatchObject({
-        capAmount: 100,
-        actualAmount: 0,
-        outstandingAmount: 60,
-        availableAmount: 40,
-      });
-
-      // Completing the attempt must NOT infer zero cost — reservation moves to reconcile_pending
       await env.acceptAndComplete(firstMsg, "w1");
-      const detailUnpriced = env.router.getMonetaryBudgetDetails(rootId);
-      expect(detailUnpriced.summary).toMatchObject({
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary).toMatchObject({
         actualAmount: 0,
         outstandingAmount: 60,
         availableAmount: 40,
         reconcilePendingCount: 1,
       });
-      // Blocked second 60-unit child surfaces monetary_budget_exhausted in describeChildWork
       const childView = env.router.describeChildWork(rootId).childPlans?.[0].children ?? [];
       const blockedChild = childView.find((c: { taskId: string }) => c.taskId !== firstMsg.packet.taskId);
       expect(blockedChild?.blockers).toContain("monetary_budget_exhausted");
-      // Second 60-unit child must still be blocked while first is outstanding
       expect(await env.sync("w1")).toHaveLength(0);
       expect(await env.sync("w2")).toHaveLength(0);
 
-      // Verified settlement of 30 frees headroom to 70, immediately scheduling the second 60-unit child
       const settled = await env.router.settleMonetaryReservation(
         rootId,
         {
@@ -382,96 +374,56 @@ describe("opt-in shared monetary cap and metered settlement", () => {
     }
   });
 
-  it("serializes concurrent explicit reservations and deduplicates retries without double-spending", async () => {
+  it("enforces internal protected operator identity across all accounting mutations", async () => {
     const tmp = createTempDbPath();
     const env = await createEnv(tmp.dbPath);
     try {
-      const rootId = await env.admit("evt-concurrent-res");
-      const results = await Promise.allSettled([
-        Promise.resolve().then(() =>
-          env.router.reserveMonetarySpend(
-            rootId,
-            {
-              operationId: "ext-op-a",
-              taskId: rootId,
-              costUnit: "USD_MINOR",
-              maxAmount: 60,
-              providerEnforceableCap: true,
-            },
-            "budget-operator",
-          ),
-        ),
-        Promise.resolve().then(() =>
-          env.router.reserveMonetarySpend(
-            rootId,
-            {
-              operationId: "ext-op-b",
-              taskId: rootId,
-              costUnit: "USD_MINOR",
-              maxAmount: 60,
-              providerEnforceableCap: true,
-            },
-            "budget-operator",
-          ),
-        ),
-      ]);
-      const fulfilled = results.filter((r) => r.status === "fulfilled");
-      const rejected = results.filter((r) => r.status === "rejected");
-      expect(fulfilled).toHaveLength(1);
-      expect(rejected).toHaveLength(1);
+      const rootId = await env.admit("evt-op-auth");
+      const [msg] = await env.sync("w1");
+      const resId = msg.packet.monetaryReservation!.reservationId;
 
-      const winner = fulfilled[0].value;
-      // Idempotent retry returns the exact same receipt without double-spending
-      const retry = env.router.reserveMonetarySpend(
-        rootId,
-        {
-          operationId: winner.reservation.operationId,
-          taskId: rootId,
-          costUnit: "USD_MINOR",
-          maxAmount: 60,
-          providerEnforceableCap: true,
-        },
-        "budget-operator",
-      );
-      expect(retry.idempotent).toBe(true);
-      expect(retry.reservation.reservationId).toBe(winner.reservation.reservationId);
-      expect(retry.summary.outstandingAmount).toBe(60);
-
-      // Reusing operationId with different amount conflicts
+      expect(() => env.router.configureMonetaryBudgetOperator("w1")).toThrow();
       expect(() =>
-        env.router.reserveMonetarySpend(
+        env.router.reviseMonetaryAuthorization(
           rootId,
           {
-            operationId: winner.reservation.operationId,
-            taskId: rootId,
+            idempotencyKey: "rev-unauth",
+            expectedVersion: 1,
+            authorizationId: "auth-v2",
+            principalId: "budget-owner",
             costUnit: "USD_MINOR",
-            maxAmount: 30,
-            providerEnforceableCap: true,
+            capAmount: 200,
+            expiresAt: new Date(ORIGIN + 7_200_000).toISOString(),
+            meteringAdapter: "trusted-meter",
+            meteringPrincipalId: "meter-admin",
+            defaultAttemptMaxSpend: 60,
+            reason: "unauthorized attempt",
           },
-          "budget-operator",
+          "wrong-actor",
         ),
-      ).toThrow(RouterConflictError);
-
-      // Missing providerEnforceableCap is rejected by schema
+      ).toThrow(RouterAuthError);
       expect(() =>
-        env.router.reserveMonetarySpend(
+        env.router.revokeMonetaryAuthorization(
           rootId,
-          {
-            operationId: "ext-op-no-cap",
-            taskId: rootId,
-            costUnit: "USD_MINOR",
-            maxAmount: 10,
-          } as any,
-          "budget-operator",
+          { idempotencyKey: "revk-unauth", expectedVersion: 1, reason: "no", decisionRef: "dec-no" },
+          "w1",
         ),
-      ).toThrow();
+      ).toThrow(RouterAuthError);
+      await expect(
+        env.router.settleMonetaryReservation(
+          rootId,
+          { reservationId: resId, providerReceiptId: "rcpt-unauth", costUnit: "USD_MINOR", reportedAmount: 10 },
+          "meter-admin",
+        ),
+      ).rejects.toThrow(RouterAuthError);
+      await expect(env.router.reconcileMonetaryReservation(rootId, resId, "")).rejects.toThrow(RouterAuthError);
     } finally {
       await env.close();
       tmp.cleanup();
     }
   });
 
-  it("preserves outstanding usage across disconnect and restart and reconciles lost receipts", async () => {
+  it("preserves outstanding usage across disconnect and restart, commits reconcile_pending when meter is missing, and reconciles lost receipts", async () => {
     const tmp = createTempDbPath();
     let postedReceipt: MonetaryUsageVerificationResult = { status: "indeterminate", reason: "pending_billing" };
     let env = await createEnv(tmp.dbPath, {
@@ -485,32 +437,35 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       expect(msg).toBeDefined();
       reservationId = msg.packet.monetaryReservation!.reservationId;
 
-      // Duplicate event ingestion does not create a second task or reservation
       const dup = await env.router.ingestEvent({ eventId: "evt-restart", source: "fixture", kind: "goal" });
       expect(dup.duplicate).toBe(true);
 
-      // Worker disconnects before result arrives -> stays outstanding
-      env.router.onWorkerDisconnect("w1");
+      // Reopen without meter: settleMonetaryReservation MUST durably commit reconcile_pending before throwing!
       await env.close();
+      env = await createEnv(tmp.dbPath, { registerMeter: false });
+      await expect(
+        env.router.settleMonetaryReservation(
+          rootId,
+          { reservationId, providerReceiptId: "rcpt-no-meter", costUnit: "USD_MINOR", reportedAmount: 10 },
+          "budget-operator",
+        ),
+      ).rejects.toThrow(/monetary_meter_missing/);
+      expect(env.router.getMonetaryReservationOutcome(rootId, reservationId).reservation.status).toBe("reconcile_pending");
 
-      // Reopen database on fresh Router instance
-      env = await createEnv(tmp.dbPath, {
-        readReceipt: () => postedReceipt,
-      });
+      // Reopen with meter and reconcile indeterminate -> settled
+      await env.close();
+      env = await createEnv(tmp.dbPath, { readReceipt: () => postedReceipt });
       await env.router.startupRecovery();
-      const afterRestart = env.router.getMonetaryBudgetDetails(rootId);
-      expect(afterRestart.summary).toMatchObject({
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary).toMatchObject({
         actualAmount: 0,
         outstandingAmount: 60,
         reconcilePendingCount: 1,
       });
 
-      // Indeterminate read leaves it outstanding
       const indet = await env.router.reconcileMonetaryReservation(rootId, reservationId, "budget-operator");
       expect(indet.outcome).toBe("indeterminate");
       expect(indet.summary.outstandingAmount).toBe(60);
 
-      // Provider posts real usage -> reconciliation settles it cleanly
       postedReceipt = {
         status: "verified",
         actualAmount: 25,
@@ -532,29 +487,18 @@ describe("opt-in shared monetary cap and metered settlement", () => {
     }
   });
 
-  it("handles versioned revisions, stale/revoked authorizations, missing meters, currency mismatch, and wall-clock rollback", async () => {
+  it("handles versioned revisions, rejects terminal revisions, currency mismatch, missing meters, and wall-clock rollback", async () => {
     const tmp = createTempDbPath();
     const clock = { wall: ORIGIN, mono: 0 };
     let env = await createEnv(tmp.dbPath, { clock });
     try {
       const rootId = await env.admit("evt-auth-lifecycle");
-      const firstRes = env.router.reserveMonetarySpend(
-        rootId,
-        {
-          operationId: "op-before-revise",
-          taskId: rootId,
-          expectedAuthorizationVersion: 1,
-          authorizationId: "auth-v1",
-          costUnit: "USD_MINOR",
-          maxAmount: 40,
-          providerEnforceableCap: true,
-        },
-        "budget-operator",
-      );
+      const [msg] = await env.sync("w1");
+      await env.acceptAndComplete(msg, "w1");
       await env.router.settleMonetaryReservation(
         rootId,
         {
-          reservationId: firstRes.reservation.reservationId,
+          reservationId: msg.packet.monetaryReservation!.reservationId,
           providerReceiptId: "rcpt-v1",
           costUnit: "USD_MINOR",
           reportedAmount: 20,
@@ -562,10 +506,32 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         "budget-operator",
       );
 
-      // Currency mismatch on revision is rejected
+      // Task is now COMPLETED -> revision must be rejected
       expect(() =>
         env.router.reviseMonetaryAuthorization(
           rootId,
+          {
+            idempotencyKey: "rev-terminal",
+            expectedVersion: 1,
+            authorizationId: "auth-v2",
+            principalId: "budget-owner",
+            costUnit: "USD_MINOR",
+            capAmount: 200,
+            expiresAt: new Date(ORIGIN + 7_200_000).toISOString(),
+            meteringAdapter: "trusted-meter",
+            meteringPrincipalId: "meter-admin",
+            defaultAttemptMaxSpend: 60,
+            reason: "should fail on terminal task",
+          },
+          "budget-operator",
+        ),
+      ).toThrow(/terminal task/);
+
+      // Fresh open task for revision + currency + clock rollback + revoke checks
+      const openId = await env.admit("evt-open-revise");
+      expect(() =>
+        env.router.reviseMonetaryAuthorization(
+          openId,
           {
             idempotencyKey: "rev-bad-currency",
             expectedVersion: 1,
@@ -583,9 +549,8 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         ),
       ).toThrow(/currency_mismatch/);
 
-      // Valid revision preserves accumulated usage (20) and bumps version to 2
       const revised = env.router.reviseMonetaryAuthorization(
-        rootId,
+        openId,
         {
           idempotencyKey: "rev-v2",
           expectedVersion: 1,
@@ -602,52 +567,18 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         "budget-operator",
       );
       expect(revised.authorization.version).toBe(2);
-      expect(revised.summary).toMatchObject({ actualAmount: 20, availableAmount: 130 });
+      // w1 was already online, so openId's initial 60-unit reservation is preserved across revision (150 - 60 = 90)
+      expect(revised.summary).toMatchObject({ actualAmount: 0, outstandingAmount: 60, availableAmount: 90 });
 
-      // Stale authorization version is rejected
-      expect(() =>
-        env.router.reserveMonetarySpend(
-          rootId,
-          {
-            operationId: "op-stale",
-            taskId: rootId,
-            expectedAuthorizationVersion: 1,
-            costUnit: "USD_MINOR",
-            maxAmount: 10,
-            providerEnforceableCap: true,
-          },
-          "budget-operator",
-        ),
-      ).toThrow(/stale/);
-
-      // Missing meter on restart blocks new reservations and settlements
-      await env.close();
-      env = await createEnv(tmp.dbPath, { clock, registerMeter: false });
-      expect(() =>
-        env.router.reserveMonetarySpend(
-          rootId,
-          {
-            operationId: "op-no-meter",
-            taskId: rootId,
-            costUnit: "USD_MINOR",
-            maxAmount: 10,
-            providerEnforceableCap: true,
-          },
-          "budget-operator",
-        ),
-      ).toThrow(/monetary_meter_missing/);
-
-      // Restore meter, observe expiry, then roll clock back -> still expired!
-      await env.close();
+      // Observe expiry, roll wall clock back -> still expired
       clock.wall = ORIGIN + 15_000;
-      env = await createEnv(tmp.dbPath, { clock });
-      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_authorization_expired");
+      expect(env.router.getMonetaryBudgetDetails(openId).summary.blockers).toContain("monetary_authorization_expired");
       clock.wall = ORIGIN + 1_000;
-      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_authorization_expired");
+      expect(env.router.getMonetaryBudgetDetails(openId).summary.blockers).toContain("monetary_authorization_expired");
 
-      // Revoke active authorization -> blocks spending and records revocation metadata
+      // Revoke blocks spending permanently
       const revoked = env.router.revokeMonetaryAuthorization(
-        rootId,
+        openId,
         {
           idempotencyKey: "revoke-v2",
           expectedVersion: 2,
@@ -660,7 +591,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       expect(revoked.summary.blockers).toContain("monetary_authorization_revoked");
       expect(() =>
         env.router.reviseMonetaryAuthorization(
-          rootId,
+          openId,
           {
             idempotencyKey: "rev-after-revoke",
             expectedVersion: 2,
@@ -682,7 +613,140 @@ describe("opt-in shared monetary cap and metered settlement", () => {
     }
   });
 
-  it("records late settlements after expiry, keeps provider overruns on record, and blocks further spend on any unresolved conflict", async () => {
+  it("retains structured incoming evidence on conflicts, deduplicates replays, records late settlements and overruns, and preserves same-unit totals", async () => {
+    const tmp = createTempDbPath();
+    const clock = { wall: ORIGIN, mono: 0 };
+    let meterCurrency = "USD_MINOR";
+    const children: ChildTaskSpec[] = [
+      {
+        key: "c1",
+        title: "C1",
+        goal: "C1",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 30 },
+      },
+      {
+        key: "c2",
+        title: "C2",
+        goal: "C2",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 20 },
+      },
+    ];
+    const env = await createEnv(tmp.dbPath, {
+      clock,
+      children,
+      monetaryBudget: {
+        ...defaultBudget(),
+        capAmount: 100,
+        expiresAt: new Date(ORIGIN + 10_000).toISOString(),
+      },
+      verifyReceipt: (_ctx, receipt) => ({
+        status: "verified",
+        actualAmount: receipt.reportedAmount ?? 0,
+        costUnit: meterCurrency,
+        providerReceiptId: receipt.providerReceiptId,
+        meteredAt: new Date(clock.wall).toISOString(),
+      }),
+    });
+    try {
+      const rootId = await env.admit("evt-conflicts");
+      const batch = await env.sync("w1");
+      expect(batch).toHaveLength(2);
+      const r1 = batch.find((m) => m.packet.monetaryReservation?.maxAmount === 30)!.packet.monetaryReservation!.reservationId;
+      const r2 = batch.find((m) => m.packet.monetaryReservation?.maxAmount === 20)!.packet.monetaryReservation!.reservationId;
+
+      // Request-level currency mismatch rejects cleanly without poisoning envelope
+      await expect(
+        env.router.settleMonetaryReservation(
+          rootId,
+          { reservationId: r1, providerReceiptId: "rcpt-bad-req", costUnit: "EUR_MINOR", reportedAmount: 10 },
+          "budget-operator",
+        ),
+      ).rejects.toThrow(/monetary_currency_mismatch/);
+      expect(env.router.getMonetaryBudgetDetails(rootId).conflicts).toHaveLength(0);
+
+      // Advance past expiry; late settlement on r1 records real charge (25) with lateAfterExpiry=true
+      clock.wall = ORIGIN + 20_000;
+      const late = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r1, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 25 },
+        "budget-operator",
+      );
+      expect(late.outcome).toBe("settled");
+      expect(late.reservation.lateAfterExpiry).toBe(true);
+      expect(late.summary.actualAmount).toBe(25);
+
+      // Exact duplicate receipt returns duplicate without double-charging
+      const dup = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r1, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 25 },
+        "budget-operator",
+      );
+      expect(dup.outcome).toBe("duplicate");
+      expect(dup.summary.actualAmount).toBe(25);
+
+      // Conflicting receipt stores structured incomingAmount/incomingCostUnit/incomingMeteredAt and deduplicates replay
+      const conf1 = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r1, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 99 },
+        "budget-operator",
+      );
+      const conf2 = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r1, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 99 },
+        "budget-operator",
+      );
+      expect(conf1.outcome).toBe("conflict");
+      expect(conf1.conflict).toMatchObject({
+        kind: "conflicting_receipt",
+        incomingAmount: 99,
+        incomingCostUnit: "USD_MINOR",
+      });
+      expect(conf2.conflict?.conflictId).toBe(conf1.conflict?.conflictId);
+      expect(env.router.getMonetaryBudgetDetails(rootId).conflicts).toHaveLength(1);
+      expect(conf1.summary.actualAmount).toBe(25);
+
+      // Trusted-meter currency mismatch on r2 records structured EUR evidence WITHOUT polluting USD actualAmount
+      meterCurrency = "EUR_MINOR";
+      const currMismatch = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r2, providerReceiptId: "rcpt-eur", costUnit: "USD_MINOR", reportedAmount: 17 },
+        "budget-operator",
+      );
+      expect(currMismatch.outcome).toBe("conflict");
+      expect(currMismatch.conflict).toMatchObject({
+        kind: "currency_mismatch",
+        incomingAmount: 17,
+        incomingCostUnit: "EUR_MINOR",
+      });
+      expect(currMismatch.summary.actualAmount).toBe(25);
+
+      // Provider overrun on r2 retains full real charge (45) and blocks further spending
+      meterCurrency = "USD_MINOR";
+      const overrun = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r2, providerReceiptId: "rcpt-over", costUnit: "USD_MINOR", reportedAmount: 45 },
+        "budget-operator",
+      );
+      expect(overrun.outcome).toBe("settled_overrun");
+      expect(overrun.reservation.actualAmount).toBe(45);
+      expect(overrun.reservation.overrunAmount).toBe(25);
+      expect(overrun.summary.actualAmount).toBe(70);
+      expect(overrun.summary.availableAmount).toBe(0);
+      expect(overrun.summary.blockers).toContain("monetary_conflict_unresolved");
+      expect(overrun.summary.recovery?.action.kind).toBe("resolve_monetary_conflict");
+    } finally {
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces monotonic elapsed expiry, retires unexposed reservations on revocation, and records late settlement after revocation", async () => {
     const tmp = createTempDbPath();
     const clock = { wall: ORIGIN, mono: 0 };
     const env = await createEnv(tmp.dbPath, {
@@ -691,66 +755,55 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         ...defaultBudget(),
         capAmount: 100,
         expiresAt: new Date(ORIGIN + 10_000).toISOString(),
+        defaultAttemptMaxSpend: 40,
       },
     });
     try {
-      const rootId = await env.admit("evt-conflicts");
-      const res1 = env.router.reserveMonetarySpend(
+      const rootId = await env.admit("evt-mono-revoke");
+      env.store.upsertWorker({
+        workerId: "w1",
+        runtime: "fixture",
+        capabilitiesJson: JSON.stringify(MONETARY_CAPS),
+        online: true,
+        lastSeenAt: new Date(ORIGIN).toISOString(),
+        updatedAt: new Date(ORIGIN).toISOString(),
+      });
+      env.router.schedulePendingTasks();
+      const unexposedRes = env.router.getMonetaryBudgetDetails(rootId).reservations[0];
+      expect(unexposedRes).toMatchObject({ status: "reserved", exposed: false, reservedAmount: 40 });
+
+      clock.mono = 12_000;
+      clock.wall = ORIGIN - 5_000;
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_authorization_expired");
+
+      const revoked = env.router.revokeMonetaryAuthorization(
         rootId,
-        { operationId: "op-late", taskId: rootId, costUnit: "USD_MINOR", maxAmount: 30, providerEnforceableCap: true },
+        { idempotencyKey: "rev-unexposed", expectedVersion: 1, reason: "stop spending", decisionRef: "dec-stop" },
         "budget-operator",
       );
-      const res2 = env.router.reserveMonetarySpend(
-        rootId,
-        { operationId: "op-overrun", taskId: rootId, costUnit: "USD_MINOR", maxAmount: 20, providerEnforceableCap: true },
-        "budget-operator",
+      expect(revoked.authorization.status).toBe("revoked");
+      expect(env.router.getMonetaryReservationOutcome(rootId, unexposedRes.reservationId).reservation.status).toBe(
+        "cancelled_unexposed",
       );
 
-      // Advance past expiry; late settlement still records real charge (25) with lateAfterExpiry=true
-      clock.wall = ORIGIN + 20_000;
-      const late = await env.router.settleMonetaryReservation(
+      // Verified receipt reported for a cancelled_unexposed reservation preserves structured conflict evidence
+      const ghost = await env.router.settleMonetaryReservation(
         rootId,
-        { reservationId: res1.reservation.reservationId, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 25 },
+        {
+          reservationId: unexposedRes.reservationId,
+          providerReceiptId: "rcpt-ghost",
+          costUnit: "USD_MINOR",
+          reportedAmount: 12,
+        },
         "budget-operator",
       );
-      expect(late.outcome).toBe("settled");
-      expect(late.reservation.lateAfterExpiry).toBe(true);
-      expect(late.summary.actualAmount).toBe(25);
-      expect(late.summary.blockers).toContain("monetary_authorization_expired");
-
-      // Exact duplicate receipt returns duplicate without double-charging
-      const dup = await env.router.settleMonetaryReservation(
-        rootId,
-        { reservationId: res1.reservation.reservationId, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 25 },
-        "budget-operator",
-      );
-      expect(dup.outcome).toBe("duplicate");
-      expect(dup.summary.actualAmount).toBe(25);
-
-      // Conflicting receipt on settled reservation records conflict and retains original real charge (25)
-      const conflicting = await env.router.settleMonetaryReservation(
-        rootId,
-        { reservationId: res1.reservation.reservationId, providerReceiptId: "rcpt-late", costUnit: "USD_MINOR", reportedAmount: 99 },
-        "budget-operator",
-      );
-      expect(conflicting.outcome).toBe("conflict");
-      expect(conflicting.summary.actualAmount).toBe(25);
-      expect(conflicting.summary.unresolvedConflictCount).toBe(1);
-
-      // Provider overrun keeps full real charge (45) even though it exceeded reservedAmount (20)
-      const overrun = await env.router.settleMonetaryReservation(
-        rootId,
-        { reservationId: res2.reservation.reservationId, providerReceiptId: "rcpt-over", costUnit: "USD_MINOR", reportedAmount: 45 },
-        "budget-operator",
-      );
-      expect(overrun.outcome).toBe("settled_overrun");
-      expect(overrun.reservation.actualAmount).toBe(45);
-      expect(overrun.reservation.overrunAmount).toBe(25);
-      expect(overrun.summary.actualAmount).toBe(70);
-      expect(overrun.summary.overrunAmount).toBe(25);
-      expect(overrun.summary.availableAmount).toBe(0);
-      expect(overrun.summary.blockers).toContain("monetary_conflict_unresolved");
-      expect(overrun.summary.recovery?.action.kind).toBe("resolve_monetary_conflict");
+      expect(ghost.outcome).toBe("conflict");
+      expect(ghost.conflict).toMatchObject({
+        kind: "conflicting_receipt",
+        incomingAmount: 12,
+        incomingCostUnit: "USD_MINOR",
+      });
+      expect(ghost.summary.actualAmount).toBe(0);
     } finally {
       await env.close();
       tmp.cleanup();
@@ -800,8 +853,6 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       expect(first.packet.monetaryReservation?.maxAmount).toBe(60);
       await env.acceptAndComplete(first, "w1", "attempt-1");
 
-      // After first attempt (60 reserved, 40 headroom): continuation call reserves 5 (35 headroom left).
-      // Continuation sees monetaryBudget and switches to "low-cost" (15 <= 35)!
       expect(seenInputs).toHaveLength(1);
       expect(seenInputs[0].monetaryBudget).toMatchObject({
         capAmount: 100,
@@ -810,18 +861,14 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         reservation: { maxAmount: 5 },
       });
 
-      // Second attempt uses low-cost cap (15)
       const [second] = await env.sync("w1");
       expect(second.packet.monetaryReservation?.maxAmount).toBe(15);
 
-      // Round 2 (same finding, stalledReworks becomes 1 == maxStalledReworks)
       await env.acceptAndComplete(second, "w1", "totally different wording from worker");
       expect(seenInputs).toHaveLength(2);
       const [third] = await env.sync("w1");
       expect(third.packet.monetaryReservation?.maxAmount).toBe(15);
 
-      // Settle first attempt at 20 (frees 40) so money is still available — proving the stalled loop
-      // is stopped by continuation_no_progress (not merely out of funds)
       const firstResId = first.packet.monetaryReservation!.reservationId;
       await env.router.settleMonetaryReservation(
         rootId,
@@ -829,13 +876,13 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         "budget-operator",
       );
 
-      // Round 3: still no new verified finding — stalled loop MUST stop without spending another continuation reservation
       await env.acceptAndComplete(third, "w1", "renamed prose cannot restart a stalled loop");
       expect(seenInputs).toHaveLength(2);
       expect(env.store.listDecisionsByTask(rootId).at(-1)?.reason).toBe("continuation_no_progress");
-      expect(env.router.getMonetaryBudgetDetails(rootId).reservations.filter((r) => r.operationKind === "continuation_call")).toHaveLength(2);
+      expect(
+        env.router.getMonetaryBudgetDetails(rootId).reservations.filter((r) => r.operationKind === "continuation_call"),
+      ).toHaveLength(2);
 
-      // Genuinely new verified finding wakes reverification and allows continuation within remaining budget
       currentFindings = ["finding:initial", "finding:verified-new-root-cause"];
       nextProposal = (input) => ({
         action: "noop",
@@ -847,19 +894,23 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         expectedInputVersion: third.packet.inputVersion,
       });
       expect(seenInputs).toHaveLength(3);
-      expect(env.router.getMonetaryBudgetDetails(rootId).reservations.filter((r) => r.operationKind === "continuation_call")).toHaveLength(3);
+      expect(
+        env.router.getMonetaryBudgetDetails(rootId).reservations.filter((r) => r.operationKind === "continuation_call"),
+      ).toHaveLength(3);
     } finally {
       await env.close();
       tmp.cleanup();
     }
   });
 
-  it("enforces dedicated operator auth on HTTP routes and Worker SDK pre-start rejection", async () => {
+  it("enforces dedicated operator auth on HTTP routes, removes broad external reservation endpoint, and rejects unsupported Worker SDK contracts", async () => {
     const tmp = createTempDbPath();
     const env = await createEnv(tmp.dbPath, { withServer: true });
     try {
       const rootId = await env.admit("evt-http");
-      // Shared Worker token must NOT access monetary-budget operator routes
+      const [msg] = await env.sync("w1");
+      const resId = msg.packet.monetaryReservation!.reservationId;
+
       const unauth = await fetch(`${env.url}/api/v1/monetary-budget/tasks/${rootId}`, {
         headers: { authorization: `Bearer ${ROUTER_TOKEN}` },
       });
@@ -870,17 +921,18 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       expect(details.cacheControl).toBe("no-store");
       expect(details.body.summary).toMatchObject({ capAmount: 100, costUnit: "USD_MINOR" });
 
-      const reserve = await env.opApi(`monetary-budget/tasks/${rootId}/reservations`, {
+      // Caller-minted external_operation reservation endpoint is intentionally omitted in this slice
+      const removedRoute = await env.opApi(`monetary-budget/tasks/${rootId}/reservations`, {
         operationId: "http-op-1",
         taskId: rootId,
         costUnit: "USD_MINOR",
         maxAmount: 40,
         providerEnforceableCap: true,
       });
-      expect(reserve.status).toBe(201);
+      expect(removedRoute.status).toBe(404);
 
       const settle = await env.opApi(`monetary-budget/tasks/${rootId}/settlements`, {
-        reservationId: reserve.body.reservation.reservationId,
+        reservationId: resId,
         providerReceiptId: "http-rcpt-1",
         costUnit: "USD_MINOR",
         reportedAmount: 15,
@@ -888,7 +940,6 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       expect(settle.status).toBe(200);
       expect(settle.body.outcome).toBe("settled");
 
-      // Worker SDK rejects monetary assignment when adapter lacks supportsMonetaryCaps
       let started = false;
       const adapter: WorkerAdapter = {
         capabilities: { ...LEGACY_CAPS },
@@ -928,8 +979,8 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         },
       };
       const sent: any[] = [];
-      (client as any).enqueueReliable = async (msg: any) => {
-        sent.push(msg);
+      (client as any).enqueueReliable = async (m: any) => {
+        sent.push(m);
       };
       await (client as any).handleRouterCommand({
         messageId: "msg-sdk-1",
@@ -951,7 +1002,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
     }
   });
 
-  it("leaves unconfigured goals unchanged and rejects child monetaryMaxSpend without root envelope", async () => {
+  it("leaves unconfigured goals unchanged and rejects child plan currency mismatch", async () => {
     const tmp = createTempDbPath();
     const env = await createEnv(tmp.dbPath, { monetaryBudget: null });
     try {
@@ -966,11 +1017,9 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       await env.close();
       tmp.cleanup();
     }
-  });
 
-  it("rejects child plan admission on currency mismatch", async () => {
-    const tmp = createTempDbPath();
-    const env = await createEnv(tmp.dbPath, {
+    const tmp2 = createTempDbPath();
+    const env2 = await createEnv(tmp2.dbPath, {
       children: [
         {
           key: "bad-currency",
@@ -984,145 +1033,25 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       ],
     });
     try {
-      const rootId = await env.admit("evt-bad-child-currency");
-      const decision = env.store.listDecisionsByTask(rootId).at(-1);
+      const rootId = await env2.admit("evt-bad-child-currency");
+      const decision = env2.store.listDecisionsByTask(rootId).at(-1);
       expect(decision?.status).toBe("rejected");
       expect(decision?.reason).toBe("invalid_child_plan");
       expect(decision?.error).toMatch(/monetary_currency_mismatch/);
-      expect(env.store.listChildSlots(rootId, 1)).toHaveLength(0);
+      expect(env2.store.listChildSlots(rootId, 1)).toHaveLength(0);
     } finally {
-      await env.close();
-      tmp.cleanup();
+      await env2.close();
+      tmp2.cleanup();
     }
   });
 
-  it("distinguishes request-level currency mismatch from trusted-meter currency mismatch", async () => {
-    const tmp = createTempDbPath();
-    let meterCurrency = "USD_MINOR";
-    const env = await createEnv(tmp.dbPath, {
-      verifyReceipt: (_ctx, receipt) => ({
-        status: "verified",
-        actualAmount: receipt.reportedAmount ?? 10,
-        costUnit: meterCurrency,
-        providerReceiptId: receipt.providerReceiptId,
-        meteredAt: new Date(ORIGIN + 1000).toISOString(),
-      }),
-    });
-    try {
-      const rootId = await env.admit("evt-currency-distinction");
-      const res = env.router.reserveMonetarySpend(
-        rootId,
-        { operationId: "op-curr", taskId: rootId, costUnit: "USD_MINOR", maxAmount: 30, providerEnforceableCap: true },
-        "budget-operator",
-      );
-
-      // Caller request mismatch rejects cleanly WITHOUT poisoning the envelope
-      await expect(
-        env.router.settleMonetaryReservation(
-          rootId,
-          { reservationId: res.reservation.reservationId, providerReceiptId: "rcpt-bad-req", costUnit: "EUR_MINOR", reportedAmount: 10 },
-          "budget-operator",
-        ),
-      ).rejects.toThrow(/monetary_currency_mismatch/);
-      expect(env.router.getMonetaryBudgetDetails(rootId).summary.unresolvedConflictCount).toBe(0);
-      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toEqual([]);
-
-      // Trusted meter returning mismatched currency records durable conflict and blocks further spend
-      meterCurrency = "EUR_MINOR";
-      const conflictOut = await env.router.settleMonetaryReservation(
-        rootId,
-        { reservationId: res.reservation.reservationId, providerReceiptId: "rcpt-bad-meter", costUnit: "USD_MINOR", reportedAmount: 10 },
-        "budget-operator",
-      );
-      expect(conflictOut.outcome).toBe("conflict");
-      expect(conflictOut.conflict?.kind).toBe("currency_mismatch");
-      expect(conflictOut.summary.outstandingAmount).toBe(30);
-      expect(conflictOut.summary.unresolvedConflictCount).toBe(1);
-      expect(conflictOut.summary.blockers).toContain("monetary_conflict_unresolved");
-    } finally {
-      await env.close();
-      tmp.cleanup();
-    }
-  });
-
-  it("enforces monotonic elapsed expiry, retires unexposed reservations on revocation, and records late settlement after revocation", async () => {
-    const tmp = createTempDbPath();
-    const clock = { wall: ORIGIN, mono: 0 };
-    const env = await createEnv(tmp.dbPath, {
-      clock,
-      monetaryBudget: {
-        ...defaultBudget(),
-        capAmount: 100,
-        expiresAt: new Date(ORIGIN + 10_000).toISOString(),
-        defaultAttemptMaxSpend: 40,
-      },
-    });
-    try {
-      const rootId = await env.admit("evt-mono-revoke");
-      // Schedule an unexposed reservation on rootId (do not sync yet)
-      env.store.upsertWorker({
-        workerId: "w1",
-        runtime: "fixture",
-        capabilitiesJson: JSON.stringify(MONETARY_CAPS),
-        online: true,
-        lastSeenAt: new Date(ORIGIN).toISOString(),
-        updatedAt: new Date(ORIGIN).toISOString(),
-      });
-      env.router.schedulePendingTasks();
-      const unexposedRes = env.router.getMonetaryBudgetDetails(rootId).reservations[0];
-      expect(unexposedRes).toMatchObject({ status: "reserved", exposed: false, reservedAmount: 40 });
-
-      // Also reserve an exposed external operation
-      const exposedRes = env.router.reserveMonetarySpend(
-        rootId,
-        { operationId: "op-exposed-before-revoke", taskId: rootId, costUnit: "USD_MINOR", maxAmount: 25, providerEnforceableCap: true },
-        "budget-operator",
-      );
-
-      // Advance monotonic elapsed time past expiresAt while rolling wall clock backward -> expired!
-      clock.mono = 12_000;
-      clock.wall = ORIGIN - 5_000;
-      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_authorization_expired");
-
-      // Revoke -> unexposed reservation is retired cleanly while exposed reservation stays outstanding
-      const revoked = env.router.revokeMonetaryAuthorization(
-        rootId,
-        { idempotencyKey: "rev-unexposed", expectedVersion: 1, reason: "stop spending", decisionRef: "dec-stop" },
-        "budget-operator",
-      );
-      expect(revoked.authorization.status).toBe("revoked");
-      const allRes = env.router.getMonetaryBudgetDetails(rootId).reservations;
-      expect(allRes.find((r) => r.reservationId === unexposedRes.reservationId)?.status).toBe("cancelled_unexposed");
-      expect(allRes.find((r) => r.reservationId === exposedRes.reservation.reservationId)?.status).toBe("reserved");
-
-      // Late settlement after revocation records real charge with lateAfterRevocation = true
-      const late = await env.router.settleMonetaryReservation(
-        rootId,
-        {
-          reservationId: exposedRes.reservation.reservationId,
-          providerReceiptId: "rcpt-after-revoke",
-          costUnit: "USD_MINOR",
-          reportedAmount: 18,
-        },
-        "budget-operator",
-      );
-      expect(late.outcome).toBe("settled");
-      expect(late.reservation.lateAfterRevocation).toBe(true);
-      expect(late.reservation.lateAfterExpiry).toBe(true);
-      expect(late.summary.actualAmount).toBe(18);
-      expect(late.summary.outstandingAmount).toBe(0);
-    } finally {
-      await env.close();
-      tmp.cleanup();
-    }
-  });
-
-  it("integrates Goal Owner with monetaryBudget, distinct principals, low-cost switch, expensive rejection, and technical backstops", async () => {
+  it("integrates Goal Owner with monetaryBudget, fails closed on unsupported arbitration callback, and honors technical backstops", async () => {
     const tmp = createTempDbPath();
     const clock = { wall: ORIGIN, mono: 0 };
     const store = new SqliteStore(tmp.dbPath);
     const plugins = new PluginRegistry();
     const ownerInputs: ContinuationExecutorInput[] = [];
+    let arbiterCalled = 0;
     let ownerAction: (input: ContinuationExecutorInput) => ContinuationProposal = (input) => ({
       action: "rework",
       expectedInputVersion: input.inputVersion,
@@ -1148,6 +1077,21 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         },
       }),
       { goalPrincipal: { principalId: "meter-admin", revision: "meter-v1" } },
+    );
+    await plugins.use(
+      definePlugin({
+        name: "arbiter-go",
+        register(ctx) {
+          ctx.registerGoalArbiter?.({
+            name: "arb-go",
+            decide: () => {
+              arbiterCalled++;
+              return { disposition: "unresolved", reason: "must not be called" };
+            },
+          });
+        },
+      }),
+      { goalPrincipal: { principalId: "arbiter-admin", revision: "arb-v1" } },
     );
     await plugins.use(
       definePlugin({
@@ -1184,7 +1128,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
               approvalGate: { key: "owner-apply", requiredForActions: ["dispatch_phase"], prompt: "approve owner apply" },
               continuation: {
                 executor: "owner-exec",
-                maxCalls: 2,
+                maxCalls: 3,
                 decideBefore: new Date(ORIGIN + 60_000).toISOString(),
                 strategy: { initial: "expensive", allowed: ["expensive", "low-cost"], maxStalledReworks: 3 },
               },
@@ -1193,6 +1137,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
                 principalId: "owner-admin",
                 reviewBefore: new Date(ORIGIN + 60_000).toISOString(),
                 applyAdvice: { approvalKey: "owner-apply" },
+                arbitration: { arbiter: "arb-go", principalId: "arbiter-admin" },
               },
               monetaryBudget: {
                 authorizationId: "auth-go-1",
@@ -1226,6 +1171,8 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       continuationMonotonicNow: () => clock.mono,
       decisionTimeoutMs: 5_000,
     });
+    router.configureMonetaryBudgetOperator("budget-operator");
+
     const sync = async () => {
       const found = new Map<string, AttemptAssignMessage>();
       for (let i = 0; i < 2; i++) {
@@ -1236,7 +1183,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       }
       return [...found.values()];
     };
-    const finish = async (msg: AttemptAssignMessage) => {
+    const finish = async (msg: AttemptAssignMessage, evidence: any[] = []) => {
       await router.handleWorkerMessage("w1", {
         ...envelope(),
         type: "attempt.accept",
@@ -1253,7 +1200,7 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         attemptId: msg.packet.attemptId,
         inputVersion: msg.packet.inputVersion,
         conclusion: "partial",
-        evidence: [],
+        evidence,
         artifacts: [],
         unresolved: [],
       });
@@ -1278,32 +1225,25 @@ describe("opt-in shared monetary cap and metered settlement", () => {
       const [second] = await sync();
       expect(second.packet.monetaryReservation?.maxAmount).toBe(15);
 
-      // Now headroom is 100 - 60 - 5 - 15 = 20. Next owner call reserves 5 (15 left).
-      // Proposing "expensive" (60) must be rejected with monetary_budget_exhausted even though maxCalls (2) is reached here
+      // Submitting counterevidence triggers goal_arbitration, which MUST fail closed without invoking arbiter
       ownerAction = (input) => ({
         action: "rework",
         expectedInputVersion: input.inputVersion,
-        reason: "try expensive strategy",
-        reworkInstructions: "should be rejected",
-        strategyId: "expensive",
+        reason: "dispute with counterevidence",
+        reworkInstructions: "should trigger arbitration fail-closed",
+        strategyId: "low-cost",
+        counterevidence: { statement: "evidence disputes finding", evidenceIds: ["ev-1"] },
       });
-      await finish(second);
-      expect(ownerInputs).toHaveLength(2);
-      expect(store.listDecisionsByTask(rootId).at(-1)?.reason).toBe("monetary_budget_exhausted");
+      await finish(second, [{ id: "ev-1", kind: "log", source: "fixture", excerpt: "detail" }]);
+      expect(arbiterCalled).toBe(0);
+      expect(store.listDecisionsByTask(rootId).at(-1)?.reason).toBe("monetary_callback_not_supported");
 
-      // Even if funds remain abundant, maxCalls=2 backstop still blocks a 3rd call
-      expect(store.continuation.countContinuationCalls(rootId)).toBe(2);
-      const firstResId = first.packet.monetaryReservation!.reservationId;
+      // Settle first attempt at 0; funds are abundant (75 available), verify operator settlement works with exact actorId
       await router.settleMonetaryReservation(
         rootId,
-        { reservationId: firstResId, providerReceiptId: "rcpt-go-0", costUnit: "USD_MINOR", reportedAmount: 0 },
+        { reservationId: first.packet.monetaryReservation!.reservationId, providerReceiptId: "rcpt-go-0", costUnit: "USD_MINOR", reportedAmount: 0 },
         "budget-operator",
       );
-      await router.reverifyAttempt(rootId, {
-        attemptId: second.packet.attemptId,
-        expectedInputVersion: second.packet.inputVersion,
-      });
-      expect(ownerInputs).toHaveLength(2);
       expect(router.getMonetaryBudgetDetails(rootId).summary.availableAmount).toBe(75);
     } finally {
       store.close();

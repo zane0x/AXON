@@ -3,7 +3,6 @@ import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
   MonetaryAuthorizationReviseRequestSchema,
   MonetaryAuthorizationRevokeRequestSchema,
-  MonetaryReserveRequestSchema,
   MonetarySettlementRequestSchema,
   MonetaryUsageVerificationResultSchema,
   TaskMonetaryBudgetConfigSchema,
@@ -15,7 +14,6 @@ import {
   type MonetaryAuthorizationReviseRequest,
   type MonetaryAuthorizationRevokeRequest,
   type MonetaryOperationKind,
-  type MonetaryReserveRequest,
   type MonetarySettlementRequest,
   type MonetaryUsageVerificationResult,
   type TaskPacketMonetaryReservation,
@@ -608,11 +606,13 @@ export class RouterService {
   /** Host-only configuration. Never derive the principal from request bodies. */
   configureCapabilityGrantOperator(actorId: string): void {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\s\S])/.test(actorId) || this.allowedWorkers.has(actorId) ||
+        actorId === this.monetaryBudgetOperator ||
         !this.store.capabilityGrants || !this.store.dispatchRecovery) throw new Error("Capability grant operator or durable store unavailable");
     this.capabilityGrantOperator = actorId;
   }
   configureMonetaryBudgetOperator(actorId: string): void {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}(?![\s\S])/.test(actorId) || this.allowedWorkers.has(actorId) ||
+        actorId === this.capabilityGrantOperator ||
         !this.store.monetaryBudget) throw new Error("Monetary budget operator or durable store unavailable");
     this.monetaryBudgetOperator = actorId;
   }
@@ -11932,6 +11932,7 @@ export class RouterService {
       case "continuation_deadline": return { kind: "review_goal", reason: "deadline" };
       case "continuation_budget_exhausted": return { kind: "review_goal", reason: "global_budget" };
       case "monetary_budget_exhausted":
+      case "monetary_callback_not_supported":
       case "monetary_authorization_revoked":
       case "monetary_authorization_expired":
       case "monetary_authorization_stale":
@@ -12594,10 +12595,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_parent_local_decision");
       if (store.countContinuationCalls(config!.rootTaskId) >= config!.policy.maxCalls) return current.fail("parent_local_budget_exhausted");
-      const monetaryRes = this.reserveMonetaryContinuationCallTx(
-        config!.rootTaskId, job.parentTaskId, "goal_parent_decision", trigger.triggerId, job.parentInputVersion, this.nowIso(),
-      );
-      if (monetaryRes.blocked) return current.fail(monetaryRes.blocked);
+      if (this.hasMonetaryBudget(config!.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: job.parentTaskId, rootTaskId: config!.rootTaskId,
@@ -12863,10 +12861,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_parent_native_verdict");
       if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) return current.fail("parent_native_budget_exhausted");
-      const monetaryRes = this.reserveMonetaryContinuationCallTx(
-        config.rootTaskId, record.sourceParentTaskId, "goal_parent_native_review", trigger.triggerId, record.sourceParentInputVersion, this.nowIso(),
-      );
-      if (monetaryRes.blocked) return current.fail(monetaryRes.blocked);
+      if (this.hasMonetaryBudget(config.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: record.sourceParentTaskId, rootTaskId: config.rootTaskId,
@@ -13074,10 +13069,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_root_native_decision");
       if (calls.countContinuationCalls(job.rootTaskId) >= config.policy.maxCalls) return current.fail("root_native_budget_exhausted");
-      const monetaryRes = this.reserveMonetaryContinuationCallTx(
-        job.rootTaskId, job.rootTaskId, "goal_root_native_decision", trigger.triggerId, job.rootInputVersion, this.nowIso(),
-      );
-      if (monetaryRes.blocked) return current.fail(monetaryRes.blocked);
+      if (this.hasMonetaryBudget(job.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       calls.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: job.rootTaskId, rootTaskId: job.rootTaskId, inputVersion: job.rootInputVersion,
@@ -13205,10 +13197,7 @@ export class RouterService {
       if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) {
         return current.fail("continuation_budget_exhausted");
       }
-      const monetaryRes = this.reserveMonetaryContinuationCallTx(
-        config.rootTaskId, goalCase.taskId, "goal_arbitration", trigger.triggerId, goalCase.inputVersion, this.nowIso(),
-      );
-      if (monetaryRes.blocked) return current.fail(monetaryRes.blocked);
+      if (this.hasMonetaryBudget(config.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: goalCase.taskId, rootTaskId: config.rootTaskId,
@@ -14140,6 +14129,36 @@ export class RouterService {
     return this.childSlotChain(taskId).at(-1)?.parentTaskId ?? taskId;
   }
 
+  private hasMonetaryBudget(rootTaskId: string): boolean {
+    return !!this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
+  }
+
+  private assertMonetaryBudgetOperator(actorId: string, rootTaskId?: string): void {
+    if (!this.store.monetaryBudget || !this.monetaryBudgetOperator || actorId !== this.monetaryBudgetOperator) {
+      throw new RouterAuthError("monetary budget operator unavailable");
+    }
+    if (!rootTaskId) return;
+    const auth = this.store.monetaryBudget.getLatestAuthorization(rootTaskId);
+    if (auth && actorId === auth.meteringPrincipalId) {
+      throw new RouterAuthError("monetary budget operator must be distinct from monetary metering principal");
+    }
+    const rootTask = this.store.getTask(rootTaskId);
+    const plugin = rootTask ? this.plugins.getWorkPlugin(rootTask.pluginName) : undefined;
+    const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
+    const distinctPrincipals = [
+      verifierPrincipal?.principalId,
+      ownerBinding?.principalId,
+      ownerBinding?.arbitration?.principalId,
+      ownerBinding?.parentDecision?.principalId,
+      ownerBinding?.rootDecisionNotice?.principalId,
+      ownerBinding?.parentNativeReview?.principalId,
+    ].filter((id): id is string => typeof id === "string");
+    if (distinctPrincipals.includes(actorId)) {
+      throw new RouterAuthError("monetary budget operator must be distinct from verifier and goal-owner principals");
+    }
+  }
+
   private assertDistinctMonetaryMeterPrincipal(
     rootTaskId: string,
     pluginName: string,
@@ -14148,6 +14167,9 @@ export class RouterService {
   ): void {
     if (this.allowedWorkers.has(meterPrincipalId)) {
       throw new ErrorCtor("monetary metering principal cannot be an allowed worker");
+    }
+    if (this.monetaryBudgetOperator && meterPrincipalId === this.monetaryBudgetOperator) {
+      throw new ErrorCtor("monetary metering principal must be distinct from monetary budget operator");
     }
     const plugin = this.plugins.getWorkPlugin(pluginName);
     const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
@@ -14162,6 +14184,9 @@ export class RouterService {
     ].filter((id): id is string => typeof id === "string");
     if (distinctPrincipals.includes(meterPrincipalId)) {
       throw new ErrorCtor("monetary metering principal must be distinct from verifier and goal-owner principals");
+    }
+    if (this.monetaryBudgetOperator && distinctPrincipals.includes(this.monetaryBudgetOperator)) {
+      throw new ErrorCtor("monetary budget operator must be distinct from verifier and goal-owner principals");
     }
   }
 
@@ -14513,7 +14538,7 @@ export class RouterService {
           ) {
             store.markReservationReconcilePending(res.reservationId, `attempt_${att.status.toLowerCase()}`, now);
           }
-        } else if (res.operationKind !== "external_operation" && this.store.continuation) {
+        } else if (res.operationKind === "continuation_call" && this.store.continuation) {
           const call = this.store.continuation.getContinuationCall(res.operationId);
           if (call && (call.state === "returned" || call.state === "rejected" || call.state === "reconcile_pending")) {
             store.markReservationReconcilePending(res.reservationId, `continuation_${call.state}`, now);
@@ -14599,6 +14624,7 @@ export class RouterService {
     rawReq: MonetaryAuthorizationReviseRequest,
     actorId: string,
   ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
     const req = MonetaryAuthorizationReviseRequestSchema.parse(rawReq);
     const store = this.requireMonetaryBudgetStore();
     const requestSha256 = monetarySha256(req);
@@ -14618,6 +14644,9 @@ export class RouterService {
       }
       const rootTask = this.store.getTask(rootTaskId);
       if (!rootTask) throw new RouterNotFoundError(`task '${rootTaskId}' not found`);
+      if (rootTask.status === "COMPLETED" || rootTask.status === "CANCELLED") {
+        throw new RouterConflictError(`cannot revise monetary authorization for terminal task '${rootTaskId}'`);
+      }
       const latest = store.getLatestAuthorization(rootTaskId);
       if (!latest) throw new RouterNotFoundError(`monetary budget not found for task '${rootTaskId}'`);
       if (latest.version !== req.expectedVersion) {
@@ -14716,6 +14745,7 @@ export class RouterService {
     rawReq: MonetaryAuthorizationRevokeRequest,
     actorId: string,
   ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
     const req = MonetaryAuthorizationRevokeRequestSchema.parse(rawReq);
     const store = this.requireMonetaryBudgetStore();
     const requestSha256 = monetarySha256(req);
@@ -14761,90 +14791,6 @@ export class RouterService {
     });
   }
 
-  reserveMonetarySpend(
-    rootTaskId: string,
-    rawReq: MonetaryReserveRequest,
-    _actorId: string,
-  ) {
-    const req = MonetaryReserveRequestSchema.parse(rawReq);
-    const store = this.requireMonetaryBudgetStore();
-    const requestSha256 = monetarySha256(req);
-    const now = this.nowIso();
-
-    return store.transaction(() => {
-      const existing = store.getReservationByOperation(rootTaskId, "external_operation", req.operationId);
-      if (existing) {
-        if (existing.requestSha256 !== requestSha256) {
-          throw new RouterConflictError("monetary reservation operationId reused with conflicting request");
-        }
-        return {
-          idempotent: true,
-          reservation: toMonetaryReservationReceipt(existing),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        };
-      }
-      const auth = store.getLatestAuthorization(rootTaskId);
-      if (!auth) throw new RouterNotFoundError(`monetary budget not found for task '${rootTaskId}'`);
-      if (req.expectedAuthorizationVersion !== undefined && req.expectedAuthorizationVersion !== auth.version) {
-        throw new RouterConflictError("monetary_authorization_stale: authorization version mismatch");
-      }
-      if (req.authorizationId !== undefined && req.authorizationId !== auth.authorizationId) {
-        throw new RouterConflictError("monetary_authorization_stale: authorizationId mismatch");
-      }
-      const task = this.store.getTask(req.taskId);
-      if (!task || this.monetaryRootTaskId(task.taskId) !== rootTaskId) {
-        throw new RouterNotFoundError(`task '${req.taskId}' does not belong to root '${rootTaskId}'`);
-      }
-      const nowMs = this.monetaryNow(rootTaskId, true);
-      const blockers = this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs);
-      if (blockers.length > 0) {
-        throw new RouterConflictError(blockers[0]);
-      }
-      if (req.costUnit !== auth.costUnit) {
-        throw new RouterConflictError("monetary_currency_mismatch");
-      }
-      const reservations = store.listReservations(rootTaskId);
-      const headroom = this.monetaryUnblockedHeadroom(reservations, auth.capAmount);
-      if (headroom < req.maxAmount) {
-        throw new RouterConflictError("monetary_budget_exhausted");
-      }
-      const reservationId = newId("mres");
-      const record: MonetaryReservationRecord = {
-        reservationId,
-        rootTaskId,
-        taskId: req.taskId,
-        operationKind: "external_operation",
-        operationId: req.operationId,
-        requestSha256,
-        inputVersion: req.inputVersion ?? task.inputVersion,
-        authorizationId: auth.authorizationId,
-        authorizationVersion: auth.version,
-        costUnit: auth.costUnit,
-        reservedAmount: req.maxAmount,
-        status: "reserved",
-        exposed: true,
-        reservedAt: now,
-        expiresAt: auth.expiresAt,
-        actualAmount: null,
-        overrunAmount: null,
-        providerReceiptId: null,
-        receiptSha256: null,
-        meteredAt: null,
-        settledAt: null,
-        lateAfterExpiry: false,
-        lateAfterRevocation: false,
-        pendingReason: null,
-        updatedAt: now,
-      };
-      store.insertReservation(record);
-      return {
-        idempotent: false,
-        reservation: toMonetaryReservationReceipt(record),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-      };
-    });
-  }
-
   private finalizeMonetarySettlementTx(
     rootTaskId: string,
     reservationId: string,
@@ -14872,7 +14818,17 @@ export class RouterService {
       detail: string,
       providerReceiptId: string | null,
       receiptSha256: string | null,
+      incoming?: { actualAmount: number; costUnit: string; meteredAt: string },
     ) => {
+      const existing = store.listConflicts(rootTaskId).find(
+        (c) =>
+          c.reservationId === res.reservationId &&
+          c.kind === kind &&
+          (receiptSha256 !== null ? c.receiptSha256 === receiptSha256 : c.receiptSha256 === null && c.detail === detail),
+      );
+      if (existing) {
+        return toMonetaryConflictSummary(existing);
+      }
       const conflict: MonetaryConflictRecord = {
         conflictId: newId("mconf"),
         rootTaskId,
@@ -14880,6 +14836,9 @@ export class RouterService {
         kind,
         providerReceiptId,
         receiptSha256,
+        incomingAmount: incoming?.actualAmount ?? null,
+        incomingCostUnit: incoming?.costUnit ?? null,
+        incomingMeteredAt: incoming?.meteredAt ?? null,
         detail,
         recordedAt: now,
         resolved: false,
@@ -14923,6 +14882,12 @@ export class RouterService {
       meteredAt: verification.meteredAt,
     });
 
+    const incomingEvidence = {
+      actualAmount: verification.actualAmount,
+      costUnit: verification.costUnit,
+      meteredAt: verification.meteredAt,
+    };
+
     if ((requestCostUnit && requestCostUnit !== res.costUnit) || verification.costUnit !== res.costUnit) {
       if (res.status === "reserved") {
         store.markReservationReconcilePending(res.reservationId, "monetary_currency_mismatch", now);
@@ -14932,6 +14897,7 @@ export class RouterService {
         `expected ${res.costUnit}, received ${verification.costUnit}`,
         verification.providerReceiptId,
         receiptSha256,
+        incomingEvidence,
       );
       const updated = store.getReservation(res.reservationId)!;
       return {
@@ -14949,6 +14915,7 @@ export class RouterService {
         "usage receipt reported for unexposed cancelled reservation",
         verification.providerReceiptId,
         receiptSha256,
+        incomingEvidence,
       );
       return {
         outcome: "conflict",
@@ -14973,6 +14940,7 @@ export class RouterService {
         `conflicting receipt for already settled reservation (original=${res.actualAmount}, incoming=${verification.actualAmount})`,
         verification.providerReceiptId,
         receiptSha256,
+        incomingEvidence,
       );
       return {
         outcome: "conflict",
@@ -14991,6 +14959,7 @@ export class RouterService {
         `providerReceiptId '${verification.providerReceiptId}' already settled reservation '${otherSettled.reservationId}'`,
         verification.providerReceiptId,
         receiptSha256,
+        incomingEvidence,
       );
       const updated = store.getReservation(res.reservationId)!;
       return {
@@ -15024,6 +14993,7 @@ export class RouterService {
         `provider overrun: actual ${verification.actualAmount} exceeded reservation ${res.reservedAmount} by ${overrunAmount}`,
         verification.providerReceiptId,
         receiptSha256,
+        incomingEvidence,
       );
     }
 
@@ -15041,8 +15011,9 @@ export class RouterService {
   async settleMonetaryReservation(
     rootTaskId: string,
     rawReq: MonetarySettlementRequest,
-    _actorId: string,
+    actorId: string,
   ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
     const req = MonetarySettlementRequestSchema.parse(rawReq);
     const store = this.requireMonetaryBudgetStore();
     const now = this.nowIso();
@@ -15068,7 +15039,7 @@ export class RouterService {
         if (res.status === "reserved") {
           store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", now);
         }
-        throw new RouterConflictError("monetary_meter_missing: trusted metering adapter unavailable");
+        return { error: "monetary_meter_missing: trusted metering adapter unavailable" as const };
       }
       const ctx: MonetaryUsageVerificationContext = Object.freeze({
         rootTaskId: res.rootTaskId,
@@ -15085,6 +15056,10 @@ export class RouterService {
       });
       return { res, auth, meter, ctx };
     });
+
+    if ("error" in pre) {
+      throw new RouterConflictError(pre.error!);
+    }
 
     const controller = new AbortController();
     const timeoutMs = Math.min(30_000, this.decisionTimeoutMs);
@@ -15141,7 +15116,7 @@ export class RouterService {
         if (res.status === "reserved") {
           store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", this.nowIso());
         }
-        throw new RouterConflictError("monetary_meter_missing: trusted metering adapter changed during verification");
+        return { error: "monetary_meter_missing: trusted metering adapter changed during verification" as const };
       }
       return this.finalizeMonetarySettlementTx(
         rootTaskId,
@@ -15151,6 +15126,10 @@ export class RouterService {
         this.nowIso(),
       );
     });
+
+    if ("error" in outcome) {
+      throw new RouterConflictError(outcome.error!);
+    }
 
     if (outcome.schedule) {
       this.schedulePendingTasks();
@@ -15162,8 +15141,9 @@ export class RouterService {
   async reconcileMonetaryReservation(
     rootTaskId: string,
     reservationId: string,
-    _actorId: string,
+    actorId: string,
   ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
     const store = this.requireMonetaryBudgetStore();
     const now = this.nowIso();
 
@@ -15179,7 +15159,10 @@ export class RouterService {
         meter.principal.principalId !== auth.meteringPrincipalId ||
         meter.principal.revision !== auth.meteringRevision
       ) {
-        throw new RouterConflictError("monetary_meter_missing: trusted metering adapter unavailable");
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", now);
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter unavailable" as const };
       }
       if (!meter.read) {
         throw new RouterConflictError("monetary metering adapter does not support readUsageReceipt");
@@ -15199,6 +15182,10 @@ export class RouterService {
       });
       return { res, auth, meter, read: meter.read, ctx };
     });
+
+    if ("error" in pre) {
+      throw new RouterConflictError(pre.error!);
+    }
 
     const controller = new AbortController();
     const timeoutMs = Math.min(30_000, this.decisionTimeoutMs);
@@ -15236,7 +15223,11 @@ export class RouterService {
         currentMeter.principal.principalId !== pre.auth.meteringPrincipalId ||
         currentMeter.principal.revision !== pre.auth.meteringRevision
       ) {
-        throw new RouterConflictError("monetary_meter_missing: trusted metering adapter changed during reconciliation");
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", this.nowIso());
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter changed during reconciliation" as const };
       }
       return this.finalizeMonetarySettlementTx(
         rootTaskId,
@@ -15246,6 +15237,10 @@ export class RouterService {
         this.nowIso(),
       );
     });
+
+    if ("error" in outcome) {
+      throw new RouterConflictError(outcome.error!);
+    }
 
     if (outcome.schedule) {
       this.schedulePendingTasks();

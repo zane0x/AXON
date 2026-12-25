@@ -678,6 +678,9 @@ CREATE TABLE IF NOT EXISTS monetary_conflicts (
   kind TEXT NOT NULL,
   provider_receipt_id TEXT,
   receipt_sha256 TEXT,
+  incoming_amount INTEGER,
+  incoming_cost_unit TEXT,
+  incoming_metered_at TEXT,
   detail TEXT NOT NULL,
   recorded_at TEXT NOT NULL,
   resolved INTEGER NOT NULL DEFAULT 0
@@ -2674,8 +2677,9 @@ export class SqliteStore implements Store {
         .prepare(
           `INSERT INTO monetary_conflicts (
             conflict_id, root_task_id, reservation_id, kind, provider_receipt_id,
-            receipt_sha256, detail, recorded_at, resolved
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            receipt_sha256, incoming_amount, incoming_cost_unit, incoming_metered_at,
+            detail, recorded_at, resolved
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           record.conflictId,
@@ -2684,6 +2688,9 @@ export class SqliteStore implements Store {
           record.kind,
           record.providerReceiptId,
           record.receiptSha256,
+          record.incomingAmount,
+          record.incomingCostUnit,
+          record.incomingMeteredAt,
           record.detail,
           record.recordedAt,
           record.resolved ? 1 : 0,
@@ -3055,6 +3062,9 @@ function mapMonetaryConflict(row: Record<string, unknown>): MonetaryConflictReco
     kind: String(row.kind) as MonetaryConflictRecord["kind"],
     providerReceiptId: row.provider_receipt_id == null ? null : String(row.provider_receipt_id),
     receiptSha256: row.receipt_sha256 == null ? null : String(row.receipt_sha256),
+    incomingAmount: row.incoming_amount == null ? null : Number(row.incoming_amount),
+    incomingCostUnit: row.incoming_cost_unit == null ? null : String(row.incoming_cost_unit),
+    incomingMeteredAt: row.incoming_metered_at == null ? null : String(row.incoming_metered_at),
     detail: String(row.detail),
     recordedAt: String(row.recorded_at),
     resolved: Number(row.resolved) !== 0,

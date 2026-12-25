@@ -381,6 +381,10 @@ export interface MonetaryConflictSummary {
   readonly reservationId: string;
   readonly kind: "overrun" | "conflicting_receipt" | "currency_mismatch" | "duplicate_receipt";
   readonly providerReceiptId?: string;
+  /** Structured verified incoming receipt evidence (non-spend-authorizing record for reconciliation). */
+  readonly incomingAmount?: number;
+  readonly incomingCostUnit?: string;
+  readonly incomingMeteredAt?: string;
   readonly detail: string;
   readonly recordedAt: string;
   readonly resolved: boolean;

@@ -153,11 +153,6 @@ export type TaskMonetaryBudgetConfig = z.infer<typeof TaskMonetaryBudgetConfigSc
 export const MonetaryOperationKindSchema = z.enum([
   "worker_attempt",
   "continuation_call",
-  "goal_arbitration",
-  "goal_parent_decision",
-  "goal_parent_native_review",
-  "goal_root_native_decision",
-  "external_operation",
 ]);
 export type MonetaryOperationKind = z.infer<typeof MonetaryOperationKindSchema>;
 
@@ -209,20 +204,6 @@ export const MonetaryAuthorizationRevokeRequestSchema = z
 export type MonetaryAuthorizationRevokeRequest = z.infer<
   typeof MonetaryAuthorizationRevokeRequestSchema
 >;
-
-export const MonetaryReserveRequestSchema = z
-  .object({
-    operationId: MonetaryIdentifierSchema,
-    taskId: MonetaryIdentifierSchema,
-    expectedAuthorizationVersion: z.number().int().positive().safe().optional(),
-    authorizationId: MonetaryIdentifierSchema.optional(),
-    costUnit: MonetaryCostUnitSchema,
-    maxAmount: MonetaryPositiveAmountSchema,
-    providerEnforceableCap: z.literal(true),
-    inputVersion: z.number().int().positive().safe().optional(),
-  })
-  .strict();
-export type MonetaryReserveRequest = z.infer<typeof MonetaryReserveRequestSchema>;
 
 export const MonetarySettlementRequestSchema = z
   .object({

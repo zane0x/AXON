@@ -5,6 +5,18 @@ versioned, revocable authorizations, atomic operation-bound reservations, and
 trusted receipt-based settlement. Existing Goals without `TaskPlan.monetaryBudget`
 retain their current behavior unchanged.
 
+This first defensive slice covers **only Router-managed operations that
+forward an operation-bound reservation directly**:
+- `worker_attempt` (via `TaskPacket.monetaryReservation`)
+- `continuation_call` (via `ContinuationExecutorInput.monetaryBudget`, including
+  ordinary continuation and `goalOwner` review cases routed through `evaluateContinuation`)
+
+Explicit caller-minted `external_operation` reservations and Goal Owner
+sub-callbacks without accounting input contracts (`goal_arbitration`,
+`goal_parent_decision`, `goal_parent_native_review`, `goal_root_native_decision`)
+are **explicitly deferred**. On monetary-budgeted Goals, those 4 sub-callbacks
+fail closed with `monetary_callback_not_supported` before invoking the callback.
+
 ## Design principles
 
 - **Frozen goal vs. mutable authorization**: the admitted Task's title, goal,
@@ -13,32 +25,41 @@ retain their current behavior unchanged.
   append-only sequence of versioned `monetary_authorizations` records bound to
   those digests, `principalId`, `costUnit`, `capAmount` (integer minor units),
   RFC 3339 `expiresAt`, and a host-pinned trusted `MonetaryMeteringAdapter`.
-  Revising an authorization never rewrites the goal or resets accumulated usage.
-- **No implicit zero cost**: once a reservation may have been exposed (including
-  worker attempts, continuation calls, and explicit external operations), missing,
+  Revising an authorization never rewrites the goal, never applies to a terminal
+  (`COMPLETED`/`CANCELLED`) task, and never resets accumulated usage.
+- **No implicit zero cost**: once a reservation may have been exposed, missing,
   failed, cancelled, disconnected, or indeterminate outcomes stay outstanding as
   `reconcile_pending` until settled by a trusted metering receipt. Only a
   proven unexposed worker reservation (`exposed === false`) may be retired as
   `cancelled_unexposed`.
 - **Atomic shared envelope**: SQLite `BEGIN IMMEDIATE` transactions serialize
-  competing child starts, explicit external-operation reservations, and
-  continuation / Goal Owner calls against the same root envelope. Two concurrent
-  60-unit reservations against a 100-unit cap admit at most one.
-- **Conflicts fail closed**: any provider overrun, currency mismatch, duplicate
-  `providerReceiptId` across reservations, or conflicting receipt on an already
-  settled reservation records an unresolved conflict and blocks all further
-  spending while preserving the real charge on record.
+  competing child starts and continuation calls against the same root envelope.
+  Two concurrent 60-unit children against a 100-unit cap admit at most one.
+- **Conflicts fail closed with structured evidence**: any provider overrun,
+  trusted-meter currency mismatch, duplicate `providerReceiptId` across
+  reservations, or conflicting receipt (including for an already settled or
+  `cancelled_unexposed` reservation) records an immutable, non-spend-authorizing
+  conflict with structured `incomingAmount`, `incomingCostUnit`, and
+  `incomingMeteredAt`, deduplicates exact conflict replays, keeps `actualAmount`
+  strictly same-unit, and blocks all further spending while preserving real
+  charges on record.
+- **Defense-in-depth operator binding**: `RouterService` requires the exact
+  configured `monetaryBudgetOperator` ID (distinct from allowed Workers,
+  `capabilityGrantOperator`, the verifier, the metering adapter, and Goal Owner
+  principals) inside `reviseMonetaryAuthorization`, `revokeMonetaryAuthorization`,
+  `settleMonetaryReservation`, and `reconcileMonetaryReservation`.
 - **No provider pricing or automatic approvals**: AXON enforces integer minor
   unit arithmetic and exact `costUnit` equality. It does not price models,
-  convert currencies, or bypass existing approvals, revocations, independent
-  verification, `maxCalls`, `maxStarts`, `maxReworks`, or strategy stall limits.
+  convert currencies, purchase external services, or bypass existing approvals,
+  revocations, independent verification, `maxCalls`, `maxStarts`, `maxReworks`,
+  or strategy stall limits.
 
 ## Host registration
 
 Register a `MonetaryMeteringAdapter` via `PluginRegistry.use(plugin, { goalPrincipal })`
-using a host principal distinct from allowed Worker IDs, the verifier, the Goal
-Owner, arbiter, parent-decision handler, parent-native verifier, and protected
-decision notifier:
+using a host principal distinct from allowed Worker IDs, the monetary budget
+operator, the verifier, the Goal Owner, arbiter, parent-decision handler,
+parent-native verifier, and protected decision notifier:
 
 ```ts
 ctx.registerMonetaryMeteringAdapter?.({
@@ -62,7 +83,9 @@ ctx.registerMonetaryMeteringAdapter?.({
 
 Legacy plugin loads (without an explicit host `goalPrincipal`) cannot register
 a metering adapter. If the adapter is missing on restart or its host revision
-changes, new spending and settlements fail closed (`monetary_meter_missing`).
+changes, new spending fails closed (`monetary_meter_missing`), and attempting to
+settle a `reserved` operation durably commits `reconcile_pending` **before**
+throwing `RouterConflictError`.
 
 ## Enabling on a Goal
 
@@ -91,12 +114,12 @@ monetaryBudget: {
 - If `defaultAttemptMaxSpend` is omitted, every leaf child must declare
   `monetaryMaxSpend`.
 - Currency mismatches reject child plan admission, authorization revisions,
-  explicit reservations, and settlements.
+  and request-level settlements (`409` without poisoning the envelope). A
+  **trusted meter** returning verified usage with a mismatched `costUnit` records
+  a durable `currency_mismatch` conflict and blocks further spending without
+  mixing currencies into `actualAmount`.
 - When `continuation` is enabled on a budgeted Goal, `continuationCallMaxSpend`
-  is required. Every continuation and Goal Owner callback call (`continuation_call`,
-  `goal_arbitration`, `goal_parent_decision`, `goal_parent_native_review`,
-  `goal_root_native_decision`) reserves against the same parent envelope before
-  execution.
+  is required (including across revisions).
 - Workers accepting attempts under a budgeted Goal must declare both
   `capabilities.supportsMonetaryCaps: true` and `capabilities.supportsQuery: true`.
   The Worker SDK rejects missing, mismatched, zero-cap, or expired
@@ -133,7 +156,6 @@ budget bearer token:
 | `GET /api/v1/monetary-budget/tasks/:rootTaskId` | Inspect summary, authorizations, reservations, and conflicts | `200`, `404` |
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/authorizations` | Revise authorization (CAS `expectedVersion`, idempotent `idempotencyKey`, same `costUnit`, preserves usage) | `201`, `200` (idempotent), `400`, `404`, `409` |
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/authorizations/revoke` | Revoke active authorization (append-only, retires unexposed reservations, retains exposed/settled history) | `200`, `400`, `404`, `409` |
-| `POST /api/v1/monetary-budget/tasks/:rootTaskId/reservations` | Atomically reserve spend for an external operation (requires `providerEnforceableCap: true`, idempotent per `operationId`) | `201`, `200` (idempotent), `400`, `404`, `409` |
 | `GET /api/v1/monetary-budget/tasks/:rootTaskId/reservations/:reservationId` | Read immutable reservation receipt and current settlement state | `200`, `404` |
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/settlements` | Verify and settle a usage receipt (`settled`, `settled_overrun`, `duplicate`, `indeterminate`, or `conflict`) | `200`, `202` (indeterminate), `400`, `404`, `409` (conflict) |
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/reservations/:reservationId/reconcile` | Poll trusted adapter `readUsageReceipt` to reconcile an outstanding reservation | `200`, `202` (indeterminate), `404`, `409` (conflict) |
@@ -148,14 +170,13 @@ has an active or historical monetary authorization.
   `lateAfterRevocation: true`; they never reopen spending authority.
 - **Provider overruns**: when `actualAmount > reservedAmount`, the full real
   charge is persisted, `overrunAmount` is recorded, and an unresolved `overrun`
-  conflict blocks all further spending.
-- **Enforceability boundary**: AXON enforces reservation accounting inside the
-  Router's SQLite database and passes operation-bound caps in `TaskPacket`.
-  The external provider and adapter remain responsible for enforcing the cap at
-  execution time, ensuring idempotency per `operationId`, and reporting honest
-  usage receipts.
-- **Manual conflict resolution**: this first slice intentionally provides no
-  automatic conflict-clearing endpoint; unresolved conflicts require operator
-  intervention outside automatic execution.
+  conflict (with structured incoming evidence) blocks all further spending.
+- **Explicit deferred scope**: caller-minted `external_operation` reservations,
+  Goal Owner sub-callbacks without accounting input contracts (`goal_arbitration`,
+  `goal_parent_decision`, `goal_parent_native_review`, `goal_root_native_decision`),
+  external provider-side cap enforcement and payment integrations, automatic
+  conflict clearing, currency conversion, provider-specific pricing rules, and
+  per-Worker cryptographic authentication beyond existing trusted host boundaries.
 - **Clock monotonicity**: a persisted `monetary_budget_clocks` high-water mark
-  prevents wall-clock rollback from reviving an observed expiry.
+  and in-process monotonic projection prevent wall-clock rollback from reviving
+  an observed expiry.

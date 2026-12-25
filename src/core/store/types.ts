@@ -702,6 +702,9 @@ export interface MonetaryConflictRecord {
   kind: "overrun" | "conflicting_receipt" | "currency_mismatch" | "duplicate_receipt";
   providerReceiptId: string | null;
   receiptSha256: string | null;
+  incomingAmount: number | null;
+  incomingCostUnit: string | null;
+  incomingMeteredAt: string | null;
   detail: string;
   recordedAt: string;
   resolved: boolean;
