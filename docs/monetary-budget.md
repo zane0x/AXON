@@ -27,16 +27,24 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   RFC 3339 `expiresAt`, and a host-pinned trusted `MonetaryMeteringAdapter`.
   Revising an authorization never rewrites the goal, never applies to a terminal
   (`COMPLETED`/`CANCELLED`) task, and never resets accumulated usage.
-- **No implicit zero cost & settlement finality**: trusted verified usage
-  receipts require an explicit `final: boolean` field. A provisional receipt
-  (`final: false`) is stored as non-releasing evidence (`provisionalAmount`,
+- **No implicit zero cost, cumulative nondecreasing usage & settlement finality**:
+  trusted verified usage receipts require an explicit `final: boolean` field
+  bound into `receiptSha256`. Verified usage is modeled as **cumulative
+  nondecreasing actual consumption** in this slice (no implicit refund or
+  negative-adjustment accounting). A provisional receipt (`final: false`) is
+  stored as durable high-water non-releasing evidence (`provisionalAmount`,
   `provisionalReceiptId`, `provisionalMeteredAt`, HTTP `202`) and keeps the
   full reservation outstanding (immediately raising an `overrun` conflict if
-  `actualAmount > reservedAmount`). A `final: true` receipt is **rejected as a
-  non-releasing conflict** while the exact `worker_attempt` is still live
-  (`DISPATCHING`, `RUNNING`, `WAITING_INPUT`, `CANCEL_REQUESTED`) or the
-  `continuation_call` is still `reserved` (in flight). Unknown/reconcile
-  outcomes (`UNKNOWN`, `NEEDS_RECONCILE`, `reconcile_pending`) remain
+  `actualAmount > reservedAmount`). Exact duplicate provisional replays are
+  idempotent; conflicting provisional receipts sharing a `providerReceiptId`,
+  lower/regressive provisional amounts, and `final: true` amounts lower than
+  previously verified provisional usage are **rejected as immutable
+  `conflicting_receipt` conflicts without overwriting high-water evidence or
+  releasing headroom**. Final settlement checks an explicit allowlist of
+  settleable states (`worker_attempt`: `COMPLETED`, `FAILED`, `CANCELLED`,
+  `UNKNOWN`, `NEEDS_RECONCILE`; `continuation_call`: `returned`,
+  `reconcile_pending`, `rejected`) so live or future unknown statuses fail
+  closed as non-releasing conflicts. Unknown/reconcile outcomes remain
   outstanding until a trusted `final: true` receipt closes them. Only a
   proven unexposed worker reservation (`exposed === false`) may be retired as
   `cancelled_unexposed`; any receipt reported for an unexposed worker
@@ -52,15 +60,23 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   `incomingMeteredAt`, deduplicates exact conflict replays, keeps `actualAmount`
   strictly same-unit, and blocks all further spending while preserving real
   charges on record.
-- **Defense-in-depth operator binding**: `RouterService` requires the exact
-  configured `monetaryBudgetOperator` ID (distinct from allowed Workers,
-  `capabilityGrantOperator`, the verifier, both the latest and **pinned
-  historical** metering adapter principals on settlement/reconciliation, and
-  Goal Owner principals) inside `reviseMonetaryAuthorization`,
-  `revokeMonetaryAuthorization`, `settleMonetaryReservation`, and
-  `reconcileMonetaryReservation`. A missing pinned historical authorization
-  fails closed (`monetary_authorization_missing`) rather than falling back to
-  the latest version.
+- **Defense-in-depth operator binding & runtime role-separation rechecks**:
+  `RouterService` requires the exact configured `monetaryBudgetOperator` ID
+  (distinct from allowed Workers, `capabilityGrantOperator`, the verifier, both
+  the latest and **pinned historical** metering adapter principals on
+  settlement/reconciliation, and Goal Owner principals) inside
+  `reviseMonetaryAuthorization`, `revokeMonetaryAuthorization`,
+  `settleMonetaryReservation`, and `reconcileMonetaryReservation`. Role
+  separation against the pinned meter principal and required trusted verifier
+  principal is also **rechecked at runtime** during admission
+  (`monetaryEnvelopeBlockers`) and before/after settlement and reconciliation
+  adapter calls, so host restarts or configuration drift (e.g., a meter
+  principal becoming an allowed Worker or overlapping a verifier/owner, or a
+  missing trusted verifier principal) fail closed with
+  `monetary_role_separation_violated` while preserving full outstanding usage.
+  A missing pinned historical authorization fails closed
+  (`monetary_authorization_missing`) rather than falling back to the latest
+  version.
 - **No provider pricing or automatic approvals**: AXON enforces integer minor
   unit arithmetic and exact `costUnit` equality. It does not price models,
   convert currencies, purchase external services, or bypass existing approvals,
@@ -78,15 +94,10 @@ parent-native verifier, and protected decision notifier:
 ctx.registerMonetaryMeteringAdapter?.({
   name: "trusted-meter",
   async verifyUsageReceipt(ctx, receipt, signal) {
-    // Independently verify providerReceiptId, costUnit, and actual minor-unit cost.
-    return {
-      status: "verified",
-      actualAmount: 30,
-      costUnit: ctx.costUnit,
-      providerReceiptId: receipt.providerReceiptId,
-      meteredAt: new Date().toISOString(),
-      final: true,
-    };
+    // Fail-closed placeholder: NEVER return hardcoded verified amounts.
+    // Independently verify providerReceiptId, costUnit, cumulative nondecreasing
+    // actualAmount, and explicit final: boolean against your trusted billing source.
+    return { status: "indeterminate", reason: "implement_provider_receipt_verification" };
   },
   async readUsageReceipt(ctx, signal) {
     // Optional reconciliation lookup for indeterminate / lost-receipt operations.

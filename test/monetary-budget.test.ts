@@ -8,11 +8,12 @@ import {
   RouterService,
   SqliteStore,
 } from "../src/core/index.js";
-import type {
-  AttemptAssignMessage,
-  MonetaryUsageReceiptInput,
-  MonetaryUsageVerificationResult,
-  WorkerCapabilities,
+import {
+  monetarySha256,
+  type AttemptAssignMessage,
+  type MonetaryUsageReceiptInput,
+  type MonetaryUsageVerificationResult,
+  type WorkerCapabilities,
 } from "../src/protocol/index.js";
 import {
   definePlugin,
@@ -67,6 +68,8 @@ interface FixtureOptions {
   maxStarts?: number;
   meterRevision?: string;
   registerMeter?: boolean;
+  allowedWorkers?: string[];
+  verifierPrincipal?: { principalId: string; revision: string } | null;
   verifyReceipt?: (
     ctx: MonetaryUsageVerificationContext,
     receipt: MonetaryUsageReceiptInput,
@@ -199,13 +202,15 @@ async function createEnv(dbPath: string, opts: FixtureOptions = {}) {
         }
       },
     }),
-    { goalPrincipal: { principalId: "verifier-admin", revision: "verifier-v1" } },
+    opts.verifierPrincipal === null
+      ? undefined
+      : { goalPrincipal: opts.verifierPrincipal ?? { principalId: "verifier-admin", revision: "verifier-v1" } },
   );
 
   const router = new RouterService({
     store,
     plugins,
-    allowedWorkers: ["w1", "w2"],
+    allowedWorkers: opts.allowedWorkers ?? ["w1", "w2"],
     now: () => new Date(clock.wall),
     continuationMonotonicNow: () => clock.mono,
     decisionTimeoutMs: 5_000,
@@ -1755,6 +1760,409 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         await env2.close();
         tmp2.cleanup();
       }
+    } finally {
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces cumulative nondecreasing verified usage across restart and binds finality in receiptSha256", async () => {
+    const children: ChildTaskSpec[] = [
+      {
+        key: "child-1",
+        title: "C1",
+        goal: "C1",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 60 },
+      },
+      {
+        key: "child-2",
+        title: "C2",
+        goal: "C2",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 60 },
+      },
+    ];
+    const makeVerifier = (state: { final: boolean; meteredAt: string }) => (_ctx: MonetaryUsageVerificationContext, receipt: MonetaryUsageReceiptInput) => ({
+      status: "verified" as const,
+      actualAmount: receipt.reportedAmount ?? 0,
+      costUnit: receipt.costUnit,
+      providerReceiptId: receipt.providerReceiptId,
+      meteredAt: state.meteredAt,
+      final: state.final,
+    });
+
+    // Sub-case A: provisional 50 -> exact replay 50 -> regressive provisional 5 -> restart retains 50
+    const tmpA = createTempDbPath();
+    const stateA = { final: false, meteredAt: new Date(ORIGIN + 1_000).toISOString() };
+    let envA = await createEnv(tmpA.dbPath, { children, verifyReceipt: makeVerifier(stateA) });
+    try {
+      const rootA = await envA.admit("evt-mono-a");
+      const [firstA] = await envA.sync("w1");
+      const resA = firstA.packet.monetaryReservation!.reservationId;
+      await envA.router.handleWorkerMessage("w1", {
+        ...envelope(),
+        type: "attempt.accept",
+        taskId: firstA.packet.taskId,
+        attemptId: firstA.packet.attemptId,
+        inReplyTo: firstA.messageId,
+        accepted: true,
+        executionHandle: `exec:${firstA.packet.attemptId}`,
+      });
+
+      const p50 = await envA.router.settleMonetaryReservation(
+        rootA,
+        { reservationId: resA, providerReceiptId: "rcpt-p50", costUnit: "USD_MINOR", reportedAmount: 50 },
+        "budget-operator",
+      );
+      expect(p50.outcome).toBe("provisional");
+      expect(p50.reservation).toMatchObject({ provisionalAmount: 50, provisionalReceiptId: "rcpt-p50" });
+      expect(p50.summary).toMatchObject({ actualAmount: 0, outstandingAmount: 60, availableAmount: 40 });
+      expect([...(await envA.sync("w1")), ...(await envA.sync("w2"))]).toHaveLength(0);
+
+      // Exact replay is idempotent (no conflict added)
+      const p50Replay = await envA.router.settleMonetaryReservation(
+        rootA,
+        { reservationId: resA, providerReceiptId: "rcpt-p50", costUnit: "USD_MINOR", reportedAmount: 50 },
+        "budget-operator",
+      );
+      expect(p50Replay.outcome).toBe("provisional");
+      expect(p50Replay.conflict).toBeUndefined();
+      expect(envA.router.getMonetaryBudgetDetails(rootA).conflicts).toHaveLength(0);
+
+      // Same providerReceiptId with different amount fails closed as conflict
+      const p50Mismatch = await envA.router.settleMonetaryReservation(
+        rootA,
+        { reservationId: resA, providerReceiptId: "rcpt-p50", costUnit: "USD_MINOR", reportedAmount: 55 },
+        "budget-operator",
+      );
+      expect(p50Mismatch.outcome).toBe("conflict");
+      expect(p50Mismatch.reservation.provisionalAmount).toBe(50);
+
+      // Lower provisional 5 does NOT overwrite 50 and does NOT release headroom
+      stateA.meteredAt = new Date(ORIGIN + 2_000).toISOString();
+      const p5 = await envA.router.settleMonetaryReservation(
+        rootA,
+        { reservationId: resA, providerReceiptId: "rcpt-p5", costUnit: "USD_MINOR", reportedAmount: 5 },
+        "budget-operator",
+      );
+      expect(p5.outcome).toBe("conflict");
+      expect(p5.conflict?.detail).toMatch(/regression/);
+      expect(p5.reservation).toMatchObject({ provisionalAmount: 50, provisionalReceiptId: "rcpt-p50" });
+      expect(p5.summary).toMatchObject({ actualAmount: 0, outstandingAmount: 60 });
+      expect([...(await envA.sync("w1")), ...(await envA.sync("w2"))]).toHaveLength(0);
+
+      // Restart preserves high-water provisional 50
+      await envA.close();
+      envA = await createEnv(tmpA.dbPath, { children, verifyReceipt: makeVerifier(stateA) });
+      expect(envA.router.getMonetaryReservationOutcome(rootA, resA).reservation).toMatchObject({
+        status: "reserved",
+        provisionalAmount: 50,
+        provisionalReceiptId: "rcpt-p50",
+      });
+    } finally {
+      await envA.close();
+      tmpA.cleanup();
+    }
+
+    // Sub-case B: provisional 20 -> restart -> provisional 45 -> terminal -> final 5 rejected without releasing headroom
+    const tmpB = createTempDbPath();
+    const stateB = { final: false, meteredAt: new Date(ORIGIN + 1_000).toISOString() };
+    let envB = await createEnv(tmpB.dbPath, { children, verifyReceipt: makeVerifier(stateB) });
+    try {
+      const rootB = await envB.admit("evt-mono-b");
+      const [firstB] = await envB.sync("w1");
+      const resB = firstB.packet.monetaryReservation!.reservationId;
+      await envB.router.handleWorkerMessage("w1", {
+        ...envelope(),
+        type: "attempt.accept",
+        taskId: firstB.packet.taskId,
+        attemptId: firstB.packet.attemptId,
+        inReplyTo: firstB.messageId,
+        accepted: true,
+        executionHandle: `exec:${firstB.packet.attemptId}`,
+      });
+
+      const p20 = await envB.router.settleMonetaryReservation(
+        rootB,
+        { reservationId: resB, providerReceiptId: "rcpt-b-20", costUnit: "USD_MINOR", reportedAmount: 20 },
+        "budget-operator",
+      );
+      expect(p20.outcome).toBe("provisional");
+      expect(p20.reservation.provisionalAmount).toBe(20);
+
+      await envB.close();
+      envB = await createEnv(tmpB.dbPath, { children, verifyReceipt: makeVerifier(stateB) });
+      stateB.meteredAt = new Date(ORIGIN + 2_000).toISOString();
+      const p45 = await envB.router.settleMonetaryReservation(
+        rootB,
+        { reservationId: resB, providerReceiptId: "rcpt-b-45", costUnit: "USD_MINOR", reportedAmount: 45 },
+        "budget-operator",
+      );
+      expect(p45.outcome).toBe("provisional");
+      expect(p45.reservation.provisionalAmount).toBe(45);
+
+      await envB.router.handleWorkerMessage("w1", {
+        ...envelope(),
+        type: "attempt.result",
+        taskId: firstB.packet.taskId,
+        attemptId: firstB.packet.attemptId,
+        inputVersion: firstB.packet.inputVersion,
+        conclusion: "done",
+        evidence: [],
+        artifacts: [],
+        unresolved: [],
+      });
+
+      stateB.final = true;
+      stateB.meteredAt = new Date(ORIGIN + 3_000).toISOString();
+      const f5 = await envB.router.settleMonetaryReservation(
+        rootB,
+        { reservationId: resB, providerReceiptId: "rcpt-b-f5", costUnit: "USD_MINOR", reportedAmount: 5 },
+        "budget-operator",
+      );
+      expect(f5.outcome).toBe("conflict");
+      expect(f5.conflict?.detail).toMatch(/final usage regression/);
+      expect(f5.reservation).toMatchObject({ status: "reconcile_pending", provisionalAmount: 45 });
+      expect(f5.summary).toMatchObject({ actualAmount: 0, outstandingAmount: 60 });
+      expect([...(await envB.sync("w1")), ...(await envB.sync("w2"))]).toHaveLength(0);
+    } finally {
+      await envB.close();
+      tmpB.cleanup();
+    }
+
+    // Sub-case C: provisional 20 -> provisional 30 -> terminal -> final 30 (same receiptId promoted) settles and binds finality in digest
+    const tmpC = createTempDbPath();
+    const stateC = { final: false, meteredAt: new Date(ORIGIN + 1_000).toISOString() };
+    const envC = await createEnv(tmpC.dbPath, { children, verifyReceipt: makeVerifier(stateC) });
+    try {
+      const rootC = await envC.admit("evt-mono-c");
+      const [firstC] = await envC.sync("w1");
+      const resC = firstC.packet.monetaryReservation!.reservationId;
+      await envC.acceptAndComplete(firstC, "w1");
+
+      await envC.router.settleMonetaryReservation(
+        rootC,
+        { reservationId: resC, providerReceiptId: "rcpt-c-20", costUnit: "USD_MINOR", reportedAmount: 20 },
+        "budget-operator",
+      );
+      stateC.meteredAt = new Date(ORIGIN + 2_000).toISOString();
+      await envC.router.settleMonetaryReservation(
+        rootC,
+        { reservationId: resC, providerReceiptId: "rcpt-c-30", costUnit: "USD_MINOR", reportedAmount: 30 },
+        "budget-operator",
+      );
+
+      stateC.final = true;
+      const f30 = await envC.router.settleMonetaryReservation(
+        rootC,
+        { reservationId: resC, providerReceiptId: "rcpt-c-30", costUnit: "USD_MINOR", reportedAmount: 30 },
+        "budget-operator",
+      );
+      expect(f30.outcome).toBe("settled");
+      expect(f30.summary).toMatchObject({ actualAmount: 30, outstandingAmount: 0, availableAmount: 70 });
+
+      const provisionalDigest = monetarySha256({
+        providerReceiptId: "rcpt-c-30",
+        costUnit: "USD_MINOR",
+        actualAmount: 30,
+        meteredAt: stateC.meteredAt,
+        final: false,
+      });
+      const finalDigest = monetarySha256({
+        providerReceiptId: "rcpt-c-30",
+        costUnit: "USD_MINOR",
+        actualAmount: 30,
+        meteredAt: stateC.meteredAt,
+        final: true,
+      });
+      const storedC = envC.store.monetaryBudget!.getReservation(resC)!;
+      expect(storedC.receiptSha256).toBe(finalDigest);
+      expect(storedC.receiptSha256).not.toBe(provisionalDigest);
+
+      const secondC = [...(await envC.sync("w1")), ...(await envC.sync("w2"))];
+      expect(secondC).toHaveLength(1);
+      expect(secondC[0].packet.monetaryReservation?.maxAmount).toBe(60);
+    } finally {
+      await envC.close();
+      tmpC.cleanup();
+    }
+  });
+
+  it("rechecks monetary role separation on restart/configuration drift at admission and settlement/reconcile boundaries", async () => {
+    const tmp = createTempDbPath();
+    const children: ChildTaskSpec[] = [
+      {
+        key: "child-1",
+        title: "C1",
+        goal: "C1",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 60 },
+      },
+      {
+        key: "child-2",
+        title: "C2",
+        goal: "C2",
+        phase: "execute",
+        authScope: BASE_SCOPE,
+        deliverableSpec: {},
+        monetaryMaxSpend: { costUnit: "USD_MINOR", maxAmount: 60 },
+      },
+    ];
+    let meterCalls = 0;
+    const verifyReceipt = (_ctx: MonetaryUsageVerificationContext, receipt: MonetaryUsageReceiptInput) => {
+      meterCalls++;
+      return {
+        status: "verified" as const,
+        actualAmount: receipt.reportedAmount ?? 0,
+        costUnit: receipt.costUnit,
+        providerReceiptId: receipt.providerReceiptId,
+        meteredAt: new Date(ORIGIN + 1_000).toISOString(),
+        final: true,
+      };
+    };
+    const readReceipt = () => {
+      meterCalls++;
+      return {
+        status: "verified" as const,
+        actualAmount: 30,
+        costUnit: "USD_MINOR",
+        providerReceiptId: "rcpt-drift-read",
+        meteredAt: new Date(ORIGIN + 1_000).toISOString(),
+        final: true,
+      };
+    };
+
+    let env = await createEnv(tmp.dbPath, { children, verifyReceipt, readReceipt });
+    try {
+      const rootId = await env.admit("evt-role-drift");
+      const [first] = await env.sync("w1");
+      const r1 = first.packet.monetaryReservation!.reservationId;
+      await env.acceptAndComplete(first, "w1");
+      await env.close();
+
+      // Drift Case A: meter-admin becomes an allowed Worker after host restart
+      env = await createEnv(tmp.dbPath, {
+        children,
+        verifyReceipt,
+        readReceipt,
+        allowedWorkers: ["w1", "w2", "meter-admin"],
+      });
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_role_separation_violated");
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary).toMatchObject({ outstandingAmount: 60, availableAmount: 0 });
+      expect([...(await env.sync("w1")), ...(await env.sync("w2"))]).toHaveLength(0);
+
+      await expect(
+        env.router.settleMonetaryReservation(
+          rootId,
+          { reservationId: r1, providerReceiptId: "rcpt-drift-a", costUnit: "USD_MINOR", reportedAmount: 30 },
+          "budget-operator",
+        ),
+      ).rejects.toThrow(/monetary_role_separation_violated/);
+      await expect(env.router.reconcileMonetaryReservation(rootId, r1, "budget-operator")).rejects.toThrow(
+        /monetary_role_separation_violated/,
+      );
+      expect(meterCalls).toBe(0);
+      expect(env.router.getMonetaryReservationOutcome(rootId, r1).reservation.status).toBe("reconcile_pending");
+      await env.close();
+
+      // Drift Case B: work plugin verifier shares principal with meter-admin (single plugin loaded with meter-admin principal)
+      const driftStoreB = new SqliteStore(tmp.dbPath);
+      const driftPluginsB = new PluginRegistry();
+      await driftPluginsB.use(
+        definePlugin({
+          name: "combined-meter-and-verifier",
+          register(ctx) {
+            ctx.registerMonetaryMeteringAdapter?.({
+              name: "trusted-meter",
+              verifyUsageReceipt: verifyReceipt,
+              readUsageReceipt: readReceipt,
+            });
+            ctx.registerWorkPlugin({
+              name: "work-fixture",
+              childReviewSources: ["fixture-review"],
+              matches: (event) => event.kind === "goal",
+              deriveGroupKey: () => undefined,
+              createInitialPlan: () => ({
+                title: "Budgeted Goal",
+                goal: "Complete bounded work within monetary cap",
+                phase: "execute",
+                authScope: BASE_SCOPE,
+                deliverableSpec: {},
+                requiredResources: ["repo"],
+                context: {},
+                monetaryBudget: defaultBudget(),
+              }),
+              verifyResult: () => ({ status: "verified", summary: "verified", reasons: [] }),
+            });
+          },
+        }),
+        { goalPrincipal: { principalId: "meter-admin", revision: "meter-v1" } },
+      );
+      const driftRouterB = new RouterService({
+        store: driftStoreB,
+        plugins: driftPluginsB,
+        allowedWorkers: ["w1", "w2"],
+        now: () => new Date(ORIGIN),
+      });
+      driftRouterB.configureMonetaryBudgetOperator("budget-operator");
+      try {
+        expect(driftRouterB.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_role_separation_violated");
+        await expect(
+          driftRouterB.settleMonetaryReservation(
+            rootId,
+            { reservationId: r1, providerReceiptId: "rcpt-drift-b", costUnit: "USD_MINOR", reportedAmount: 30 },
+            "budget-operator",
+          ),
+        ).rejects.toThrow(/monetary_role_separation_violated/);
+        await expect(driftRouterB.reconcileMonetaryReservation(rootId, r1, "budget-operator")).rejects.toThrow(
+          /monetary_role_separation_violated/,
+        );
+        expect(meterCalls).toBe(0);
+        expect(driftRouterB.getMonetaryBudgetDetails(rootId).summary.outstandingAmount).toBe(60);
+      } finally {
+        driftStoreB.close();
+      }
+
+      // Drift Case C: work plugin loaded without trusted verifier goalPrincipal
+      env = await createEnv(tmp.dbPath, {
+        children,
+        verifyReceipt,
+        readReceipt,
+        verifierPrincipal: null,
+      });
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).toContain("monetary_role_separation_violated");
+      await expect(
+        env.router.settleMonetaryReservation(
+          rootId,
+          { reservationId: r1, providerReceiptId: "rcpt-drift-c", costUnit: "USD_MINOR", reportedAmount: 30 },
+          "budget-operator",
+        ),
+      ).rejects.toThrow(/monetary_role_separation_violated/);
+      expect(meterCalls).toBe(0);
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary.outstandingAmount).toBe(60);
+      await env.close();
+
+      // Recovery: restore clean host separation -> settle succeeds and admits child-2
+      env = await createEnv(tmp.dbPath, { children, verifyReceipt, readReceipt });
+      expect(env.router.getMonetaryBudgetDetails(rootId).summary.blockers).not.toContain("monetary_role_separation_violated");
+      const settled = await env.router.settleMonetaryReservation(
+        rootId,
+        { reservationId: r1, providerReceiptId: "rcpt-drift-ok", costUnit: "USD_MINOR", reportedAmount: 30 },
+        "budget-operator",
+      );
+      expect(settled.outcome).toBe("settled");
+      expect(settled.summary).toMatchObject({ actualAmount: 30, outstandingAmount: 0, availableAmount: 70 });
+      expect(meterCalls).toBe(1);
+      const second = [...(await env.sync("w1")), ...(await env.sync("w2"))];
+      expect(second).toHaveLength(1);
+      expect(second[0].packet.monetaryReservation?.maxAmount).toBe(60);
     } finally {
       await env.close();
       tmp.cleanup();

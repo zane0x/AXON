@@ -2654,7 +2654,9 @@ export class SqliteStore implements Store {
         .prepare(
           `UPDATE monetary_reservations
            SET provisional_amount = ?, provisional_receipt_id = ?, provisional_metered_at = ?, updated_at = ?
-           WHERE reservation_id = ? AND status IN ('reserved', 'reconcile_pending')`,
+           WHERE reservation_id = ?
+             AND status IN ('reserved', 'reconcile_pending')
+             AND (provisional_amount IS NULL OR provisional_amount <= ?)`,
         )
         .run(
           provisional.provisionalAmount,
@@ -2662,6 +2664,7 @@ export class SqliteStore implements Store {
           provisional.provisionalMeteredAt,
           provisional.updatedAt,
           reservationId,
+          provisional.provisionalAmount,
         );
       return info.changes > 0;
     },
@@ -2673,7 +2676,9 @@ export class SqliteStore implements Store {
                provider_receipt_id = ?, receipt_sha256 = ?, metered_at = ?,
                settled_at = ?, late_after_expiry = ?, late_after_revocation = ?,
                pending_reason = NULL, updated_at = ?
-           WHERE reservation_id = ? AND status IN ('reserved', 'reconcile_pending')`,
+           WHERE reservation_id = ?
+             AND status IN ('reserved', 'reconcile_pending')
+             AND (provisional_amount IS NULL OR provisional_amount <= ?)`,
         )
         .run(
           settlement.actualAmount,
@@ -2686,6 +2691,7 @@ export class SqliteStore implements Store {
           settlement.lateAfterRevocation ? 1 : 0,
           settlement.settledAt,
           reservationId,
+          settlement.actualAmount,
         );
       return info.changes > 0;
     },

@@ -14214,6 +14214,43 @@ export class RouterService {
     }
   }
 
+  private monetaryRoleSeparationViolation(
+    rootTaskId: string,
+    auth: Pick<MonetaryAuthorizationRecord, "principalId" | "meteringPrincipalId">,
+  ): string | null {
+    if (this.allowedWorkers.has(auth.principalId)) {
+      return "monetary budget principal cannot be an allowed worker";
+    }
+    if (this.allowedWorkers.has(auth.meteringPrincipalId)) {
+      return "monetary metering principal cannot be an allowed worker";
+    }
+    if (this.monetaryBudgetOperator && auth.meteringPrincipalId === this.monetaryBudgetOperator) {
+      return "monetary metering principal must be distinct from monetary budget operator";
+    }
+    const rootTask = this.store.getTask(rootTaskId);
+    const plugin = rootTask ? this.plugins.getWorkPlugin(rootTask.pluginName) : undefined;
+    const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    if (!rootTask || !plugin || !verifierPrincipal) {
+      return "trusted verifier principal unavailable for monetary role separation check";
+    }
+    const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
+    const distinctPrincipals = [
+      verifierPrincipal.principalId,
+      ownerBinding?.principalId,
+      ownerBinding?.arbitration?.principalId,
+      ownerBinding?.parentDecision?.principalId,
+      ownerBinding?.rootDecisionNotice?.principalId,
+      ownerBinding?.parentNativeReview?.principalId,
+    ].filter((id): id is string => typeof id === "string");
+    if (distinctPrincipals.includes(auth.meteringPrincipalId)) {
+      return "monetary metering principal must be distinct from verifier and goal-owner principals";
+    }
+    if (this.monetaryBudgetOperator && distinctPrincipals.includes(this.monetaryBudgetOperator)) {
+      return "monetary budget operator must be distinct from verifier and goal-owner principals";
+    }
+    return null;
+  }
+
   private assertDistinctMonetaryMeterPrincipal(
     rootTaskId: string,
     pluginName: string,
@@ -14228,9 +14265,12 @@ export class RouterService {
     }
     const plugin = this.plugins.getWorkPlugin(pluginName);
     const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    if (!plugin || !verifierPrincipal) {
+      throw new ErrorCtor("trusted verifier principal required for monetary role separation");
+    }
     const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
     const distinctPrincipals = [
-      verifierPrincipal?.principalId,
+      verifierPrincipal.principalId,
       ownerBinding?.principalId,
       ownerBinding?.arbitration?.principalId,
       ownerBinding?.parentDecision?.principalId,
@@ -14294,6 +14334,9 @@ export class RouterService {
       meter.principal.revision !== auth.meteringRevision
     ) {
       blockers.push("monetary_meter_missing");
+    }
+    if (this.monetaryRoleSeparationViolation(rootTaskId, auth)) {
+      blockers.push("monetary_role_separation_violated");
     }
     if (nowMs >= Date.parse(auth.expiresAt)) {
       blockers.push("monetary_authorization_expired");
@@ -14944,6 +14987,7 @@ export class RouterService {
       costUnit: verification.costUnit,
       actualAmount: verification.actualAmount,
       meteredAt: verification.meteredAt,
+      final: verification.final,
     });
 
     const incomingEvidence = {
@@ -15009,12 +15053,77 @@ export class RouterService {
           schedule: false,
         };
       }
-      store.recordProvisionalUsage(res.reservationId, {
+      if (
+        res.provisionalAmount !== null &&
+        res.provisionalAmount === verification.actualAmount &&
+        res.provisionalReceiptId === verification.providerReceiptId &&
+        res.provisionalMeteredAt === verification.meteredAt
+      ) {
+        return {
+          outcome: "provisional",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          schedule: false,
+        };
+      }
+      if (
+        res.provisionalReceiptId !== null &&
+        res.provisionalReceiptId === verification.providerReceiptId
+      ) {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `conflicting provisional receipt for providerReceiptId '${verification.providerReceiptId}'`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `provisional usage regression: incoming ${verification.actualAmount} is lower than previously verified ${res.provisionalAmount}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      const recorded = store.recordProvisionalUsage(res.reservationId, {
         provisionalAmount: verification.actualAmount,
         provisionalReceiptId: verification.providerReceiptId,
         provisionalMeteredAt: verification.meteredAt,
         updatedAt: now,
       });
+      if (!recorded) {
+        const current = store.getReservation(res.reservationId) ?? res;
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `provisional usage regression: incoming ${verification.actualAmount} could not advance verified provisional ${current.provisionalAmount ?? "none"}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(current),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
       let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
       if (verification.actualAmount > res.reservedAmount) {
         conflict = recordConflict(
@@ -15038,10 +15147,10 @@ export class RouterService {
     if (res.status !== "settled") {
       if (res.operationKind === "worker_attempt") {
         const att = this.store.getAttempt(res.operationId);
-        if (!att || ["DISPATCHING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"].includes(att.status)) {
+        if (!att || !FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES.has(att.status)) {
           const conflict = recordConflict(
             "conflicting_receipt",
-            `final receipt received while worker_attempt is still ${att?.status ?? "missing"}`,
+            `final receipt received while worker_attempt is in non-settleable state ${att?.status ?? "missing"}`,
             verification.providerReceiptId,
             receiptSha256,
             incomingEvidence,
@@ -15056,10 +15165,10 @@ export class RouterService {
         }
       } else if (res.operationKind === "continuation_call") {
         const call = this.store.continuation?.getContinuationCall(res.operationId);
-        if (!call || call.state === "reserved") {
+        if (!call || !FINAL_SETTLEABLE_CONTINUATION_CALL_STATES.has(call.state)) {
           const conflict = recordConflict(
             "conflicting_receipt",
-            `final receipt received while continuation_call is still ${call?.state ?? "missing"}`,
+            `final receipt received while continuation_call is in non-settleable state ${call?.state ?? "missing"}`,
             verification.providerReceiptId,
             receiptSha256,
             incomingEvidence,
@@ -15120,11 +15229,36 @@ export class RouterService {
       };
     }
 
+    if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(
+          res.reservationId,
+          "conflicting_final_usage_below_provisional",
+          now,
+        );
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `final usage regression: final ${verification.actualAmount} is lower than previously verified provisional ${res.provisionalAmount}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
     const overrunAmount = Math.max(0, verification.actualAmount - res.reservedAmount);
     const lateAfterExpiry = nowMs >= Date.parse(res.expiresAt);
     const lateAfterRevocation = auth.status === "revoked" || latestAuth?.status === "revoked";
 
-    store.settleReservation(res.reservationId, {
+    const settledOk = store.settleReservation(res.reservationId, {
       actualAmount: verification.actualAmount,
       overrunAmount,
       providerReceiptId: verification.providerReceiptId,
@@ -15134,6 +15268,31 @@ export class RouterService {
       lateAfterExpiry,
       lateAfterRevocation,
     });
+    if (!settledOk) {
+      const current = store.getReservation(res.reservationId) ?? res;
+      if (current.status === "reserved") {
+        store.markReservationReconcilePending(
+          current.reservationId,
+          "conflicting_final_usage_below_provisional",
+          now,
+        );
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `final usage regression: final ${verification.actualAmount} could not settle below verified provisional ${current.provisionalAmount ?? "none"}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId) ?? current;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
 
     let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
     if (overrunAmount > 0) {
@@ -15186,6 +15345,13 @@ export class RouterService {
         return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
       }
       this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, auth);
+      if (roleViolation) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", now);
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
       const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
       if (
         !meter ||
@@ -15271,6 +15437,14 @@ export class RouterService {
         return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
       }
       this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, freshAuth);
+      if (roleViolation) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", this.nowIso());
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
       const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
       if (
         !currentMeter ||
@@ -15325,6 +15499,13 @@ export class RouterService {
         return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
       }
       this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, auth);
+      if (roleViolation) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", now);
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
       const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
       if (
         !meter ||
@@ -15398,6 +15579,14 @@ export class RouterService {
         return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
       }
       this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, freshAuth);
+      if (roleViolation) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", this.nowIso());
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
       const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
       if (
         !currentMeter ||
@@ -15430,6 +15619,19 @@ export class RouterService {
     return publicOutcome;
   }
 }
+
+const FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES = new Set<AttemptStatus>([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+  "UNKNOWN",
+  "NEEDS_RECONCILE",
+]);
+const FINAL_SETTLEABLE_CONTINUATION_CALL_STATES = new Set<ContinuationCallRecord["state"]>([
+  "returned",
+  "reconcile_pending",
+  "rejected",
+]);
 
 function eventRecordToInbound(rec: EventRecord): InboundEvent {
   return {
