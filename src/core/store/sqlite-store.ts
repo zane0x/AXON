@@ -1,4 +1,4 @@
-import type { CapabilityGrantStore } from "./types.js";
+import type { CapabilityGrantStore, MonetaryAuthorizationRecord, MonetaryBudgetStore, MonetaryConflictRecord, MonetaryReservationRecord } from "./types.js";
 import type { DispatchRecoveryStore, DispatchNoStartProof } from "./types.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
@@ -604,6 +604,90 @@ CREATE TABLE IF NOT EXISTS event_triage_leases (
   last_queried_outcome TEXT,
   last_queried_at TEXT,
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS monetary_authorizations (
+  root_task_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  authorization_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_sha256 TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  cost_unit TEXT NOT NULL,
+  cap_amount INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  metering_adapter TEXT NOT NULL,
+  metering_principal_id TEXT NOT NULL,
+  metering_revision TEXT NOT NULL,
+  default_attempt_max_spend INTEGER,
+  continuation_call_max_spend INTEGER,
+  strategy_max_spend_json TEXT,
+  status TEXT NOT NULL,
+  goal_digest TEXT NOT NULL,
+  scope_digest TEXT NOT NULL,
+  issued_at TEXT NOT NULL,
+  issued_by TEXT NOT NULL,
+  reason TEXT,
+  revoked_at TEXT,
+  revoked_by TEXT,
+  revoke_reason TEXT,
+  revoke_decision_ref TEXT,
+  revoke_idempotency_key TEXT,
+  revoke_request_sha256 TEXT,
+  PRIMARY KEY (root_task_id, version),
+  UNIQUE (root_task_id, authorization_id),
+  UNIQUE (root_task_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS monetary_reservations (
+  reservation_id TEXT PRIMARY KEY,
+  root_task_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  operation_kind TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  request_sha256 TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  authorization_id TEXT NOT NULL,
+  authorization_version INTEGER NOT NULL,
+  cost_unit TEXT NOT NULL,
+  reserved_amount INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  exposed INTEGER NOT NULL,
+  reserved_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  actual_amount INTEGER,
+  overrun_amount INTEGER,
+  provider_receipt_id TEXT,
+  receipt_sha256 TEXT,
+  metered_at TEXT,
+  settled_at TEXT,
+  late_after_expiry INTEGER NOT NULL DEFAULT 0,
+  late_after_revocation INTEGER NOT NULL DEFAULT 0,
+  pending_reason TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE (root_task_id, operation_kind, operation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_monetary_reservations_root ON monetary_reservations(root_task_id, status);
+CREATE INDEX IF NOT EXISTS idx_monetary_reservations_receipt ON monetary_reservations(root_task_id, provider_receipt_id);
+
+CREATE TABLE IF NOT EXISTS monetary_conflicts (
+  conflict_id TEXT PRIMARY KEY,
+  root_task_id TEXT NOT NULL,
+  reservation_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  provider_receipt_id TEXT,
+  receipt_sha256 TEXT,
+  detail TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_monetary_conflicts_root ON monetary_conflicts(root_task_id, resolved);
+
+CREATE TABLE IF NOT EXISTS monetary_budget_clocks (
+  root_task_id TEXT PRIMARY KEY,
+  highwater_ms INTEGER NOT NULL
 );
 `;
 
@@ -2358,6 +2442,274 @@ export class SqliteStore implements Store {
     return row.count;
   }
 
+  readonly monetaryBudget: MonetaryBudgetStore = {
+    transaction: <T>(fn: () => T): T => this.db.transaction(fn).immediate(),
+    getLatestAuthorization: (rootTaskId: string): MonetaryAuthorizationRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM monetary_authorizations WHERE root_task_id = ? ORDER BY version DESC LIMIT 1")
+        .get(rootTaskId) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryAuthorization(row) : undefined;
+    },
+    getAuthorizationVersion: (rootTaskId: string, version: number): MonetaryAuthorizationRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM monetary_authorizations WHERE root_task_id = ? AND version = ?")
+        .get(rootTaskId, version) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryAuthorization(row) : undefined;
+    },
+    getAuthorizationByIdempotencyKey: (rootTaskId: string, idempotencyKey: string): MonetaryAuthorizationRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM monetary_authorizations WHERE root_task_id = ? AND idempotency_key = ?")
+        .get(rootTaskId, idempotencyKey) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryAuthorization(row) : undefined;
+    },
+    getRevocationByIdempotencyKey: (rootTaskId: string, idempotencyKey: string): MonetaryAuthorizationRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM monetary_authorizations WHERE root_task_id = ? AND revoke_idempotency_key = ?")
+        .get(rootTaskId, idempotencyKey) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryAuthorization(row) : undefined;
+    },
+    listAuthorizations: (rootTaskId: string): MonetaryAuthorizationRecord[] => {
+      const rows = this.db
+        .prepare("SELECT * FROM monetary_authorizations WHERE root_task_id = ? ORDER BY version ASC")
+        .all(rootTaskId) as Record<string, unknown>[];
+      return rows.map(mapMonetaryAuthorization);
+    },
+    insertAuthorization: (record: MonetaryAuthorizationRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO monetary_authorizations (
+            root_task_id, version, authorization_id, idempotency_key, request_sha256,
+            principal_id, cost_unit, cap_amount, expires_at,
+            metering_adapter, metering_principal_id, metering_revision,
+            default_attempt_max_spend, continuation_call_max_spend, strategy_max_spend_json,
+            status, goal_digest, scope_digest, issued_at, issued_by, reason,
+            revoked_at, revoked_by, revoke_reason, revoke_decision_ref,
+            revoke_idempotency_key, revoke_request_sha256
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.rootTaskId,
+          record.version,
+          record.authorizationId,
+          record.idempotencyKey,
+          record.requestSha256,
+          record.principalId,
+          record.costUnit,
+          record.capAmount,
+          record.expiresAt,
+          record.meteringAdapter,
+          record.meteringPrincipalId,
+          record.meteringRevision,
+          record.defaultAttemptMaxSpend,
+          record.continuationCallMaxSpend,
+          record.strategyMaxSpendJson,
+          record.status,
+          record.goalDigest,
+          record.scopeDigest,
+          record.issuedAt,
+          record.issuedBy,
+          record.reason,
+          record.revokedAt,
+          record.revokedBy,
+          record.revokeReason,
+          record.revokeDecisionRef,
+          record.revokeIdempotencyKey,
+          record.revokeRequestSha256,
+        );
+    },
+    markAuthorizationSuperseded: (rootTaskId: string, version: number): boolean => {
+      const info = this.db
+        .prepare(
+          "UPDATE monetary_authorizations SET status = 'superseded' WHERE root_task_id = ? AND version = ? AND status = 'active'",
+        )
+        .run(rootTaskId, version);
+      return info.changes > 0;
+    },
+    revokeAuthorization: (rootTaskId, version, revocation): boolean => {
+      const info = this.db
+        .prepare(
+          `UPDATE monetary_authorizations
+           SET status = 'revoked', revoked_at = ?, revoked_by = ?, revoke_reason = ?,
+               revoke_decision_ref = ?, revoke_idempotency_key = ?, revoke_request_sha256 = ?
+           WHERE root_task_id = ? AND version = ? AND status = 'active'`,
+        )
+        .run(
+          revocation.revokedAt,
+          revocation.revokedBy,
+          revocation.revokeReason,
+          revocation.revokeDecisionRef,
+          revocation.revokeIdempotencyKey,
+          revocation.revokeRequestSha256,
+          rootTaskId,
+          version,
+        );
+      return info.changes > 0;
+    },
+    getReservation: (reservationId: string): MonetaryReservationRecord | undefined => {
+      const row = this.db
+        .prepare("SELECT * FROM monetary_reservations WHERE reservation_id = ?")
+        .get(reservationId) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryReservation(row) : undefined;
+    },
+    getReservationByOperation: (rootTaskId, operationKind, operationId): MonetaryReservationRecord | undefined => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM monetary_reservations WHERE root_task_id = ? AND operation_kind = ? AND operation_id = ?",
+        )
+        .get(rootTaskId, operationKind, operationId) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryReservation(row) : undefined;
+    },
+    findSettledByProviderReceipt: (rootTaskId, providerReceiptId): MonetaryReservationRecord | undefined => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM monetary_reservations WHERE root_task_id = ? AND provider_receipt_id = ? AND status = 'settled' LIMIT 1",
+        )
+        .get(rootTaskId, providerReceiptId) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryReservation(row) : undefined;
+    },
+    listReservations: (rootTaskId: string): MonetaryReservationRecord[] => {
+      const rows = this.db
+        .prepare("SELECT * FROM monetary_reservations WHERE root_task_id = ? ORDER BY rowid ASC")
+        .all(rootTaskId) as Record<string, unknown>[];
+      return rows.map(mapMonetaryReservation);
+    },
+    insertReservation: (record: MonetaryReservationRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO monetary_reservations (
+            reservation_id, root_task_id, task_id, operation_kind, operation_id,
+            request_sha256, input_version, authorization_id, authorization_version,
+            cost_unit, reserved_amount, status, exposed, reserved_at, expires_at,
+            actual_amount, overrun_amount, provider_receipt_id, receipt_sha256,
+            metered_at, settled_at, late_after_expiry, late_after_revocation,
+            pending_reason, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.reservationId,
+          record.rootTaskId,
+          record.taskId,
+          record.operationKind,
+          record.operationId,
+          record.requestSha256,
+          record.inputVersion,
+          record.authorizationId,
+          record.authorizationVersion,
+          record.costUnit,
+          record.reservedAmount,
+          record.status,
+          record.exposed ? 1 : 0,
+          record.reservedAt,
+          record.expiresAt,
+          record.actualAmount,
+          record.overrunAmount,
+          record.providerReceiptId,
+          record.receiptSha256,
+          record.meteredAt,
+          record.settledAt,
+          record.lateAfterExpiry ? 1 : 0,
+          record.lateAfterRevocation ? 1 : 0,
+          record.pendingReason,
+          record.updatedAt,
+        );
+    },
+    markReservationExposed: (reservationId, updatedAt): boolean => {
+      const info = this.db
+        .prepare("UPDATE monetary_reservations SET exposed = 1, updated_at = ? WHERE reservation_id = ? AND exposed = 0")
+        .run(updatedAt, reservationId);
+      return info.changes > 0;
+    },
+    markReservationReconcilePending: (reservationId, reason, updatedAt): boolean => {
+      const info = this.db
+        .prepare(
+          `UPDATE monetary_reservations
+           SET status = 'reconcile_pending', pending_reason = ?, updated_at = ?
+           WHERE reservation_id = ? AND status = 'reserved'`,
+        )
+        .run(reason, updatedAt, reservationId);
+      return info.changes > 0;
+    },
+    markReservationCancelledUnexposed: (reservationId, reason, updatedAt): boolean => {
+      const info = this.db
+        .prepare(
+          `UPDATE monetary_reservations
+           SET status = 'cancelled_unexposed', pending_reason = ?, updated_at = ?
+           WHERE reservation_id = ? AND status = 'reserved' AND exposed = 0`,
+        )
+        .run(reason, updatedAt, reservationId);
+      return info.changes > 0;
+    },
+    settleReservation: (reservationId, settlement): boolean => {
+      const info = this.db
+        .prepare(
+          `UPDATE monetary_reservations
+           SET status = 'settled', actual_amount = ?, overrun_amount = ?,
+               provider_receipt_id = ?, receipt_sha256 = ?, metered_at = ?,
+               settled_at = ?, late_after_expiry = ?, late_after_revocation = ?,
+               pending_reason = NULL, updated_at = ?
+           WHERE reservation_id = ? AND status IN ('reserved', 'reconcile_pending')`,
+        )
+        .run(
+          settlement.actualAmount,
+          settlement.overrunAmount,
+          settlement.providerReceiptId,
+          settlement.receiptSha256,
+          settlement.meteredAt,
+          settlement.settledAt,
+          settlement.lateAfterExpiry ? 1 : 0,
+          settlement.lateAfterRevocation ? 1 : 0,
+          settlement.settledAt,
+          reservationId,
+        );
+      return info.changes > 0;
+    },
+    listConflicts: (rootTaskId: string): MonetaryConflictRecord[] => {
+      const rows = this.db
+        .prepare("SELECT * FROM monetary_conflicts WHERE root_task_id = ? ORDER BY rowid ASC")
+        .all(rootTaskId) as Record<string, unknown>[];
+      return rows.map(mapMonetaryConflict);
+    },
+    insertConflict: (record: MonetaryConflictRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO monetary_conflicts (
+            conflict_id, root_task_id, reservation_id, kind, provider_receipt_id,
+            receipt_sha256, detail, recorded_at, resolved
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.conflictId,
+          record.rootTaskId,
+          record.reservationId,
+          record.kind,
+          record.providerReceiptId,
+          record.receiptSha256,
+          record.detail,
+          record.recordedAt,
+          record.resolved ? 1 : 0,
+        );
+    },
+    getClock: (rootTaskId: string): number => {
+      const row = this.db
+        .prepare("SELECT highwater_ms FROM monetary_budget_clocks WHERE root_task_id = ?")
+        .get(rootTaskId) as { highwater_ms: number } | undefined;
+      return row?.highwater_ms ?? 0;
+    },
+    observeClock: (rootTaskId: string, observedMs: number): number => {
+      this.db
+        .prepare(
+          `INSERT INTO monetary_budget_clocks (root_task_id, highwater_ms)
+           VALUES (?, ?)
+           ON CONFLICT(root_task_id) DO UPDATE SET highwater_ms = max(highwater_ms, excluded.highwater_ms)`,
+        )
+        .run(rootTaskId, observedMs);
+      const row = this.db
+        .prepare("SELECT highwater_ms FROM monetary_budget_clocks WHERE root_task_id = ?")
+        .get(rootTaskId) as { highwater_ms: number };
+      return row.highwater_ms;
+    },
+  };
+
   listDecisionsByTask(taskId: string): TaskDecisionRecord[] {
     const rows = this.db
       .prepare(
@@ -2630,5 +2982,81 @@ function mapTriageLease(row: Record<string, unknown>): EventTriageLeaseRecord {
         : (String(row.last_queried_outcome) as EventTriageLeaseRecord["lastQueriedOutcome"]),
     lastQueriedAt: row.last_queried_at == null ? null : String(row.last_queried_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMonetaryAuthorization(row: Record<string, unknown>): MonetaryAuthorizationRecord {
+  return {
+    rootTaskId: String(row.root_task_id),
+    version: Number(row.version),
+    authorizationId: String(row.authorization_id),
+    idempotencyKey: String(row.idempotency_key),
+    requestSha256: String(row.request_sha256),
+    principalId: String(row.principal_id),
+    costUnit: String(row.cost_unit),
+    capAmount: Number(row.cap_amount),
+    expiresAt: String(row.expires_at),
+    meteringAdapter: String(row.metering_adapter),
+    meteringPrincipalId: String(row.metering_principal_id),
+    meteringRevision: String(row.metering_revision),
+    defaultAttemptMaxSpend: row.default_attempt_max_spend == null ? null : Number(row.default_attempt_max_spend),
+    continuationCallMaxSpend: row.continuation_call_max_spend == null ? null : Number(row.continuation_call_max_spend),
+    strategyMaxSpendJson: row.strategy_max_spend_json == null ? null : String(row.strategy_max_spend_json),
+    status: String(row.status) as MonetaryAuthorizationRecord["status"],
+    goalDigest: String(row.goal_digest),
+    scopeDigest: String(row.scope_digest),
+    issuedAt: String(row.issued_at),
+    issuedBy: String(row.issued_by),
+    reason: row.reason == null ? null : String(row.reason),
+    revokedAt: row.revoked_at == null ? null : String(row.revoked_at),
+    revokedBy: row.revoked_by == null ? null : String(row.revoked_by),
+    revokeReason: row.revoke_reason == null ? null : String(row.revoke_reason),
+    revokeDecisionRef: row.revoke_decision_ref == null ? null : String(row.revoke_decision_ref),
+    revokeIdempotencyKey: row.revoke_idempotency_key == null ? null : String(row.revoke_idempotency_key),
+    revokeRequestSha256: row.revoke_request_sha256 == null ? null : String(row.revoke_request_sha256),
+  };
+}
+
+function mapMonetaryReservation(row: Record<string, unknown>): MonetaryReservationRecord {
+  return {
+    reservationId: String(row.reservation_id),
+    rootTaskId: String(row.root_task_id),
+    taskId: String(row.task_id),
+    operationKind: String(row.operation_kind) as MonetaryReservationRecord["operationKind"],
+    operationId: String(row.operation_id),
+    requestSha256: String(row.request_sha256),
+    inputVersion: Number(row.input_version),
+    authorizationId: String(row.authorization_id),
+    authorizationVersion: Number(row.authorization_version),
+    costUnit: String(row.cost_unit),
+    reservedAmount: Number(row.reserved_amount),
+    status: String(row.status) as MonetaryReservationRecord["status"],
+    exposed: Number(row.exposed) !== 0,
+    reservedAt: String(row.reserved_at),
+    expiresAt: String(row.expires_at),
+    actualAmount: row.actual_amount == null ? null : Number(row.actual_amount),
+    overrunAmount: row.overrun_amount == null ? null : Number(row.overrun_amount),
+    providerReceiptId: row.provider_receipt_id == null ? null : String(row.provider_receipt_id),
+    receiptSha256: row.receipt_sha256 == null ? null : String(row.receipt_sha256),
+    meteredAt: row.metered_at == null ? null : String(row.metered_at),
+    settledAt: row.settled_at == null ? null : String(row.settled_at),
+    lateAfterExpiry: Number(row.late_after_expiry) !== 0,
+    lateAfterRevocation: Number(row.late_after_revocation) !== 0,
+    pendingReason: row.pending_reason == null ? null : String(row.pending_reason),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMonetaryConflict(row: Record<string, unknown>): MonetaryConflictRecord {
+  return {
+    conflictId: String(row.conflict_id),
+    rootTaskId: String(row.root_task_id),
+    reservationId: String(row.reservation_id),
+    kind: String(row.kind) as MonetaryConflictRecord["kind"],
+    providerReceiptId: row.provider_receipt_id == null ? null : String(row.provider_receipt_id),
+    receiptSha256: row.receipt_sha256 == null ? null : String(row.receipt_sha256),
+    detail: String(row.detail),
+    recordedAt: String(row.recorded_at),
+    resolved: Number(row.resolved) !== 0,
   };
 }

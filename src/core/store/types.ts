@@ -1,4 +1,4 @@
-import type { CapabilityGrant, CapabilityGrantRevoke } from "../../protocol/index.js";
+import type { CapabilityGrant, CapabilityGrantRevoke, MonetaryOperationKind, MonetaryStrategyMaxSpend } from "../../protocol/index.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputStore } from "../router/conversation-input.js";
 import type { EventTriageStore } from "../router/event-triage.js";
@@ -636,7 +636,134 @@ export interface CapabilityGrantStore {
   revoke(grantId:string,revocation:NonNullable<CapabilityGrantRecord["revocation"]>):void;
   invalidate(grantId:string,invalidation:NonNullable<CapabilityGrantRecord["invalidation"]>):void;
 }
+
+export interface MonetaryAuthorizationRecord {
+  rootTaskId: string;
+  version: number;
+  authorizationId: string;
+  idempotencyKey: string;
+  requestSha256: string;
+  principalId: string;
+  costUnit: string;
+  capAmount: number;
+  expiresAt: string;
+  meteringAdapter: string;
+  meteringPrincipalId: string;
+  meteringRevision: string;
+  defaultAttemptMaxSpend: number | null;
+  continuationCallMaxSpend: number | null;
+  strategyMaxSpendJson: string | null;
+  status: "active" | "superseded" | "revoked";
+  goalDigest: string;
+  scopeDigest: string;
+  issuedAt: string;
+  issuedBy: string;
+  reason: string | null;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  revokeReason: string | null;
+  revokeDecisionRef: string | null;
+  revokeIdempotencyKey: string | null;
+  revokeRequestSha256: string | null;
+}
+
+export interface MonetaryReservationRecord {
+  reservationId: string;
+  rootTaskId: string;
+  taskId: string;
+  operationKind: MonetaryOperationKind;
+  operationId: string;
+  requestSha256: string;
+  inputVersion: number;
+  authorizationId: string;
+  authorizationVersion: number;
+  costUnit: string;
+  reservedAmount: number;
+  status: "reserved" | "reconcile_pending" | "settled" | "cancelled_unexposed";
+  exposed: boolean;
+  reservedAt: string;
+  expiresAt: string;
+  actualAmount: number | null;
+  overrunAmount: number | null;
+  providerReceiptId: string | null;
+  receiptSha256: string | null;
+  meteredAt: string | null;
+  settledAt: string | null;
+  lateAfterExpiry: boolean;
+  lateAfterRevocation: boolean;
+  pendingReason: string | null;
+  updatedAt: string;
+}
+
+export interface MonetaryConflictRecord {
+  conflictId: string;
+  rootTaskId: string;
+  reservationId: string;
+  kind: "overrun" | "conflicting_receipt" | "currency_mismatch" | "duplicate_receipt";
+  providerReceiptId: string | null;
+  receiptSha256: string | null;
+  detail: string;
+  recordedAt: string;
+  resolved: boolean;
+}
+
+export interface MonetaryBudgetStore {
+  transaction<T>(fn: () => T): T;
+  getLatestAuthorization(rootTaskId: string): MonetaryAuthorizationRecord | undefined;
+  getAuthorizationVersion(rootTaskId: string, version: number): MonetaryAuthorizationRecord | undefined;
+  getAuthorizationByIdempotencyKey(rootTaskId: string, idempotencyKey: string): MonetaryAuthorizationRecord | undefined;
+  getRevocationByIdempotencyKey(rootTaskId: string, idempotencyKey: string): MonetaryAuthorizationRecord | undefined;
+  listAuthorizations(rootTaskId: string): MonetaryAuthorizationRecord[];
+  insertAuthorization(record: MonetaryAuthorizationRecord): void;
+  markAuthorizationSuperseded(rootTaskId: string, version: number): boolean;
+  revokeAuthorization(
+    rootTaskId: string,
+    version: number,
+    revocation: {
+      revokedAt: string;
+      revokedBy: string;
+      revokeReason: string;
+      revokeDecisionRef: string;
+      revokeIdempotencyKey: string;
+      revokeRequestSha256: string;
+    },
+  ): boolean;
+  getReservation(reservationId: string): MonetaryReservationRecord | undefined;
+  getReservationByOperation(
+    rootTaskId: string,
+    operationKind: MonetaryOperationKind,
+    operationId: string,
+  ): MonetaryReservationRecord | undefined;
+  findSettledByProviderReceipt(
+    rootTaskId: string,
+    providerReceiptId: string,
+  ): MonetaryReservationRecord | undefined;
+  listReservations(rootTaskId: string): MonetaryReservationRecord[];
+  insertReservation(record: MonetaryReservationRecord): void;
+  markReservationExposed(reservationId: string, updatedAt: string): boolean;
+  markReservationReconcilePending(reservationId: string, reason: string, updatedAt: string): boolean;
+  markReservationCancelledUnexposed(reservationId: string, reason: string, updatedAt: string): boolean;
+  settleReservation(
+    reservationId: string,
+    settlement: {
+      actualAmount: number;
+      overrunAmount: number;
+      providerReceiptId: string;
+      receiptSha256: string;
+      meteredAt: string;
+      settledAt: string;
+      lateAfterExpiry: boolean;
+      lateAfterRevocation: boolean;
+    },
+  ): boolean;
+  listConflicts(rootTaskId: string): MonetaryConflictRecord[];
+  insertConflict(record: MonetaryConflictRecord): void;
+  getClock(rootTaskId: string): number;
+  observeClock(rootTaskId: string, observedMs: number): number;
+}
+
 export interface Store {
+  readonly monetaryBudget?: MonetaryBudgetStore;
   readonly capabilityGrants?: CapabilityGrantStore;
   /** Optional atomic, private no-start rejection recovery; absent capability fails closed. */
   readonly dispatchRecovery?: DispatchRecoveryStore;

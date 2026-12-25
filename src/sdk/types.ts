@@ -8,10 +8,22 @@ import type {
   PriorAttemptBinding,
   WorkPluginAttemptAuthorizationResult,
   WorkerAttemptAuthorizationDenyReason,
+  MonetaryMaxSpendSpec,
+  MonetaryOperationKind,
+  MonetaryStrategyMaxSpend,
+  MonetaryUsageVerificationResult,
+  TaskMonetaryBudgetConfig,
+  TaskPacketMonetaryReservation,
 } from "../protocol/index.js";
 export type {
   WorkPluginAttemptAuthorizationResult,
   WorkerAttemptAuthorizationDenyReason,
+  MonetaryMaxSpendSpec,
+  MonetaryOperationKind,
+  MonetaryStrategyMaxSpend,
+  MonetaryUsageVerificationResult,
+  TaskMonetaryBudgetConfig,
+  TaskPacketMonetaryReservation,
 };
 
 /**
@@ -97,7 +109,7 @@ export interface ContinuationStrategyPolicy {
 /** Inspectable recovery advice, not an authorization, automatic notification, or operator action. */
 export type ContinuationRecoveryAction =
   | { kind: "await_verified_progress"; reason: "explicit_wait" | "stalled" | "no_alternative" }
-  | { kind: "review_goal"; reason: "deadline" | "global_budget" }
+  | { kind: "review_goal"; reason: "deadline" | "global_budget" | "monetary_budget" }
   | { kind: "reconcile_worker_execution"; reason: "worker_outcome_unknown"; attemptId: string }
   | { kind: "inspect_indeterminate_call"; reason: "executor_outcome_unknown"; triggerId: string }
   | { kind: "review_existing_permissions"; reason: "permission" };
@@ -188,6 +200,7 @@ export interface ContinuationExecutorInput {
     readonly maxLocalReworks?: number;
     readonly localReworks?: Readonly<Record<string, number>>;
   };
+  readonly monetaryBudget?: ContinuationMonetaryBudgetView;
 }
 
 export interface GoalCounterevidence {
@@ -305,6 +318,159 @@ export interface ContinuationExecutor {
   decide(input: ContinuationExecutorInput): ContinuationProposal | Promise<ContinuationProposal>;
 }
 
+/** Inspectable recovery advice for a shared monetary budget envelope. */
+export type MonetaryBudgetRecoveryAction =
+  | { kind: "await_settlement"; reason: "outstanding_reservations" }
+  | { kind: "reconcile_monetary_usage"; reason: "indeterminate_usage"; reservationIds: readonly string[] }
+  | { kind: "resolve_monetary_conflict"; reason: "overrun" | "conflicting_receipt" | "currency_mismatch" | "duplicate_receipt"; conflictIds: readonly string[] }
+  | { kind: "review_monetary_authorization"; reason: "revoked" | "expired" | "stale" | "missing_meter" | "cap_exhausted" };
+
+export interface MonetaryAuthorizationView {
+  readonly rootTaskId: string;
+  readonly version: number;
+  readonly authorizationId: string;
+  readonly principalId: string;
+  readonly costUnit: string;
+  readonly capAmount: number;
+  readonly expiresAt: string;
+  readonly meteringAdapter: string;
+  readonly meteringPrincipalId: string;
+  readonly meteringRevision: string;
+  readonly defaultAttemptMaxSpend?: number;
+  readonly continuationCallMaxSpend?: number;
+  readonly strategyMaxSpend?: Readonly<MonetaryStrategyMaxSpend>;
+  readonly status: "active" | "superseded" | "revoked";
+  readonly goalDigest: string;
+  readonly scopeDigest: string;
+  readonly issuedAt: string;
+  readonly issuedBy: string;
+  readonly reason?: string;
+  readonly revokedAt?: string;
+  readonly revokedBy?: string;
+  readonly revokeReason?: string;
+  readonly revokeDecisionRef?: string;
+}
+
+export interface MonetaryReservationReceipt {
+  readonly reservationId: string;
+  readonly rootTaskId: string;
+  readonly taskId: string;
+  readonly operationKind: MonetaryOperationKind;
+  readonly operationId: string;
+  readonly inputVersion: number;
+  readonly authorizationId: string;
+  readonly authorizationVersion: number;
+  readonly costUnit: string;
+  readonly reservedAmount: number;
+  readonly status: "reserved" | "reconcile_pending" | "settled" | "cancelled_unexposed";
+  readonly exposed: boolean;
+  readonly reservedAt: string;
+  readonly expiresAt: string;
+  readonly actualAmount?: number;
+  readonly overrunAmount?: number;
+  readonly providerReceiptId?: string;
+  readonly meteredAt?: string;
+  readonly settledAt?: string;
+  readonly lateAfterExpiry?: boolean;
+  readonly lateAfterRevocation?: boolean;
+  readonly pendingReason?: string;
+}
+
+export interface MonetaryConflictSummary {
+  readonly conflictId: string;
+  readonly reservationId: string;
+  readonly kind: "overrun" | "conflicting_receipt" | "currency_mismatch" | "duplicate_receipt";
+  readonly providerReceiptId?: string;
+  readonly detail: string;
+  readonly recordedAt: string;
+  readonly resolved: boolean;
+}
+
+export interface MonetaryBudgetSummary {
+  readonly rootTaskId: string;
+  readonly authorizationId: string;
+  readonly authorizationVersion: number;
+  readonly authorizationStatus: "active" | "superseded" | "revoked";
+  readonly costUnit: string;
+  readonly capAmount: number;
+  readonly actualAmount: number;
+  readonly outstandingAmount: number;
+  readonly overrunAmount: number;
+  readonly availableAmount: number;
+  readonly expiresAt: string;
+  readonly meteringAdapter: string;
+  readonly meteringPrincipalId: string;
+  readonly reconcilePendingCount: number;
+  readonly unresolvedConflictCount: number;
+  readonly blockers: readonly string[];
+  readonly recovery?: {
+    readonly action: MonetaryBudgetRecoveryAction;
+    readonly observedAt: string;
+  };
+  readonly defaultAttemptMaxSpend?: number;
+  readonly continuationCallMaxSpend?: number;
+  readonly strategyMaxSpend?: Readonly<MonetaryStrategyMaxSpend>;
+}
+
+export interface ContinuationMonetaryBudgetView {
+  readonly authorizationId: string;
+  readonly authorizationVersion: number;
+  readonly costUnit: string;
+  readonly capAmount: number;
+  readonly actualAmount: number;
+  readonly outstandingAmount: number;
+  readonly availableAmount: number;
+  readonly expiresAt: string;
+  readonly blockers: readonly string[];
+  readonly defaultAttemptMaxSpend?: number;
+  readonly continuationCallMaxSpend?: number;
+  readonly strategyMaxSpend?: Readonly<MonetaryStrategyMaxSpend>;
+  readonly reservation: {
+    readonly reservationId: string;
+    readonly operationId: string;
+    readonly maxAmount: number;
+  };
+}
+
+export interface MonetaryUsageVerificationContext {
+  readonly rootTaskId: string;
+  readonly taskId: string;
+  readonly reservationId: string;
+  readonly operationKind: MonetaryOperationKind;
+  readonly operationId: string;
+  readonly authorizationId: string;
+  readonly authorizationVersion: number;
+  readonly costUnit: string;
+  readonly reservedAmount: number;
+  readonly reservedAt: string;
+  readonly expiresAt: string;
+}
+
+export interface MonetaryUsageReceiptInput {
+  readonly providerReceiptId: string;
+  readonly costUnit: string;
+  readonly reportedAmount?: number;
+  readonly receiptData?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Trusted host-registered metering adapter.
+ * Must independently validate provider-issued usage receipts without inventing zero cost
+ * for missing/indeterminate usage or executing chargeable actions.
+ */
+export interface MonetaryMeteringAdapter {
+  readonly name: string;
+  verifyUsageReceipt(
+    ctx: MonetaryUsageVerificationContext,
+    receipt: MonetaryUsageReceiptInput,
+    signal: AbortSignal,
+  ): MonetaryUsageVerificationResult | Promise<MonetaryUsageVerificationResult>;
+  readUsageReceipt?(
+    ctx: MonetaryUsageVerificationContext,
+    signal: AbortSignal,
+  ): MonetaryUsageVerificationResult | Promise<MonetaryUsageVerificationResult>;
+}
+
 export interface TaskPlan {
   title: string;
   goal: string;
@@ -320,6 +486,7 @@ export interface TaskPlan {
   reworkPolicy?: TaskReworkPolicy;
   continuation?: TaskContinuationPolicy;
   goalOwner?: GoalOwnerBinding;
+  monetaryBudget?: TaskMonetaryBudgetConfig;
 }
 
 export interface WorkPluginAttemptView {
@@ -655,6 +822,7 @@ export interface DecisionPolicyContext {
   childPlan?: { inputVersion: number; children: DecisionPolicyChildView[] };
   latestResult?: DecisionPolicyLatestResult;
   reworkBudget?: TaskReworkBudgetView;
+  monetaryBudget?: MonetaryBudgetSummary;
 }
 
 /**
@@ -741,6 +909,8 @@ export interface ChildTaskSpec {
   metadata?: ChildTaskMetadata;
   /** Optional exclusive write-resource start contract (leaf only). */
   exclusiveWriteResources?: ChildWriteResources;
+  /** Optional per-child maximum spend reservation against the root monetary envelope (leaf only). */
+  monetaryMaxSpend?: MonetaryMaxSpendSpec;
   reworkPolicy?: TaskReworkPolicy;
   /** Inline subtree; planning nodes only. */
   children?: ChildTaskSpec[];
@@ -815,6 +985,8 @@ export interface PluginContext {
   /** Explicit host-principal adapter, never part of generic notifier fan-out. */
   registerGoalDecisionNotifier?(notifier: Notifier): void;
   registerGoalParentNativeVerifier?(verifier: GoalParentNativeVerifier): void;
+  /** Only a host-principal installation may register a trusted monetary metering adapter. */
+  registerMonetaryMeteringAdapter?(adapter: MonetaryMeteringAdapter): void;
 }
 
 export interface AxonPlugin {

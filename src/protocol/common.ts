@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import { CapabilityGrantSchema, CapabilityGrantUseSchema } from "./capability-grants.js";
+import { TaskPacketMonetaryReservationSchema } from "./monetary-budget.js";
 
 /**
  * Honest granularity that a worker runtime can report when receiving appended input.
@@ -33,6 +34,8 @@ export const WorkerCapabilitiesSchema = z.object({
   supportsChildWriteLeases: z.literal(true).optional(),
   /** Opt-in to protected native assignment/handle/query lifecycle. */
   supportsProtectedNativeResultRecovery: z.literal(true).optional(),
+  /** Adapter opts into enforceable per-operation monetary spend caps and queryable terminal reporting. */
+  supportsMonetaryCaps: z.literal(true).optional(),
 });
 export type WorkerCapabilities = z.infer<typeof WorkerCapabilitiesSchema>;
 
@@ -130,6 +133,7 @@ export const TaskPacketSchema = z.object({
   // Digest of immutable protected-tree authority at dispatch; never an authority claim from the Worker.
   nativeResultProtectionSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   nativeResultReviewer: z.object({principalId:z.string().min(1).max(128),revision:z.string().min(1).max(128)}).strict().optional(),
+  monetaryReservation: TaskPacketMonetaryReservationSchema.optional(),
 });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;
 

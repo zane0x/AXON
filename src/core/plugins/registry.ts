@@ -10,6 +10,7 @@ import type {
   GoalParentDecisionHandler,
   GoalParentNativeVerifier,
   InboundEvent,
+  MonetaryMeteringAdapter,
   Notifier,
   NotificationDecisionContext,
   NotificationPolicy,
@@ -55,6 +56,13 @@ export class PluginRegistry {
   private readonly parentNativePrincipals = new WeakMap<GoalParentNativeVerifier, {
     principal: TrustedGoalPrincipal; name: string; callback: GoalParentNativeVerifier["verify"];
   }>();
+  private readonly monetaryMeters = new Map<string, MonetaryMeteringAdapter>();
+  private readonly monetaryMeterPrincipals = new WeakMap<MonetaryMeteringAdapter, {
+    principal: TrustedGoalPrincipal;
+    name: string;
+    verifyCallback: MonetaryMeteringAdapter["verifyUsageReceipt"];
+    readCallback?: MonetaryMeteringAdapter["readUsageReceipt"];
+  }>();
   private readonly goalDecisionNotifiers = new Map<string, Notifier>();
   private readonly goalDecisionNotifierPrincipals = new WeakMap<Notifier, {
     principal: TrustedGoalPrincipal; name: string; callback: Notifier["notify"];
@@ -85,6 +93,7 @@ export class PluginRegistry {
     const trustedParentHandlers: GoalParentDecisionHandler[] = [];
     const trustedGoalNotifiers: Notifier[] = [];
     const trustedParentNative: GoalParentNativeVerifier[] = [];
+    const trustedMonetaryMeters: MonetaryMeteringAdapter[] = [];
     const pendingSources = new Map<string, SourceAdapter>();
     const pendingDecisions = new Map<string, DecisionPolicy>();
     const pendingNotifications = new Map<string, NotificationPolicy>();
@@ -158,6 +167,11 @@ export class PluginRegistry {
         if (!principal) throw new Error("parent-native verification requires an explicit host principal");
         trustedParentNative.push(verifier);
       },
+      registerMonetaryMeteringAdapter: (adapter) => {
+        assertOpen();
+        if (!principal) throw new Error("monetary metering adapter requires an explicit host principal");
+        trustedMonetaryMeters.push(adapter);
+      },
       registerDecisionPolicy: (dp) => {
         assertOpen();
         if (staged) { pendingDecisions.set(dp.name, dp); return; }
@@ -208,10 +222,18 @@ export class PluginRegistry {
         }
 
         const parentNative = trustedParentNative.map((verifier) => ({ verifier, name: verifier.name, callback: verifier.verify }));
+        const monetaryMeters = trustedMonetaryMeters.map((adapter) => ({
+          adapter,
+          name: adapter.name,
+          verifyCallback: adapter.verifyUsageReceipt,
+          readCallback: adapter.readUsageReceipt,
+        }));
         const callbacks = [...verifiers.map((entry) => entry.callback), ...verifiers.flatMap(entry=>entry.native===undefined?[]:[entry.native]), ...verifiers.flatMap(entry=>entry.capability===undefined?[]:[entry.capability]), ...executors.map((entry) => entry.callback),
           ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
           ...parentHandlers.flatMap((entry) => entry.nativeCallback === undefined ? [] : [entry.nativeCallback]),
-          ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback)];
+          ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback),
+          ...monetaryMeters.map((entry) => entry.verifyCallback),
+          ...monetaryMeters.flatMap((entry) => entry.readCallback === undefined ? [] : [entry.readCallback])];
         if (new Set(callbacks).size !== callbacks.length ||
             callbacks.some((cb) => typeof cb !== "function" || this.trustedCallbacks.has(cb)) ||
             new Set(verifiers.map((entry) => entry.name)).size !== verifiers.length ||
@@ -225,7 +247,9 @@ export class PluginRegistry {
             new Set(goalNotifiers.map((entry) => entry.name)).size !== goalNotifiers.length ||
             goalNotifiers.some((entry) => this.goalDecisionNotifiers.has(entry.name)) ||
             new Set(parentNative.map((entry) => entry.name)).size !== parentNative.length ||
-            parentNative.some((entry) => this.parentNativeVerifiers.has(entry.name))) {
+            parentNative.some((entry) => this.parentNativeVerifiers.has(entry.name)) ||
+            new Set(monetaryMeters.map((entry) => entry.name)).size !== monetaryMeters.length ||
+            monetaryMeters.some((entry) => this.monetaryMeters.has(entry.name))) {
           throw new Error("trusted goal roles cannot be aliased, duplicated, or replace an existing registration");
         }
         const decisions = [...this.decisionPolicies];
@@ -264,6 +288,10 @@ export class PluginRegistry {
         for (const { verifier, name, callback } of parentNative) {
           this.parentNativeVerifiers.set(name, verifier);
           this.parentNativePrincipals.set(verifier, { principal, name, callback });
+        }
+        for (const { adapter, name, verifyCallback, readCallback } of monetaryMeters) {
+          this.monetaryMeters.set(name, adapter);
+          this.monetaryMeterPrincipals.set(adapter, { principal, name, verifyCallback, readCallback });
         }
         for (const cb of callbacks) this.trustedCallbacks.add(cb);
         for (const [name, source] of pendingSources) this.sources.set(name, source);
@@ -458,6 +486,29 @@ export class PluginRegistry {
     const registered = verifier && this.parentNativePrincipals.get(verifier);
     if (verifier && registered?.name === verifier.name && registered.callback === verifier.verify) {
       return { principal: registered.principal, invoke: registered.callback.bind(verifier) };
+    }
+    return undefined;
+  }
+
+  getTrustedMonetaryMeteringAdapter(name: string):
+      {
+        principal: TrustedGoalPrincipal;
+        verify: MonetaryMeteringAdapter["verifyUsageReceipt"];
+        read?: MonetaryMeteringAdapter["readUsageReceipt"];
+      } | undefined {
+    const adapter = this.monetaryMeters.get(name);
+    const registered = adapter && this.monetaryMeterPrincipals.get(adapter);
+    if (
+      adapter &&
+      registered?.name === adapter.name &&
+      registered.verifyCallback === adapter.verifyUsageReceipt &&
+      registered.readCallback === adapter.readUsageReceipt
+    ) {
+      return {
+        principal: registered.principal,
+        verify: registered.verifyCallback.bind(adapter),
+        ...(registered.readCallback ? { read: registered.readCallback.bind(adapter) } : {}),
+      };
     }
     return undefined;
   }

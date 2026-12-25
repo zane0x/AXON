@@ -231,6 +231,11 @@ async function main(): Promise<void> {
     const grantOperator=process.env.AXON_CAPABILITY_GRANT_OPERATOR_ID;
     if((grantToken!==undefined || grantOperator!==undefined) && (!grantToken || !grantOperator))
       throw new Error("Capability grants require both AXON_CAPABILITY_GRANT_OPERATOR_ID and AXON_CAPABILITY_GRANT_OPERATOR_TOKEN");
+    const monetaryToken = process.env.AXON_MONETARY_BUDGET_OPERATOR_TOKEN;
+    const monetaryOperator = process.env.AXON_MONETARY_BUDGET_OPERATOR_ID;
+    if ((monetaryToken !== undefined || monetaryOperator !== undefined) && (!monetaryToken || !monetaryOperator)) {
+      throw new Error("Monetary budget requires both AXON_MONETARY_BUDGET_OPERATOR_ID and AXON_MONETARY_BUDGET_OPERATOR_TOKEN");
+    }
     const server = new HttpWsServer({
       router,
       host,
@@ -239,6 +244,7 @@ async function main(): Promise<void> {
       ...(recoveryToken && recoveryOperator ? { resultRecovery: { authToken: recoveryToken, operatorId: recoveryOperator } } : {}),
       ...(dispatchRecoveryToken && dispatchRecoveryOperator ? { dispatchRecovery: {authToken:dispatchRecoveryToken,operatorId:dispatchRecoveryOperator} } : {}),
       ...(grantToken && grantOperator ? {capabilityGrants:{authToken:grantToken,operatorId:grantOperator}} : {}),
+      ...(monetaryToken && monetaryOperator ? { monetaryBudget: { authToken: monetaryToken, operatorId: monetaryOperator } } : {}),
       supervisorIntervalMs: 5000,
     });
 
