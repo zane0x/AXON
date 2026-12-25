@@ -30,13 +30,18 @@ recheckAttemptAuthorization?(
 ): WorkPluginAttemptAuthorizationResult | Promise<WorkPluginAttemptAuthorizationResult>;
 ```
 
-The Router constructs `ctx` strictly from current persisted Router records
-(never from caller-supplied selectors): `workerId`, `taskId`, `attemptId`,
-`inputVersion`, `dispatchedInputVersion`, `title`, `goal`, `phase`, `context`,
-`authScope`, `deliverableSpec`, and optional `priorAttempt` / `parent`.
+The Router constructs `ctx` strictly from persisted Router records and the
+**original exposed assignment packet** (never from caller-supplied selectors
+or mutable live `task.contextJson` updates): `workerId`, `taskId`, `attemptId`,
+`inputVersion`, `dispatchedInputVersion`, `title`, `goal` (from `packet.goal`,
+rejected if `task.goal` drifted), `phase`, `context` (a deep clone of
+`packet.context`), `authScope`, `deliverableSpec`, and optional
+`priorAttempt` / `parent`.
 
-The hook must validate the original decision, scope, and revision against
-authoritative host state and return a strict plain object:
+The host plugin must validate the **original** decision reference, scope, and
+revision carried in that exposed assignment against authoritative host state,
+even if non-substantive grouped/subscribed events later updated live
+`task.contextJson`. Return a strict plain object:
 
 - `{ decision: "allow" }`
 - `{ decision: "deny", reason?: "withdrawn" | "expired" | "revision_drift" | "scope_mismatch" | "unauthorized" }`
@@ -45,29 +50,33 @@ authoritative host state and return a strict plain object:
 Enforcement is fail-closed:
 
 - Missing hook returns `status: "not_configured"`.
-- Thrown errors, timeouts (1.5 s with `AbortSignal`), non-plain objects, extra
-  properties, or free-text reasons return `status: "unavailable"` without
-  leaking internal error details.
+- Thrown errors, timeouts (1.5 s `AbortSignal` **and** monotonic
+  `performance.now()` elapsed-deadline guard against event-loop stalls),
+  non-plain objects, extra properties, or free-text reasons return
+  `status: "unavailable"` without leaking internal error details.
 - The Router rechecks every pre-start invariant and exact assignment snapshot
-  after the async callback finishes. Any state change returns HTTP `409`
-  instead of a stale answer.
+  (including `task.goal` and `task.contextJson`, plugin identity, callback
+  identity, and trusted verifier principal) after the async callback finishes.
+  Any state change returns HTTP `409` instead of a stale answer.
 - The check is strictly read-only: it consumes no starts, creates no Attempt,
   and mutates no task input, approval, or evidence.
 
 ## HTTP endpoint
 
 ```http
-GET /api/v1/workers/<workerId>/tasks/<taskId>/attempts/<attemptId>/authorization?inputVersion=<version>
+GET /api/v1/workers/<workerId>/tasks/<taskId>/attempts/<attemptId>/authorization?inputVersion=<version>&requestId=<nonce>
 Authorization: Bearer <router-worker-token>
 ```
 
-Responses set `Cache-Control: no-store`. Only a single positive safe integer
-`inputVersion` query parameter is accepted (otherwise `400`).
+Responses set `Cache-Control: no-store`. Exactly one positive safe integer
+`inputVersion` and one fresh `requestId` (`/^[A-Za-z0-9_.:-]{8,128}$/`) query
+parameter are required (otherwise `400`). The response echoes `requestId` for
+per-read request/reply correlation; correlation grants no authority.
 
 - `200`: strict `WorkerAttemptAuthorizationResponse` (`workerId`, `taskId`,
   `attemptId`, `inputVersion`, `dispatchedInputVersion`, `phase`,
-  `authScopeSha256`, `status`, optional `reason` only when `status === "denied"`,
-  and `checkedAt`).
+  `authScopeSha256`, `requestId`, `status`, optional `reason` only when
+  `status === "denied"`, and `checkedAt`).
 - `400`: invalid path encoding or query parameters.
 - `401`: missing/invalid bearer token.
 - `403`: disallowed worker.
@@ -106,11 +115,14 @@ Two opt-in entry points are provided:
    `startAttempt`, not on `attachAttempt`): allows an adapter to perform an
    on-demand recheck immediately before its first external operation.
 
-The SDK validates HTTP status, strict response schema, exact binding fields
-(`workerId`, `taskId`, `attemptId`, `inputVersion`, `dispatchedInputVersion`,
-`phase`, canonical `authScopeSha256`), and local pre-start liveness both before
-and after the `fetch`. It never caches positive outcomes and never falls back
-to `readAttemptAdvice`.
+The SDK generates a fresh per-call `requestId` nonce, validates HTTP status,
+strict response schema, exact binding fields (`workerId`, `taskId`,
+`attemptId`, `inputVersion`, `dispatchedInputVersion`, `phase`, canonical
+`authScopeSha256`, and echoed `requestId`), post-parse abort status, and exact
+local pre-start liveness (requiring an active registered connection, live local
+active Attempt entry, and live `startAttempt` invocation token invalidated on
+return/rejection/cancel/supersession) both before and after the `fetch`. It
+never caches positive outcomes and never falls back to `readAttemptAdvice`.
 
 ## Point-in-time boundary
 

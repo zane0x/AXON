@@ -83,6 +83,7 @@ import {
   WorkerAttemptAdviceNotesSchema,
   type WorkerAttemptAdviceResponse,
   WorkPluginAttemptAuthorizationResultSchema,
+  WorkerAttemptAuthorizationRequestIdSchema,
   type WorkerAttemptAuthorizationResponse,
   AuthScopeSchema,
   authScopeSha256,
@@ -3667,6 +3668,7 @@ export class RouterService {
       packet.attemptId !== attemptId ||
       packet.inputVersion !== inputVersion ||
       packet.phase !== task.phase ||
+      packet.goal !== task.goal ||
       !isDeepStrictEqual(exposedPacket, packet) ||
       !isDeepStrictEqual(packet.authScope, currentAuthScope) ||
       !isDeepStrictEqual(packet.deliverableSpec, currentDeliverableSpec) ||
@@ -3690,9 +3692,9 @@ export class RouterService {
       inputVersion,
       dispatchedInputVersion: attempt.dispatchedInputVersion,
       title: task.title,
-      goal: task.goal,
-      phase: task.phase,
-      context: safeParseJson<Record<string, unknown>>(task.contextJson, {}),
+      goal: packet.goal,
+      phase: packet.phase,
+      context: structuredClone(packet.context),
       authScope: currentAuthScope,
       deliverableSpec: currentDeliverableSpec,
       ...(packet.priorAttempt ? { priorAttempt: { ...packet.priorAttempt } } : {}),
@@ -3700,6 +3702,8 @@ export class RouterService {
     };
     const snapshot = JSON.stringify({
       context,
+      taskGoal: task.goal,
+      taskContextJson: task.contextJson,
       approvedKeys,
       revokedActions,
       approvalGateJson: task.approvalGateJson,
@@ -3715,7 +3719,9 @@ export class RouterService {
     taskId: string,
     attemptId: string,
     inputVersion: number,
+    requestId: string,
   ): Promise<WorkerAttemptAuthorizationResponse> {
+    const validatedRequestId = WorkerAttemptAuthorizationRequestIdSchema.parse(requestId);
     const before = this.currentPreStartAuthorizationContext(workerId, taskId, attemptId, inputVersion);
     const binding = {
       workerId,
@@ -3725,6 +3731,7 @@ export class RouterService {
       dispatchedInputVersion: before.context.dispatchedInputVersion,
       phase: before.context.phase,
       authScopeSha256: authScopeSha256(before.context.authScope),
+      requestId: validatedRequestId,
     };
     const callback = before.plugin?.recheckAttemptAuthorization;
     const beforePrincipal = before.plugin
@@ -3735,6 +3742,7 @@ export class RouterService {
     }
 
     const controller = new AbortController();
+    const startedAtMs = performance.now();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let parsedDecision: { decision: "allow" } | { decision: "deny"; reason?: "withdrawn" | "expired" | "revision_drift" | "scope_mismatch" | "unauthorized" } | { decision: "unavailable" } | undefined;
     try {
@@ -3747,10 +3755,12 @@ export class RouterService {
           }, 1_500);
         }),
       ]);
-      const proto = raw !== null && typeof raw === "object" ? Object.getPrototypeOf(raw) : undefined;
-      if (proto === Object.prototype || proto === null) {
-        const parsed = WorkPluginAttemptAuthorizationResultSchema.safeParse(raw);
-        if (parsed.success) parsedDecision = parsed.data;
+      if (!controller.signal.aborted && performance.now() - startedAtMs < 1_500) {
+        const proto = raw !== null && typeof raw === "object" ? Object.getPrototypeOf(raw) : undefined;
+        if (proto === Object.prototype || proto === null) {
+          const parsed = WorkPluginAttemptAuthorizationResultSchema.safeParse(raw);
+          if (parsed.success) parsedDecision = parsed.data;
+        }
       }
     } catch {
       // Plugin-specific errors or malformed outputs are not exposed to remote callers.

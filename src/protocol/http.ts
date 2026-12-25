@@ -59,6 +59,10 @@ export type WorkPluginAttemptAuthorizationResult = z.infer<
   typeof WorkPluginAttemptAuthorizationResultSchema
 >;
 
+export const WorkerAttemptAuthorizationRequestIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_.:-]{8,128}$/);
+
 export const WorkerAttemptAuthorizationResponseSchema = z.object({
   workerId: z.string().min(1),
   taskId: z.string().min(1),
@@ -67,6 +71,7 @@ export const WorkerAttemptAuthorizationResponseSchema = z.object({
   dispatchedInputVersion: z.number().int().positive(),
   phase: z.string().min(1),
   authScopeSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  requestId: WorkerAttemptAuthorizationRequestIdSchema,
   status: z.enum(["allowed", "denied", "not_configured", "unavailable"]),
   reason: WorkerAttemptAuthorizationDenyReasonSchema.optional(),
   checkedAt: z.string().datetime({ offset: true }),

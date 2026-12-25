@@ -769,7 +769,8 @@ export class WorkerClient {
           accepted:false,reason:"protected native recovery capability unavailable"};
         this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
       }
-      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion, packet.nativeResultRecovery, packet);
+      const wsAtStart = this.ws;
+      const invocation = { active: true };
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
       const haveResources = !needs?.length || (snapshot && snapshot.ws === this.ws &&
@@ -783,32 +784,45 @@ export class WorkerClient {
           ...(packet.nativeResultRecovery ? {nativeResultRecoveryEnabled:true as const} : {}),
         });
       }
+      const preStartBinding = haveResources ? { packet, wsAtStart, invocation } : undefined;
+      const callbacks = this.createCallbacks(
+        packet.taskId,
+        packet.attemptId,
+        packet.inputVersion,
+        packet.inputVersion,
+        packet.nativeResultRecovery,
+        preStartBinding,
+      );
       let outcome: Awaited<ReturnType<WorkerClientOptions["adapter"]["startAttempt"]>>;
-      if (!haveResources) {
-        outcome = { accepted: false, rejectionCode: "dynamic_resources_unavailable" as const };
-      } else if (this.requirePreStartAuthorization) {
-        const authCheck = await this.recheckAttemptAuthorization(packet);
-        if (!authCheck.allowed) {
-          outcome = {
-            accepted: false,
-            preExecutionRejected: true as const,
-            reason: authCheck.reason
-              ? `pre-start authorization ${authCheck.status}:${authCheck.reason}`
-              : `pre-start authorization ${authCheck.status}`,
-          };
-        } else if (needs?.length && (
-          this.dynamicResources !== snapshot ||
-          !snapshot ||
-          snapshot.ws !== this.ws ||
-          performance.now() >= snapshot.expiresAt ||
-          !needs.every(label => snapshot.labels.has(label))
-        )) {
+      try {
+        if (!haveResources || !preStartBinding) {
           outcome = { accepted: false, rejectionCode: "dynamic_resources_unavailable" as const };
+        } else if (this.requirePreStartAuthorization) {
+          const authCheck = await this.recheckAttemptAuthorization(preStartBinding);
+          if (!authCheck.allowed) {
+            outcome = {
+              accepted: false,
+              preExecutionRejected: true as const,
+              reason: authCheck.reason
+                ? `pre-start authorization ${authCheck.status}:${authCheck.reason}`
+                : `pre-start authorization ${authCheck.status}`,
+            };
+          } else if (needs?.length && (
+            this.dynamicResources !== snapshot ||
+            !snapshot ||
+            snapshot.ws !== this.ws ||
+            performance.now() >= snapshot.expiresAt ||
+            !needs.every(label => snapshot.labels.has(label))
+          )) {
+            outcome = { accepted: false, rejectionCode: "dynamic_resources_unavailable" as const };
+          } else {
+            outcome = await this.adapter.startAttempt(packet, callbacks);
+          }
         } else {
           outcome = await this.adapter.startAttempt(packet, callbacks);
         }
-      } else {
-        outcome = await this.adapter.startAttempt(packet, callbacks);
+      } finally {
+        invocation.active = false;
       }
       const dynamicMiss = !outcome.accepted && outcome.rejectionCode === "dynamic_resources_unavailable";
       // A handle means an external action may already exist. Preserve it and
@@ -1192,40 +1206,51 @@ export class WorkerClient {
     return null;
   }
 
-  private isPreStartLocallyCurrent(packet: TaskPacket, wsAtStart: WebSocket | null): boolean {
-    if (this.stopped || this.abortedAttempts.has(packet.attemptId) || this.ws !== wsAtStart) {
-      return false;
-    }
-    if (wsAtStart !== null && (!this.registered || wsAtStart.readyState !== WebSocket.OPEN)) {
+  private isPreStartLocallyCurrent(
+    binding: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
+  ): boolean {
+    const { packet, wsAtStart, invocation } = binding;
+    if (
+      !invocation.active ||
+      this.stopped ||
+      this.abortedAttempts.has(packet.attemptId) ||
+      wsAtStart === null ||
+      this.ws !== wsAtStart ||
+      !this.registered ||
+      wsAtStart.readyState !== WebSocket.OPEN
+    ) {
       return false;
     }
     const entry = this.activeAttempts.get(packet.attemptId);
-    if (entry) {
-      if (
-        entry.taskId !== packet.taskId ||
-        entry.executionHandle !== undefined ||
-        entry.terminal ||
-        entry.cancelRequested ||
-        entry.supersededByAttemptId ||
-        entry.failed ||
-        entry.inputVersion !== packet.inputVersion ||
-        entry.latestKnownInputVersion !== packet.inputVersion
-      ) {
-        return false;
-      }
+    if (
+      !entry ||
+      entry.taskId !== packet.taskId ||
+      entry.executionHandle !== undefined ||
+      entry.terminal ||
+      entry.cancelRequested ||
+      entry.supersededByAttemptId ||
+      entry.failed ||
+      entry.inputVersion !== packet.inputVersion ||
+      entry.latestKnownInputVersion !== packet.inputVersion
+    ) {
+      return false;
     }
     return true;
   }
 
   private async recheckAttemptAuthorization(
-    packet: TaskPacket,
+    binding: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
     callerSignal?: AbortSignal,
   ): Promise<WorkerAttemptAuthorizationCheckResult> {
-    const wsAtStart = this.ws;
-    if (!this.isPreStartLocallyCurrent(packet, wsAtStart)) {
+    const { packet } = binding;
+    if (callerSignal?.aborted) {
+      return { allowed: false, status: "unavailable" };
+    }
+    if (!this.isPreStartLocallyCurrent(binding)) {
       return { allowed: false, status: "conflict" };
     }
     const expectedScopeSha = authScopeSha256(packet.authScope);
+    const requestId = `preauth_${crypto.randomUUID().replace(/-/g, "")}`;
     const w = encodeURIComponent(this.workerId);
     const t = encodeURIComponent(packet.taskId);
     const a = encodeURIComponent(packet.attemptId);
@@ -1234,7 +1259,7 @@ export class WorkerClient {
       : AbortSignal.timeout(2_500);
     try {
       const response = await fetch(
-        `${this.routerUrl}/api/v1/workers/${w}/tasks/${t}/attempts/${a}/authorization?inputVersion=${packet.inputVersion}`,
+        `${this.routerUrl}/api/v1/workers/${w}/tasks/${t}/attempts/${a}/authorization?inputVersion=${packet.inputVersion}&requestId=${encodeURIComponent(requestId)}`,
         {
           headers: { Authorization: `Bearer ${this.authToken}` },
           redirect: "error",
@@ -1249,6 +1274,9 @@ export class WorkerClient {
         return { allowed: false, status: "unavailable" };
       }
       const parsed = WorkerAttemptAuthorizationResponseSchema.safeParse(await response.json());
+      if (signal.aborted || callerSignal?.aborted) {
+        return { allowed: false, status: "unavailable" };
+      }
       if (
         !parsed.success ||
         parsed.data.workerId !== this.workerId ||
@@ -1257,11 +1285,12 @@ export class WorkerClient {
         parsed.data.inputVersion !== packet.inputVersion ||
         parsed.data.dispatchedInputVersion !== packet.inputVersion ||
         parsed.data.phase !== packet.phase ||
-        parsed.data.authScopeSha256 !== expectedScopeSha
+        parsed.data.authScopeSha256 !== expectedScopeSha ||
+        parsed.data.requestId !== requestId
       ) {
         return { allowed: false, status: "rejected_response" };
       }
-      if (!this.isPreStartLocallyCurrent(packet, wsAtStart)) {
+      if (!this.isPreStartLocallyCurrent(binding)) {
         return { allowed: false, status: "conflict" };
       }
       if (parsed.data.status === "allowed") {
@@ -1291,7 +1320,7 @@ export class WorkerClient {
     dispatchedInputVersion?: number,
     submitterInputVersion = dispatchedInputVersion ?? 1,
     nativeEnabled?: true,
-    preStartPacket?: TaskPacket,
+    preStartBinding?: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
   ): WorkerExecutionCallbacks {
     const resultSubmitter = this.createResultSubmitter(
       taskId,
@@ -1311,9 +1340,9 @@ export class WorkerClient {
       ...(dispatchedInputVersion === undefined ? {} : {
         readAttemptAdvice: () => this.readAttemptAdvice(taskId, attemptId, dispatchedInputVersion),
       }),
-      ...(preStartPacket === undefined ? {} : {
+      ...(preStartBinding === undefined ? {} : {
         recheckAttemptAuthorization: (opts?: { signal?: AbortSignal }) =>
-          this.recheckAttemptAuthorization(preStartPacket, opts?.signal),
+          this.recheckAttemptAuthorization(preStartBinding, opts?.signal),
       }),
       resultSubmitter,
       reportStarted: async (executionHandle?: string) => {

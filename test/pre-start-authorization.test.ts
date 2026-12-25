@@ -142,8 +142,14 @@ async function startHarness(dbPath: string, opts: HarnessOpts = {}) {
       body: text ? JSON.parse(text) : undefined,
     };
   };
-  const authPath = (workerId: string, taskId: string, attemptId: string, inputVersion: number | string) =>
-    `workers/${encodeURIComponent(workerId)}/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/authorization?inputVersion=${inputVersion}`;
+  const authPath = (
+    workerId: string,
+    taskId: string,
+    attemptId: string,
+    inputVersion: number | string,
+    requestId = `req_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+  ) =>
+    `workers/${encodeURIComponent(workerId)}/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/authorization?inputVersion=${inputVersion}&requestId=${encodeURIComponent(requestId)}`;
   return {
     router,
     store,
@@ -332,6 +338,9 @@ describe("pre-start host authorization recheck (#152)", () => {
       expect((await env.api(path + "&extra=1")).status).toBe(400);
       expect((await env.api(env.authPath("w", taskId, assign.packet.attemptId, 0))).status).toBe(400);
       expect((await env.api(env.authPath("w", taskId, assign.packet.attemptId, 1) + "&inputVersion=1")).status).toBe(400);
+      expect((await env.api(`workers/w/tasks/${taskId}/attempts/${assign.packet.attemptId}/authorization?inputVersion=1`)).status).toBe(400);
+      expect((await env.api(env.authPath("w", taskId, assign.packet.attemptId, 1, "bad!"))).status).toBe(400);
+      expect((await env.api(env.authPath("w", taskId, assign.packet.attemptId, 1, "req_12345678") + "&requestId=req_87654321")).status).toBe(400);
       // Wrong inputVersion -> 409
       expect((await env.api(env.authPath("w", taskId, assign.packet.attemptId, 2))).status).toBe(409);
       // Valid check succeeds
@@ -644,12 +653,115 @@ describe("pre-start host authorization recheck (#152)", () => {
     }
   });
 
-  it("rejects mismatched/extra response fields and concurrent cancel during in-flight allowed reply on WorkerClient", async () => {
-    let mode: "wrong_attempt" | "wrong_version" | "wrong_phase" | "wrong_scope" | "extra_field" | "cancel_race" = "wrong_attempt";
+  it("binds original exposed assignment context (not mutable live task.contextJson) and rejects mid-flight context drift", async () => {
+    const tmp = createTempDbPath("axon-preauth-orig-ctx-");
+    const decisions = new Map<string, boolean>([
+      ["dec-001", true],
+      ["dec-002", true],
+    ]);
+    const seenDecisionRefs: unknown[] = [];
+    let release: (() => void) | undefined;
+    let hold = false;
+    const env = await startHarness(tmp.dbPath, {
+      async recheck(ctx) {
+        const ref = ctx.context.decisionRef;
+        seenDecisionRefs.push(ref);
+        if (hold) {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        return typeof ref === "string" && decisions.get(ref) === true
+          ? { decision: "allow" }
+          : { decision: "deny", reason: "withdrawn" };
+      },
+    });
+    try {
+      const taskId = await env.admit("orig-ctx-1");
+      const assign = (await env.sync("w")).find((m) => m.packet.taskId === taskId)
+        ?? (await env.sync("w")).find((m) => m.packet.taskId === taskId)!;
+      expect(assign).toBeDefined();
+      const path = env.authPath("w", taskId, assign.packet.attemptId, 1);
+
+      // Initially dec-001 allowed
+      const r1 = await env.api(path);
+      expect(r1.status).toBe(200);
+      expect(r1.body.status).toBe("allowed");
+      expect(seenDecisionRefs[0]).toBe("dec-001");
+
+      // Withdraw dec-001 and mutate live task.contextJson (non-substantive, same inputVersion=1) to point to valid dec-002
+      decisions.set("dec-001", false);
+      const taskRow = env.store.getTask(taskId)!;
+      env.store.updateTask(taskId, {
+        contextJson: JSON.stringify({ decisionRef: "dec-002", revision: "rev-2" }),
+        updatedAt: new Date().toISOString(),
+      });
+      const r2 = await env.api(env.authPath("w", taskId, assign.packet.attemptId, 1));
+      expect(r2.status).toBe(200);
+      expect(r2.body).toMatchObject({ status: "denied", reason: "withdrawn" });
+      expect(seenDecisionRefs[1]).toBe("dec-001");
+
+      // Restore dec-001 and verify mid-flight non-substantive task.contextJson drift returns 409
+      decisions.set("dec-001", true);
+      env.store.updateTask(taskId, {
+        contextJson: taskRow.contextJson,
+        updatedAt: new Date().toISOString(),
+      });
+      hold = true;
+      const pending = env.api(env.authPath("w", taskId, assign.packet.attemptId, 1));
+      await waitUntil(() => !!release);
+      env.store.updateTask(taskId, {
+        contextJson: JSON.stringify({ decisionRef: "dec-001", revision: "rev-1", extraEvidence: "note" }),
+        updatedAt: new Date().toISOString(),
+      });
+      release!();
+      release = undefined;
+      expect((await pending).status).toBe(409);
+    } finally {
+      release?.();
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces monotonic 1.5s deadline even if callback completes right after timer stall", async () => {
+    const tmp = createTempDbPath("axon-preauth-monotonic-");
+    const env = await startHarness(tmp.dbPath, {
+      recheck: () => {
+        const end = performance.now() + 1_550;
+        while (performance.now() < end) {
+          // Simulate event-loop stall so setTimeout cannot fire before synchronous completion
+        }
+        return { decision: "allow" };
+      },
+    });
+    try {
+      const taskId = await env.admit("mono-1");
+      const assign = (await env.sync("w")).find((m) => m.packet.taskId === taskId)
+        ?? (await env.sync("w")).find((m) => m.packet.taskId === taskId)!;
+      expect(assign).toBeDefined();
+      const res = await env.api(env.authPath("w", taskId, assign.packet.attemptId, 1));
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("unavailable");
+      expect(res.body.reason).toBeUndefined();
+    } finally {
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("rejects mismatched/stale requestId, extra fields, aborted signal, retained callback after exit, and concurrent cancel on WorkerClient", async () => {
+    let mode: "wrong_attempt" | "wrong_version" | "wrong_phase" | "wrong_scope" | "stale_request_id" | "extra_field" | "cancel_race" = "wrong_attempt";
     let sendCancel: (() => void) | undefined;
     let resolveAuth: (() => void) | undefined;
+    let retainedRecheck: (() => Promise<WorkerAttemptAuthorizationCheckResult>) | undefined;
+    let startReturned = false;
     const server = http.createServer((req, res) => {
       if (req.method === "GET" && req.url?.includes("/authorization")) {
+        const reqUrl = new URL(req.url, "http://127.0.0.1");
+        const echoedRequestId = mode === "stale_request_id"
+          ? "preauth_stale00000000000000000000"
+          : (reqUrl.searchParams.get("requestId") ?? "missing");
         const makeBody = (): Record<string, unknown> => ({
           workerId: "w",
           taskId: "t1",
@@ -658,6 +770,7 @@ describe("pre-start host authorization recheck (#152)", () => {
           dispatchedInputVersion: 1,
           phase: mode === "wrong_phase" ? "other" : "execute",
           authScopeSha256: mode === "wrong_scope" ? "0".repeat(64) : authScopeSha256(BASE_SCOPE),
+          requestId: echoedRequestId,
           status: "allowed",
           checkedAt: new Date().toISOString(),
           ...(mode === "extra_field" ? { unexpected: true } : {}),
@@ -689,16 +802,21 @@ describe("pre-start host authorization recheck (#152)", () => {
       adapter: {
         capabilities: BASE_CAPS,
         async startAttempt(_packet, callbacks) {
-          for (const m of ["wrong_attempt", "wrong_version", "wrong_phase", "wrong_scope", "extra_field"] as const) {
+          retainedRecheck = () => callbacks.recheckAttemptAuthorization!();
+          for (const m of ["wrong_attempt", "wrong_version", "wrong_phase", "wrong_scope", "stale_request_id", "extra_field"] as const) {
             mode = m;
             results.push({ mode: m, check: await callbacks.recheckAttemptAuthorization?.() });
           }
+          const abortedCtrl = new AbortController();
+          abortedCtrl.abort();
+          results.push({ mode: "aborted_signal", check: await callbacks.recheckAttemptAuthorization?.({ signal: abortedCtrl.signal }) });
           mode = "cancel_race";
           const done = new Promise<void>((r) => {
             resolveAuth = r;
           });
           results.push({ mode: "cancel_race", check: await callbacks.recheckAttemptAuthorization?.() });
           await done;
+          startReturned = true;
           return { accepted: false, preExecutionRejected: true, reason: "mock done" };
         },
         async cancelAttempt() {
@@ -750,18 +868,126 @@ describe("pre-start host authorization recheck (#152)", () => {
 
     try {
       await client.connect();
-      await waitUntil(() => results.length === 6);
-      for (const m of ["wrong_attempt", "wrong_version", "wrong_phase", "wrong_scope", "extra_field"]) {
+      await waitUntil(() => startReturned && results.length === 8);
+      for (const m of ["wrong_attempt", "wrong_version", "wrong_phase", "wrong_scope", "stale_request_id", "extra_field"]) {
         expect(results.find((r) => r.mode === m)?.check).toMatchObject({
           allowed: false,
           status: "rejected_response",
         });
       }
+      expect(results.find((r) => r.mode === "aborted_signal")?.check).toMatchObject({
+        allowed: false,
+        status: "unavailable",
+      });
       expect(results.find((r) => r.mode === "cancel_race")?.check).toMatchObject({
         allowed: false,
         status: "conflict",
       });
+      // Retained callback invoked after startAttempt returned/rejected fails closed as conflict
+      expect(await retainedRecheck!()).toMatchObject({
+        allowed: false,
+        status: "conflict",
+      });
     } finally {
+      await client.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("rejects a pending recheck whose 200 allowed reply arrives after startAttempt returned/rejected", async () => {
+    let releaseLate: (() => void) | undefined;
+    let requestSeen = false;
+    let startExited = false;
+    let pendingCheck: Promise<WorkerAttemptAuthorizationCheckResult> | undefined;
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes("/authorization")) {
+        const reqUrl = new URL(req.url, "http://127.0.0.1");
+        const requestId = reqUrl.searchParams.get("requestId") ?? "missing";
+        const body = JSON.stringify({
+          workerId: "w",
+          taskId: "t2",
+          attemptId: "a2",
+          inputVersion: 1,
+          dispatchedInputVersion: 1,
+          phase: "execute",
+          authScopeSha256: authScopeSha256(BASE_SCOPE),
+          requestId,
+          status: "allowed",
+          checkedAt: new Date().toISOString(),
+        });
+        releaseLate = () => {
+          if (res.headersSent || res.writableEnded) return;
+          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          res.end(body);
+        };
+        requestSeen = true;
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const wss = new WebSocketServer({ server });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const client = new WorkerClient({
+      routerUrl: `http://127.0.0.1:${port}`,
+      authToken: "mock-token",
+      workerId: "w",
+      autoReconnect: false,
+      adapter: {
+        capabilities: BASE_CAPS,
+        async startAttempt(_packet, callbacks) {
+          pendingCheck = callbacks.recheckAttemptAuthorization!();
+          await waitUntil(() => requestSeen);
+          startExited = true;
+          return { accepted: false, preExecutionRejected: true, reason: "aborted before reply" };
+        },
+      },
+    });
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string };
+        if (msg.type === "worker.register") {
+          ws.send(JSON.stringify({
+            messageId: "reg-ack-2",
+            timestamp: new Date().toISOString(),
+            type: "worker.registered",
+            workerId: "w",
+            serverInstanceId: "srv-2",
+            heartbeatIntervalMs: 30_000,
+            reconcileAttemptIds: [],
+          }));
+          ws.send(JSON.stringify({
+            messageId: "asg-2",
+            timestamp: new Date().toISOString(),
+            type: "attempt.assign",
+            packet: {
+              taskId: "t2",
+              attemptId: "a2",
+              inputVersion: 1,
+              phase: "execute",
+              goal: "synthetic",
+              context: {},
+              authScope: BASE_SCOPE,
+              deliverableSpec: {},
+            },
+          }));
+        }
+      });
+    });
+
+    try {
+      await client.connect();
+      await waitUntil(() => startExited && requestSeen);
+      // Let startAttempt's finally block deactivate invocation and remove active entry
+      await new Promise((r) => setTimeout(r, 20));
+      releaseLate?.();
+      expect(await pendingCheck!).toMatchObject({
+        allowed: false,
+        status: "conflict",
+      });
+    } finally {
+      releaseLate?.();
       await client.stop();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

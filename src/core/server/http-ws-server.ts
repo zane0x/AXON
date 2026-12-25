@@ -579,10 +579,16 @@ export class HttpWsServer {
       if (method === "GET" && authCheckMatch) {
         res.setHeader("Cache-Control", "no-store");
         const [rawVersion, ...extraVersions] = url.searchParams.getAll("inputVersion");
+        const [rawRequestId, ...extraRequestIds] = url.searchParams.getAll("requestId");
         const version = Number(rawVersion);
-        if (!rawVersion || !/^[1-9]\d*$/.test(rawVersion) || !Number.isSafeInteger(version) ||
-            extraVersions.length > 0 || [...url.searchParams.keys()].some((key) => key !== "inputVersion")) {
-          sendJson(res, 400, { error: "only one positive inputVersion is allowed" });
+        if (
+          !rawVersion || !/^[1-9]\d*$/.test(rawVersion) || !Number.isSafeInteger(version) ||
+          extraVersions.length > 0 ||
+          !rawRequestId || !/^[A-Za-z0-9_.:-]{8,128}$/.test(rawRequestId) ||
+          extraRequestIds.length > 0 ||
+          [...url.searchParams.keys()].some((key) => key !== "inputVersion" && key !== "requestId")
+        ) {
+          sendJson(res, 400, { error: "one positive inputVersion and one valid requestId are required" });
           return;
         }
         let ids: string[];
@@ -590,7 +596,7 @@ export class HttpWsServer {
         catch { sendJson(res, 400, { error: "invalid assignment path" }); return; }
         const [workerId, taskId, attemptId] = ids;
         try {
-          const out = await this.router.recheckWorkerAttemptAuthorization(workerId, taskId, attemptId, version);
+          const out = await this.router.recheckWorkerAttemptAuthorization(workerId, taskId, attemptId, version, rawRequestId);
           sendJson(res, 200, out);
         } catch (err) {
           const status = err instanceof RouterAuthError ? 403 : err instanceof RouterNotFoundError ? 404 :
