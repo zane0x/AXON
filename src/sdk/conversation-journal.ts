@@ -173,7 +173,6 @@ export class SqliteConversationJournal implements ConversationJournal {
              OR EXISTS (
                SELECT 1 FROM conversation_claims fc
                WHERE fc.scope = c.scope
-                 AND fc.sequence < c.sequence
                  AND fc.expires_at > @now
                  AND fc.selection_fenced = 1
              )
@@ -239,23 +238,33 @@ export class SqliteConversationJournal implements ConversationJournal {
       .run(now);
   }
 
+  private claimInternal(
+    scope: string,
+    key: string,
+    fingerprint: string,
+    now: number,
+  ): ReturnType<ConversationJournal["claim"]> {
+    if (![scope, key, fingerprint].every(token)) throw new Error("Invalid conversation journal identity");
+    this.purgeExpired(now);
+    const existing = this.db.prepare("SELECT fingerprint FROM conversation_claims WHERE message_key = ?").get(key) as
+      { fingerprint: string } | undefined;
+    if (existing) return { status: existing.fingerprint === fingerprint ? "duplicate" : "conflict" };
+    const total = this.db.prepare("SELECT count(*) as n FROM conversation_claims").get() as { n: number };
+    const scoped = this.db.prepare("SELECT count(*) as n FROM conversation_claims WHERE scope = ?").get(scope) as { n: number };
+    if (total.n >= this.capacity || scoped.n >= this.perScope) return { status: "budget" };
+    const row = this.db
+      .prepare(
+        "INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved) VALUES(?,?,?,?,?,0,0)",
+      )
+      .run(scope, key, fingerprint, now + this.ttl, now);
+    return { status: "claimed", sequence: number(Number(row.lastInsertRowid), 1, Number.MAX_SAFE_INTEGER) };
+  }
+
   claim(scope: string, key: string, fingerprint: string): ReturnType<ConversationJournal["claim"]> {
     if (![scope, key, fingerprint].every(token)) throw new Error("Invalid conversation journal identity");
     const claim = this.db.transaction((): ReturnType<ConversationJournal["claim"]> => {
       const now = this.observedNow(true);
-      this.purgeExpired(now);
-      const existing = this.db.prepare("SELECT fingerprint FROM conversation_claims WHERE message_key = ?").get(key) as
-        { fingerprint: string } | undefined;
-      if (existing) return { status: existing.fingerprint === fingerprint ? "duplicate" : "conflict" };
-      const total = this.db.prepare("SELECT count(*) as n FROM conversation_claims").get() as { n: number };
-      const scoped = this.db.prepare("SELECT count(*) as n FROM conversation_claims WHERE scope = ?").get(scope) as { n: number };
-      if (total.n >= this.capacity || scoped.n >= this.perScope) return { status: "budget" };
-      const row = this.db
-        .prepare(
-          "INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved) VALUES(?,?,?,?,?,0,0)",
-        )
-        .run(scope, key, fingerprint, now + this.ttl, now);
-      return { status: "claimed", sequence: number(Number(row.lastInsertRowid), 1, Number.MAX_SAFE_INTEGER) };
+      return this.claimInternal(scope, key, fingerprint, now);
     });
     return claim.immediate();
   }
@@ -267,7 +276,8 @@ export class SqliteConversationJournal implements ConversationJournal {
   }
 
   /** Claim and snapshot prior confirmed selection (and fenced opaque topic only when opted in)
-   * under one SQLite write transaction. The legacy quote-only path still uses claim() independently. */
+   * under one SQLite write transaction and a single persisted monotonic timestamp.
+   * The legacy quote-only path still uses claim() independently. */
   claimWithSelection(
     scope: string,
     key: string,
@@ -275,10 +285,9 @@ export class SqliteConversationJournal implements ConversationJournal {
     options?: { readonly trackTopic?: boolean; readonly requireResolvedSelection?: boolean },
   ): ScopedConversationClaim {
     const tx = this.db.transaction((): ScopedConversationClaim => {
-      // better-sqlite3 nests claim() using a savepoint under this immediate transaction.
-      const claim = this.claim(scope, key, fingerprint);
+      const now = this.observedNow(true);
+      const claim = this.claimInternal(scope, key, fingerprint, now);
       if (claim.status !== "claimed") return claim;
-      const now = this.observedNow(false);
       const enforceFence = options?.requireResolvedSelection === true;
       if (enforceFence) {
         this.db
@@ -288,6 +297,32 @@ export class SqliteConversationJournal implements ConversationJournal {
       const latest = this.latestSelectionEntry(scope, claim.sequence, now, enforceFence);
       let selection: readonly string[] = latest ? Object.freeze([...latest.ids]) : Object.freeze([]);
       let selectionClarificationRequired = false;
+      if (enforceFence && latest) {
+        // Cover mixed-mode adoption (default long-TTL A -> default short-TTL confirmed B/clarify -> opt-in C).
+        const maxOlderReply = this.db
+          .prepare(
+            "SELECT max(expires_at) as max_exp FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
+          )
+          .get(scope, latest.sequence, now) as { max_exp: number | null } | undefined;
+        const maxOlderPending = this.db
+          .prepare(
+            "SELECT max(expires_at) as max_exp FROM conversation_claims WHERE scope = ? AND sequence < ? AND expires_at > ? AND resolved = 0",
+          )
+          .get(scope, latest.sequence, now) as { max_exp: number | null } | undefined;
+        const maxOlderExp = Math.max(maxOlderReply?.max_exp ?? 0, maxOlderPending?.max_exp ?? 0);
+        if (maxOlderExp > latest.expiresAt) {
+          this.db
+            .prepare(
+              `INSERT INTO conversation_selection_fence(
+                 scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
+               ) VALUES(@scope, @seq, @exp, 0, 0)
+               ON CONFLICT(scope) DO UPDATE SET
+                 superseded_before_sequence = CASE WHEN superseded_expires_at > @now THEN max(superseded_before_sequence, excluded.superseded_before_sequence) ELSE excluded.superseded_before_sequence END,
+                 superseded_expires_at = CASE WHEN superseded_expires_at > @now THEN max(superseded_expires_at, excluded.superseded_expires_at) ELSE excluded.superseded_expires_at END`,
+            )
+            .run({ scope, seq: latest.sequence, exp: maxOlderExp, now });
+        }
+      }
       if (enforceFence && latest && latest.ids.length > 0) {
         const unresolved = this.db
           .prepare(
@@ -296,19 +331,31 @@ export class SqliteConversationJournal implements ConversationJournal {
              LIMIT 1`,
           )
           .get(scope, latest.sequence, claim.sequence, now);
-        const fencedUnresolved =
-          unresolved === undefined
-            ? this.db
-                .prepare(
-                  `SELECT 1 FROM conversation_selection_fence
-                   WHERE scope = ? AND unresolved_sequence > ? AND unresolved_sequence < ? AND unresolved_expires_at > ?
-                   LIMIT 1`,
-                )
-                .get(scope, latest.sequence, claim.sequence, now)
-            : undefined;
-        if (unresolved || fencedUnresolved) {
+        if (unresolved) {
+          // Mark live unresolved intervening claims as selection_fenced instead of eagerly
+          // writing a fence row: if B resolves cleanly via resolveClaim, A stays usable;
+          // if B expires still unresolved, purgeExpired persists the bounded fence until A expires.
+          this.db
+            .prepare(
+              `UPDATE conversation_claims
+               SET selection_fenced = 1
+               WHERE scope = ? AND sequence > ? AND sequence < ? AND resolved = 0 AND expires_at > ?`,
+            )
+            .run(scope, latest.sequence, claim.sequence, now);
           selection = Object.freeze([]);
           selectionClarificationRequired = true;
+        } else {
+          const fencedUnresolved = this.db
+            .prepare(
+              `SELECT 1 FROM conversation_selection_fence
+               WHERE scope = ? AND unresolved_sequence > ? AND unresolved_sequence < ? AND unresolved_expires_at > ?
+               LIMIT 1`,
+            )
+            .get(scope, latest.sequence, claim.sequence, now);
+          if (fencedUnresolved) {
+            selection = Object.freeze([]);
+            selectionClarificationRequired = true;
+          }
         }
       }
       const clarificationField = selectionClarificationRequired ? { selectionClarificationRequired: true } : {};
@@ -474,7 +521,7 @@ export class SqliteConversationJournal implements ConversationJournal {
     before: number,
     now: number,
     enforceFence: boolean,
-  ): { sequence: number; ids: readonly string[] } | undefined {
+  ): { sequence: number; ids: readonly string[]; expiresAt: number } | undefined {
     if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
     const minSeq = enforceFence
       ? ((
@@ -487,10 +534,10 @@ export class SqliteConversationJournal implements ConversationJournal {
       : 0;
     const row = this.db
       .prepare(
-        "SELECT sequence, ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND sequence >= ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1",
+        "SELECT sequence, ids, expires_at FROM conversation_replies WHERE scope = ? AND sequence < ? AND sequence >= ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1",
       )
-      .get(scope, before, minSeq, now) as { sequence: number; ids: string } | undefined;
-    return row ? { sequence: row.sequence, ids: JSON.parse(row.ids) as string[] } : undefined;
+      .get(scope, before, minSeq, now) as { sequence: number; ids: string; expires_at: number } | undefined;
+    return row ? { sequence: row.sequence, ids: JSON.parse(row.ids) as string[], expiresAt: row.expires_at } : undefined;
   }
 
   remember(scope: string, sequence: number, ids: readonly string[]): void {
