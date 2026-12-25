@@ -4360,4 +4360,109 @@ describe("optional scoped conversation runtime",()=>{
       tmp.cleanup();
     }
   });
+
+  it("fences older live selections across shorter-TTL restarts for uncertain turns, clarify, and newer selections (#146)", async () => {
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const countFences = (dbPath: string): number => {
+      const db = new Sqlite(dbPath, { readonly: true });
+      try {
+        return (db.prepare("SELECT count(*) as n FROM conversation_selection_fence").get() as { n: number }).n;
+      } finally {
+        db.close();
+      }
+    };
+
+    for (const mode of ["uncertain_b", "confirmed_clarify", "confirmed_b"] as const) {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_600_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "actor:ttl", conversationId: `room:${mode}` };
+        const scope = visible(alpha, beta);
+        let authorized = true;
+        let lastTurn: { hasSelection: boolean; selectionClarificationRequired?: boolean } | undefined;
+        let lastReply: ScopedConversationReply | undefined;
+        const makeHost = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            exposeFacts: true,
+            requireResolvedSelection: true,
+            authorize: () => authorized,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              lastTurn = {
+                hasSelection: turn.hasSelection,
+                ...(turn.selectionClarificationRequired !== undefined
+                  ? { selectionClarificationRequired: turn.selectionClarificationRequired }
+                  : {}),
+              };
+              if (turn.text === "select-a") return tool("status", { title: "Compile" });
+              if (turn.text === "select-b") return tool("status", { title: "Test" });
+              if (turn.text === "clarify") return { kind: "clarify" };
+              return tool("status", { selected: true });
+            },
+          });
+        const send = (actual: ConversationBinding, reply: ScopedConversationReply, _s: AbortSignal, proof: ScopedDisclosure) => {
+          lastReply = reply;
+          return matchesScopedDisclosure(proof, actual, authorized, scope, reply.facts);
+        };
+
+        // 1. Confirm A at t=0 under 180s retention
+        expect((await makeHost(journal).handle({ binding: b, messageId: "a", text: "select-a" }, { send })).status).toBe("delivered");
+
+        // Pre-claim denial and invalid input create no durable fence and leave A selectable
+        authorized = false;
+        expect((await makeHost(journal).handle({ binding: b, messageId: "denied", text: "select-b" }, { send })).status).toBe("denied");
+        authorized = true;
+        expect((await makeHost(journal).handle({ binding: b, messageId: "invalid", text: "   " }, { send })).status).toBe("invalid");
+        expect(countFences(tmp.dbPath)).toBe(0);
+        expect((await makeHost(journal).handle({ binding: b, messageId: "still-a", text: "follow" }, { send })).status).toBe("delivered");
+        expect(lastTurn).toEqual({ hasSelection: true });
+        expect(lastReply?.text).toContain('Visible goal "Compile"');
+
+        // 2. Reopen at t=1s with shorter 30s retention and run intervening turn
+        journal.close();
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        if (mode === "uncertain_b") {
+          expect(
+            (await makeHost(journal).handle({ binding: b, messageId: "b", text: "select-b" }, { send: () => false })).status,
+          ).toBe("uncertain");
+        } else if (mode === "confirmed_clarify") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "b", text: "clarify" }, { send })).status).toBe("delivered");
+        } else {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "b", text: "select-b" }, { send })).status).toBe("delivered");
+          expect(lastReply?.text).toContain('Visible goal "Test"');
+        }
+
+        // 3. Reopen at t=32s under 30s retention while A is still live (180s > 32s):
+        // A MUST NOT resurrect via selected:true
+        journal.close();
+        nowMs += 31_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        lastReply = undefined;
+        expect((await makeHost(journal).handle({ binding: b, messageId: "after-ttl", text: "follow" }, { send })).status).toBe("delivered");
+        if (mode === "uncertain_b") {
+          expect(lastTurn).toEqual({ hasSelection: false, selectionClarificationRequired: true });
+        } else {
+          expect(lastTurn).toEqual({ hasSelection: false });
+        }
+        expect(lastReply?.text).not.toContain("Compile");
+        expect(lastReply?.text).not.toContain("Test");
+        expect(lastReply?.facts?.observations[0]?.outcome).toBe("not_found");
+        expect(countFences(tmp.dbPath)).toBe(1);
+
+        // 4. After A itself expires (> 180s), fence is garbage-collected (never retained indefinitely)
+        nowMs += 150_000;
+        expect((await makeHost(journal).handle({ binding: b, messageId: "after-gc", text: "follow" }, { send })).status).toBe("delivered");
+        expect(lastTurn).toEqual({ hasSelection: false });
+        expect(countFences(tmp.dbPath)).toBe(0);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+  });
 });

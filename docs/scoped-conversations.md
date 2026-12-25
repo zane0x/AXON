@@ -334,6 +334,17 @@ silently reusing an older confirmed goal selection:
   suppresses the prior selection (`hasSelection: false`,
   `selectionClarificationRequired: true`), including after restart or across
   later `direct` replies. `{ selected: true }` cannot resolve to the older goal.
+- This guarantee applies only to eligible, authenticated, durably claimed turns.
+  Invalid or unauthenticated requests, pre-claim `authorize` denials,
+  busy/budget rejections, duplicates/conflicts, and claim failures create no
+  durable unresolved marker and do not fence prior selection.
+- If a journal is reopened with a shorter `ttlMs` while an older confirmed
+  selection is still live, `SqliteConversationJournal` persists a bounded
+  per-scope fence in `conversation_selection_fence` until that older reply's
+  expiry (bounded by global `capacity` and garbage-collected once expired;
+  retention is never extended indefinitely). A shorter-TTL unresolved turn,
+  confirmed `clarify`, or confirmed newer selection expiring earlier cannot
+  silently resurrect the older goal.
 - Explicit `{ title }` lookups still work and establish a new confirmed
   selection; a confirmed `clarify` clears the ambiguity. Duplicates, stale
   out-of-order completions, and failures in other actor/conversation scopes
