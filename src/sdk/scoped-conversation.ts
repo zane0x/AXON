@@ -81,6 +81,13 @@ export type ScopedModelProposal =
   { readonly kind: "finish" } | { readonly kind: "read_only" } | { readonly kind: "clarify" };
 
 export type ScopedConversationReplyCode = "direct" | "facts" | "read_only" | "clarify";
+/** SDK-owned identifier for the required no-lookup disclosure on direct provider explanations. */
+export type ScopedDirectNoticeCode = "general_explanation_no_lookup";
+/** Immutable, proof-bound structured direct explanation view for opt-in localized rendering. */
+export interface ScopedDirectView {
+  readonly notice: ScopedDirectNoticeCode;
+  readonly body: string;
+}
 /** Safe, authorized projection for a matched goal (intentionally omits raw goal IDs). */
 export interface ScopedSelectedGoalFacts {
   readonly title: string;
@@ -111,6 +118,8 @@ export interface ScopedConversationReply {
   readonly text: string;
   /** Present only when `exposeFacts: true` and `code === "facts"`. */
   readonly facts?: ScopedFactView;
+  /** Present only when `exposeDirect: true` and `code === "direct"`. */
+  readonly direct?: ScopedDirectView;
 }
 export interface ScopedTopicSourceProof {
   readonly topic: string;
@@ -134,13 +143,14 @@ export interface ScopedTopicDisclosureCheck {
   readonly currentTopic?: ScopedTopicCurrentState | null;
 }
 export type ScopedDisclosure =
-  | { readonly kind: "membership"; readonly bindingHash: string }
+  | { readonly kind: "membership"; readonly bindingHash: string; readonly directHash?: string }
   | {
       readonly kind: "membership_topic";
       readonly bindingHash: string;
       readonly topics: readonly string[];
       readonly policyGeneration: number;
       readonly source?: ScopedTopicSourceProof;
+      readonly directHash?: string;
     }
   | { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string }
   | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string };
@@ -169,6 +179,8 @@ export interface ScopedConversationOptions {
   readonly allowedTools: readonly ScopedReadTool[];
   /** Opt-in: attach immutable, snapshot-bound `reply.facts` on `code === "facts"` replies. Defaults to false. */
   readonly exposeFacts?: boolean;
+  /** Opt-in: attach immutable, proof-bound `reply.direct` (`notice` + validated `body`) on `code === "direct"` replies for localized rendering. Defaults to false. */
+  readonly exposeDirect?: boolean;
   /** Opt-in bounded topic continuity across confirmed non-goal direct replies. Disabled by default. */
   readonly topicRetention?: ScopedTopicRetentionOptions;
   readonly timeoutMs?: number;
@@ -247,25 +259,62 @@ function factViewHash(bindingHash: string, view: ScopedFactView): string {
     ),
   ]);
 }
+const DIRECT_NOTICE_CODE: ScopedDirectNoticeCode = "general_explanation_no_lookup";
+const directNoticeText = "General provider explanation (this run performed no task lookup or action):";
+function validateDirectView(value: unknown): value is ScopedDirectView {
+  if (!isPlainObject(value) || !exact(value, ["notice", "body"])) return false;
+  if (value.notice !== DIRECT_NOTICE_CODE) return false;
+  if (typeof value.body !== "string" || value.body.length === 0 || value.body !== value.body.trim()) return false;
+  if (Buffer.byteLength(value.body, "utf8") > 2048) return false;
+  return !/[\p{C}]/u.test(value.body.replace(/\n/g, ""));
+}
+function directViewHash(bindingHash: string, view: ScopedDirectView): string {
+  return digest(["axon.scoped-conversation.direct.v1", bindingHash, view.notice, view.body]);
+}
 /** Pure validator for the trusted adapter's atomic delivery check. For direct replies supply
  * live membership only; for `membership_topic` replies pass `topicCheck` as the 6th argument
- * (fail-closed if omitted or if `facts` is supplied); for task replies supply the current
- * authorized bounded snapshot; for `snapshot_facts` proofs also pass the exact `reply.facts`
- * view as the 5th argument. Any new/removed/changed visible card, completeness change,
- * tampered/reordered/stripped observation, or revoked/expired/replaced topic invalidates the proof. */
+ * (fail-closed if omitted or if `facts` is supplied); when `directHash` is present on a
+ * `membership` or `membership_topic` proof, pass the exact `reply.direct` view as the 7th
+ * argument (fail-closed if omitted, tampered, or supplied on a proof without `directHash`);
+ * for task replies supply the current authorized bounded snapshot; for `snapshot_facts` proofs
+ * also pass the exact `reply.facts` view as the 5th argument. Any new/removed/changed visible
+ * card, completeness change, tampered/reordered/stripped observation, tampered/stripped direct
+ * notice/body, or revoked/expired/replaced topic invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
   authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView,
-  topicCheck?: ScopedTopicDisclosureCheck): boolean {
+  topicCheck?: ScopedTopicDisclosureCheck, direct?: ScopedDirectView): boolean {
   try {
     if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
-    if (proof.kind === "membership") return exact(proof, ["kind", "bindingHash"]) && facts === undefined;
+    if (proof.kind === "membership") {
+      if (facts !== undefined) return false;
+      const hasDirect = Object.hasOwn(proof, "directHash");
+      if (hasDirect) {
+        if (!exact(proof, ["kind", "bindingHash", "directHash"])) return false;
+        if (typeof proof.directHash !== "string" || !HEX64.test(proof.directHash)) return false;
+        return direct !== undefined && validateDirectView(direct) && directViewHash(proof.bindingHash, direct) === proof.directHash;
+      }
+      return exact(proof, ["kind", "bindingHash"]) && direct === undefined;
+    }
     if (proof.kind === "membership_topic") {
       if (facts !== undefined) return false;
       const hasSource = Object.hasOwn(proof, "source");
-      if (hasSource
-        ? !exact(proof, ["kind", "bindingHash", "topics", "policyGeneration", "source"])
-        : !exact(proof, ["kind", "bindingHash", "topics", "policyGeneration"])) {
+      const hasDirect = Object.hasOwn(proof, "directHash");
+      const expectedKeys = [
+        "kind",
+        "bindingHash",
+        "topics",
+        "policyGeneration",
+        ...(hasSource ? ["source"] : []),
+        ...(hasDirect ? ["directHash"] : []),
+      ];
+      if (!exact(proof, expectedKeys)) return false;
+      if (hasDirect) {
+        if (typeof proof.directHash !== "string" || !HEX64.test(proof.directHash)) return false;
+        if (direct === undefined || !validateDirectView(direct) || directViewHash(proof.bindingHash, direct) !== proof.directHash) {
+          return false;
+        }
+      } else if (direct !== undefined) {
         return false;
       }
       if (!Array.isArray(proof.topics) || proof.topics.length < 1 || proof.topics.length > 2) return false;
@@ -316,12 +365,12 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       return true;
     }
     if (proof.kind === "snapshot") {
-      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || !scope) return false;
+      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || direct !== undefined || !scope) return false;
       if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
       const current = snapshot(scope);
       return current !== null && proof.snapshotHash === snapshotHash(current);
     }
-    if (proof.kind !== "snapshot_facts" || !exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"])) return false;
+    if (proof.kind !== "snapshot_facts" || !exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"]) || direct !== undefined) return false;
     if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
         typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
     const current = snapshot(scope);
@@ -390,6 +439,7 @@ export class ScopedConversationHost {
   private readonly rounds: number;
   private readonly allowed: readonly ScopedReadTool[];
   private readonly exposeFacts: boolean;
+  private readonly exposeDirect: boolean;
   private readonly topicEnabled: boolean;
   private readonly explicitTopicOptOut: boolean;
   private readonly allowedTopics: ReadonlySet<string>;
@@ -406,6 +456,10 @@ export class ScopedConversationHost {
       throw new RangeError("Invalid exposeFacts option");
     }
     this.exposeFacts = options.exposeFacts === true;
+    if (options.exposeDirect !== undefined && typeof options.exposeDirect !== "boolean") {
+      throw new RangeError("Invalid exposeDirect option");
+    }
+    this.exposeDirect = options.exposeDirect === true;
     if (!Array.isArray(options.allowedTools) || options.allowedTools.length>tools.size ||
         new Set(options.allowedTools).size!==options.allowedTools.length || !options.allowedTools.every(t=>tools.has(t))) {
       throw new RangeError("Invalid read-only tool allowlist");
@@ -544,6 +598,7 @@ export class ScopedConversationHost {
       };
       let usedTopicSnapshot: ScopedConversationTopicSnapshot | undefined;
       let pendingTopicUpdate: string | null | undefined;
+      let directBody: string | undefined;
       const facts: Fact[]=[];
       let initial: Snapshot | undefined;
       let answer: {code:ScopedConversationReplyCode;text:string}|undefined;
@@ -587,7 +642,8 @@ export class ScopedConversationHost {
             }
             pendingTopicUpdate=plan.topic;
           }
-          answer={code:"direct",text:"General provider explanation (this run performed no task lookup or action):\n"+plan.text}; break;
+          directBody=plan.text;
+          answer={code:"direct",text:`${directNoticeText}\n${plan.text}`}; break;
         }
         if (plan.kind==="finish") {
           if (!facts.length || !initial) throw new TurnFailure("model_error");
@@ -609,6 +665,7 @@ export class ScopedConversationHost {
       await authorize();
       let proof: ScopedDisclosure={kind:"membership",bindingHash};
       let factView: ScopedFactView | undefined;
+      let directView: ScopedDirectView | undefined;
       if (initial) {
         const fresh=await readFresh();
         const hash=snapshotHash(initial);
@@ -634,38 +691,55 @@ export class ScopedConversationHost {
           });
           proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
         }
-      } else if (this.topicEnabled && answer.code==="direct") {
-        if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
-        const requiredTopics=[...new Set([
-          ...(usedTopicSnapshot!==undefined ? [usedTopicSnapshot.topic] : []),
-          ...(typeof pendingTopicUpdate==="string" ? [pendingTopicUpdate] : []),
-        ])].sort((a,b)=>a<b?-1:a>b?1:0);
-        if (requiredTopics.length>0) {
-          for (const topicId of requiredTopics) {
-            if (!(await checkTopic(topicId))) return {status:"denied"};
-          }
-          await authorize();
+      } else if (answer.code==="direct") {
+        let directHash: string | undefined;
+        if (this.exposeDirect) {
+          if (directBody===undefined) throw new TurnFailure("unavailable");
+          directView=Object.freeze({notice:DIRECT_NOTICE_CODE,body:directBody});
+          directHash=directViewHash(bindingHash,directView);
+        }
+        if (this.topicEnabled) {
           if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
-          proof=Object.freeze({
-            kind:"membership_topic",
-            bindingHash,
-            topics:Object.freeze(requiredTopics),
-            policyGeneration:this.topicPolicyGeneration,
-            ...(usedTopicSnapshot!==undefined
-              ? {
-                  source:Object.freeze({
-                    topic:usedTopicSnapshot.topic,
-                    sequence:usedTopicSnapshot.sequence,
-                    expiresAt:usedTopicSnapshot.expiresAt,
-                  }),
-                }
-              : {}),
-          });
+          const requiredTopics=[...new Set([
+            ...(usedTopicSnapshot!==undefined ? [usedTopicSnapshot.topic] : []),
+            ...(typeof pendingTopicUpdate==="string" ? [pendingTopicUpdate] : []),
+          ])].sort((a,b)=>a<b?-1:a>b?1:0);
+          if (requiredTopics.length>0) {
+            for (const topicId of requiredTopics) {
+              if (!(await checkTopic(topicId))) return {status:"denied"};
+            }
+            await authorize();
+            if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
+            proof=Object.freeze({
+              kind:"membership_topic",
+              bindingHash,
+              topics:Object.freeze(requiredTopics),
+              policyGeneration:this.topicPolicyGeneration,
+              ...(usedTopicSnapshot!==undefined
+                ? {
+                    source:Object.freeze({
+                      topic:usedTopicSnapshot.topic,
+                      sequence:usedTopicSnapshot.sequence,
+                      expiresAt:usedTopicSnapshot.expiresAt,
+                    }),
+                  }
+                : {}),
+              ...(directHash!==undefined ? {directHash} : {}),
+            });
+          }
+        }
+        if (proof.kind==="membership" && directHash!==undefined) {
+          proof=Object.freeze({kind:"membership",bindingHash,directHash});
         }
       }
       // Membership must also be current after reading the second snapshot.
       if (initial) await authorize();
-      const reply=Object.freeze(factView ? {id:key,...answer,facts:factView} : {id:key,...answer});
+      const reply=Object.freeze({
+        id:key,
+        ...answer,
+        ...(factView ? {facts:factView} : {}),
+        ...(directView ? {direct:directView} : {}),
+      });
       try {
         if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
       } catch {return {status:"uncertain"};}

@@ -163,6 +163,42 @@ without parsing English reply prose or rebuilding goal matching:
   `topicRetention.enabled === true`); the model provider still never receives
   task facts, and direct explanations still perform zero task reads.
 
+### Opt-in structured direct notice view for localized rendering (`exposeDirect`)
+
+Set `exposeDirect: true` on `ScopedConversationOptions` when a trusted channel
+renderer needs to localize the required no-lookup disclosure on direct provider
+explanations without parsing English `reply.text` or retaining raw model output
+outside the validated reply:
+
+- When omitted or `false` (default), `reply.direct` is absent, reply keys
+  remain `id`, `code`, and `text`, and `proof.directHash` is omitted.
+  `ReadOnlyConversationHost` is unchanged.
+- When `true`, `reply.direct` (`ScopedDirectView`) is attached **only** on
+  `code: "direct"` deliveries — never on `facts`, `clarify`, `read_only`,
+  `denied`, or `stale`. `reply.text` keeps the existing default English notice
+  followed by the validated body.
+- `reply.direct` is deeply frozen with exact keys
+  `{ notice: "general_explanation_no_lookup", body }`, where `body` is the
+  exact trimmed, validated provider prose (max 2,048 UTF-8 bytes, no control
+  characters except `\n`). Transports can emit their localized notice exactly
+  once followed by `reply.direct.body`, even when `body` contains the English
+  notice or newlines.
+- The model has no control over `notice`: extra fields on
+  `{ kind: "direct", ... }` are rejected as `model_error`, and direct replies
+  after any lookup remain rejected as `model_error`. A localized notice must
+  still explicitly identify a general model explanation and state that no task
+  lookup or action occurred.
+- When `exposeDirect: true`, `"membership"` and `"membership_topic"` proofs
+  carry a domain-separated canonical `directHash`. Pass `reply.direct` as the
+  **7th argument** to
+  `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope, reply.facts, topicCheck, reply.direct)`.
+  Omitting `reply.direct`, altering `notice` or `body`, adding extra keys,
+  passing `reply.direct` on a proof without `directHash` (including `"snapshot"`
+  and `"snapshot_facts"`), or failing live membership/topic checks fails closed.
+  `matchesScopedDisclosure` is a pure in-process integrity/freshness validator,
+  not a standalone authentication mechanism or atomic external-send
+  implementation.
+
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 
@@ -215,12 +251,14 @@ topicRetention: {
   Trusted egress adapters must pass `topicCheck: { authorizedTopics,
   policyGeneration, nowMs, currentTopic }` as the **6th argument** to
   `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope,
-  reply.facts, topicCheck)` (preserving the 5th `reply.facts` argument for
-  `exposeFacts`; obtain `nowMs` and `currentTopic` atomically from
+  reply.facts, topicCheck, reply.direct)` (preserving the 5th `reply.facts`
+  argument for `exposeFacts` and passing `reply.direct` as the 7th argument
+  when `exposeDirect: true`; obtain `nowMs` and `currentTopic` atomically from
   `journal.readLiveTopicState(binding)`). Passing `facts` on a
   `membership_topic` proof, or omitting `topicCheck`, `policyGeneration`,
-  `nowMs`, or (when `source` is present) the exact matching `currentTopic`,
-  fails closed. `matchesScopedDisclosure` is a pure in-process
+  `nowMs`, (when `source` is present) the exact matching `currentTopic`, or
+  (when `directHash` is present) the exact `reply.direct`, fails closed.
+  `matchesScopedDisclosure` is a pure in-process
   validator, not a standalone authentication mechanism or atomic external send
   implementation: if an adapter cannot enforce live topic authorization and
   exact state atomically at egress, it must decline rather than send stale
