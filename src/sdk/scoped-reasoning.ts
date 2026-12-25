@@ -14,7 +14,8 @@ export type ScopedReasoningCapability =
   | "goal_status"
   | "goal_blocker"
   | "goal_risk"
-  | "goal_detail";
+  | "goal_detail"
+  | "goal_facts_batch";
 
 export interface ScopedGoalListFilter {
   readonly phase?: ConversationPhase;
@@ -40,14 +41,19 @@ export type ScopedGoalDetail =
 
 export interface ScopedReasoningOptions {
   readonly enabled: boolean;
-  /** Explicitly permitted typed read capabilities (1..5 unique entries). Required when `enabled` is true. */
+  /** Explicitly permitted typed read capabilities (1..6 unique entries). Required when `enabled` is true. */
   readonly capabilities?: readonly ScopedReasoningCapability[];
-  /** Optional scoped detail data source. Required when `"goal_detail"` is in `capabilities`. */
+  /** Optional scoped detail data source. Required when `"goal_detail"` or `"goal_facts_batch"` is in `capabilities`. */
   readonly readDetail?: (
     binding: ConversationBinding,
     goalId: string,
     signal: AbortSignal,
   ) => ScopedGoalDetail | Promise<ScopedGoalDetail>;
+  /** Predeclared allowlist of safe detail fact keys (1..8 unique entries matching `DETAIL_FACT_KEY_RE`).
+   * Required when `"goal_facts_batch"` is in `capabilities`. */
+  readonly allowedFactKeys?: readonly string[];
+  /** Maximum number of observed goals inspected per `"goal_facts_batch"` read (default 10, range 1..20). */
+  readonly maxBatchGoals?: number;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
 }
@@ -58,6 +64,19 @@ export interface ScopedReasoningGoalSummary {
   readonly phase: ConversationPhase;
   readonly blocker: ConversationBlocker;
 }
+
+export type ScopedReasoningBatchFactItem =
+  | {
+      readonly goalRef: string;
+      readonly outcome: "found";
+      readonly detailComplete: boolean;
+      readonly facts: readonly ScopedGoalDetailFact[];
+      readonly missingKeys: readonly string[];
+    }
+  | {
+      readonly goalRef: string;
+      readonly outcome: "not_found";
+    };
 
 export type ScopedReasoningObservation =
   | {
@@ -110,6 +129,18 @@ export type ScopedReasoningObservation =
       readonly outcome: "found";
       readonly goal: ScopedReasoningGoalSummary;
       readonly facts: readonly ScopedGoalDetailFact[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_facts_batch";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly totalVisible: number;
+      readonly requestedKeys: readonly string[];
+      readonly requestedCount: number;
+      readonly coveredCount: number;
+      readonly batchComplete: boolean;
+      readonly items: readonly ScopedReasoningBatchFactItem[];
     }
   | {
       readonly ref: string;
@@ -168,12 +199,21 @@ export interface ScopedSynthesisTopicDependency {
   readonly expiresAt: number;
 }
 
+export interface ScopedSynthesisFactCoverage {
+  readonly keys: readonly string[];
+  readonly inspectedGoals: number;
+  readonly completeGoals: number;
+  readonly totalVisible: number;
+  readonly complete: boolean;
+}
+
 export interface ScopedSynthesisView {
   readonly complete: boolean;
   readonly scopeComplete: boolean;
   readonly coverage: ScopedSynthesisCoverage;
   readonly snapshotHash: string;
   readonly detailHash?: string;
+  readonly factCoverage?: ScopedSynthesisFactCoverage;
   readonly topicDependency?: ScopedSynthesisTopicDependency;
   readonly evidence: readonly ScopedSynthesisEvidence[];
   readonly suggestions: readonly ScopedSynthesisSuggestion[];
@@ -200,7 +240,13 @@ export type ScopedReadProposal =
     }
   | {
       readonly kind: "read";
-      readonly capability: Exclude<ScopedReasoningCapability, "list_goals">;
+      readonly capability: "goal_facts_batch";
+      readonly goalRefs: readonly string[];
+      readonly keys: readonly string[];
+    }
+  | {
+      readonly kind: "read";
+      readonly capability: Exclude<ScopedReasoningCapability, "list_goals" | "goal_facts_batch">;
       readonly target: ScopedReasoningTarget;
     };
 
@@ -229,6 +275,7 @@ export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
   "goal_blocker",
   "goal_risk",
   "goal_detail",
+  "goal_facts_batch",
 ]);
 
 const claimKindsSet = new Set<ScopedSynthesisClaimKind>([
@@ -293,7 +340,7 @@ export const GOAL_REF_RE = /^g_[a-f0-9]{16}(?![\s\S])/;
 export const OBS_REF_RE = /^obs:[1-9][0-9]{0,2}(?![\s\S])/;
 const HEX64_RE = /^[a-f0-9]{64}(?![\s\S])/;
 const OPAQUE_TOPIC_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/;
-const DETAIL_FACT_KEY_RE = /^[a-z][a-z0-9_]{0,31}(?![\s\S])/;
+export const DETAIL_FACT_KEY_RE = /^[a-z][a-z0-9_]{0,31}(?![\s\S])/;
 const MAX_DETAIL_FACTS = 8;
 const MAX_DETAIL_VALUE_CHARS = 120;
 const MAX_SUGGESTIONS = 5;
@@ -561,6 +608,35 @@ export function parseReasoningProposal(
       }
       return { kind: "read", capability: "list_goals", filter: Object.freeze(filter) };
     }
+    if (capability === "goal_facts_batch") {
+      if (!exactKeys(p, ["kind", "capability", "goalRefs", "keys"])) return undefined;
+      if (!Array.isArray(p.goalRefs) || p.goalRefs.length < 1 || p.goalRefs.length > conversationMaxGoals) {
+        return undefined;
+      }
+      const seenRefs = new Set<string>();
+      const goalRefs: string[] = [];
+      for (const ref of p.goalRefs) {
+        if (typeof ref !== "string" || !GOAL_REF_RE.test(ref) || seenRefs.has(ref)) return undefined;
+        seenRefs.add(ref);
+        goalRefs.push(ref);
+      }
+      if (!Array.isArray(p.keys) || p.keys.length < 1 || p.keys.length > MAX_DETAIL_FACTS) {
+        return undefined;
+      }
+      const seenKeys = new Set<string>();
+      const keys: string[] = [];
+      for (const k of p.keys) {
+        if (typeof k !== "string" || !DETAIL_FACT_KEY_RE.test(k) || seenKeys.has(k)) return undefined;
+        seenKeys.add(k);
+        keys.push(k);
+      }
+      return Object.freeze({
+        kind: "read",
+        capability: "goal_facts_batch",
+        goalRefs: Object.freeze(goalRefs),
+        keys: Object.freeze(keys),
+      });
+    }
     if (!exactKeys(p, ["kind", "capability", "target"])) return undefined;
     const target = p.target;
     if (!isPlainObject(target)) return undefined;
@@ -660,6 +736,7 @@ export function parseReasoningProposal(
 export function validateSynthesisView(value: unknown): value is ScopedSynthesisView {
   if (!isPlainObject(value)) return false;
   const hasDetailHash = Object.hasOwn(value, "detailHash");
+  const hasFactCoverage = Object.hasOwn(value, "factCoverage");
   const hasTopicDependency = Object.hasOwn(value, "topicDependency");
   const hasNotice = Object.hasOwn(value, "suggestionsNotice");
   const expectedKeys = [
@@ -671,6 +748,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     "suggestions",
     "needsClarification",
     ...(hasDetailHash ? ["detailHash"] : []),
+    ...(hasFactCoverage ? ["factCoverage"] : []),
     ...(hasTopicDependency ? ["topicDependency"] : []),
     ...(hasNotice ? ["suggestionsNotice"] : []),
   ];
@@ -680,6 +758,44 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   if (typeof value.needsClarification !== "boolean") return false;
   if (typeof value.snapshotHash !== "string" || !HEX64_RE.test(value.snapshotHash)) return false;
   if (hasDetailHash && (typeof value.detailHash !== "string" || !HEX64_RE.test(value.detailHash))) return false;
+  let factCoverageComplete: boolean | undefined;
+  if (hasFactCoverage) {
+    const fc = value.factCoverage;
+    if (!isPlainObject(fc) || !exactKeys(fc, ["keys", "inspectedGoals", "completeGoals", "totalVisible", "complete"])) {
+      return false;
+    }
+    if (!Array.isArray(fc.keys) || fc.keys.length < 1 || fc.keys.length > MAX_DETAIL_FACTS) return false;
+    for (let i = 0; i < fc.keys.length; i++) {
+      const k = fc.keys[i];
+      if (typeof k !== "string" || !DETAIL_FACT_KEY_RE.test(k)) return false;
+      if (i > 0 && !(fc.keys[i - 1] < k)) return false;
+    }
+    if (
+      typeof fc.totalVisible !== "number" ||
+      !Number.isSafeInteger(fc.totalVisible) ||
+      fc.totalVisible < 0 ||
+      fc.totalVisible > conversationMaxGoals ||
+      typeof fc.inspectedGoals !== "number" ||
+      !Number.isSafeInteger(fc.inspectedGoals) ||
+      fc.inspectedGoals < 0 ||
+      fc.inspectedGoals > fc.totalVisible ||
+      typeof fc.completeGoals !== "number" ||
+      !Number.isSafeInteger(fc.completeGoals) ||
+      fc.completeGoals < 0 ||
+      fc.completeGoals > fc.inspectedGoals ||
+      typeof fc.complete !== "boolean"
+    ) {
+      return false;
+    }
+    if (fc.inspectedGoals > 0 && !hasDetailHash) return false;
+    if (
+      fc.complete === true &&
+      (value.scopeComplete !== true || fc.completeGoals !== fc.totalVisible || fc.inspectedGoals !== fc.totalVisible)
+    ) {
+      return false;
+    }
+    factCoverageComplete = fc.complete;
+  }
   if (hasTopicDependency) {
     const td = value.topicDependency;
     if (!isPlainObject(td) || !exactKeys(td, ["policyGeneration", "topic", "sequence", "expiresAt"])) return false;
@@ -719,7 +835,6 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     const hasDetailFacts = Object.hasOwn(e, "detailFacts");
     if (!hasPhase && !hasBlocker) return false;
     if (hasDetailComplete !== hasDetailFacts) return false;
-    if (hasDetailComplete && (!hasPhase || !hasBlocker)) return false;
     const keys = [
       "goalRef",
       "title",
@@ -789,7 +904,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   }
 
   if (value.coverage === "full") {
-    if (!value.complete || !value.scopeComplete || anyPartialDetail) return false;
+    if (!value.complete || !value.scopeComplete || anyPartialDetail || factCoverageComplete === false) return false;
   } else {
     if (value.complete) return false;
   }
@@ -802,6 +917,16 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
+    view.factCoverage
+      ? JSON.stringify([
+          "fact_coverage",
+          view.factCoverage.keys,
+          view.factCoverage.inspectedGoals,
+          view.factCoverage.completeGoals,
+          view.factCoverage.totalVisible,
+          view.factCoverage.complete,
+        ])
+      : "no_fact_coverage",
     view.topicDependency
       ? JSON.stringify([
           "topic",
@@ -839,7 +964,12 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
   } else if (view.coverage === "partial" || !view.complete) {
     const reasons: string[] = [];
     if (!view.scopeComplete) reasons.push("goal snapshot is partial");
-    if (view.evidence.some((e) => e.detailComplete === false) || (view.scopeComplete && view.detailHash !== undefined)) {
+    if (view.factCoverage && !view.factCoverage.complete) {
+      reasons.push(
+        `requested fact coverage is partial (${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals complete for ${view.factCoverage.keys.join(", ")})`,
+      );
+    }
+    if (view.evidence.some((e) => e.detailComplete === false) || (view.scopeComplete && view.detailHash !== undefined && !view.factCoverage)) {
       reasons.push("detail or read coverage may be partial");
     }
     lines.push(
@@ -849,7 +979,13 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
     );
   }
   if (view.evidence.length === 0) {
-    lines.push("No matching visible goal evidence.");
+    if (view.factCoverage?.complete === true) {
+      lines.push(
+        `No matching visible goal evidence (fact coverage complete: ${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals for ${view.factCoverage.keys.join(", ")}).`,
+      );
+    } else {
+      lines.push("No matching visible goal evidence.");
+    }
   } else {
     for (const e of view.evidence) {
       const fields: string[] = [];
