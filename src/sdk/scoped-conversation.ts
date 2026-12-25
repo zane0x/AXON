@@ -35,6 +35,7 @@ import {
   type ScopedSynthesisEvidenceRef,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
+  type ScopedSynthesisTopicDependency,
   type ScopedSynthesisView,
   type ScopedSynthesizeProposal,
   type ValidatedGoalDetailState,
@@ -59,6 +60,7 @@ export {
   type ScopedSynthesisEvidenceRef,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
+  type ScopedSynthesisTopicDependency,
   type ScopedSynthesisView,
   type ScopedSynthesizeProposal,
 };
@@ -527,6 +529,20 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     if (!exact(synthesisCheck, hasDetails ? ["synthesis", "details"] : ["synthesis"])) return false;
     const synthesis = synthesisCheck.synthesis;
     if (!validateSynthesisView(synthesis)) return false;
+    if (hasTopicSource) {
+      const s = proof.topicSource as ScopedTopicSourceProof;
+      if (
+        !synthesis.topicDependency ||
+        synthesis.topicDependency.policyGeneration !== proof.topicPolicyGeneration ||
+        synthesis.topicDependency.topic !== s.topic ||
+        synthesis.topicDependency.sequence !== s.sequence ||
+        synthesis.topicDependency.expiresAt !== s.expiresAt
+      ) {
+        return false;
+      }
+    } else if (synthesis.topicDependency !== undefined) {
+      return false;
+    }
     if (synthesis.snapshotHash !== proof.snapshotHash || synthesis.scopeComplete !== current.complete) return false;
     const scopeKey = scopedScopeKey(proof.bindingHash);
     const goalByRef = new Map<string, ConversationGoal>();
@@ -913,11 +929,16 @@ export class ScopedConversationHost {
             }
           }
         }
-        await authorize();
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
-          await authorize();
+        }
+        if (inspectedDetails.size>0 || usedTopicSnapshot!==undefined) {
+          const rechecked=await readFresh();
+          if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
+        }
+        await authorize();
+        if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
         }
       };
@@ -1207,6 +1228,16 @@ export class ScopedConversationHost {
             coverage,
             snapshotHash:initialHash!,
             ...(detailHash!==undefined ? {detailHash} : {}),
+            ...(usedTopicSnapshot!==undefined
+              ? {
+                  topicDependency:Object.freeze({
+                    policyGeneration:this.topicPolicyGeneration,
+                    topic:usedTopicSnapshot.topic,
+                    sequence:usedTopicSnapshot.sequence,
+                    expiresAt:usedTopicSnapshot.expiresAt,
+                  }),
+                }
+              : {}),
             evidence:Object.freeze(evidenceItems),
             suggestions:Object.freeze(suggestions),
             ...(suggestions.length>0 ? {suggestionsNotice:SUGGESTION_NOTICE_CODE} : {}),

@@ -161,12 +161,20 @@ export interface ScopedSynthesisEvidence {
   readonly detailFacts?: readonly ScopedGoalDetailFact[];
 }
 
+export interface ScopedSynthesisTopicDependency {
+  readonly policyGeneration: number;
+  readonly topic: string;
+  readonly sequence: number;
+  readonly expiresAt: number;
+}
+
 export interface ScopedSynthesisView {
   readonly complete: boolean;
   readonly scopeComplete: boolean;
   readonly coverage: ScopedSynthesisCoverage;
   readonly snapshotHash: string;
   readonly detailHash?: string;
+  readonly topicDependency?: ScopedSynthesisTopicDependency;
   readonly evidence: readonly ScopedSynthesisEvidence[];
   readonly suggestions: readonly ScopedSynthesisSuggestion[];
   readonly suggestionsNotice?: ScopedSynthesisSuggestionNoticeCode;
@@ -284,6 +292,7 @@ export const SUGGESTION_NOTICE_CODE: ScopedSynthesisSuggestionNoticeCode = "prov
 export const GOAL_REF_RE = /^g_[a-f0-9]{16}(?![\s\S])/;
 export const OBS_REF_RE = /^obs:[1-9][0-9]{0,2}(?![\s\S])/;
 const HEX64_RE = /^[a-f0-9]{64}(?![\s\S])/;
+const OPAQUE_TOPIC_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/;
 const DETAIL_FACT_KEY_RE = /^[a-z][a-z0-9_]{0,31}(?![\s\S])/;
 const MAX_DETAIL_FACTS = 8;
 const MAX_DETAIL_VALUE_CHARS = 120;
@@ -651,6 +660,7 @@ export function parseReasoningProposal(
 export function validateSynthesisView(value: unknown): value is ScopedSynthesisView {
   if (!isPlainObject(value)) return false;
   const hasDetailHash = Object.hasOwn(value, "detailHash");
+  const hasTopicDependency = Object.hasOwn(value, "topicDependency");
   const hasNotice = Object.hasOwn(value, "suggestionsNotice");
   const expectedKeys = [
     "complete",
@@ -661,6 +671,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     "suggestions",
     "needsClarification",
     ...(hasDetailHash ? ["detailHash"] : []),
+    ...(hasTopicDependency ? ["topicDependency"] : []),
     ...(hasNotice ? ["suggestionsNotice"] : []),
   ];
   if (!exactKeys(value, expectedKeys)) return false;
@@ -669,6 +680,25 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   if (typeof value.needsClarification !== "boolean") return false;
   if (typeof value.snapshotHash !== "string" || !HEX64_RE.test(value.snapshotHash)) return false;
   if (hasDetailHash && (typeof value.detailHash !== "string" || !HEX64_RE.test(value.detailHash))) return false;
+  if (hasTopicDependency) {
+    const td = value.topicDependency;
+    if (!isPlainObject(td) || !exactKeys(td, ["policyGeneration", "topic", "sequence", "expiresAt"])) return false;
+    if (
+      typeof td.policyGeneration !== "number" ||
+      !Number.isSafeInteger(td.policyGeneration) ||
+      td.policyGeneration < 1 ||
+      typeof td.topic !== "string" ||
+      !OPAQUE_TOPIC_ID_RE.test(td.topic) ||
+      typeof td.sequence !== "number" ||
+      !Number.isSafeInteger(td.sequence) ||
+      td.sequence < 1 ||
+      typeof td.expiresAt !== "number" ||
+      !Number.isSafeInteger(td.expiresAt) ||
+      td.expiresAt < 1
+    ) {
+      return false;
+    }
+  }
   if (!Array.isArray(value.evidence) || value.evidence.length > conversationMaxGoals) return false;
   if (!Array.isArray(value.suggestions) || value.suggestions.length > MAX_SUGGESTIONS) return false;
 
@@ -772,6 +802,15 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
+    view.topicDependency
+      ? JSON.stringify([
+          "topic",
+          view.topicDependency.policyGeneration,
+          view.topicDependency.topic,
+          view.topicDependency.sequence,
+          view.topicDependency.expiresAt,
+        ])
+      : "no_topic",
     String(view.complete),
     String(view.scopeComplete),
     view.coverage,

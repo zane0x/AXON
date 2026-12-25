@@ -238,12 +238,16 @@ reasoning: {
     without leaking diagnostics.
 - **Adaptive multi-step synthesis**:
   - Before every observation-bearing `propose` call (including after
-    asynchronous `readScope` or `readDetail` callbacks), the host rechecks
-    live membership, any retained topic exposed on step 0, exact snapshot
-    freshness, and all inspected detail states (including negative `not_found`
-    results) so revoked or stale observations are never handed to the
-    provider. Trusted provider integrations should still enforce final
-    authorization atomically at their own boundary.
+    asynchronous `readScope`, `readDetail`, or `authorizeTopic` callbacks), the
+    host rechecks live membership, any retained topic exposed on step 0, exact
+    snapshot freshness, and all inspected detail states (including negative
+    `not_found` results), re-reads `readScope` after async detail/topic
+    callbacks, and finishes with a final `authorize` check plus synchronous
+    `isTopicSnapshotLive` check so revoked or stale observations are never
+    handed to the provider. Because JavaScript cannot guarantee multi-source
+    atomicity across independent async callbacks, trusted provider integrations
+    must still check combined current authorization, snapshot, and details at
+    their actual disclosure boundary or decline.
   - On each turn the provider sees `turn.capabilities` and deeply frozen
     `turn.observations` (each tagged `obs:1`, `obs:2`, …). Direct prose after
     any read and mixing classic `tool`/`finish` with reasoning
@@ -280,7 +284,11 @@ reasoning: {
     `snapshotHash`, `synthesisHash`, (when any `goal_detail` outcome was
     observed, including `not_found`) sorted `detailGoalRefs` plus `detailHash`,
     and (when a retained topic was exposed on step 0) `topicPolicyGeneration`
-    plus exact `topicSource`.
+    plus exact `topicSource`. `synthesisHash` explicitly commits the topic
+    dependency inside `ScopedSynthesisView.topicDependency` (either its exact
+    `{ policyGeneration, topic, sequence, expiresAt }` tuple or explicit
+    absence), and `matchesScopedDisclosure` requires exact proof/view parity so
+    stripping or substituting topic metadata fails closed.
   - Pass `{ synthesis: reply.synthesis, details }` as the **8th argument** to
     `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck)`.
     Supply `details` (using `{ status: "not_found", goalId }` for negative

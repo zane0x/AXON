@@ -3408,6 +3408,94 @@ describe("optional scoped conversation runtime",()=>{
         expect((await host.handle({ binding: b, messageId: "d", text: "detail" }, { send: () => true })).status).toBe("denied");
         expect(proposeCalls).toBe(2);
       }
+
+      // 4. Scope removal during fresh readDetail callback (while returning unchanged detail & authorized=true)
+      // must return stale with NO observation-bearing proposal after the callback.
+      {
+        let currentScope = scope;
+        let detailCalls = 0;
+        let proposeCalls = 0;
+        let sawDetailObs = false;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_detail"],
+            readDetail: (_b, goalId) => {
+              detailCalls++;
+              if (detailCalls === 2) {
+                currentScope = visible(beta); // removes alpha during fresh detail callback!
+              }
+              return { status: "visible", goalId, complete: true, facts: [{ key: "stage", value: "unchanged" }] };
+            },
+          },
+          authorize: () => true,
+          readScope: () => currentScope,
+          propose: (turn) => {
+            proposeCalls++;
+            const obs = turn.observations ?? [];
+            if (obs.some((o) => o.capability === "goal_detail")) sawDetailObs = true;
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return { kind: "read", capability: "goal_detail", target: { ref: l.items[0].goalRef } };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        expect(
+          (await host.handle({ binding: { actorId: "actor:r4", conversationId: "room:r4" }, messageId: "1", text: "detail" }, { send: () => true }))
+            .status,
+        ).toBe("stale");
+        expect(detailCalls).toBe(2);
+        expect(proposeCalls).toBe(2);
+        expect(sawDetailObs).toBe(false);
+      }
+
+      // 5. Scope removal during async authorizeTopic callback (while returning true)
+      // must return stale with NO observation-bearing proposal after the callback.
+      {
+        const allowedCatalog = ["topic:trees"] as const;
+        const b5 = { actorId: "actor:r5", conversationId: "room:r5" };
+        let currentScope = scope;
+        let topicChecks = 0;
+        let dropOnFreshTopic = false;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: async () => {
+              topicChecks++;
+              if (dropOnFreshTopic && topicChecks === 3) {
+                currentScope = visible(beta); // removes alpha during post-scope topic recheck!
+              }
+              return true;
+            },
+            policyGeneration: 1,
+            ttlMs: 60_000,
+          },
+          reasoning: { enabled: true, capabilities: ["list_goals"] },
+          authorize: () => true,
+          readScope: () => currentScope,
+          propose: (turn) => {
+            proposeCalls++;
+            if (turn.text === "seed") return { kind: "direct", text: "Trees.", topic: "topic:trees" };
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            return { kind: "clarify" };
+          },
+        });
+        expect((await host.handle({ binding: b5, messageId: "seed", text: "seed" }, { send: () => true })).status).toBe("delivered");
+        topicChecks = 0;
+        dropOnFreshTopic = true;
+        proposeCalls = 0;
+        expect((await host.handle({ binding: b5, messageId: "list", text: "list" }, { send: () => true })).status).toBe("stale");
+        expect(proposeCalls).toBe(1);
+      }
     } finally {
       journal.close();
       tmp.cleanup();
@@ -3785,6 +3873,12 @@ describe("optional scoped conversation runtime",()=>{
       ).toBe("delivered");
       expect(synProof?.kind).toBe("snapshot_synthesis");
       expect(synProof?.kind === "snapshot_synthesis" && synProof.topicPolicyGeneration === 1 && synProof.topicSource?.topic === "topic:trees").toBe(true);
+      expect(synReply?.synthesis?.topicDependency).toEqual({
+        policyGeneration: 1,
+        topic: "topic:trees",
+        sequence: liveBefore.retained!.sequence,
+        expiresAt: liveBefore.retained!.expiresAt,
+      });
 
       const goodTopicCheck = {
         authorizedTopics: allowedCatalog,
@@ -3794,6 +3888,81 @@ describe("optional scoped conversation runtime",()=>{
       };
       // Missing, revoked, wrong generation, expired, or cleared topicCheck fails closed
       expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      // Stripping both topicPolicyGeneration and topicSource from a copied proof (with original synthesis/hash) fails closed
+      const strippedProof = { ...(synProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>) };
+      delete (strippedProof as { topicPolicyGeneration?: number }).topicPolicyGeneration;
+      delete (strippedProof as { topicSource?: unknown }).topicSource;
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, undefined, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, goodTopicCheck, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      // Also stripping topicDependency from synthesis fails hash commitment check
+      const strippedView = { ...synReply!.synthesis! };
+      delete (strippedView as { topicDependency?: unknown }).topicDependency;
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, undefined, undefined, { synthesis: strippedView })).toBe(false);
+      // Substituting topic / generation / sequence / expiresAt in proof or topicDependency fails closed
+      const proofObj = synProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+      expect(
+        matchesScopedDisclosure(
+          { ...proofObj, topicSource: { ...proofObj.topicSource!, topic: "topic:rivers" } },
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          { synthesis: synReply!.synthesis! },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, policyGeneration: 2 },
+            },
+          },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, sequence: proofObj.topicSource!.sequence + 1 },
+            },
+          },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, expiresAt: proofObj.topicSource!.expiresAt + 1000 },
+            },
+          },
+        ),
+      ).toBe(false);
       expect(
         matchesScopedDisclosure(synProof!, b, true, scope, undefined, { ...goodTopicCheck, authorizedTopics: [] }, undefined, { synthesis: synReply!.synthesis! }),
       ).toBe(false);
@@ -3816,6 +3985,41 @@ describe("optional scoped conversation runtime",()=>{
         matchesScopedDisclosure(synProof!, b, true, scope, undefined, { ...goodTopicCheck, currentTopic: null }, undefined, { synthesis: synReply!.synthesis! }),
       ).toBe(false);
       expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, goodTopicCheck, undefined, { synthesis: synReply!.synthesis! })).toBe(true);
+
+      // Reset + re-select same topic ID invalidates the original proof's topicSource/topicDependency
+      const resetHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => true,
+          policyGeneration: 1,
+          maxTurns: 4,
+          ttlMs: 60_000,
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) =>
+          turn.text === "clear" ? { kind: "direct", text: "Cleared.", topic: null } : { kind: "direct", text: "Trees again.", topic: "topic:trees" },
+      });
+      expect((await resetHost.handle({ binding: b, messageId: "tr-clear", text: "clear" }, { send: () => true })).status).toBe("delivered");
+      expect((await resetHost.handle({ binding: b, messageId: "tr-reseed", text: "reseed" }, { send: () => true })).status).toBe("delivered");
+      const liveAfterReselect = journal.readLiveTopicState(b);
+      expect(liveAfterReselect.retained?.topic).toBe("topic:trees");
+      expect(liveAfterReselect.retained?.sequence).not.toBe(liveBefore.retained!.sequence);
+      expect(
+        matchesScopedDisclosure(
+          synProof!,
+          b,
+          true,
+          scope,
+          undefined,
+          { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: liveAfterReselect.nowMs, currentTopic: liveAfterReselect.retained },
+          undefined,
+          { synthesis: synReply!.synthesis! },
+        ),
+      ).toBe(false);
 
       // Revoking topic at readiness returns denied with zero sends
       let sent = 0;
