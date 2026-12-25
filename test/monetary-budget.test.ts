@@ -329,6 +329,13 @@ describe("opt-in shared monetary cap and metered settlement", () => {
         authorizationVersion: 1,
       });
 
+      // Re-syncing directly (no transport) while DISPATCHING must NOT redispatch/re-expose an already exposed monetary assignment
+      const replay = await env.router.syncWorker("w1", { capabilities: MONETARY_CAPS, activeExecutions: [], trackedAttempts: [] });
+      expect(replay.pendingMessages.filter((m) => m.type === "attempt.assign")).toHaveLength(0);
+      expect(
+        env.router.getMonetaryReservationOutcome(rootId, firstMsg.packet.monetaryReservation!.reservationId).reservation,
+      ).toMatchObject({ status: "reserved", exposed: true, reservedAmount: 60 });
+
       await env.acceptAndComplete(firstMsg, "w1");
       expect(env.router.getMonetaryBudgetDetails(rootId).summary).toMatchObject({
         actualAmount: 0,

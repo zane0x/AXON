@@ -3615,7 +3615,7 @@ export class RouterService {
           const unexposed = this.store.getChildDispatchExposure(att.attemptId) === false;
           const assignPacket = (JSON.parse(row.payloadJson) as AttemptAssignMessage).packet;
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
-              (assignPacket.monetaryReservation && !unexposed && this.transport) ||
+              (assignPacket.monetaryReservation && !unexposed) ||
               !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
           const recovered=!!assignPacket.childWriteLease || !!assignPacket.capabilityGrants?.length || (!!assignPacket.monetaryReservation && !!this.transport) || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
