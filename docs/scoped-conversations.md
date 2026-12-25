@@ -244,9 +244,13 @@ reasoning: {
     `maxBatchGoals` (default 10, range 1..20) previously observed `goalRef`s in
     one logical read round. Physically, the host invokes `readDetail`
     sequentially per goal (bounded by `maxBatchGoals` and the shared turn
-    deadline/callback limit), rechecking live `authorize` and exact `readScope`
-    before each subsequent goal read (and during freshness-recheck loops) so
-    revocation or scope drift stops before touching later goals. It strips
+    deadline/callback limit), running a shared guard before **every** goal
+    detail read in batch and freshness-recheck loops (including `i = 0`, right
+    after provider callbacks): check live `authorize`, await fresh `readScope`
+    matching the original snapshot digest, and recheck live `authorize` again
+    before invoking `readDetail`. Separate host callbacks cannot prove
+    atomicity against arbitrary external races, so host callbacks must still
+    enforce scoped access atomically on each read. It strips
     unrequested keys from both provider observations and `evidence.detailFacts`,
     preserves per-goal attribution (`found` with `detailComplete`, projected
     `facts`, and `missingKeys`, or `not_found`), and reports `requestedCount`,

@@ -5744,6 +5744,128 @@ describe("optional scoped conversation runtime",()=>{
         });
         expect((await revokeHost.handle({ binding: bAdv, messageId: "rev-batch", text: "x" }, { send: () => true })).status).toBe("denied");
         expect(revokedReads).toBe(1);
+
+        // 7d. Provider removes first requested goal from readScope while membership stays true -> stale, 0 detail reads
+        let driftScope = scope;
+        let driftDetailReads = 0;
+        const driftHost = makeEdgeHost(
+          (_b, gid) => {
+            driftDetailReads++;
+            return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+          },
+          (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (obs.length === 1 && l.capability === "list_goals") {
+              driftScope = visible(...fiveGoals.slice(1));
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            return { kind: "clarify" };
+          },
+          () => driftScope,
+        );
+        expect((await driftHost.handle({ binding: bAdv, messageId: "drift-first", text: "x" }, { send: () => true })).status).toBe("stale");
+        expect(driftDetailReads).toBe(0);
+
+        // 7e. readScope revokes membership while returning unchanged snapshot before 2nd batch item -> denied, 1 detail read (not 2)
+        let batchAuth = true;
+        let batchDetailReads = 0;
+        const batchScopeRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              batchDetailReads++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => batchAuth,
+          readScope: () => {
+            if (batchDetailReads === 1) batchAuth = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await batchScopeRevokeHost.handle({ binding: bAdv, messageId: "rev-batch-scope", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(batchDetailReads).toBe(1);
+
+        // 7f. readScope revokes membership while returning unchanged snapshot during first refresh read (i=0) -> denied, 5 detail reads (not 6)
+        let refAuthFirst = true;
+        let refDetailReadsFirst = 0;
+        const refFirstRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              refDetailReadsFirst++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => refAuthFirst,
+          readScope: () => {
+            if (refDetailReadsFirst === 5) refAuthFirst = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await refFirstRevokeHost.handle({ binding: bAdv, messageId: "rev-refresh-first", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(refDetailReadsFirst).toBe(5);
+
+        // 7g. readScope revokes membership while returning unchanged snapshot during second refresh read (i=1) -> denied, 6 detail reads (not 7)
+        let refAuthSecond = true;
+        let refDetailReadsSecond = 0;
+        const refSecondRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              refDetailReadsSecond++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => refAuthSecond,
+          readScope: () => {
+            if (refDetailReadsSecond === 6) refAuthSecond = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await refSecondRevokeHost.handle({ binding: bAdv, messageId: "rev-refresh-second", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(refDetailReadsSecond).toBe(6);
       }
     } finally {
       journal.close();

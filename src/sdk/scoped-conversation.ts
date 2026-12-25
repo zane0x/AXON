@@ -1064,6 +1064,18 @@ export class ScopedConversationHost {
         }
         return initial;
       };
+      // Narrow shared guard before every batch and refresh detail callback:
+      // verify live membership, await fresh scoped snapshot matching initialHash,
+      // then recheck live membership after the awaited scope read before calling readDetail.
+      const readAuthorizedDetail=async(goalId:string):Promise<ValidatedGoalDetailState | "not_found">=>{
+        await authorize();
+        const freshScope=await readFresh();
+        if (snapshotHash(freshScope)!==initialHash) throw new TurnFailure("stale");
+        await authorize();
+        const detail=await readDetailFresh(goalId);
+        if (detail===null) throw new TurnFailure("denied");
+        return detail;
+      };
       // Recheck live membership, live retained topic (if exposed), exact snapshot, and all inspected
       // detail states (including negative not_found entries) before every observation-bearing proposal
       // and again at egress readiness.
@@ -1073,19 +1085,10 @@ export class ScopedConversationHost {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
-        const fresh=await readFresh();
-        if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         if (inspectedDetails.size>0) {
           const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
-          for (let i=0; i<sortedIds.length; i++) {
-            const goalId=sortedIds[i];
-            if (i>0) {
-              await authorize();
-              const freshLoop=await readFresh();
-              if (snapshotHash(freshLoop)!==initialHash) throw new TurnFailure("stale");
-            }
-            const freshDetail=await readDetailFresh(goalId);
-            if (freshDetail===null) throw new TurnFailure("denied");
+          for (const goalId of sortedIds) {
+            const freshDetail=await readAuthorizedDetail(goalId);
             const normalizedDetail: ValidatedGoalDetailState=freshDetail==="not_found"
               ? Object.freeze({status:"not_found" as const,goalId})
               : freshDetail;
@@ -1093,6 +1096,9 @@ export class ScopedConversationHost {
               throw new TurnFailure("stale");
             }
           }
+        } else {
+          const fresh=await readFresh();
+          if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         }
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
@@ -1238,15 +1244,8 @@ export class ScopedConversationHost {
             const detailRefs=new Set<string>();
             const projMap=new Map<string, Set<string>>();
             const items: ScopedReasoningBatchFactItem[]=[];
-            for (let i=0; i<resolvedGoals.length; i++) {
-              const {goalRef,goal:g}=resolvedGoals[i];
-              if (i>0) {
-                await authorize();
-                const freshMid=await readFresh();
-                if (snapshotHash(freshMid)!==initialHash) throw new TurnFailure("stale");
-              }
-              const detail=await readDetailFresh(g.id);
-              if (detail===null) throw new TurnFailure("denied");
+            for (const {goalRef,goal:g} of resolvedGoals) {
+              const detail=await readAuthorizedDetail(g.id);
               let keySet=batchInspectedKeysByGoalId.get(g.id);
               if (!keySet) {
                 keySet=new Set<string>();
