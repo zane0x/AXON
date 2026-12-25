@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { z } from "zod";
 import { CapabilityGrantSchema, CapabilityGrantUseSchema } from "./capability-grants.js";
 
@@ -50,6 +51,19 @@ export const AuthScopeSchema = z.object({
   notes: z.string().optional(),
 });
 export type AuthScope = z.infer<typeof AuthScopeSchema>;
+
+/** Deterministic canonical digest of an AuthScope shared by Router and WorkerClient. */
+export function authScopeSha256(scope: AuthScope): string {
+  const parsed = AuthScopeSchema.parse(scope);
+  const canonical = {
+    mode: parsed.mode,
+    allowedResources: [...new Set(parsed.allowedResources)].sort(),
+    allowedActions: [...new Set(parsed.allowedActions)].sort(),
+    forbiddenActions: [...new Set(parsed.forbiddenActions)].sort(),
+    ...(parsed.notes !== undefined ? { notes: parsed.notes } : {}),
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
 
 /**
  * Reference to a persisted or external artifact (v1 passes references + metadata).

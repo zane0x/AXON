@@ -36,6 +36,53 @@ export const WorkerAttemptAdviceResponseSchema = z.object({
 });
 export type WorkerAttemptAdviceResponse = z.infer<typeof WorkerAttemptAdviceResponseSchema>;
 
+export const WorkerAttemptAuthorizationDenyReasonSchema = z.enum([
+  "withdrawn",
+  "expired",
+  "revision_drift",
+  "scope_mismatch",
+  "unauthorized",
+]);
+export type WorkerAttemptAuthorizationDenyReason = z.infer<
+  typeof WorkerAttemptAuthorizationDenyReasonSchema
+>;
+
+export const WorkPluginAttemptAuthorizationResultSchema = z.discriminatedUnion("decision", [
+  z.object({ decision: z.literal("allow") }).strict(),
+  z.object({
+    decision: z.literal("deny"),
+    reason: WorkerAttemptAuthorizationDenyReasonSchema.optional(),
+  }).strict(),
+  z.object({ decision: z.literal("unavailable") }).strict(),
+]);
+export type WorkPluginAttemptAuthorizationResult = z.infer<
+  typeof WorkPluginAttemptAuthorizationResultSchema
+>;
+
+export const WorkerAttemptAuthorizationResponseSchema = z.object({
+  workerId: z.string().min(1),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(),
+  dispatchedInputVersion: z.number().int().positive(),
+  phase: z.string().min(1),
+  authScopeSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  status: z.enum(["allowed", "denied", "not_configured", "unavailable"]),
+  reason: WorkerAttemptAuthorizationDenyReasonSchema.optional(),
+  checkedAt: z.string().datetime({ offset: true }),
+}).strict().superRefine((val, ctx) => {
+  if (val.reason !== undefined && val.status !== "denied") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "reason is only allowed when status is denied",
+      path: ["reason"],
+    });
+  }
+});
+export type WorkerAttemptAuthorizationResponse = z.infer<
+  typeof WorkerAttemptAuthorizationResponseSchema
+>;
+
 export const IngestEventRequestSchema = z.object({
   eventId: z.string().min(1).optional(),
   source: z.string().min(1),
