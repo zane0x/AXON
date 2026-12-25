@@ -4046,4 +4046,318 @@ describe("optional scoped conversation runtime",()=>{
       tmp.cleanup();
     }
   });
+
+  it("validates requireResolvedSelection option and preserves default continuity when omitted or false", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      for (const bad of ["true", 1, null, {}]) {
+        expect(
+          () =>
+            new ScopedConversationHost({
+              journal,
+              allowedTools: ["status"],
+              requireResolvedSelection: bad as unknown as boolean,
+              authorize: () => true,
+              readScope: () => visible(alpha, beta),
+              propose: () => ({ kind: "clarify" }),
+            }),
+        ).toThrow(RangeError);
+      }
+      expect(
+        () =>
+          new ScopedConversationHost({
+            journal: {
+              claimWithSelection: (s, k, f, o) => journal.claimWithSelection(s, k, f, o),
+              remember: (s, seq, ids) => journal.remember(s, seq, ids),
+            },
+            allowedTools: ["status"],
+            requireResolvedSelection: true,
+            authorize: () => true,
+            readScope: () => visible(alpha, beta),
+            propose: () => ({ kind: "clarify" }),
+          }),
+      ).toThrow(RangeError);
+
+      for (const mode of ["omitted", "false"] as const) {
+        const b = { actorId: "actor:def-rs", conversationId: `room:${mode}` };
+        const seenTurns: Array<{ hasSelection: boolean; hasFlag: boolean }> = [];
+        const scope = visible(alpha, beta);
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          ...(mode === "false" ? { requireResolvedSelection: false } : {}),
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            if (turn.outcomes.length) return { kind: "finish" };
+            seenTurns.push({ hasSelection: turn.hasSelection, hasFlag: "selectionClarificationRequired" in turn });
+            if (turn.text === "select-a") return tool("status", { title: "Compile" });
+            if (turn.text === "fail") throw new Error("proposal failure");
+            return tool("status", { selected: true });
+          },
+        });
+        expect((await host.handle({ binding: b, messageId: "1", text: "select-a" }, { send: () => true })).status).toBe("delivered");
+        expect((await host.handle({ binding: b, messageId: "2", text: "fail" }, { send: () => true })).status).toBe("model_error");
+        let lastText = "";
+        expect(
+          (
+            await host.handle(
+              { binding: b, messageId: "3", text: "follow" },
+              {
+                send: (_a, r) => {
+                  lastText = r.text;
+                  return true;
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(seenTurns[2]).toEqual({ hasSelection: true, hasFlag: false });
+        expect(lastText).toContain('Visible goal "Compile"');
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("suppresses implicit selection reuse after proposal failure, scope failure, or uncertain delivery across restarts (#146)", async () => {
+    const scenarios = ["none", "direct", "read_only", "model_error", "tool_error", "uncertain"] as const;
+    for (const scenario of scenarios) {
+      const tmp = createTempDbPath();
+      let journal = new SqliteConversationJournal(tmp.dbPath);
+      try {
+        const b = { actorId: "actor:146", conversationId: `room:${scenario}` };
+        const scope = visible(alpha, beta);
+        let failRead = false;
+        let seenFollow: { hasSelection: boolean; selectionClarificationRequired?: boolean } | undefined;
+        const makeHost = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            exposeFacts: true,
+            requireResolvedSelection: true,
+            authorize: () => true,
+            readScope: () => {
+              if (failRead) throw new Error("private read error");
+              return scope;
+            },
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              if (turn.text === "select-a") return tool("status", { title: "Compile" });
+              if (turn.text === "direct") return { kind: "direct", text: "A general explanation." };
+              if (turn.text === "refuse") return { kind: "read_only" };
+              if (turn.text === "fail-model") throw new Error("private model error");
+              if (turn.text === "select-b") return tool("status", { title: "Test" });
+              if (turn.text === "follow") {
+                seenFollow = {
+                  hasSelection: turn.hasSelection,
+                  ...(turn.selectionClarificationRequired !== undefined
+                    ? { selectionClarificationRequired: turn.selectionClarificationRequired }
+                    : {}),
+                };
+                // Even if an adversarial provider ignores the flag and tries selected:true,
+                // it MUST NOT resolve to A after an unresolved turn.
+                return tool("status", { selected: true });
+              }
+              return { kind: "clarify" };
+            },
+          });
+
+        const send = (actual: ConversationBinding, reply: ScopedConversationReply, _s: AbortSignal, proof: ScopedDisclosure) =>
+          matchesScopedDisclosure(proof, actual, true, scope, reply.facts);
+
+        // 1. Confirm A
+        expect((await makeHost(journal).handle({ binding: b, messageId: "m1", text: "select-a" }, { send })).status).toBe("delivered");
+
+        // Reopen journal to verify restart durability
+        journal.close();
+        journal = new SqliteConversationJournal(tmp.dbPath);
+
+        // 2. Intervening turn
+        if (scenario === "direct") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2", text: "direct" }, { send })).status).toBe("delivered");
+        } else if (scenario === "read_only") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2", text: "refuse" }, { send })).status).toBe("delivered");
+        } else if (scenario === "model_error") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2", text: "fail-model" }, { send })).status).toBe("model_error");
+        } else if (scenario === "tool_error") {
+          failRead = true;
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2", text: "select-b" }, { send })).status).toBe("tool_error");
+          failRead = false;
+        } else if (scenario === "uncertain") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2", text: "select-b" }, { send: () => false })).status).toBe("uncertain");
+        }
+
+        // Reopen again before follow-up
+        journal.close();
+        journal = new SqliteConversationJournal(tmp.dbPath);
+
+        // A clean direct reply AFTER an unresolved turn must NOT erase the unresolved gap
+        if (scenario === "model_error" || scenario === "tool_error" || scenario === "uncertain") {
+          expect((await makeHost(journal).handle({ binding: b, messageId: "m2b", text: "direct" }, { send })).status).toBe("delivered");
+        }
+
+        // 3. Ambiguous implicit follow-up
+        let followReply: ScopedConversationReply | undefined;
+        const followRes = await makeHost(journal).handle(
+          { binding: b, messageId: "m3", text: "follow" },
+          {
+            send: (actual, r, s, p) => {
+              followReply = r;
+              return send(actual, r, s, p);
+            },
+          },
+        );
+        expect(followRes.status).toBe("delivered");
+
+        if (scenario === "none" || scenario === "direct" || scenario === "read_only") {
+          expect(seenFollow).toEqual({ hasSelection: true });
+          expect(followReply?.text).toContain('Visible goal "Compile"');
+        } else {
+          expect(seenFollow).toEqual({ hasSelection: false, selectionClarificationRequired: true });
+          expect(followReply?.text).not.toContain("Compile");
+          expect(followReply?.text).not.toContain("Test");
+          expect(followReply?.facts?.observations[0]?.outcome).toBe("not_found");
+        }
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+  });
+
+  it("supports clarify/explicit recovery, duplicate/out-of-order safety, scope isolation, no body persistence, and DB migration", async () => {
+    const tmp = createTempDbPath();
+    // Create a legacy DB schema without the resolved column first
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const rawInit = new Sqlite(tmp.dbPath);
+    rawInit.exec(`
+      CREATE TABLE conversation_claims (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+        message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE conversation_replies (
+        reply_key TEXT PRIMARY KEY, scope TEXT NOT NULL, sequence INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, ids TEXT NOT NULL
+      );
+    `);
+    const farFuture = Date.now() + 600_000;
+    const legScope = "a".repeat(64);
+    const legKey1 = "1".repeat(64);
+    const legKey2 = "2".repeat(64);
+    const legFp = "f".repeat(64);
+    const legHash = "b".repeat(64);
+    rawInit.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at) VALUES(?,?,?,?)").run(legScope, legKey1, legFp, farFuture);
+    rawInit.prepare("INSERT INTO conversation_replies(reply_key,scope,sequence,expires_at,ids) VALUES(?,?,?,?,?)").run(legKey1, legScope, 1, farFuture, JSON.stringify([legHash]));
+    rawInit.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at) VALUES(?,?,?,?)").run(legScope, legKey2, legFp, farFuture);
+    rawInit.close();
+
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      // Migration backfilled seq=1 as resolved=1 and kept unconfirmed seq=2 as resolved=0
+      const migratedClaim = journal.claimWithSelection(legScope, "3".repeat(64), legFp, { requireResolvedSelection: true });
+      expect(migratedClaim).toMatchObject({ status: "claimed", selection: [], selectionClarificationRequired: true });
+
+      const scope = visible(alpha, beta);
+      const b1 = { actorId: "actor:m", conversationId: "room:1" };
+      const bOtherActor = { actorId: "actor:other", conversationId: "room:1" };
+      const bOtherRoom = { actorId: "actor:m", conversationId: "room:2" };
+      let lastTurn: { hasSelection: boolean; selectionClarificationRequired?: boolean } | undefined;
+      let lastReply: ScopedConversationReply | undefined;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        requireResolvedSelection: true,
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          if (turn.outcomes.length) return { kind: "finish" };
+          lastTurn = {
+            hasSelection: turn.hasSelection,
+            ...(turn.selectionClarificationRequired !== undefined
+              ? { selectionClarificationRequired: turn.selectionClarificationRequired }
+              : {}),
+          };
+          if (turn.text === "select-a") return tool("status", { title: "Compile" });
+          if (turn.text === "select-b") return tool("status", { title: "Test" });
+          if (turn.text === "fail") throw new Error("boom");
+          if (turn.text === "direct") return { kind: "direct", text: "secret-body-never-persisted" };
+          if (turn.text === "clarify") return { kind: "clarify" };
+          return tool("status", { selected: true });
+        },
+      });
+      const send = (_a: ConversationBinding, r: ScopedConversationReply) => {
+        lastReply = r;
+        return true;
+      };
+
+      // Confirm A on b1
+      expect((await host.handle({ binding: b1, messageId: "a", text: "select-a" }, { send })).status).toBe("delivered");
+
+      // Failures in other actor/conversation scopes cannot affect b1
+      expect((await host.handle({ binding: bOtherActor, messageId: "f1", text: "fail" }, { send })).status).toBe("model_error");
+      expect((await host.handle({ binding: bOtherRoom, messageId: "f2", text: "fail" }, { send })).status).toBe("model_error");
+      expect((await host.handle({ binding: b1, messageId: "check1", text: "follow" }, { send })).status).toBe("delivered");
+      expect(lastTurn).toEqual({ hasSelection: true });
+      expect(lastReply?.text).toContain("Compile");
+
+      // Failure on b1 + duplicate/conflict replay cannot promote or clear
+      expect((await host.handle({ binding: b1, messageId: "u1", text: "fail" }, { send })).status).toBe("model_error");
+      expect((await host.handle({ binding: b1, messageId: "u1", text: "fail" }, { send })).status).toBe("duplicate");
+      expect((await host.handle({ binding: b1, messageId: "u1", text: "diff" }, { send })).status).toBe("conflict");
+
+      // Confirmed clarify clears ambiguity
+      expect((await host.handle({ binding: b1, messageId: "c1", text: "clarify" }, { send })).status).toBe("delivered");
+      expect(lastTurn).toEqual({ hasSelection: false, selectionClarificationRequired: true });
+      expect((await host.handle({ binding: b1, messageId: "after-c", text: "direct" }, { send })).status).toBe("delivered");
+      expect(lastTurn).toEqual({ hasSelection: false });
+
+      // Explicit title B recovers and restores clean continuity
+      expect((await host.handle({ binding: b1, messageId: "b", text: "select-b" }, { send })).status).toBe("delivered");
+      expect((await host.handle({ binding: b1, messageId: "follow-b", text: "follow" }, { send })).status).toBe("delivered");
+      expect(lastTurn).toEqual({ hasSelection: true });
+      expect(lastReply?.text).toContain("Test");
+
+      // Delayed out-of-order direct completion does NOT overwrite newer confirmed selection B
+      let enterDirect!: () => void;
+      let releaseDirect!: () => void;
+      const directEntered = new Promise<void>((r) => (enterDirect = r));
+      const directDeferred = new Promise<void>((r) => (releaseDirect = r));
+      const slowDirect = host.handle(
+        { binding: b1, messageId: "slow-d", text: "direct" },
+        {
+          send: async () => {
+            enterDirect();
+            await directDeferred;
+            return true;
+          },
+        },
+      );
+      await directEntered;
+      expect((await host.handle({ binding: b1, messageId: "new-a", text: "select-a" }, { send })).status).toBe("delivered");
+      releaseDirect();
+      expect((await slowDirect).status).toBe("delivered");
+      expect((await host.handle({ binding: b1, messageId: "after-slow", text: "follow" }, { send })).status).toBe("delivered");
+      expect(lastTurn).toEqual({ hasSelection: true });
+      expect(lastReply?.text).toContain("Compile");
+
+      // No raw message text stored in SQLite
+      const checkDb = new Sqlite(tmp.dbPath, { readonly: true });
+      try {
+        const claimsDump = JSON.stringify(checkDb.prepare("SELECT * FROM conversation_claims").all());
+        const repliesDump = JSON.stringify(checkDb.prepare("SELECT * FROM conversation_replies").all());
+        expect(claimsDump).not.toContain("secret-body-never-persisted");
+        expect(repliesDump).not.toContain("secret-body-never-persisted");
+        expect(claimsDump).not.toContain("select-a");
+      } finally {
+        checkDb.close();
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
 });

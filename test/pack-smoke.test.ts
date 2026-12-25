@@ -338,6 +338,58 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(reasoningOut.trim()).toBe("scoped reasoning ok");
 
+      // Exercise opt-in requireResolvedSelection through the installed package.
+      const resolvedOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure} from "axon/sdk";
+        const dbPath = "./scoped-resolved-smoke.db";
+        const scope = {
+          status: "visible",
+          complete: true,
+          goals: [
+            { id: "ga", title: "Compile", phase: "running", blocker: "none" },
+            { id: "gb", title: "Test", phase: "queued", blocker: "dependency" },
+          ],
+        };
+        const binding = { actorId: "fixture", conversationId: "fixture-resolved" };
+        let lastTurn = null;
+        const makeHost = (journal) => new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          requireResolvedSelection: true,
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            if (turn.outcomes.length) return { kind: "finish" };
+            lastTurn = { hasSelection: turn.hasSelection, flag: turn.selectionClarificationRequired === true };
+            if (turn.text === "a") return { kind: "tool", name: "status", target: { title: "Compile" } };
+            if (turn.text === "b") return { kind: "tool", name: "status", target: { title: "Test" } };
+            if (turn.text === "d") return { kind: "direct", text: "General note." };
+            if (turn.text === "c") return { kind: "clarify" };
+            return { kind: "tool", name: "status", target: { selected: true } };
+          },
+        });
+        const send = (b, _r, _s, p) => matchesScopedDisclosure(p, b, true, scope);
+        let j = new SqliteConversationJournal(dbPath);
+        try {
+          assert.equal((await makeHost(j).handle({ binding, messageId: "1", text: "a" }, { send })).status, "delivered");
+          assert.equal((await makeHost(j).handle({ binding, messageId: "2", text: "d" }, { send })).status, "delivered");
+          assert.equal((await makeHost(j).handle({ binding, messageId: "3", text: "b" }, { send: () => false })).status, "uncertain");
+        } finally { j.close(); }
+        j = new SqliteConversationJournal(dbPath);
+        try {
+          let text = "";
+          assert.equal((await makeHost(j).handle({ binding, messageId: "4", text: "follow" }, { send: (b, r, _s, p) => { text = r.text; return matchesScopedDisclosure(p, b, true, scope); } })).status, "delivered");
+          assert.deepEqual(lastTurn, { hasSelection: false, flag: true });
+          assert.ok(!text.includes("Compile"));
+          assert.equal((await makeHost(j).handle({ binding, messageId: "5", text: "c" }, { send })).status, "delivered");
+          assert.equal((await makeHost(j).handle({ binding, messageId: "6", text: "d" }, { send })).status, "delivered");
+          assert.deepEqual(lastTurn, { hasSelection: false, flag: false });
+          console.log("scoped resolved ok");
+        } finally { j.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(resolvedOut.trim()).toBe("scoped resolved ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,

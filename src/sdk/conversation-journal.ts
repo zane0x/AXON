@@ -45,10 +45,12 @@ export class SqliteConversationJournal implements ConversationJournal {
         CREATE TABLE IF NOT EXISTS conversation_claims (
           sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
           message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL,
-          claimed_at INTEGER NOT NULL DEFAULT 0, claim_turn INTEGER NOT NULL DEFAULT 0
+          claimed_at INTEGER NOT NULL DEFAULT 0, claim_turn INTEGER NOT NULL DEFAULT 0,
+          resolved INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS conversation_claim_expiry ON conversation_claims(expires_at);
         CREATE INDEX IF NOT EXISTS conversation_claim_scope ON conversation_claims(scope);
+        CREATE INDEX IF NOT EXISTS conversation_claim_scope_sequence ON conversation_claims(scope, sequence);
         CREATE TABLE IF NOT EXISTS conversation_replies (
           reply_key TEXT PRIMARY KEY, scope TEXT NOT NULL, sequence INTEGER NOT NULL,
           expires_at INTEGER NOT NULL, ids TEXT NOT NULL
@@ -74,6 +76,17 @@ export class SqliteConversationJournal implements ConversationJournal {
       }
       if (!names.has("claim_turn")) {
         this.db.exec("ALTER TABLE conversation_claims ADD COLUMN claim_turn INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!names.has("resolved")) {
+        this.db.exec("ALTER TABLE conversation_claims ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0");
+        this.db.exec(`
+          UPDATE conversation_claims
+          SET resolved = 1
+          WHERE EXISTS (
+            SELECT 1 FROM conversation_replies r
+            WHERE r.scope = conversation_claims.scope AND r.sequence = conversation_claims.sequence
+          )
+        `);
       }
       const topicCols = this.db.prepare("PRAGMA table_info(conversation_topic_state)").all() as Array<{ name: string }>;
       const topicNames = new Set(topicCols.map((c) => c.name));
@@ -140,7 +153,7 @@ export class SqliteConversationJournal implements ConversationJournal {
       if (total.n >= this.capacity || scoped.n >= this.perScope) return { status: "budget" };
       const row = this.db
         .prepare(
-          "INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn) VALUES(?,?,?,?,?,0)",
+          "INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved) VALUES(?,?,?,?,?,0,0)",
         )
         .run(scope, key, fingerprint, now + this.ttl, now);
       return { status: "claimed", sequence: number(Number(row.lastInsertRowid), 1, Number.MAX_SAFE_INTEGER) };
@@ -160,16 +173,32 @@ export class SqliteConversationJournal implements ConversationJournal {
     scope: string,
     key: string,
     fingerprint: string,
-    options?: { readonly trackTopic?: boolean },
+    options?: { readonly trackTopic?: boolean; readonly requireResolvedSelection?: boolean },
   ): ScopedConversationClaim {
     const tx = this.db.transaction((): ScopedConversationClaim => {
       // better-sqlite3 nests claim() using a savepoint under this immediate transaction.
       const claim = this.claim(scope, key, fingerprint);
       if (claim.status !== "claimed") return claim;
       const now = this.observedNow(false);
-      const selection = Object.freeze([...this.latestSelection(scope, claim.sequence, now)]);
+      const latest = this.latestSelectionEntry(scope, claim.sequence, now);
+      let selection: readonly string[] = latest ? Object.freeze([...latest.ids]) : Object.freeze([]);
+      let selectionClarificationRequired = false;
+      if (options?.requireResolvedSelection === true && latest && latest.ids.length > 0) {
+        const unresolved = this.db
+          .prepare(
+            `SELECT 1 FROM conversation_claims
+             WHERE scope = ? AND sequence > ? AND sequence < ? AND resolved = 0 AND expires_at > ?
+             LIMIT 1`,
+          )
+          .get(scope, latest.sequence, claim.sequence, now);
+        if (unresolved) {
+          selection = Object.freeze([]);
+          selectionClarificationRequired = true;
+        }
+      }
+      const clarificationField = selectionClarificationRequired ? { selectionClarificationRequired: true } : {};
       if (options?.trackTopic !== true) {
-        return Object.freeze({ ...claim, selection });
+        return Object.freeze({ ...claim, selection, ...clarificationField });
       }
       const topicRow = this.db
         .prepare(
@@ -200,7 +229,7 @@ export class SqliteConversationJournal implements ConversationJournal {
             .prepare("UPDATE conversation_claims SET claim_turn = 1 WHERE scope = ? AND sequence = ?")
             .run(scope, claim.sequence);
         }
-        return Object.freeze({ ...claim, selection });
+        return Object.freeze({ ...claim, selection, ...clarificationField });
       }
       const nextTurn = topicRow.claim_count + 1;
       this.db
@@ -224,9 +253,9 @@ export class SqliteConversationJournal implements ConversationJournal {
           policyGeneration: topicRow.policy_generation,
           expiresAt: topicRow.expires_at,
         });
-        return Object.freeze({ ...claim, selection, topic });
+        return Object.freeze({ ...claim, selection, ...clarificationField, topic });
       }
-      return Object.freeze({ ...claim, selection });
+      return Object.freeze({ ...claim, selection, ...clarificationField });
     });
     return tx.immediate();
   }
@@ -325,19 +354,48 @@ export class SqliteConversationJournal implements ConversationJournal {
   }
 
   /** Latest confirmed selection by claim order; separate caller namespaces prevent API cross-talk. */
-  private latestSelection(scope: string, before: number, now: number): readonly string[] {
+  private latestSelectionEntry(
+    scope: string,
+    before: number,
+    now: number,
+  ): { sequence: number; ids: readonly string[] } | undefined {
     if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
-    const row = this.db.prepare("SELECT ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1")
-      .get(scope, before, now) as { ids: string } | undefined;
-    return row ? JSON.parse(row.ids) as string[] : [];
+    const row = this.db.prepare("SELECT sequence, ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1")
+      .get(scope, before, now) as { sequence: number; ids: string } | undefined;
+    return row ? { sequence: row.sequence, ids: JSON.parse(row.ids) as string[] } : undefined;
   }
 
   remember(scope: string, sequence: number, ids: readonly string[]): void {
-    if (!token(scope) || ids.length > conversationMaxGoals || !ids.every(token)) throw new Error("Invalid conversation selection");
-    this.db.prepare(`
-      INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
-        SELECT message_key,scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
-    `).run(JSON.stringify(ids), scope, sequence, this.observedNow(true));
+    if (!token(scope) || !Number.isSafeInteger(sequence) || sequence < 1 || ids.length > conversationMaxGoals || !ids.every(token)) {
+      throw new Error("Invalid conversation selection");
+    }
+    const tx = this.db.transaction(() => {
+      const now = this.observedNow(true);
+      this.db.prepare(`
+        INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
+          SELECT message_key,scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
+      `).run(JSON.stringify(ids), scope, sequence, now);
+      this.db.prepare(
+        "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
+      ).run(scope, sequence, now);
+    });
+    tx.immediate();
+  }
+
+  /** Mark a claimed turn definitively resolved (e.g. delivered direct explanation or read-only refusal)
+   * without inserting a reply selection row, so delayed completions cannot overwrite newer selections. */
+  resolveClaim(scope: string, sequence: number): void {
+    if (!token(scope) || !Number.isSafeInteger(sequence) || sequence < 1) {
+      throw new Error("Invalid conversation claim identity");
+    }
+    const tx = this.db.transaction(() => {
+      const now = this.observedNow(true);
+      this.purgeExpired(now);
+      this.db.prepare(
+        "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
+      ).run(scope, sequence, now);
+    });
+    tx.immediate();
   }
 
   /** Atomically CAS-advance the single per-scope topic fence/tombstone.
