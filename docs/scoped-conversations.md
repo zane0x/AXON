@@ -310,6 +310,52 @@ reasoning: {
     `synthesis` clears it (matching `clarify`/`facts` semantics), and
     uncertain deliveries never promote selection.
 
+### Opt-in clarification after unresolved turns (`requireResolvedSelection`)
+
+Set `requireResolvedSelection: true` on `ScopedConversationOptions` when a host
+wants implicit follow-ups (`target: { selected: true }`) to require
+clarification after an unresolved intervening turn (for example, a proposal
+failure, scope read failure, or uncertain delivery of a later turn) instead of
+silently reusing an older confirmed goal selection:
+
+- When omitted or `false` (default), continuity semantics are unchanged and
+  `ScopedModelTurn.selectionClarificationRequired` is omitted.
+  `ReadOnlyConversationHost` is unchanged.
+- When `true`, the journal must implement `resolveClaim(scope, sequence)`
+  (`SqliteConversationJournal` supports this with an automatic migration that
+  backfills existing confirmed reply claims as resolved).
+- Confirmed `facts` and `clarify` deliveries atomically record selection state
+  and mark their claim resolved via `remember`; confirmed `direct` explanations
+  and `read_only` refusals call `resolveClaim` so clean non-goal turns preserve
+  the prior selection without overwriting newer replies. Failed, denied, stale,
+  timed-out, unavailable, and uncertain turns remain unresolved.
+- If any unresolved claim exists between the latest confirmed selection and a
+  new claim in the same actor/conversation scope, `claimWithSelection`
+  suppresses the prior selection (`hasSelection: false`,
+  `selectionClarificationRequired: true`), including after restart or across
+  later `direct` replies. `{ selected: true }` cannot resolve to the older goal.
+- This guarantee applies only to eligible, authenticated, durably claimed turns.
+  Invalid or unauthenticated requests, pre-claim `authorize` denials,
+  busy/budget rejections, duplicates/conflicts, and claim failures create no
+  durable unresolved marker and do not fence prior selection.
+- Selection fence creation and enforcement are opt-in with
+  `requireResolvedSelection: true` (`ReadOnlyConversationHost` and default
+  `requireResolvedSelection` omitted/`false` neither write nor consult
+  `conversation_selection_fence`, preserving legacy mixed-TTL behavior). When a
+  journal is reopened with a shorter `ttlMs` (or run concurrently alongside a
+  longer-TTL journal instance), `SqliteConversationJournal` fences both older
+  confirmed selections and older live pending claims in
+  `conversation_selection_fence` strictly until those older live claims'/replies'
+  expirations (without silent omission if reopened with a smaller `capacity`,
+  and garbage-collected once expired; retention is never extended
+  indefinitely). A shorter-TTL unresolved turn, confirmed `clarify`, or
+  confirmed newer selection expiring earlier cannot silently resurrect an older
+  goal, including across delayed ACKs.
+- Explicit `{ title }` lookups still work and establish a new confirmed
+  selection; a confirmed `clarify` clears the ambiguity. Duplicates, stale
+  out-of-order completions, and failures in other actor/conversation scopes
+  cannot promote or clear another selection. No raw message bodies are stored.
+
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 

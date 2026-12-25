@@ -97,19 +97,25 @@ export type ScopedConversationClaim = {
   readonly status: "claimed";
   readonly sequence: number;
   readonly selection: readonly string[];
+  readonly selectionClarificationRequired?: boolean;
   readonly topic?: ScopedConversationTopicSnapshot;
 } | Exclude<ReturnType<ConversationJournal["claim"]>, {status:"claimed"}>;
 
 export interface ScopedConversationJournal extends Pick<ConversationJournal, "remember"> {
   /** Atomically claim the message and snapshot its latest prior confirmed selection
    * (and fenced opaque topic when `options?.trackTopic === true`). An explicit empty selection
-   * must not fall back to older context. */
+   * must not fall back to older context. When `options?.requireResolvedSelection === true`,
+   * any unresolved intervening claim suppresses the prior selection and sets
+   * `selectionClarificationRequired: true`. */
   claimWithSelection(
     scope: string,
     key: string,
     fingerprint: string,
-    options?: { readonly trackTopic?: boolean },
+    options?: { readonly trackTopic?: boolean; readonly requireResolvedSelection?: boolean },
   ): ScopedConversationClaim;
+  /** Optional (required when `requireResolvedSelection: true`): mark a claimed turn definitively
+   * resolved without altering the confirmed goal selection. */
+  resolveClaim?(scope: string, sequence: number): void;
   /** Required when `topicRetention.enabled === true`: validate that a previously captured topic
    * snapshot still matches the exact confirmed topic state under the persisted monotonic clock. */
   isTopicSnapshotLive?(
@@ -141,6 +147,9 @@ export interface ScopedModelTurn {
   readonly capabilities?: readonly ScopedReasoningCapability[];
   /** Present only when `reasoning.enabled === true`: minimal opaque-ref observations collected in this turn. */
   readonly observations?: readonly ScopedReasoningObservation[];
+  /** Present and `true` only when `requireResolvedSelection: true` and an unresolved intervening
+   * turn suppressed an older confirmed goal selection. */
+  readonly selectionClarificationRequired?: boolean;
 }
 export type ScopedModelProposal =
   { readonly kind: "direct"; readonly text: string; readonly topic?: string | null } |
@@ -262,6 +271,10 @@ export interface ScopedConversationOptions {
   readonly exposeFacts?: boolean;
   /** Opt-in: attach immutable, proof-bound `reply.direct` (`notice` + validated `body`) on `code === "direct"` replies for localized rendering. Defaults to false. */
   readonly exposeDirect?: boolean;
+  /** Opt-in: suppress implicit reuse of an older confirmed goal selection when an unresolved
+   * intervening turn exists after that selection, requiring explicit title or clarification.
+   * Requires `journal.resolveClaim`. Defaults to false. */
+  readonly requireResolvedSelection?: boolean;
   /** Opt-in bounded topic continuity across confirmed non-goal direct replies. Disabled by default. */
   readonly topicRetention?: ScopedTopicRetentionOptions;
   /** Opt-in evidence-based reasoning over authorized goal sets with bounded typed read capabilities. Disabled by default. */
@@ -679,6 +692,7 @@ export class ScopedConversationHost {
   private readonly reasoningCapabilities: readonly ScopedReasoningCapability[];
   private readonly reasoningCapabilitySet: ReadonlySet<ScopedReasoningCapability>;
   private readonly reasoningMaxReads: number;
+  private readonly requireResolvedSelection: boolean;
   private readonly topicEnabled: boolean;
   private readonly explicitTopicOptOut: boolean;
   private readonly allowedTopics: ReadonlySet<string>;
@@ -731,6 +745,13 @@ export class ScopedConversationHost {
       throw new RangeError("Invalid exposeDirect option");
     }
     this.exposeDirect = options.exposeDirect === true;
+    if (options.requireResolvedSelection !== undefined && typeof options.requireResolvedSelection !== "boolean") {
+      throw new RangeError("Invalid requireResolvedSelection option");
+    }
+    this.requireResolvedSelection = options.requireResolvedSelection === true;
+    if (this.requireResolvedSelection && typeof options.journal.resolveClaim !== "function") {
+      throw new RangeError("Journal must implement resolveClaim when requireResolvedSelection is enabled");
+    }
     if (!Array.isArray(options.allowedTools) || options.allowedTools.length>tools.size ||
         new Set(options.allowedTools).size!==options.allowedTools.length || !options.allowedTools.every(t=>tools.has(t))) {
       throw new RangeError("Invalid read-only tool allowlist");
@@ -830,12 +851,26 @@ export class ScopedConversationHost {
     this.active++;
     try {
       await authorize();
-      const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),this.topicEnabled?{trackTopic:true}:undefined);
+      const claimOptions =
+        this.topicEnabled || this.requireResolvedSelection
+          ? {
+              ...(this.topicEnabled ? { trackTopic: true } : {}),
+              ...(this.requireResolvedSelection ? { requireResolvedSelection: true } : {}),
+            }
+          : undefined;
+      const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),claimOptions);
       if (claim.status!=="claimed") return {status:claim.status};
       const selected=claim.selection;
       if (!Array.isArray(selected) || selected.length>1 || !selected.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v))) {
         throw new TurnFailure("unavailable");
       }
+      if (claim.selectionClarificationRequired!==undefined && typeof claim.selectionClarificationRequired!=="boolean") {
+        throw new TurnFailure("unavailable");
+      }
+      if (this.requireResolvedSelection && claim.selectionClarificationRequired===true && selected.length>0) {
+        throw new TurnFailure("unavailable");
+      }
+      const selectionClarificationRequired=this.requireResolvedSelection && claim.selectionClarificationRequired===true;
       const previous=selected[0];
       const rawTopic = claim.topic;
       const staleGenerationTopicPresent = Boolean(
@@ -973,6 +1008,7 @@ export class ScopedConversationHost {
             capabilities:this.reasoningCapabilities,
             observations:Object.freeze([...reasoningObservations]),
           } : {}),
+          ...(selectionClarificationRequired ? {selectionClarificationRequired:true} : {}),
         });
         const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal),this.topicEnabled,this.reasoningEnabled));
         if (!plan) throw new TurnFailure("model_error");
@@ -1392,6 +1428,9 @@ export class ScopedConversationHost {
         // Only a confirmed, unambiguous single-goal reply selects; needsClarification, multi-goal/empty replies, and any confirmed clarification clear.
         // General explanations and plain refusals preserve the previous selection.
         try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
+      } else if (typeof this.options.journal.resolveClaim==="function") {
+        // Mark confirmed direct/read_only replies resolved without touching confirmed selections.
+        try { this.options.journal.resolveClaim(scope,claim.sequence); } catch {/* delivery already definitive */}
       }
       if (this.topicEnabled && pendingTopicUpdate!==undefined) {
         // Promote or clear non-goal topic only after definitive delivery and live membership + topic recheck.
