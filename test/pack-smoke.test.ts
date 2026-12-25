@@ -271,6 +271,73 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(directOut.trim()).toBe("scoped direct ok");
 
+      // Exercise opt-in reasoning through the installed package.
+      const reasoningOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure,resolveScopedGoalRef} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./scoped-reasoning-smoke.db");
+        try {
+          const scope = {
+            status: "visible",
+            complete: true,
+            goals: [
+              { id: "g-alpha", title: "Compile", phase: "queued", blocker: "dependency" },
+              { id: "g-beta", title: "Review", phase: "waiting_input", blocker: "input" },
+            ],
+          };
+          const details = {
+            "g-alpha": { status: "visible", goalId: "g-alpha", complete: true, facts: [{ key: "wait", value: "dep" }] },
+            "g-beta": { status: "visible", goalId: "g-beta", complete: true, facts: [{ key: "wait", value: "input" }] },
+          };
+          const host = new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            maxModelTurns: 5,
+            reasoning: {
+              enabled: true,
+              capabilities: ["list_goals", "goal_detail"],
+              readDetail: (_b, goalId) => details[goalId] ?? { status: "not_found" },
+            },
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              if (obs.length === 1) {
+                const target = obs[0].items.find((i) => i.phase === "waiting_input");
+                return { kind: "read", capability: "goal_detail", target: { ref: target.goalRef } };
+              }
+              return {
+                kind: "synthesize",
+                evidence: [
+                  { goalRef: obs[1].goal.goalRef, observationRefs: [obs[0].ref, obs[1].ref], classification: "needs_input" },
+                ],
+                suggestions: [{ goalRef: obs[1].goal.goalRef, text: "Provide requested input." }],
+              };
+            },
+          });
+          const res = await host.handle(
+            { binding: { actorId: "fixture", conversationId: "fixture-reason" }, messageId: "r1", text: "which can move?" },
+            {
+              send: (actual, reply, _signal, proof) => {
+                assert.equal(reply.code, "synthesis");
+                assert.equal(proof.kind, "snapshot_synthesis");
+                assert.ok(reply.synthesis);
+                assert.equal(matchesScopedDisclosure(proof, actual, true, scope), false);
+                const freshDetails = proof.detailGoalRefs.map((ref) => details[resolveScopedGoalRef(actual, scope, ref).id]);
+                return matchesScopedDisclosure(proof, actual, true, scope, undefined, undefined, undefined, {
+                  synthesis: reply.synthesis,
+                  details: freshDetails,
+                });
+              },
+            },
+          );
+          assert.equal(res.status, "delivered");
+          console.log("scoped reasoning ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(reasoningOut.trim()).toBe("scoped reasoning ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,

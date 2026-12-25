@@ -199,6 +199,84 @@ outside the validated reply:
   not a standalone authentication mechanism or atomic external-send
   implementation.
 
+### Opt-in evidence-based reasoning over authorized goal sets (`reasoning`)
+
+Configure `reasoning` on `ScopedConversationOptions` when a host wants a
+trusted reasoning provider to inspect a bounded set of visible goals, make
+follow-up detail reads based on what it observed, and return a structured,
+evidence-bound comparison without exposing raw goal IDs, credentials, or
+arbitrary tool execution:
+
+```ts
+reasoning: {
+  enabled: true,
+  capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail"],
+  readDetail: (binding, goalId, signal) => readAuthorizedDetailFacts(binding, goalId, signal),
+  maxReads: 3, // default 3, range 1..5 (enables maxModelTurns up to 6)
+}
+```
+
+- When omitted or `enabled: false` (default), `ScopedModelTurn.capabilities`
+  and `ScopedModelTurn.observations` are omitted, `read` and `synthesize`
+  proposals are rejected as `model_error`, and `maxModelTurns` remains capped
+  at 4. `ReadOnlyConversationHost` and `SqliteConversationJournal` are
+  unchanged.
+- **Typed read capabilities**:
+  - `list_goals` reads the authorized bounded snapshot with optional filters
+    (`phase`, `blocker`, `onlyBlocked`, `onlyPending`) and returns opaque
+    `goalRef` / `snapshotRef` values, `complete`, `totalVisible`, and safe
+    `{ goalRef, title, phase, blocker }` summaries.
+  - `goal_status`, `goal_blocker`, and `goal_risk` inspect one target resolved
+    by `{ ref }`, `{ title }`, or `{ selected: true }` and return minimal
+    capability-specific fields (never raw `goal.id`).
+  - `goal_detail` requires a host-supplied `readDetail(binding, goalId, signal)`
+    returning `{ status: "denied" }`, `{ status: "not_found" }`, or
+    `{ status: "visible", goalId, complete?, facts }` (0..8 unique key/value
+    pairs; key `/^[a-z][a-z0-9_]{0,31}$/`, trimmed single-line value ≤ 120
+    chars without control or line/paragraph separators). Extra fields,
+    mismatched `goalId`, or malformed content fail closed as `tool_error`
+    without leaking diagnostics.
+- **Adaptive multi-step synthesis**:
+  - On each turn the provider sees `turn.capabilities` and deeply frozen
+    `turn.observations` (each tagged `obs:1`, `obs:2`, …). Direct prose after
+    any read and mixing classic `tool`/`finish` with reasoning
+    `read`/`synthesize` in one turn are rejected as `model_error`.
+  - `{ kind: "synthesize", evidence, suggestions?, needsClarification? }`
+    binds each evidence item to observed `goalRef` and `observationRefs` and
+    deterministically verifies optional `classification` values
+    (`can_progress`, `blocked`, `needs_input`, `needs_approval`, `in_progress`,
+    `completed`, `failed`, `cancelled`, `detail_observed`). Contradictory
+    classifications are rejected as `model_error`.
+  - Optional `suggestions` (up to 5 single-line items, ≤ 240 UTF-8 bytes) are
+    always separated from verified evidence and labeled with
+    `suggestionsNotice: "provider_suggestion_unverified"`.
+  - Partial coverage is explicit: `scopeComplete`, per-evidence
+    `detailComplete`, and overall `complete` are surfaced in both
+    `reply.synthesis` and the deterministic `reply.text`.
+- **Freshness & egress verification**:
+  - At readiness, the host re-reads the authorized goal snapshot and every
+    inspected goal detail, returning `denied` or `stale` if anything changed or
+    was revoked, then rechecks live membership.
+  - `ScopedDisclosure` uses `kind: "snapshot_synthesis"` binding
+    `snapshotHash`, `synthesisHash`, and (when `goal_detail` was inspected)
+    sorted `detailGoalRefs` plus `detailHash`.
+  - Pass `{ synthesis: reply.synthesis, details }` as the **8th argument** to
+    `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck)`.
+    Supply `details` whenever `detailHash` is present. Missing/tampered/stale
+    evidence, details, or classifications, or cross-supplying `synthesisCheck`
+    on any other proof kind, fail closed. Use `resolveScopedGoalRef(binding,
+    scope, goalRef)` to resolve an opaque `goalRef` back to the exact currently
+    authorized card. `matchesScopedDisclosure` remains a pure in-process
+    validator, not a standalone authentication mechanism or atomic
+    external-send implementation.
+- **Follow-up, idempotency, and isolation**:
+  - General questions still perform zero `readScope` / `readDetail` calls.
+  - A failing read (`tool_error`) does not disable subsequent general
+    questions.
+  - Only a confirmed single-goal `synthesis` sets the scoped `{ selected: true }`
+    follow-up selection; multi-goal or empty `synthesis` clears it (matching
+    `facts` semantics), and uncertain deliveries never promote selection.
+
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 

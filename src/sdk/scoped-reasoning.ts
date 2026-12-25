@@ -1,0 +1,780 @@
+import { conversationDigest as digest, conversationScopeKey } from "./conversation-reference.js";
+import {
+  conversationMaxGoals,
+  type ConversationBinding,
+  type ConversationBlocker,
+  type ConversationGoal,
+  type ConversationPhase,
+  type ConversationScope,
+} from "./conversation.js";
+
+/** Explicitly permitted typed read capabilities for opt-in scoped reasoning. */
+export type ScopedReasoningCapability =
+  | "list_goals"
+  | "goal_status"
+  | "goal_blocker"
+  | "goal_risk"
+  | "goal_detail";
+
+export interface ScopedGoalListFilter {
+  readonly phase?: ConversationPhase;
+  readonly blocker?: ConversationBlocker;
+  readonly onlyBlocked?: boolean;
+  readonly onlyPending?: boolean;
+}
+
+export interface ScopedGoalDetailFact {
+  readonly key: string;
+  readonly value: string;
+}
+
+export type ScopedGoalDetail =
+  | { readonly status: "denied" }
+  | { readonly status: "not_found" }
+  | {
+      readonly status: "visible";
+      readonly goalId: string;
+      readonly complete?: boolean;
+      readonly facts: readonly ScopedGoalDetailFact[];
+    };
+
+export interface ScopedReasoningOptions {
+  readonly enabled: boolean;
+  /** Explicitly permitted typed read capabilities (1..5 unique entries). Required when `enabled` is true. */
+  readonly capabilities?: readonly ScopedReasoningCapability[];
+  /** Optional scoped detail data source. Required when `"goal_detail"` is in `capabilities`. */
+  readonly readDetail?: (
+    binding: ConversationBinding,
+    goalId: string,
+    signal: AbortSignal,
+  ) => ScopedGoalDetail | Promise<ScopedGoalDetail>;
+  /** Max reasoning read calls per turn (default 3, range 1..5). */
+  readonly maxReads?: number;
+}
+
+export interface ScopedReasoningGoalSummary {
+  readonly goalRef: string;
+  readonly title: string;
+  readonly phase: ConversationPhase;
+  readonly blocker: ConversationBlocker;
+}
+
+export type ScopedReasoningObservation =
+  | {
+      readonly ref: string;
+      readonly capability: "list_goals";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly totalVisible: number;
+      readonly filter?: ScopedGoalListFilter;
+      readonly items: readonly ScopedReasoningGoalSummary[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_status";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "found";
+      readonly goal: {
+        readonly goalRef: string;
+        readonly title: string;
+        readonly phase: ConversationPhase;
+      };
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_blocker";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "found";
+      readonly goal: {
+        readonly goalRef: string;
+        readonly title: string;
+        readonly blocker: ConversationBlocker;
+      };
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_risk";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "found";
+      readonly goal: ScopedReasoningGoalSummary;
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_detail";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly detailComplete: boolean;
+      readonly outcome: "found";
+      readonly goal: ScopedReasoningGoalSummary;
+      readonly facts: readonly ScopedGoalDetailFact[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "goal_status" | "goal_blocker" | "goal_risk" | "goal_detail";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "not_found" | "ambiguous";
+    };
+
+export type ScopedSynthesisClaimKind =
+  | "can_progress"
+  | "blocked"
+  | "needs_input"
+  | "needs_approval"
+  | "in_progress"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "detail_observed";
+
+export interface ScopedSynthesisEvidenceRef {
+  readonly goalRef: string;
+  readonly observationRefs: readonly string[];
+  readonly classification?: ScopedSynthesisClaimKind;
+}
+
+export interface ScopedSynthesisSuggestion {
+  readonly goalRef?: string;
+  readonly text: string;
+}
+
+export type ScopedSynthesisSuggestionNoticeCode = "provider_suggestion_unverified";
+
+export interface ScopedSynthesisEvidence {
+  readonly goalRef: string;
+  readonly title: string;
+  readonly phase: ConversationPhase;
+  readonly blocker: ConversationBlocker;
+  readonly observationRefs: readonly string[];
+  readonly classification?: ScopedSynthesisClaimKind;
+  readonly detailComplete?: boolean;
+  readonly detailFacts?: readonly ScopedGoalDetailFact[];
+}
+
+export interface ScopedSynthesisView {
+  readonly complete: boolean;
+  readonly scopeComplete: boolean;
+  readonly snapshotHash: string;
+  readonly detailHash?: string;
+  readonly evidence: readonly ScopedSynthesisEvidence[];
+  readonly suggestions: readonly ScopedSynthesisSuggestion[];
+  readonly suggestionsNotice?: ScopedSynthesisSuggestionNoticeCode;
+  readonly needsClarification: boolean;
+}
+
+export interface ScopedSynthesisDisclosureCheck {
+  readonly synthesis: ScopedSynthesisView;
+  /** Required when `proof.detailHash` / `proof.detailGoalRefs` is present: fresh authorized visible detail projections for each inspected goal. */
+  readonly details?: readonly Extract<ScopedGoalDetail, { readonly status: "visible" }>[];
+}
+
+export type ScopedReasoningTarget =
+  | { readonly ref: string }
+  | { readonly title: string }
+  | { readonly selected: true };
+
+export type ScopedReadProposal =
+  | {
+      readonly kind: "read";
+      readonly capability: "list_goals";
+      readonly filter?: ScopedGoalListFilter;
+    }
+  | {
+      readonly kind: "read";
+      readonly capability: Exclude<ScopedReasoningCapability, "list_goals">;
+      readonly target: ScopedReasoningTarget;
+    };
+
+export type ScopedSynthesizeProposal = {
+  readonly kind: "synthesize";
+  readonly evidence: readonly ScopedSynthesisEvidenceRef[];
+  readonly suggestions?: readonly ScopedSynthesisSuggestion[];
+  readonly needsClarification?: boolean;
+};
+
+export interface ValidatedGoalDetail {
+  readonly goalId: string;
+  readonly complete: boolean;
+  readonly facts: readonly ScopedGoalDetailFact[];
+}
+
+export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
+  "list_goals",
+  "goal_status",
+  "goal_blocker",
+  "goal_risk",
+  "goal_detail",
+]);
+
+const claimKindsSet = new Set<ScopedSynthesisClaimKind>([
+  "can_progress",
+  "blocked",
+  "needs_input",
+  "needs_approval",
+  "in_progress",
+  "completed",
+  "failed",
+  "cancelled",
+  "detail_observed",
+]);
+
+const phaseSet = new Set<string>([
+  "queued",
+  "running",
+  "waiting_input",
+  "waiting_approval",
+  "verifying",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+const blockerSet = new Set<string>([
+  "none",
+  "worker",
+  "dependency",
+  "input",
+  "approval",
+  "verification",
+  "unknown",
+]);
+
+export const phaseTextMap: Record<ConversationPhase, string> = {
+  queued: "Queued",
+  running: "Running",
+  waiting_input: "Waiting for input",
+  waiting_approval: "Waiting for approval",
+  verifying: "Execution finished; result awaiting verification",
+  completed: "Goal completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+export const blockerTextMap: Record<ConversationBlocker, string> = {
+  none: "No blocker reported",
+  worker: "Waiting for a worker",
+  dependency: "Waiting for a dependency",
+  input: "Input needed",
+  approval: "Approval needed",
+  verification: "Verification pending",
+  unknown: "Blocker not available",
+};
+
+export const SUGGESTION_NOTICE_CODE: ScopedSynthesisSuggestionNoticeCode = "provider_suggestion_unverified";
+export const GOAL_REF_RE = /^g_[a-f0-9]{16}(?![\s\S])/;
+export const OBS_REF_RE = /^obs:[1-9][0-9]{0,2}(?![\s\S])/;
+const HEX64_RE = /^[a-f0-9]{64}(?![\s\S])/;
+const DETAIL_FACT_KEY_RE = /^[a-z][a-z0-9_]{0,31}(?![\s\S])/;
+const MAX_DETAIL_FACTS = 8;
+const MAX_DETAIL_VALUE_CHARS = 120;
+const MAX_SUGGESTIONS = 5;
+const MAX_SUGGESTION_BYTES = 240;
+const MAX_EVIDENCE_OBS_REFS = 4;
+
+const isId = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= 160 && !/[\p{C}\s]/u.test(v);
+
+const isSafeTitle = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= 100 && v === v.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(v);
+
+const isSafeSingleLineText = (v: unknown, maxChars: number): v is string =>
+  typeof v === "string" &&
+  v.length > 0 &&
+  v.length <= maxChars &&
+  v === v.trim() &&
+  !/[\p{C}\p{Zl}\p{Zp}]/u.test(v);
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+const exactKeys = (obj: object, keys: readonly string[]): boolean =>
+  Object.keys(obj).length === keys.length && keys.every((k) => Object.hasOwn(obj, k));
+
+const onlyAllowedKeys = (obj: object, allowed: ReadonlySet<string>): boolean =>
+  Object.keys(obj).every((k) => allowed.has(k));
+
+export function scopedScopeKey(bindingHash: string): string {
+  return digest(["axon.scoped-conversation.scope.v1", bindingHash]);
+}
+
+function canonicalSnapshotHash(goals: readonly ConversationGoal[], complete: boolean): string {
+  return digest([
+    "axon.scoped-conversation.snapshot.v1",
+    String(complete),
+    ...[...goals]
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((g) => JSON.stringify([g.id, g.title, g.phase, g.blocker])),
+  ]);
+}
+
+export function scopedGoalRef(scopeKey: string, snapHash: string, goalId: string): string {
+  return `g_${digest(["axon.scoped-reasoning.goal-ref.v1", scopeKey, snapHash, goalId]).slice(0, 16)}`;
+}
+
+export function scopedSnapshotRef(scopeKey: string, snapHash: string): string {
+  return `snap_${digest(["axon.scoped-reasoning.snapshot-ref.v1", scopeKey, snapHash]).slice(0, 16)}`;
+}
+
+/** Pure helper for trusted egress adapters to resolve an opaque `goalRef` back to the exact
+ * currently authorized goal card in `scope`. Returns `undefined` for denied, invalid, stale,
+ * or cross-binding references. */
+export function resolveScopedGoalRef(
+  binding: ConversationBinding,
+  scope: ConversationScope,
+  goalRef: string,
+): ConversationGoal | undefined {
+  if (!binding || !isId(binding.actorId) || !isId(binding.conversationId)) return undefined;
+  if (typeof goalRef !== "string" || !GOAL_REF_RE.test(goalRef)) return undefined;
+  if (!scope || scope.status !== "visible" || !Array.isArray(scope.goals) || scope.goals.length > conversationMaxGoals) {
+    return undefined;
+  }
+  if (scope.complete !== undefined && typeof scope.complete !== "boolean") return undefined;
+  const seen = new Set<string>();
+  const normalized: ConversationGoal[] = [];
+  for (const g of scope.goals) {
+    if (
+      !g ||
+      !isId(g.id) ||
+      seen.has(g.id) ||
+      !isSafeTitle(g.title) ||
+      !phaseSet.has(g.phase) ||
+      !blockerSet.has(g.blocker)
+    ) {
+      return undefined;
+    }
+    seen.add(g.id);
+    normalized.push(Object.freeze({ id: g.id, title: g.title, phase: g.phase, blocker: g.blocker }));
+  }
+  const bindingHash = conversationScopeKey(binding);
+  const scopeKey = scopedScopeKey(bindingHash);
+  const snapHash = canonicalSnapshotHash(normalized, scope.complete === true);
+  return normalized.find((g) => scopedGoalRef(scopeKey, snapHash, g.id) === goalRef);
+}
+
+function validateDetailFactsArray(value: unknown): readonly ScopedGoalDetailFact[] | null {
+  if (!Array.isArray(value) || value.length > MAX_DETAIL_FACTS) return null;
+  const seenKeys = new Set<string>();
+  const facts: ScopedGoalDetailFact[] = [];
+  for (const entry of value) {
+    if (!isPlainObject(entry) || !exactKeys(entry, ["key", "value"])) return null;
+    if (typeof entry.key !== "string" || !DETAIL_FACT_KEY_RE.test(entry.key) || seenKeys.has(entry.key)) return null;
+    if (!isSafeSingleLineText(entry.value, MAX_DETAIL_VALUE_CHARS)) return null;
+    seenKeys.add(entry.key);
+    facts.push(Object.freeze({ key: entry.key, value: entry.value }));
+  }
+  return Object.freeze(facts);
+}
+
+export function validateGoalDetail(
+  value: unknown,
+  expectedGoalId: string,
+): ValidatedGoalDetail | "not_found" | null {
+  if (!isPlainObject(value) || !isId(expectedGoalId)) {
+    throw new Error("Invalid goal detail");
+  }
+  if (value.status === "denied") {
+    if (!exactKeys(value, ["status"])) throw new Error("Invalid goal detail");
+    return null;
+  }
+  if (value.status === "not_found") {
+    if (!exactKeys(value, ["status"])) throw new Error("Invalid goal detail");
+    return "not_found";
+  }
+  if (value.status !== "visible") {
+    throw new Error("Invalid goal detail");
+  }
+  const hasComplete = Object.hasOwn(value, "complete");
+  if (!exactKeys(value, hasComplete ? ["status", "goalId", "complete", "facts"] : ["status", "goalId", "facts"])) {
+    throw new Error("Invalid goal detail");
+  }
+  if (value.goalId !== expectedGoalId) {
+    throw new Error("Invalid goal detail");
+  }
+  if (hasComplete && typeof value.complete !== "boolean") {
+    throw new Error("Invalid goal detail");
+  }
+  const facts = validateDetailFactsArray(value.facts);
+  if (facts === null) {
+    throw new Error("Invalid goal detail");
+  }
+  return Object.freeze({
+    goalId: expectedGoalId,
+    complete: value.complete === true,
+    facts,
+  });
+}
+
+export function detailProjectionDigest(detail: ValidatedGoalDetail): string {
+  return digest([
+    "axon.scoped-reasoning.detail.v1",
+    detail.goalId,
+    String(detail.complete),
+    ...detail.facts.map((f) => JSON.stringify([f.key, f.value])),
+  ]);
+}
+
+export function detailSetHash(
+  scopeKey: string,
+  snapHash: string,
+  details: readonly ValidatedGoalDetail[],
+): string {
+  const sorted = [...details].sort((a, b) => (a.goalId < b.goalId ? -1 : a.goalId > b.goalId ? 1 : 0));
+  return digest([
+    "axon.scoped-conversation.details.v1",
+    scopeKey,
+    snapHash,
+    ...sorted.map((d) => detailProjectionDigest(d)),
+  ]);
+}
+
+export function matchesSynthesisClassification(
+  kind: ScopedSynthesisClaimKind,
+  phase: ConversationPhase,
+  blocker: ConversationBlocker,
+  hasDetail: boolean,
+): boolean {
+  switch (kind) {
+    case "blocked":
+      return blocker !== "none";
+    case "needs_input":
+      return phase === "waiting_input" || blocker === "input";
+    case "needs_approval":
+      return phase === "waiting_approval" || blocker === "approval";
+    case "in_progress":
+      return phase === "running" || phase === "verifying";
+    case "completed":
+      return phase === "completed";
+    case "failed":
+      return phase === "failed";
+    case "cancelled":
+      return phase === "cancelled";
+    case "can_progress":
+      return phase !== "completed" && phase !== "failed" && phase !== "cancelled";
+    case "detail_observed":
+      return hasDetail === true;
+  }
+}
+
+const listFilterKeys = new Set(["phase", "blocker", "onlyBlocked", "onlyPending"]);
+const synthesizeKeys = new Set(["kind", "evidence", "suggestions", "needsClarification"]);
+const evidenceRefKeys = new Set(["goalRef", "observationRefs", "classification"]);
+
+export function parseReasoningProposal(
+  p: Record<string, unknown>,
+): ScopedReadProposal | ScopedSynthesizeProposal | undefined {
+  if (p.kind === "read") {
+    if (typeof p.capability !== "string" || !reasoningCapabilitiesSet.has(p.capability as ScopedReasoningCapability)) {
+      return undefined;
+    }
+    const capability = p.capability as ScopedReasoningCapability;
+    if (capability === "list_goals") {
+      const hasFilter = Object.hasOwn(p, "filter");
+      if (!exactKeys(p, hasFilter ? ["kind", "capability", "filter"] : ["kind", "capability"])) return undefined;
+      if (!hasFilter) return { kind: "read", capability: "list_goals" };
+      const f = p.filter;
+      if (!isPlainObject(f) || !onlyAllowedKeys(f, listFilterKeys)) return undefined;
+      const filter: {
+        phase?: ConversationPhase;
+        blocker?: ConversationBlocker;
+        onlyBlocked?: boolean;
+        onlyPending?: boolean;
+      } = {};
+      if (Object.hasOwn(f, "phase")) {
+        if (typeof f.phase !== "string" || !phaseSet.has(f.phase)) return undefined;
+        filter.phase = f.phase as ConversationPhase;
+      }
+      if (Object.hasOwn(f, "blocker")) {
+        if (typeof f.blocker !== "string" || !blockerSet.has(f.blocker)) return undefined;
+        filter.blocker = f.blocker as ConversationBlocker;
+      }
+      if (Object.hasOwn(f, "onlyBlocked")) {
+        if (typeof f.onlyBlocked !== "boolean") return undefined;
+        filter.onlyBlocked = f.onlyBlocked;
+      }
+      if (Object.hasOwn(f, "onlyPending")) {
+        if (typeof f.onlyPending !== "boolean") return undefined;
+        filter.onlyPending = f.onlyPending;
+      }
+      return { kind: "read", capability: "list_goals", filter: Object.freeze(filter) };
+    }
+    if (!exactKeys(p, ["kind", "capability", "target"])) return undefined;
+    const target = p.target;
+    if (!isPlainObject(target)) return undefined;
+    if (exactKeys(target, ["ref"]) && typeof target.ref === "string" && GOAL_REF_RE.test(target.ref)) {
+      return { kind: "read", capability, target: { ref: target.ref } };
+    }
+    if (exactKeys(target, ["title"]) && isSafeTitle(target.title)) {
+      return { kind: "read", capability, target: { title: target.title } };
+    }
+    if (exactKeys(target, ["selected"]) && target.selected === true) {
+      return { kind: "read", capability, target: { selected: true } };
+    }
+    return undefined;
+  }
+
+  if (p.kind !== "synthesize") return undefined;
+  if (!onlyAllowedKeys(p, synthesizeKeys) || !Object.hasOwn(p, "evidence")) return undefined;
+  if (!Array.isArray(p.evidence) || p.evidence.length > conversationMaxGoals) return undefined;
+  const seenGoalRefs = new Set<string>();
+  const evidence: ScopedSynthesisEvidenceRef[] = [];
+  for (const item of p.evidence) {
+    if (!isPlainObject(item) || !onlyAllowedKeys(item, evidenceRefKeys)) return undefined;
+    if (!Object.hasOwn(item, "goalRef") || !Object.hasOwn(item, "observationRefs")) return undefined;
+    if (typeof item.goalRef !== "string" || !GOAL_REF_RE.test(item.goalRef) || seenGoalRefs.has(item.goalRef)) {
+      return undefined;
+    }
+    if (
+      !Array.isArray(item.observationRefs) ||
+      item.observationRefs.length < 1 ||
+      item.observationRefs.length > MAX_EVIDENCE_OBS_REFS
+    ) {
+      return undefined;
+    }
+    const seenObs = new Set<string>();
+    const observationRefs: string[] = [];
+    for (const obsRef of item.observationRefs) {
+      if (typeof obsRef !== "string" || !OBS_REF_RE.test(obsRef) || seenObs.has(obsRef)) return undefined;
+      seenObs.add(obsRef);
+      observationRefs.push(obsRef);
+    }
+    let classification: ScopedSynthesisClaimKind | undefined;
+    if (Object.hasOwn(item, "classification")) {
+      if (typeof item.classification !== "string" || !claimKindsSet.has(item.classification as ScopedSynthesisClaimKind)) {
+        return undefined;
+      }
+      classification = item.classification as ScopedSynthesisClaimKind;
+    }
+    seenGoalRefs.add(item.goalRef);
+    evidence.push(
+      Object.freeze({
+        goalRef: item.goalRef,
+        observationRefs: Object.freeze(observationRefs),
+        ...(classification !== undefined ? { classification } : {}),
+      }),
+    );
+  }
+
+  let suggestions: ScopedSynthesisSuggestion[] | undefined;
+  if (Object.hasOwn(p, "suggestions")) {
+    if (!Array.isArray(p.suggestions) || p.suggestions.length > MAX_SUGGESTIONS) return undefined;
+    suggestions = [];
+    for (const entry of p.suggestions) {
+      if (!isPlainObject(entry)) return undefined;
+      const hasGoalRef = Object.hasOwn(entry, "goalRef");
+      if (!exactKeys(entry, hasGoalRef ? ["goalRef", "text"] : ["text"])) return undefined;
+      if (hasGoalRef && (typeof entry.goalRef !== "string" || !GOAL_REF_RE.test(entry.goalRef))) {
+        return undefined;
+      }
+      if (typeof entry.text !== "string") return undefined;
+      const trimmed = entry.text.trim();
+      if (!trimmed || Buffer.byteLength(trimmed, "utf8") > MAX_SUGGESTION_BYTES || /[\p{C}\p{Zl}\p{Zp}]/u.test(trimmed)) {
+        return undefined;
+      }
+      suggestions.push(
+        Object.freeze({
+          ...(hasGoalRef ? { goalRef: entry.goalRef as string } : {}),
+          text: trimmed,
+        }),
+      );
+    }
+  }
+
+  let needsClarification: boolean | undefined;
+  if (Object.hasOwn(p, "needsClarification")) {
+    if (typeof p.needsClarification !== "boolean") return undefined;
+    needsClarification = p.needsClarification;
+  }
+
+  return Object.freeze({
+    kind: "synthesize",
+    evidence: Object.freeze(evidence),
+    ...(suggestions !== undefined ? { suggestions: Object.freeze(suggestions) } : {}),
+    ...(needsClarification !== undefined ? { needsClarification } : {}),
+  });
+}
+
+export function validateSynthesisView(value: unknown): value is ScopedSynthesisView {
+  if (!isPlainObject(value)) return false;
+  const hasDetailHash = Object.hasOwn(value, "detailHash");
+  const hasNotice = Object.hasOwn(value, "suggestionsNotice");
+  const expectedKeys = [
+    "complete",
+    "scopeComplete",
+    "snapshotHash",
+    "evidence",
+    "suggestions",
+    "needsClarification",
+    ...(hasDetailHash ? ["detailHash"] : []),
+    ...(hasNotice ? ["suggestionsNotice"] : []),
+  ];
+  if (!exactKeys(value, expectedKeys)) return false;
+  if (typeof value.complete !== "boolean" || typeof value.scopeComplete !== "boolean") return false;
+  if (typeof value.needsClarification !== "boolean") return false;
+  if (typeof value.snapshotHash !== "string" || !HEX64_RE.test(value.snapshotHash)) return false;
+  if (hasDetailHash && (typeof value.detailHash !== "string" || !HEX64_RE.test(value.detailHash))) return false;
+  if (!Array.isArray(value.evidence) || value.evidence.length > conversationMaxGoals) return false;
+  if (!Array.isArray(value.suggestions) || value.suggestions.length > MAX_SUGGESTIONS) return false;
+
+  if (value.suggestions.length > 0) {
+    if (!hasNotice || value.suggestionsNotice !== SUGGESTION_NOTICE_CODE) return false;
+  } else if (hasNotice) {
+    return false;
+  }
+
+  const seenRefs = new Set<string>();
+  let anyPartialDetail = false;
+  for (const e of value.evidence) {
+    if (!isPlainObject(e)) return false;
+    const hasClassification = Object.hasOwn(e, "classification");
+    const hasDetailComplete = Object.hasOwn(e, "detailComplete");
+    const hasDetailFacts = Object.hasOwn(e, "detailFacts");
+    if (hasDetailComplete !== hasDetailFacts) return false;
+    const keys = [
+      "goalRef",
+      "title",
+      "phase",
+      "blocker",
+      "observationRefs",
+      ...(hasClassification ? ["classification"] : []),
+      ...(hasDetailComplete ? ["detailComplete", "detailFacts"] : []),
+    ];
+    if (!exactKeys(e, keys)) return false;
+    if (typeof e.goalRef !== "string" || !GOAL_REF_RE.test(e.goalRef) || seenRefs.has(e.goalRef)) return false;
+    if (!isSafeTitle(e.title)) return false;
+    if (typeof e.phase !== "string" || !phaseSet.has(e.phase)) return false;
+    if (typeof e.blocker !== "string" || !blockerSet.has(e.blocker)) return false;
+    if (
+      !Array.isArray(e.observationRefs) ||
+      e.observationRefs.length < 1 ||
+      e.observationRefs.length > MAX_EVIDENCE_OBS_REFS
+    ) {
+      return false;
+    }
+    const seenObs = new Set<string>();
+    for (const obsRef of e.observationRefs) {
+      if (typeof obsRef !== "string" || !OBS_REF_RE.test(obsRef) || seenObs.has(obsRef)) return false;
+      seenObs.add(obsRef);
+    }
+    if (hasDetailComplete) {
+      if (!hasDetailHash) return false;
+      if (typeof e.detailComplete !== "boolean") return false;
+      if (!e.detailComplete) anyPartialDetail = true;
+      if (validateDetailFactsArray(e.detailFacts) === null) return false;
+    }
+    if (hasClassification) {
+      if (typeof e.classification !== "string" || !claimKindsSet.has(e.classification as ScopedSynthesisClaimKind)) {
+        return false;
+      }
+      if (
+        !matchesSynthesisClassification(
+          e.classification as ScopedSynthesisClaimKind,
+          e.phase as ConversationPhase,
+          e.blocker as ConversationBlocker,
+          hasDetailComplete,
+        )
+      ) {
+        return false;
+      }
+    }
+    seenRefs.add(e.goalRef);
+  }
+
+  for (const s of value.suggestions) {
+    if (!isPlainObject(s)) return false;
+    const hasGoalRef = Object.hasOwn(s, "goalRef");
+    if (!exactKeys(s, hasGoalRef ? ["goalRef", "text"] : ["text"])) return false;
+    if (hasGoalRef) {
+      if (typeof s.goalRef !== "string" || !seenRefs.has(s.goalRef)) return false;
+    }
+    if (
+      typeof s.text !== "string" ||
+      s.text.length === 0 ||
+      s.text !== s.text.trim() ||
+      Buffer.byteLength(s.text, "utf8") > MAX_SUGGESTION_BYTES ||
+      /[\p{C}\p{Zl}\p{Zp}]/u.test(s.text)
+    ) {
+      return false;
+    }
+  }
+
+  if (value.complete && (!value.scopeComplete || anyPartialDetail)) return false;
+  return true;
+}
+
+export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView): string {
+  return digest([
+    "axon.scoped-conversation.synthesis.v1",
+    bindingHash,
+    view.snapshotHash,
+    view.detailHash ?? "",
+    String(view.complete),
+    String(view.scopeComplete),
+    String(view.needsClarification),
+    view.suggestionsNotice ?? "",
+    ...view.evidence.map((e) =>
+      JSON.stringify([
+        e.goalRef,
+        e.title,
+        e.phase,
+        e.blocker,
+        e.observationRefs,
+        e.classification ?? null,
+        e.detailComplete ?? null,
+        e.detailFacts ? e.detailFacts.map((f) => [f.key, f.value]) : null,
+      ]),
+    ),
+    ...view.suggestions.map((s) => JSON.stringify([s.goalRef ?? null, s.text])),
+  ]);
+}
+
+export function renderSynthesisText(view: ScopedSynthesisView): string {
+  const lines: string[] = [];
+  if (!view.complete) {
+    const reasons: string[] = [];
+    if (!view.scopeComplete) reasons.push("goal snapshot is partial");
+    if (view.evidence.some((e) => e.detailComplete === false) || (view.scopeComplete && view.detailHash !== undefined)) {
+      reasons.push("detail coverage may be partial");
+    }
+    lines.push(
+      reasons.length > 0
+        ? `Partial result: coverage is incomplete (${reasons.join("; ")}).`
+        : "Partial result: coverage is incomplete.",
+    );
+  }
+  if (view.evidence.length === 0) {
+    lines.push("No matching visible goal evidence.");
+  } else {
+    for (const e of view.evidence) {
+      const cls = e.classification ? ` [${e.classification}]` : "";
+      const refs = ` (refs: ${e.observationRefs.join(", ")})`;
+      let detail = "";
+      if (e.detailFacts !== undefined) {
+        const partial = e.detailComplete === false ? " (partial)" : "";
+        detail =
+          e.detailFacts.length > 0
+            ? `; details${partial}: ${e.detailFacts.map((f) => `${f.key}=${JSON.stringify(f.value)}`).join(", ")}`
+            : `; details${partial}: none`;
+      }
+      lines.push(
+        `Evidence [${e.goalRef}] ${JSON.stringify(e.title)}: ${phaseTextMap[e.phase]}; ${blockerTextMap[e.blocker]}${cls}${refs}${detail}.`,
+      );
+    }
+  }
+  if (view.suggestions.length > 0) {
+    lines.push("Provider suggestions (unverified model commentary; no action taken or authorized):");
+    for (const s of view.suggestions) {
+      lines.push(`- ${s.goalRef ? `[${s.goalRef}] ` : ""}${s.text}`);
+    }
+  }
+  if (view.needsClarification) {
+    lines.push("Clarification requested before drawing a stronger conclusion.");
+  }
+  lines.push("This run did not change any goal.");
+  return lines.join("\n");
+}
