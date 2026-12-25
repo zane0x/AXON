@@ -12073,8 +12073,13 @@ export class RouterService {
           snapshot.snapshotSha256 !== sourceTrigger.snapshotSha256) {
         return reject("stale_continuation_source");
       }
-      const deadline = Math.min(Date.parse(policy.decideBefore), goalCase ? Date.parse(goalCase.owner.reviewBefore) : Infinity);
-      if (now >= deadline) return reject("continuation_deadline");
+      const monetaryAuth = this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
+      const deadline = Math.min(
+        Date.parse(policy.decideBefore),
+        goalCase ? Date.parse(goalCase.owner.reviewBefore) : Infinity,
+        monetaryAuth ? Date.parse(monetaryAuth.expiresAt) : Infinity,
+      );
+      if (now >= deadline) return reject(monetaryAuth && now >= Date.parse(monetaryAuth.expiresAt) ? "monetary_authorization_expired" : "continuation_deadline");
       if (call?.state === "returned") return { call, cached: true as const };
       if (!executor) return reject("continuation_executor_missing");
       const freshContext = this.buildDecisionPolicyContext(trigger, task);
@@ -12122,19 +12127,62 @@ export class RouterService {
         expiresAtMs: Math.min(deadline, now + this.decisionTimeoutMs),
       };
       store.reserveContinuationCall(reserved);
-      return { call: reserved, request, invoke: executor.decide.bind(executor),
-        timeoutMs: reserved.expiresAtMs - now, cached: false as const };
+      return {
+        call: reserved,
+        request,
+        invoke: executor.decide.bind(executor),
+        timeoutMs: reserved.expiresAtMs - now,
+        monetaryReservation: monetaryRes.record,
+        cached: false as const,
+      };
     });
     if (!prepared) return null;
     if (prepared.cached) return { proposal: JSON.parse(prepared.call.proposalJson!), call: prepared.call };
+
+    // Revalidate current envelope, deadline, and exact still-reserved call/monetary binding
+    // immediately before invoking the callback (no await between this check and invocation).
+    const entryCheck = store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return { proceed: false as const };
+      if (store.getContinuationCall(trigger.triggerId)?.state !== "reserved") return { proceed: false as const };
+      const nowMs = this.continuationNow(rootTaskId);
+      const mRes = prepared.monetaryReservation;
+      if (mRes && this.store.monetaryBudget) {
+        const mStore = this.store.monetaryBudget;
+        const freshRes = mStore.getReservation(mRes.reservationId);
+        const freshAuth = mStore.getLatestAuthorization(rootTaskId);
+        const effectiveNow = Math.max(nowMs, this.monetaryNow(rootTaskId, true));
+        const blockers = freshAuth ? this.monetaryEnvelopeBlockers(rootTaskId, freshAuth, effectiveNow) : ["monetary_authorization_stale"];
+        const invalidReason =
+          !freshRes || freshRes.status !== "reserved" || freshRes.operationId !== trigger.triggerId ||
+          !freshAuth || freshAuth.version !== mRes.authorizationVersion || freshAuth.authorizationId !== mRes.authorizationId
+            ? "monetary_authorization_stale"
+            : effectiveNow >= Date.parse(freshAuth.expiresAt)
+              ? "monetary_authorization_expired"
+              : blockers[0];
+        if (invalidReason) {
+          store.markContinuationRejected(trigger.triggerId);
+          mStore.markReservationReconcilePending(mRes.reservationId, invalidReason, this.nowIso());
+          this.finishContinuationTrigger(trigger, inputTask, policy, invalidReason);
+          return { proceed: false as const };
+        }
+      }
+      if (nowMs >= prepared.call.expiresAtMs) {
+        store.markContinuationRejected(trigger.triggerId);
+        if (mRes) this.store.monetaryBudget?.markReservationReconcilePending(mRes.reservationId, "continuation_deadline", this.nowIso());
+        this.finishContinuationTrigger(trigger, inputTask, policy, "continuation_deadline");
+        return { proceed: false as const };
+      }
+      return { proceed: true as const, remainingMs: Math.max(1, prepared.call.expiresAtMs - nowMs) };
+    });
+    if (!entryCheck.proceed) return null;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let raw: unknown;
     try {
       raw = await Promise.race([
-        Promise.resolve().then(() => prepared.invoke(prepared.request)),
+        Promise.resolve(prepared.invoke(prepared.request)),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), prepared.timeoutMs);
+          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), entryCheck.remainingMs);
         }),
       ]);
     } catch {
@@ -14133,9 +14181,16 @@ export class RouterService {
     return !!this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
   }
 
-  private assertMonetaryBudgetOperator(actorId: string, rootTaskId?: string): void {
+  private assertMonetaryBudgetOperator(
+    actorId: string,
+    rootTaskId?: string,
+    pinnedAuth?: MonetaryAuthorizationRecord,
+  ): void {
     if (!this.store.monetaryBudget || !this.monetaryBudgetOperator || actorId !== this.monetaryBudgetOperator) {
       throw new RouterAuthError("monetary budget operator unavailable");
+    }
+    if (pinnedAuth && actorId === pinnedAuth.meteringPrincipalId) {
+      throw new RouterAuthError("monetary budget operator must be distinct from pinned monetary metering principal");
     }
     if (!rootTaskId) return;
     const auth = this.store.monetaryBudget.getLatestAuthorization(rootTaskId);
@@ -14386,6 +14441,9 @@ export class RouterService {
       receiptSha256: null,
       meteredAt: null,
       settledAt: null,
+      provisionalAmount: null,
+      provisionalReceiptId: null,
+      provisionalMeteredAt: null,
       lateAfterExpiry: false,
       lateAfterRevocation: false,
       pendingReason: null,
@@ -14462,6 +14520,9 @@ export class RouterService {
       receiptSha256: null,
       meteredAt: null,
       settledAt: null,
+      provisionalAmount: null,
+      provisionalReceiptId: null,
+      provisionalMeteredAt: null,
       lateAfterExpiry: false,
       lateAfterRevocation: false,
       pendingReason: null,
@@ -14798,7 +14859,7 @@ export class RouterService {
     requestCostUnit: string | undefined,
     now: string,
   ): {
-    outcome: "settled" | "settled_overrun" | "duplicate" | "indeterminate" | "conflict";
+    outcome: "settled" | "settled_overrun" | "duplicate" | "provisional" | "indeterminate" | "conflict";
     reservation: ReturnType<typeof toMonetaryReservationReceipt>;
     summary: MonetaryBudgetSummary;
     conflict?: ReturnType<typeof toMonetaryConflictSummary>;
@@ -14809,8 +14870,11 @@ export class RouterService {
     if (!res || res.rootTaskId !== rootTaskId) {
       throw new RouterNotFoundError(`monetary reservation '${reservationId}' not found`);
     }
-    const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion) ?? store.getLatestAuthorization(rootTaskId)!;
-    const latestAuth = store.getLatestAuthorization(rootTaskId)!;
+    const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+    if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+      throw new RouterConflictError("monetary_authorization_missing: pinned historical authorization unavailable");
+    }
+    const latestAuth = store.getLatestAuthorization(rootTaskId);
     const nowMs = this.monetaryNow(rootTaskId, true);
 
     const recordConflict = (
@@ -14909,10 +14973,12 @@ export class RouterService {
       };
     }
 
-    if (res.status === "cancelled_unexposed") {
+    if (res.operationKind === "worker_attempt" && !res.exposed) {
       const conflict = recordConflict(
         "conflicting_receipt",
-        "usage receipt reported for unexposed cancelled reservation",
+        res.status === "cancelled_unexposed"
+          ? "usage receipt reported for unexposed cancelled reservation"
+          : "usage receipt reported for provably unexposed worker reservation",
         verification.providerReceiptId,
         receiptSha256,
         incomingEvidence,
@@ -14924,6 +14990,89 @@ export class RouterService {
         conflict,
         schedule: false,
       };
+    }
+
+    if (verification.final === false) {
+      if (res.status === "settled") {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          "provisional receipt received for already settled reservation",
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      store.recordProvisionalUsage(res.reservationId, {
+        provisionalAmount: verification.actualAmount,
+        provisionalReceiptId: verification.providerReceiptId,
+        provisionalMeteredAt: verification.meteredAt,
+        updatedAt: now,
+      });
+      let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
+      if (verification.actualAmount > res.reservedAmount) {
+        conflict = recordConflict(
+          "overrun",
+          `provisional overrun: reported ${verification.actualAmount} exceeded reservation ${res.reservedAmount}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+      }
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "provisional",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        ...(conflict ? { conflict } : {}),
+        schedule: false,
+      };
+    }
+
+    if (res.status !== "settled") {
+      if (res.operationKind === "worker_attempt") {
+        const att = this.store.getAttempt(res.operationId);
+        if (!att || ["DISPATCHING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"].includes(att.status)) {
+          const conflict = recordConflict(
+            "conflicting_receipt",
+            `final receipt received while worker_attempt is still ${att?.status ?? "missing"}`,
+            verification.providerReceiptId,
+            receiptSha256,
+            incomingEvidence,
+          );
+          return {
+            outcome: "conflict",
+            reservation: toMonetaryReservationReceipt(res),
+            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+            conflict,
+            schedule: false,
+          };
+        }
+      } else if (res.operationKind === "continuation_call") {
+        const call = this.store.continuation?.getContinuationCall(res.operationId);
+        if (!call || call.state === "reserved") {
+          const conflict = recordConflict(
+            "conflicting_receipt",
+            `final receipt received while continuation_call is still ${call?.state ?? "missing"}`,
+            verification.providerReceiptId,
+            receiptSha256,
+            incomingEvidence,
+          );
+          return {
+            outcome: "conflict",
+            reservation: toMonetaryReservationReceipt(res),
+            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+            conflict,
+            schedule: false,
+          };
+        }
+      }
     }
 
     if (res.status === "settled") {
@@ -14973,7 +15122,7 @@ export class RouterService {
 
     const overrunAmount = Math.max(0, verification.actualAmount - res.reservedAmount);
     const lateAfterExpiry = nowMs >= Date.parse(res.expiresAt);
-    const lateAfterRevocation = auth.status === "revoked" || latestAuth.status === "revoked";
+    const lateAfterRevocation = auth.status === "revoked" || latestAuth?.status === "revoked";
 
     store.settleReservation(res.reservationId, {
       actualAmount: verification.actualAmount,
@@ -15029,7 +15178,14 @@ export class RouterService {
       if (req.costUnit !== res.costUnit) {
         throw new RouterConflictError("monetary_currency_mismatch");
       }
-      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion) ?? store.getLatestAuthorization(rootTaskId)!;
+      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+      if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", now);
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
       const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
       if (
         !meter ||
@@ -15106,6 +15262,15 @@ export class RouterService {
     }
 
     const outcome = store.transaction(() => {
+      const freshAuth = store.getAuthorizationVersion(rootTaskId, pre.res.authorizationVersion);
+      if (!freshAuth || freshAuth.authorizationId !== pre.res.authorizationId || freshAuth.costUnit !== pre.res.costUnit) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", this.nowIso());
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
       const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
       if (
         !currentMeter ||
@@ -15152,7 +15317,14 @@ export class RouterService {
       if (!res || res.rootTaskId !== rootTaskId) {
         throw new RouterNotFoundError(`monetary reservation '${reservationId}' not found`);
       }
-      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion) ?? store.getLatestAuthorization(rootTaskId)!;
+      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+      if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", now);
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
       const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
       if (
         !meter ||
@@ -15217,6 +15389,15 @@ export class RouterService {
     }
 
     const outcome = store.transaction(() => {
+      const freshAuth = store.getAuthorizationVersion(rootTaskId, pre.res.authorizationVersion);
+      if (!freshAuth || freshAuth.authorizationId !== pre.res.authorizationId || freshAuth.costUnit !== pre.res.costUnit) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", this.nowIso());
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
       const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
       if (
         !currentMeter ||

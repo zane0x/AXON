@@ -689,6 +689,9 @@ export interface MonetaryReservationRecord {
   receiptSha256: string | null;
   meteredAt: string | null;
   settledAt: string | null;
+  provisionalAmount: number | null;
+  provisionalReceiptId: string | null;
+  provisionalMeteredAt: string | null;
   lateAfterExpiry: boolean;
   lateAfterRevocation: boolean;
   pendingReason: string | null;
@@ -746,6 +749,15 @@ export interface MonetaryBudgetStore {
   markReservationExposed(reservationId: string, updatedAt: string): boolean;
   markReservationReconcilePending(reservationId: string, reason: string, updatedAt: string): boolean;
   markReservationCancelledUnexposed(reservationId: string, reason: string, updatedAt: string): boolean;
+  recordProvisionalUsage(
+    reservationId: string,
+    provisional: {
+      provisionalAmount: number;
+      provisionalReceiptId: string;
+      provisionalMeteredAt: string;
+      updatedAt: string;
+    },
+  ): boolean;
   settleReservation(
     reservationId: string,
     settlement: {

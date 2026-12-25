@@ -661,6 +661,9 @@ CREATE TABLE IF NOT EXISTS monetary_reservations (
   receipt_sha256 TEXT,
   metered_at TEXT,
   settled_at TEXT,
+  provisional_amount INTEGER,
+  provisional_receipt_id TEXT,
+  provisional_metered_at TEXT,
   late_after_expiry INTEGER NOT NULL DEFAULT 0,
   late_after_revocation INTEGER NOT NULL DEFAULT 0,
   pending_reason TEXT,
@@ -2584,9 +2587,10 @@ export class SqliteStore implements Store {
             request_sha256, input_version, authorization_id, authorization_version,
             cost_unit, reserved_amount, status, exposed, reserved_at, expires_at,
             actual_amount, overrun_amount, provider_receipt_id, receipt_sha256,
-            metered_at, settled_at, late_after_expiry, late_after_revocation,
+            metered_at, settled_at, provisional_amount, provisional_receipt_id,
+            provisional_metered_at, late_after_expiry, late_after_revocation,
             pending_reason, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           record.reservationId,
@@ -2610,6 +2614,9 @@ export class SqliteStore implements Store {
           record.receiptSha256,
           record.meteredAt,
           record.settledAt,
+          record.provisionalAmount,
+          record.provisionalReceiptId,
+          record.provisionalMeteredAt,
           record.lateAfterExpiry ? 1 : 0,
           record.lateAfterRevocation ? 1 : 0,
           record.pendingReason,
@@ -2640,6 +2647,22 @@ export class SqliteStore implements Store {
            WHERE reservation_id = ? AND status = 'reserved' AND exposed = 0`,
         )
         .run(reason, updatedAt, reservationId);
+      return info.changes > 0;
+    },
+    recordProvisionalUsage: (reservationId, provisional): boolean => {
+      const info = this.db
+        .prepare(
+          `UPDATE monetary_reservations
+           SET provisional_amount = ?, provisional_receipt_id = ?, provisional_metered_at = ?, updated_at = ?
+           WHERE reservation_id = ? AND status IN ('reserved', 'reconcile_pending')`,
+        )
+        .run(
+          provisional.provisionalAmount,
+          provisional.provisionalReceiptId,
+          provisional.provisionalMeteredAt,
+          provisional.updatedAt,
+          reservationId,
+        );
       return info.changes > 0;
     },
     settleReservation: (reservationId, settlement): boolean => {
@@ -3047,6 +3070,9 @@ function mapMonetaryReservation(row: Record<string, unknown>): MonetaryReservati
     receiptSha256: row.receipt_sha256 == null ? null : String(row.receipt_sha256),
     meteredAt: row.metered_at == null ? null : String(row.metered_at),
     settledAt: row.settled_at == null ? null : String(row.settled_at),
+    provisionalAmount: row.provisional_amount == null ? null : Number(row.provisional_amount),
+    provisionalReceiptId: row.provisional_receipt_id == null ? null : String(row.provisional_receipt_id),
+    provisionalMeteredAt: row.provisional_metered_at == null ? null : String(row.provisional_metered_at),
     lateAfterExpiry: Number(row.late_after_expiry) !== 0,
     lateAfterRevocation: Number(row.late_after_revocation) !== 0,
     pendingReason: row.pending_reason == null ? null : String(row.pending_reason),

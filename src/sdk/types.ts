@@ -371,6 +371,9 @@ export interface MonetaryReservationReceipt {
   readonly providerReceiptId?: string;
   readonly meteredAt?: string;
   readonly settledAt?: string;
+  readonly provisionalAmount?: number;
+  readonly provisionalReceiptId?: string;
+  readonly provisionalMeteredAt?: string;
   readonly lateAfterExpiry?: boolean;
   readonly lateAfterRevocation?: boolean;
   readonly pendingReason?: string;

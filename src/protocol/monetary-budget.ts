@@ -237,6 +237,9 @@ export const MonetaryUsageVerificationResultSchema = z.discriminatedUnion("statu
       costUnit: MonetaryCostUnitSchema,
       providerReceiptId: MonetaryIdentifierSchema,
       meteredAt: MonetaryIsoTimestampSchema,
+      /** Must be literal `true` for immutable final usage / no-further-usage evidence.
+       * `false` records provisional, non-releasing evidence without freeing headroom. */
+      final: z.boolean(),
     })
     .strict(),
   z

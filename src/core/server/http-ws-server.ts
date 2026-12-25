@@ -521,7 +521,12 @@ export class HttpWsServer {
         }
         if (method === "POST" && sub === "reservations" && third && fourth === "reconcile") {
           const out = await this.router.reconcileMonetaryReservation(rootTaskId, third, actorId);
-          const status = out.outcome === "indeterminate" ? 202 : out.outcome === "conflict" ? 409 : 200;
+          const status =
+            out.outcome === "indeterminate" || out.outcome === "provisional"
+              ? 202
+              : out.outcome === "conflict"
+                ? 409
+                : 200;
           sendJson(res, status, out);
           return;
         }
@@ -529,7 +534,12 @@ export class HttpWsServer {
           const parsed = MonetarySettlementRequestSchema.safeParse(body);
           if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary settlement request" }); return; }
           const out = await this.router.settleMonetaryReservation(rootTaskId, parsed.data, actorId);
-          const status = out.outcome === "indeterminate" ? 202 : out.outcome === "conflict" ? 409 : 200;
+          const status =
+            out.outcome === "indeterminate" || out.outcome === "provisional"
+              ? 202
+              : out.outcome === "conflict"
+                ? 409
+                : 200;
           sendJson(res, status, out);
           return;
         }

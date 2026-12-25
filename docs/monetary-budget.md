@@ -27,11 +27,20 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   RFC 3339 `expiresAt`, and a host-pinned trusted `MonetaryMeteringAdapter`.
   Revising an authorization never rewrites the goal, never applies to a terminal
   (`COMPLETED`/`CANCELLED`) task, and never resets accumulated usage.
-- **No implicit zero cost**: once a reservation may have been exposed, missing,
-  failed, cancelled, disconnected, or indeterminate outcomes stay outstanding as
-  `reconcile_pending` until settled by a trusted metering receipt. Only a
+- **No implicit zero cost & settlement finality**: trusted verified usage
+  receipts require an explicit `final: boolean` field. A provisional receipt
+  (`final: false`) is stored as non-releasing evidence (`provisionalAmount`,
+  `provisionalReceiptId`, `provisionalMeteredAt`, HTTP `202`) and keeps the
+  full reservation outstanding (immediately raising an `overrun` conflict if
+  `actualAmount > reservedAmount`). A `final: true` receipt is **rejected as a
+  non-releasing conflict** while the exact `worker_attempt` is still live
+  (`DISPATCHING`, `RUNNING`, `WAITING_INPUT`, `CANCEL_REQUESTED`) or the
+  `continuation_call` is still `reserved` (in flight). Unknown/reconcile
+  outcomes (`UNKNOWN`, `NEEDS_RECONCILE`, `reconcile_pending`) remain
+  outstanding until a trusted `final: true` receipt closes them. Only a
   proven unexposed worker reservation (`exposed === false`) may be retired as
-  `cancelled_unexposed`.
+  `cancelled_unexposed`; any receipt reported for an unexposed worker
+  reservation is classified as a non-releasing contradiction conflict.
 - **Atomic shared envelope**: SQLite `BEGIN IMMEDIATE` transactions serialize
   competing child starts and continuation calls against the same root envelope.
   Two concurrent 60-unit children against a 100-unit cap admit at most one.
@@ -45,9 +54,13 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   charges on record.
 - **Defense-in-depth operator binding**: `RouterService` requires the exact
   configured `monetaryBudgetOperator` ID (distinct from allowed Workers,
-  `capabilityGrantOperator`, the verifier, the metering adapter, and Goal Owner
-  principals) inside `reviseMonetaryAuthorization`, `revokeMonetaryAuthorization`,
-  `settleMonetaryReservation`, and `reconcileMonetaryReservation`.
+  `capabilityGrantOperator`, the verifier, both the latest and **pinned
+  historical** metering adapter principals on settlement/reconciliation, and
+  Goal Owner principals) inside `reviseMonetaryAuthorization`,
+  `revokeMonetaryAuthorization`, `settleMonetaryReservation`, and
+  `reconcileMonetaryReservation`. A missing pinned historical authorization
+  fails closed (`monetary_authorization_missing`) rather than falling back to
+  the latest version.
 - **No provider pricing or automatic approvals**: AXON enforces integer minor
   unit arithmetic and exact `costUnit` equality. It does not price models,
   convert currencies, purchase external services, or bypass existing approvals,
@@ -72,6 +85,7 @@ ctx.registerMonetaryMeteringAdapter?.({
       costUnit: ctx.costUnit,
       providerReceiptId: receipt.providerReceiptId,
       meteredAt: new Date().toISOString(),
+      final: true,
     };
   },
   async readUsageReceipt(ctx, signal) {
@@ -122,8 +136,16 @@ monetaryBudget: {
   is required (including across revisions).
 - Workers accepting attempts under a budgeted Goal must declare both
   `capabilities.supportsMonetaryCaps: true` and `capabilities.supportsQuery: true`.
-  The Worker SDK rejects missing, mismatched, zero-cap, or expired
+  The Worker SDK rejects invalid, mismatched, zero-cap, or expired
   `TaskPacket.monetaryReservation` envelopes before calling `startAttempt`.
+  Absence of `TaskPacket.monetaryReservation` is prevented by trusted Router
+  delivery; the Worker SDK cannot infer monetary opt-in from an absent field alone.
+- `evaluateContinuation` clamps its invocation deadline to the active monetary
+  authorization's `expiresAt` and revalidates the envelope, expiry, conflict
+  state, and exact still-`reserved` continuation/monetary binding immediately
+  before invoking the callback. If invalidated between prepare and callback
+  entry, the callback is not invoked and the monetary reservation stays
+  `reconcile_pending` (never auto-released).
 
 ## Strategy switching and verified progress
 
@@ -157,8 +179,8 @@ budget bearer token:
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/authorizations` | Revise authorization (CAS `expectedVersion`, idempotent `idempotencyKey`, same `costUnit`, preserves usage) | `201`, `200` (idempotent), `400`, `404`, `409` |
 | `POST /api/v1/monetary-budget/tasks/:rootTaskId/authorizations/revoke` | Revoke active authorization (append-only, retires unexposed reservations, retains exposed/settled history) | `200`, `400`, `404`, `409` |
 | `GET /api/v1/monetary-budget/tasks/:rootTaskId/reservations/:reservationId` | Read immutable reservation receipt and current settlement state | `200`, `404` |
-| `POST /api/v1/monetary-budget/tasks/:rootTaskId/settlements` | Verify and settle a usage receipt (`settled`, `settled_overrun`, `duplicate`, `indeterminate`, or `conflict`) | `200`, `202` (indeterminate), `400`, `404`, `409` (conflict) |
-| `POST /api/v1/monetary-budget/tasks/:rootTaskId/reservations/:reservationId/reconcile` | Poll trusted adapter `readUsageReceipt` to reconcile an outstanding reservation | `200`, `202` (indeterminate), `404`, `409` (conflict) |
+| `POST /api/v1/monetary-budget/tasks/:rootTaskId/settlements` | Verify and settle a usage receipt (`settled`, `settled_overrun`, `duplicate`, `provisional`, `indeterminate`, or `conflict`) | `200`, `202` (provisional/indeterminate), `400`, `404`, `409` (conflict) |
+| `POST /api/v1/monetary-budget/tasks/:rootTaskId/reservations/:reservationId/reconcile` | Poll trusted adapter `readUsageReceipt` to reconcile an outstanding reservation | `200`, `202` (provisional/indeterminate), `404`, `409` (conflict) |
 
 `GET /api/v1/tasks/:taskId` also includes `monetaryBudget` when the task's root
 has an active or historical monetary authorization.
