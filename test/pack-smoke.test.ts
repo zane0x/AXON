@@ -398,13 +398,13 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
             {
               send: (actual, reply, _signal, proof) => {
                 assert.equal(reply.code, "synthesis");
-                assert.deepEqual(reply.synthesis.factCoverage, {
-                  keys: ["viewer_role"],
-                  inspectedGoals: 5,
-                  completeGoals: 5,
-                  totalVisible: 5,
-                  complete: true,
-                });
+                assert.equal(reply.synthesis.factCoverage.complete, true);
+                assert.equal(reply.synthesis.factCoverage.inspectedGoals, 5);
+                assert.equal(reply.synthesis.factCoverage.completeGoals, 5);
+                assert.equal(reply.synthesis.factCoverage.totalVisible, 5);
+                assert.deepEqual(reply.synthesis.factCoverage.keys, ["viewer_role"]);
+                assert.equal(reply.synthesis.factCoverage.goals.length, 5);
+                assert.ok(reply.synthesis.factCoverage.goals.every((g) => g.outcome === "complete"));
                 assert.ok(!reply.text.includes("strip-me"));
                 const freshDetails = proof.detailGoalRefs.map((ref) => details[resolveScopedGoalRef(actual, scope, ref).id]);
                 return matchesScopedDisclosure(proof, actual, true, scope, undefined, undefined, undefined, {

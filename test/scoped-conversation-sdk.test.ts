@@ -5220,18 +5220,22 @@ describe("optional scoped conversation runtime",()=>{
       expect(runSelf.batchObs.items.filter((i) => i.outcome === "found" && i.facts.some((f) => f.value === "self")).length).toBe(1);
       expect(runSelf.batchObs.batchComplete).toBe(true);
       expect(runSelf.batchObs.coveredCount).toBe(5);
-      expect(runSelf.reply.synthesis?.factCoverage).toEqual({
+      expect(runSelf.reply.synthesis?.factCoverage).toMatchObject({
         keys: ["viewer_role"],
         inspectedGoals: 5,
         completeGoals: 5,
         totalVisible: 5,
         complete: true,
       });
+      expect(runSelf.reply.synthesis?.factCoverage?.goals.length).toBe(5);
+      expect(runSelf.reply.synthesis?.factCoverage?.goals.every((g) => g.outcome === "complete")).toBe(true);
       expect(runSelf.reply.synthesis?.coverage).toBe("full");
       expect(runSelf.reply.synthesis?.complete).toBe(true);
       expect(runZero.reply.synthesis?.evidence).toEqual([]);
       expect(runZero.reply.synthesis?.factCoverage?.complete).toBe(true);
-      expect(runZero.reply.text).toContain("fact coverage complete: 5/5 visible goals for viewer_role");
+      expect(runZero.reply.text).toContain("No goal evidence cited");
+      expect(runZero.reply.text).not.toContain("No matching visible goal evidence");
+      expect(runZero.reply.text).toContain("observed fact coverage: complete, 5/5 visible goals complete for viewer_role");
       // Unrequested internal_note is stripped from both provider observations and reply evidence/text
       expect(JSON.stringify(runSelf.batchObs)).not.toContain("do-not-expose");
       expect(JSON.stringify(runSelf.reply.synthesis)).not.toContain("do-not-expose");
@@ -5298,13 +5302,14 @@ describe("optional scoped conversation runtime",()=>{
           ).status,
         ).toBe("delivered");
         expect(partialReply?.synthesis?.scopeComplete).toBe(true);
-        expect(partialReply?.synthesis?.factCoverage).toEqual({
+        expect(partialReply?.synthesis?.factCoverage).toMatchObject({
           keys: ["viewer_role"],
           inspectedGoals: 3,
           completeGoals: 3,
           totalVisible: 5,
           complete: false,
         });
+        expect(partialReply?.synthesis?.factCoverage?.goals.length).toBe(3);
         expect(partialReply?.synthesis?.coverage).toBe("partial");
         expect(partialReply?.synthesis?.complete).toBe(false);
         expect(partialReply?.text).toContain("requested fact coverage is partial (3/5 visible goals complete for viewer_role)");
@@ -5371,13 +5376,14 @@ describe("optional scoped conversation runtime",()=>{
             )
           ).status,
         ).toBe("delivered");
-        expect(multiReply?.synthesis?.factCoverage).toEqual({
+        expect(multiReply?.synthesis?.factCoverage).toMatchObject({
           keys: ["viewer_role"],
           inspectedGoals: 5,
           completeGoals: 5,
           totalVisible: 5,
           complete: true,
         });
+        expect(multiReply?.synthesis?.factCoverage?.goals.length).toBe(5);
         expect(multiReply?.synthesis?.coverage).toBe("full");
       }
 
@@ -5467,13 +5473,15 @@ describe("optional scoped conversation runtime",()=>{
           )
         ).status,
       ).toBe("delivered");
-      expect(nfReply?.synthesis?.factCoverage).toEqual({
+      expect(nfReply?.synthesis?.factCoverage).toMatchObject({
         keys: ["stage", "viewer_role"],
         inspectedGoals: 5,
-        completeGoals: 4,
+        completeGoals: 0,
         totalVisible: 5,
         complete: false,
       });
+      expect(nfReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "not_found").length).toBe(1);
+      expect(nfReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "missing_keys").length).toBe(4);
       expect(nfReply?.synthesis?.coverage).toBe("partial");
       expect(
         (
@@ -5556,7 +5564,8 @@ describe("optional scoped conversation runtime",()=>{
         ).status,
       ).toBe("stale");
 
-      // Scope removal during fresh batch detail callback -> stale, zero observation-bearing proposal after callback
+      // Scope removal during fresh batch detail callback -> stale, stops before touching subsequent goals,
+      // zero observation-bearing proposal after callback
       let mutScope = scope;
       let calls = 0;
       let proposeCount = 0;
@@ -5583,6 +5592,159 @@ describe("optional scoped conversation runtime",()=>{
         ).status,
       ).toBe("stale");
       expect(proposeCount).toBe(2);
+      expect(calls).toBe(6); // stopped immediately after first fresh recheck callback removed a goal
+
+      // 7. Requested key absent on complete:true detail is NOT covered (missing_keys), proof revalidates per-goal presence,
+      // all-self empty citation uses honest "No goal evidence cited" wording, and async revocation stops at goal 1.
+      {
+        const bAdv = { actorId: "actor:adv147", conversationId: "room:adv" };
+        // 7a. 4 other + 1 visible complete:true facts:[] -> coveredCount=4, batchComplete=false, missing_keys
+        const missingDetails = Object.fromEntries(
+          fiveGoals.map((g, idx) => [
+            g.id,
+            {
+              status: "visible" as const,
+              goalId: g.id,
+              complete: true,
+              facts: idx === 4 ? [] : [{ key: "viewer_role", value: "other" }],
+            },
+          ]),
+        );
+        let missBatchObs: Extract<ScopedReasoningObservation, { capability: "goal_facts_batch" }> | undefined;
+        let missReply: ScopedConversationReply | undefined;
+        let missProof: ScopedDisclosure | undefined;
+        const missHost = makeEdgeHost(
+          (_b, gid) => missingDetails[gid],
+          (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (obs.length === 1 && l.capability === "list_goals") {
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            missBatchObs = obs[1] as Extract<ScopedReasoningObservation, { capability: "goal_facts_batch" }>;
+            return { kind: "synthesize", evidence: [] };
+          },
+        );
+        expect(
+          (
+            await missHost.handle(
+              { binding: bAdv, messageId: "miss-1", text: "x" },
+              {
+                send: (actual, r, _s, p) => {
+                  missReply = r;
+                  missProof = p;
+                  const fresh = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => missingDetails[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: fresh,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(missBatchObs?.coveredCount).toBe(4);
+        expect(missBatchObs?.batchComplete).toBe(false);
+        expect(missReply?.synthesis?.factCoverage?.completeGoals).toBe(4);
+        expect(missReply?.synthesis?.factCoverage?.complete).toBe(false);
+        expect(missReply?.synthesis?.coverage).toBe("partial");
+        expect(missReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "missing_keys")).toEqual([
+          { goalRef: expect.stringMatching(/^g_[a-f0-9]{16}$/), outcome: "missing_keys", missingKeys: ["viewer_role"] },
+        ]);
+        expect(missReply?.text).toContain("1 missing requested keys");
+        expect(missReply?.text).toContain("No goal evidence cited");
+        expect(missReply?.text).not.toContain("No matching visible goal evidence");
+        // Forging missing_keys -> complete fails matchesScopedDisclosure
+        const forgedCoverage = {
+          ...missReply!.synthesis!.factCoverage!,
+          completeGoals: 5,
+          complete: true,
+          goals: missReply!.synthesis!.factCoverage!.goals.map((g) => ({ goalRef: g.goalRef, outcome: "complete" as const })),
+        };
+        const mp = missProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+        const missFresh = mp.detailGoalRefs!.map((ref) => missingDetails[resolveScopedGoalRef(bAdv, scope, ref)!.id]);
+        expect(
+          matchesScopedDisclosure(mp, bAdv, true, scope, undefined, undefined, undefined, {
+            synthesis: { ...missReply!.synthesis!, factCoverage: forgedCoverage, coverage: "full", complete: true },
+            details: missFresh,
+          }),
+        ).toBe(false);
+
+        // 7b. All-self empty citation uses honest "No goal evidence cited" wording (never claims zero matches)
+        const allSelfDetails = Object.fromEntries(
+          fiveGoals.map((g) => [
+            g.id,
+            { status: "visible" as const, goalId: g.id, complete: true, facts: [{ key: "viewer_role", value: "self" }] },
+          ]),
+        );
+        let allSelfReply: ScopedConversationReply | undefined;
+        expect(
+          (
+            await makeEdgeHost(
+              (_b, gid) => allSelfDetails[gid],
+              (turn) => {
+                const obs = turn.observations ?? [];
+                if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+                const l = obs[0];
+                if (obs.length === 1 && l.capability === "list_goals") {
+                  return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+                }
+                return { kind: "synthesize", evidence: [] };
+              },
+            ).handle(
+              { binding: bAdv, messageId: "all-self", text: "x" },
+              {
+                send: (actual, r, _s, p) => {
+                  allSelfReply = r;
+                  const fresh = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => allSelfDetails[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: fresh,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(allSelfReply?.text).toContain("No goal evidence cited");
+        expect(allSelfReply?.text).not.toContain("No matching visible goal evidence");
+
+        // 7c. Async revocation during first batch detail callback stops immediately (detailReads === 1, NOT 5)
+        let authorized = true;
+        let revokedReads = 0;
+        const revokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              revokedReads++;
+              authorized = false;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => authorized,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await revokeHost.handle({ binding: bAdv, messageId: "rev-batch", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(revokedReads).toBe(1);
+      }
     } finally {
       journal.close();
       tmp.cleanup();

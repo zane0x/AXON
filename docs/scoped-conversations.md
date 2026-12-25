@@ -242,12 +242,18 @@ reasoning: {
     is opt-in and reuses `readDetail` to read a predeclared allowlist of safe
     fact keys (`allowedFactKeys`, 1..8 unique keys) across up to
     `maxBatchGoals` (default 10, range 1..20) previously observed `goalRef`s in
-    one read round. It strips unrequested keys from both provider observations
-    and `evidence.detailFacts`, preserves per-goal attribution (`found` with
-    `detailComplete`, projected `facts`, and `missingKeys`, or `not_found`), and
-    reports `requestedCount`, `coveredCount`, and `batchComplete`. Unobserved
-    `goalRef`s fail with `stale`, disallowed keys with `model_error`,
-    over-budget batches with `budget`, and denied goals with `denied`.
+    one logical read round. Physically, the host invokes `readDetail`
+    sequentially per goal (bounded by `maxBatchGoals` and the shared turn
+    deadline/callback limit), rechecking live `authorize` and exact `readScope`
+    before each subsequent goal read (and during freshness-recheck loops) so
+    revocation or scope drift stops before touching later goals. It strips
+    unrequested keys from both provider observations and `evidence.detailFacts`,
+    preserves per-goal attribution (`found` with `detailComplete`, projected
+    `facts`, and `missingKeys`, or `not_found`), and reports `requestedCount`,
+    `coveredCount` (counting **only** `found` goals with `detailComplete: true`
+    and zero `missingKeys`), and `batchComplete`. Unobserved `goalRef`s fail
+    with `stale`, disallowed keys with `model_error`, over-budget batches with
+    `budget`, and denied goals with `denied`.
 - **Adaptive multi-step synthesis**:
   - Before every observation-bearing `propose` call (including after
     asynchronous `readScope`, `readDetail`, or `authorizeTopic` callbacks), the
@@ -287,14 +293,17 @@ reasoning: {
     cited; `"filtered"` when a filtered-only view matched all visible goals
     (`complete: false`); and `"partial"` otherwise (`complete: false`).
   - When `"goal_facts_batch"` was used, `ScopedSynthesisView.factCoverage`
-    (`{ keys, inspectedGoals, completeGoals, totalVisible, complete }`)
-    explicitly distinguishes per-goal requested fact-field coverage from visible
-    collection coverage (so a full `list_goals` snapshot with only 3 of 5 goals
-    inspected for `viewer_role` reports `scopeComplete: true`,
-    `factCoverage.complete: false`, `coverage: "partial"`, and `complete: false`,
-    never masquerading as a full zero-match result). `factCoverage` is
-    committed inside `synthesisHash` and verified against fresh `details` in
-    `matchesScopedDisclosure`.
+    (`{ keys, inspectedGoals, completeGoals, totalVisible, complete, goals }`)
+    explicitly records per-goal requested fact-field coverage (`complete`,
+    `missing_keys` with sorted `missingKeys`, `partial_detail`, or `not_found`)
+    separately from visible collection coverage. A requested key absent from a
+    goal's detail marks that goal `missing_keys` (never counted complete),
+    forcing `factCoverage.complete: false`, `coverage: "partial"`, and
+    `complete: false`. `factCoverage` is committed inside `synthesisHash` and
+    every per-goal outcome is revalidated against fresh `details` in
+    `matchesScopedDisclosure`. Empty `evidence: []` is rendered honestly as
+    `"No goal evidence cited"` (not a verified zero-match predicate) alongside
+    the observed fact coverage status.
 - **Freshness & egress verification**:
   - At readiness, the host re-reads the authorized goal snapshot and every
     inspected goal detail (including negative `not_found` outcomes on

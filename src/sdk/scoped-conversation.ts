@@ -36,6 +36,7 @@ import {
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
   type ScopedSynthesisFactCoverage,
+  type ScopedSynthesisFactCoverageGoal,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
   type ScopedSynthesisTopicDependency,
@@ -63,6 +64,7 @@ export {
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
   type ScopedSynthesisFactCoverage,
+  type ScopedSynthesisFactCoverageGoal,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
   type ScopedSynthesisTopicDependency,
@@ -642,9 +644,38 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         ) {
           return false;
         }
+        const fcKeys = synthesis.factCoverage.keys;
+        let recomputedComplete = 0;
+        for (const fg of synthesis.factCoverage.goals) {
+          if (!goalByRef.has(fg.goalRef)) return false;
+          const validated = validatedByRef.get(fg.goalRef);
+          if (!validated) return false;
+          if (validated.status === "not_found") {
+            if (fg.outcome !== "not_found") return false;
+          } else if (!validated.complete) {
+            if (fg.outcome !== "partial_detail") return false;
+          } else {
+            const actualMissing = fcKeys.filter((k) => !validated.facts.some((f) => f.key === k));
+            if (actualMissing.length > 0) {
+              if (
+                fg.outcome !== "missing_keys" ||
+                fg.missingKeys.length !== actualMissing.length ||
+                !fg.missingKeys.every((k, idx) => k === actualMissing[idx])
+              ) {
+                return false;
+              }
+            } else {
+              if (fg.outcome !== "complete") return false;
+              recomputedComplete++;
+            }
+          }
+        }
+        if (recomputedComplete !== synthesis.factCoverage.completeGoals) return false;
         if (
           synthesis.factCoverage.complete === true &&
-          (validatedDetails.length !== current.goals.length || !allDetailsVisibleAndComplete)
+          (validatedDetails.length !== current.goals.length ||
+            !allDetailsVisibleAndComplete ||
+            recomputedComplete !== current.goals.length)
         ) {
           return false;
         }
@@ -1046,7 +1077,13 @@ export class ScopedConversationHost {
         if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         if (inspectedDetails.size>0) {
           const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
-          for (const goalId of sortedIds) {
+          for (let i=0; i<sortedIds.length; i++) {
+            const goalId=sortedIds[i];
+            if (i>0) {
+              await authorize();
+              const freshLoop=await readFresh();
+              if (snapshotHash(freshLoop)!==initialHash) throw new TurnFailure("stale");
+            }
             const freshDetail=await readDetailFresh(goalId);
             if (freshDetail===null) throw new TurnFailure("denied");
             const normalizedDetail: ValidatedGoalDetailState=freshDetail==="not_found"
@@ -1201,7 +1238,13 @@ export class ScopedConversationHost {
             const detailRefs=new Set<string>();
             const projMap=new Map<string, Set<string>>();
             const items: ScopedReasoningBatchFactItem[]=[];
-            for (const {goalRef,goal:g} of resolvedGoals) {
+            for (let i=0; i<resolvedGoals.length; i++) {
+              const {goalRef,goal:g}=resolvedGoals[i];
+              if (i>0) {
+                await authorize();
+                const freshMid=await readFresh();
+                if (snapshotHash(freshMid)!==initialHash) throw new TurnFailure("stale");
+              }
               const detail=await readDetailFresh(g.id);
               if (detail===null) throw new TurnFailure("denied");
               let keySet=batchInspectedKeysByGoalId.get(g.id);
@@ -1239,7 +1282,7 @@ export class ScopedConversationHost {
                 missingKeys,
               }));
             }
-            const coveredCount=items.filter(i=>i.outcome==="found" && i.detailComplete).length;
+            const coveredCount=items.filter(i=>i.outcome==="found" && i.detailComplete && i.missingKeys.length===0).length;
             const batchComplete=current.complete && coveredCount===current.goals.length;
             obsGoalRefs.set(obsRef,refs);
             obsDetailGoals.set(obsRef,detailRefs);
@@ -1445,22 +1488,35 @@ export class ScopedConversationHost {
           let factCoverage: ScopedSynthesisFactCoverage | undefined;
           if (sawBatchFactRead && allBatchRequestedKeys.size>0) {
             const keys=Object.freeze([...allBatchRequestedKeys].sort((a,b)=>a<b?-1:a>b?1:0));
-            let inspectedGoals=0;
+            const coverageGoals: ScopedSynthesisFactCoverageGoal[]=[];
             let completeGoals=0;
             for (const g of initial.goals) {
               const seenKeys=batchInspectedKeysByGoalId.get(g.id);
-              if (seenKeys && keys.every(k=>seenKeys.has(k))) {
-                inspectedGoals++;
-                const d=inspectedDetails.get(g.id);
-                if (d && d.status==="visible" && d.complete) completeGoals++;
+              if (!seenKeys || !keys.every(k=>seenKeys.has(k))) continue;
+              const goalRef=refByGoalId.get(g.id)!;
+              const d=inspectedDetails.get(g.id);
+              if (!d || d.status==="not_found") {
+                coverageGoals.push(Object.freeze({goalRef,outcome:"not_found" as const}));
+              } else if (!d.complete) {
+                coverageGoals.push(Object.freeze({goalRef,outcome:"partial_detail" as const}));
+              } else {
+                const missingKeys=Object.freeze(keys.filter(k=>!d.facts.some(f=>f.key===k)));
+                if (missingKeys.length>0) {
+                  coverageGoals.push(Object.freeze({goalRef,outcome:"missing_keys" as const,missingKeys}));
+                } else {
+                  coverageGoals.push(Object.freeze({goalRef,outcome:"complete" as const}));
+                  completeGoals++;
+                }
               }
             }
+            coverageGoals.sort((a,b)=>a.goalRef<b.goalRef?-1:a.goalRef>b.goalRef?1:0);
             factCoverage=Object.freeze({
               keys,
-              inspectedGoals,
+              inspectedGoals:coverageGoals.length,
               completeGoals,
               totalVisible:initial.goals.length,
               complete:initial.complete && completeGoals===initial.goals.length,
+              goals:Object.freeze(coverageGoals),
             });
           }
           const coverage: ScopedSynthesisCoverage=

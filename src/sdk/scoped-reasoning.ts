@@ -199,12 +199,24 @@ export interface ScopedSynthesisTopicDependency {
   readonly expiresAt: number;
 }
 
+export type ScopedSynthesisFactCoverageGoal =
+  | {
+      readonly goalRef: string;
+      readonly outcome: "complete" | "partial_detail" | "not_found";
+    }
+  | {
+      readonly goalRef: string;
+      readonly outcome: "missing_keys";
+      readonly missingKeys: readonly string[];
+    };
+
 export interface ScopedSynthesisFactCoverage {
   readonly keys: readonly string[];
   readonly inspectedGoals: number;
   readonly completeGoals: number;
   readonly totalVisible: number;
   readonly complete: boolean;
+  readonly goals: readonly ScopedSynthesisFactCoverageGoal[];
 }
 
 export interface ScopedSynthesisView {
@@ -761,14 +773,16 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   let factCoverageComplete: boolean | undefined;
   if (hasFactCoverage) {
     const fc = value.factCoverage;
-    if (!isPlainObject(fc) || !exactKeys(fc, ["keys", "inspectedGoals", "completeGoals", "totalVisible", "complete"])) {
+    if (!isPlainObject(fc) || !exactKeys(fc, ["keys", "inspectedGoals", "completeGoals", "totalVisible", "complete", "goals"])) {
       return false;
     }
     if (!Array.isArray(fc.keys) || fc.keys.length < 1 || fc.keys.length > MAX_DETAIL_FACTS) return false;
+    const reqKeySet = new Set<string>();
     for (let i = 0; i < fc.keys.length; i++) {
       const k = fc.keys[i];
       if (typeof k !== "string" || !DETAIL_FACT_KEY_RE.test(k)) return false;
       if (i > 0 && !(fc.keys[i - 1] < k)) return false;
+      reqKeySet.add(k);
     }
     if (
       typeof fc.totalVisible !== "number" ||
@@ -783,10 +797,33 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
       !Number.isSafeInteger(fc.completeGoals) ||
       fc.completeGoals < 0 ||
       fc.completeGoals > fc.inspectedGoals ||
-      typeof fc.complete !== "boolean"
+      typeof fc.complete !== "boolean" ||
+      !Array.isArray(fc.goals) ||
+      fc.goals.length !== fc.inspectedGoals
     ) {
       return false;
     }
+    let countedComplete = 0;
+    for (let i = 0; i < fc.goals.length; i++) {
+      const g = fc.goals[i];
+      if (!isPlainObject(g) || typeof g.goalRef !== "string" || !GOAL_REF_RE.test(g.goalRef)) return false;
+      if (i > 0 && !(fc.goals[i - 1].goalRef < g.goalRef)) return false;
+      if (g.outcome === "missing_keys") {
+        if (!exactKeys(g, ["goalRef", "outcome", "missingKeys"])) return false;
+        if (!Array.isArray(g.missingKeys) || g.missingKeys.length < 1 || g.missingKeys.length > fc.keys.length) return false;
+        for (let j = 0; j < g.missingKeys.length; j++) {
+          const mk = g.missingKeys[j];
+          if (typeof mk !== "string" || !reqKeySet.has(mk)) return false;
+          if (j > 0 && !(g.missingKeys[j - 1] < mk)) return false;
+        }
+      } else if (g.outcome === "complete" || g.outcome === "partial_detail" || g.outcome === "not_found") {
+        if (!exactKeys(g, ["goalRef", "outcome"])) return false;
+        if (g.outcome === "complete") countedComplete++;
+      } else {
+        return false;
+      }
+    }
+    if (countedComplete !== fc.completeGoals) return false;
     if (fc.inspectedGoals > 0 && !hasDetailHash) return false;
     if (
       fc.complete === true &&
@@ -925,6 +962,7 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
           view.factCoverage.completeGoals,
           view.factCoverage.totalVisible,
           view.factCoverage.complete,
+          view.factCoverage.goals.map((g) => [g.goalRef, g.outcome, g.outcome === "missing_keys" ? g.missingKeys : null]),
         ])
       : "no_fact_coverage",
     view.topicDependency
@@ -965,8 +1003,10 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
     const reasons: string[] = [];
     if (!view.scopeComplete) reasons.push("goal snapshot is partial");
     if (view.factCoverage && !view.factCoverage.complete) {
+      const missingCount = view.factCoverage.goals.filter((g) => g.outcome === "missing_keys").length;
+      const missingNote = missingCount > 0 ? `; ${missingCount} missing requested keys` : "";
       reasons.push(
-        `requested fact coverage is partial (${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals complete for ${view.factCoverage.keys.join(", ")})`,
+        `requested fact coverage is partial (${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals complete for ${view.factCoverage.keys.join(", ")}${missingNote})`,
       );
     }
     if (view.evidence.some((e) => e.detailComplete === false) || (view.scopeComplete && view.detailHash !== undefined && !view.factCoverage)) {
@@ -979,12 +1019,12 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
     );
   }
   if (view.evidence.length === 0) {
-    if (view.factCoverage?.complete === true) {
+    if (view.factCoverage) {
       lines.push(
-        `No matching visible goal evidence (fact coverage complete: ${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals for ${view.factCoverage.keys.join(", ")}).`,
+        `No goal evidence cited (provider cited no goals; observed fact coverage: ${view.factCoverage.complete ? "complete" : "partial"}, ${view.factCoverage.completeGoals}/${view.factCoverage.totalVisible} visible goals complete for ${view.factCoverage.keys.join(", ")}).`,
       );
     } else {
-      lines.push("No matching visible goal evidence.");
+      lines.push("No goal evidence cited.");
     }
   } else {
     for (const e of view.evidence) {
