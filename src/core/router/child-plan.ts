@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AuthScopeSchema, DeliverableSpecSchema } from "../../protocol/index.js";
+import { AuthScopeSchema, DeliverableSpecSchema, MonetaryMaxSpendSpecSchema } from "../../protocol/index.js";
 import type { AuthScope } from "../../protocol/index.js";
 import type { ChildPlanLimits, ChildTaskSpec } from "../../sdk/index.js";
 
@@ -55,6 +55,7 @@ const childTaskSpecSchema: z.ZodType<ChildTaskSpec, z.ZodTypeDef, unknown> = z.l
     resources: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/)).min(1).max(16),
     startBefore: OwnerReviewDeadlineSchema,
   }).strict().optional(),
+  monetaryMaxSpend: MonetaryMaxSpendSpecSchema.optional(),
   reworkPolicy: TaskReworkPolicySchema.optional(),
   children: z.array(childTaskSpecSchema).min(1).max(32).optional(),
   childPlanLimits: ChildPlanLimitsSchema.optional(),
@@ -127,6 +128,9 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (kind === "planning" && child.reworkPolicy !== undefined) {
         throw new Error(`child '${child.key}' is a planning node and cannot declare reworkPolicy`);
       }
+      if (kind === "planning" && child.monetaryMaxSpend !== undefined) {
+        throw new Error(`child '${child.key}' is a planning node and cannot declare monetaryMaxSpend`);
+      }
       const path = parentPath ? `${parentPath}/${child.key}` : child.key;
       const authScope: AuthScope = {
         ...child.authScope,
@@ -140,7 +144,7 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
       if (authScope.allowedActions.some((act) => authScope.forbiddenActions.includes(act))) {
         throw new Error(`child '${path}' both allows and forbids an action`);
       }
-      const { children: nested, metadata, reworkPolicy, exclusiveWriteResources, ...rest } = child;
+      const { children: nested, metadata, reworkPolicy, exclusiveWriteResources, monetaryMaxSpend, ...rest } = child;
       if (exclusiveWriteResources && (kind !== "task" || authScope.mode !== "write_scoped" ||
           !exclusiveWriteResources.resources.every((resource) => authScope.allowedResources.includes(resource)) ||
           new Set(exclusiveWriteResources.resources).size !== exclusiveWriteResources.resources.length)) {
@@ -168,6 +172,9 @@ export function normalizeChildPlan(children: ChildTaskSpec[], parent: AuthScope)
         ...rest,
         ...(exclusiveWriteResources ? { exclusiveWriteResources: {
           resources: sorted(exclusiveWriteResources.resources), startBefore: exclusiveWriteResources.startBefore,
+        } } : {}),
+        ...(monetaryMaxSpend !== undefined ? { monetaryMaxSpend: {
+          costUnit: monetaryMaxSpend.costUnit, maxAmount: monetaryMaxSpend.maxAmount,
         } } : {}),
         ...(normalizedMetadata !== undefined ? { metadata: normalizedMetadata } : {}),
         ...(normalizedReworkPolicy !== undefined ? { reworkPolicy: normalizedReworkPolicy } : {}),

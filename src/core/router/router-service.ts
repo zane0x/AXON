@@ -1,9 +1,37 @@
 import crypto from "node:crypto";
 import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
+  MONETARY_MAX_RECEIPTS_PER_RESERVATION,
+  MonetaryAuthorizationReviseRequestSchema,
+  MonetaryAuthorizationRevokeRequestSchema,
+  MonetarySettlementRequestSchema,
+  MonetaryUsageVerificationResultSchema,
+  TaskMonetaryBudgetConfigSchema,
+  canonicalMonetaryJson,
+  monetaryGoalDigest,
+  monetaryScopeDigest,
+  monetarySha256,
   type CapabilityGrant, type CapabilityGrantRequest, type CapabilityGrantRevoke, type CapabilityGrantCheck,
+  type MonetaryAuthorizationReviseRequest,
+  type MonetaryAuthorizationRevokeRequest,
+  type MonetaryOperationKind,
+  type MonetarySettlementRequest,
+  type MonetaryUsageVerificationResult,
+  type TaskPacketMonetaryReservation,
 } from "../../protocol/index.js";
-import type { CapabilityGrantRecord } from "../store/types.js";
+import type {
+  CapabilityGrantRecord,
+  MonetaryAuthorizationRecord,
+  MonetaryConflictRecord,
+  MonetaryReservationRecord,
+} from "../store/types.js";
+import {
+  computeMonetaryBudgetSummary,
+  parseStrategyMaxSpend,
+  toMonetaryAuthorizationView,
+  toMonetaryConflictSummary,
+  toMonetaryReservationReceipt,
+} from "./monetary-budget.js";
 import type { ScopedGoalInput, ScopedGoalInputAuthority, ScopedGoalInputPolicy, ScopedGoalInputResult, ScopedInputReceipt } from "./conversation-input.js";
 import {
   EVENT_TRIAGE_DEFAULT_MAX_LEASE_TTL_MS,
@@ -114,7 +142,10 @@ import {
 import type {
   ChildPlanLimits,
   ContinuationExecutorInput,
+  ContinuationMonetaryBudgetView,
   ContinuationRecoveryAction,
+  MonetaryBudgetSummary,
+  MonetaryUsageVerificationContext,
   TaskContinuationPolicy,
   TrustedGoalPrincipal,
   ChildDispatchOrderContext,
@@ -571,12 +602,20 @@ export class RouterService {
   private transport: WorkerTransport | null = null;
   private readonly runningChildTriggers = new Set<string>();
   private capabilityGrantOperator?: string;
+  private monetaryBudgetOperator?: string;
   private readonly grantEgress = new Set<string>();
   /** Host-only configuration. Never derive the principal from request bodies. */
   configureCapabilityGrantOperator(actorId: string): void {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\s\S])/.test(actorId) || this.allowedWorkers.has(actorId) ||
+        actorId === this.monetaryBudgetOperator ||
         !this.store.capabilityGrants || !this.store.dispatchRecovery) throw new Error("Capability grant operator or durable store unavailable");
     this.capabilityGrantOperator = actorId;
+  }
+  configureMonetaryBudgetOperator(actorId: string): void {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}(?![\s\S])/.test(actorId) || this.allowedWorkers.has(actorId) ||
+        actorId === this.capabilityGrantOperator ||
+        !this.store.monetaryBudget) throw new Error("Monetary budget operator or durable store unavailable");
+    this.monetaryBudgetOperator = actorId;
   }
   private nativeResultRecoveryConfigured = false;
   /** Trusted server enables this only when a distinct protected operator is configured. */
@@ -706,6 +745,7 @@ export class RouterService {
           this.recordContinuationWorkerRecovery(task, att.attemptId, now);
         }
       }
+      this.syncMonetaryReservationStatesTx(undefined, now);
       return {
         pendingEvents: this.store.listPendingEvents(),
         pendingTriggers: this.store.listPendingTriggers(),
@@ -760,6 +800,7 @@ export class RouterService {
           }
         }
       }
+      this.syncMonetaryReservationStatesTx(undefined, now);
     });
   }
 
@@ -1674,6 +1715,73 @@ export class RouterService {
         ...(rootDecisionNotifierRevision ? { rootDecisionNotifierRevision } : {}),
         ...(parentNativeRevision ? { parentNativeRevision } : {}),
       });
+    }
+    if (plan.monetaryBudget !== undefined) {
+      if (!this.store.monetaryBudget) {
+        throw new Error("monetary budget requires a durable monetary budget store");
+      }
+      const cfg = TaskMonetaryBudgetConfigSchema.parse(plan.monetaryBudget);
+      if (this.allowedWorkers.has(cfg.principalId)) {
+        throw new Error("monetary budget principal cannot be an allowed worker");
+      }
+      const meter = this.plugins.getTrustedMonetaryMeteringAdapter(cfg.meteringAdapter);
+      if (!meter || meter.principal.principalId !== cfg.meteringPrincipalId) {
+        throw new Error("monetary budget requires a host-registered trusted metering adapter");
+      }
+      this.assertDistinctMonetaryMeterPrincipal(
+        candidateTaskId,
+        plugin.name,
+        meter.principal.principalId,
+        Error,
+        plan.continuation?.executor,
+      );
+      if (plan.continuation && cfg.continuationCallMaxSpend === undefined) {
+        throw new Error("monetary budget requires continuationCallMaxSpend when continuation is enabled");
+      }
+      if (cfg.strategyMaxSpend !== undefined) {
+        const allowedStrategies = plan.continuation?.strategy?.allowed;
+        if (!allowedStrategies) {
+          throw new Error("strategyMaxSpend requires continuation.strategy to be configured");
+        }
+        for (const strategyId of Object.keys(cfg.strategyMaxSpend)) {
+          if (!allowedStrategies.includes(strategyId)) {
+            throw new Error(`strategyMaxSpend references unknown strategy '${strategyId}'`);
+          }
+        }
+      }
+      const goalDigest = monetaryGoalDigest(plan.title, plan.goal, plan.deliverableSpec);
+      const scopeDigest = monetaryScopeDigest(plan.authScope);
+      const requestSha256 = monetarySha256(cfg);
+      this.store.monetaryBudget.insertAuthorization({
+        rootTaskId: candidateTaskId,
+        version: 1,
+        authorizationId: cfg.authorizationId,
+        idempotencyKey: `initial:${cfg.authorizationId}`,
+        requestSha256,
+        principalId: cfg.principalId,
+        costUnit: cfg.costUnit,
+        capAmount: cfg.capAmount,
+        expiresAt: cfg.expiresAt,
+        meteringAdapter: cfg.meteringAdapter,
+        meteringPrincipalId: cfg.meteringPrincipalId,
+        meteringRevision: meter.principal.revision,
+        defaultAttemptMaxSpend: cfg.defaultAttemptMaxSpend ?? null,
+        continuationCallMaxSpend: cfg.continuationCallMaxSpend ?? null,
+        strategyMaxSpendJson: cfg.strategyMaxSpend ? JSON.stringify(cfg.strategyMaxSpend) : null,
+        status: "active",
+        goalDigest,
+        scopeDigest,
+        issuedAt: now,
+        issuedBy: cfg.principalId,
+        reason: "initial_task_admission",
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        revokeDecisionRef: null,
+        revokeIdempotencyKey: null,
+        revokeRequestSha256: null,
+      });
+      this.store.monetaryBudget.observeClock(candidateTaskId, Math.max(Date.parse(now), this.nowFn().getTime()));
     }
   }
 
@@ -3361,7 +3469,7 @@ export class RouterService {
         const slot = this.store.getChildSlot(row.taskId);
         const assign: AttemptAssignMessage = JSON.parse(row.payloadJson);
         // Dynamic assignments are sent only by the guarded WS transport after a fresh refresh.
-        if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
+        if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
         if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
@@ -3463,7 +3571,7 @@ export class RouterService {
           }
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
-          if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
+          if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
               this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
@@ -3514,10 +3622,16 @@ export class RouterService {
           const unexposed = this.store.getChildDispatchExposure(att.attemptId) === false;
           const assignPacket = (JSON.parse(row.payloadJson) as AttemptAssignMessage).packet;
           if ((unexposed && !this.workerCanExposeChildDispatch(workerId, att.taskId)) ||
+              (assignPacket.monetaryReservation && !unexposed) ||
               !this.canDeliverChildAssignment(att.taskId, assignPacket) ||
               !this.canDeliverPinnedReworkAssignment(workerId, assignPacket)) continue;
-          const recovered=!!assignPacket.childWriteLease || !!assignPacket.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
-          if (unexposed && !recovered) this.store.setChildDispatchExposure(att.attemptId, true);
+          const recovered=!!assignPacket.childWriteLease || !!assignPacket.capabilityGrants?.length || (!!assignPacket.monetaryReservation && !!this.transport) || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assignPacket.inputVersion);
+          if (unexposed && !recovered) {
+            this.store.setChildDispatchExposure(att.attemptId, true);
+            if (assignPacket.monetaryReservation) {
+              this.store.monetaryBudget?.markReservationExposed(assignPacket.monetaryReservation.reservationId, this.nowIso());
+            }
+          }
           if (row.deliveryState === "pending" && !recovered) {
             this.store.updateMessageDelivery(row.messageId, "sent", row.detail, this.nowIso());
           }
@@ -3526,7 +3640,7 @@ export class RouterService {
       });
     }
     response.pendingMessages = this.store.transaction(() => response.pendingMessages.flatMap<RouterToWorkerMessage>(msg => {
-      if (msg.type==="attempt.assign" && (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)))
+      if (msg.type==="attempt.assign" && (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || msg.packet.monetaryReservation || this.store.dispatchRecovery?.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)))
         return this.canDeliverChildAssignment(msg.packet.taskId,msg.packet) ? [msg] : [];
       if (msg.type !== "attempt.append_input") return [msg];
       const envelope = this.scopedInputEnvelope(msg,workerId);
@@ -4385,6 +4499,9 @@ export class RouterService {
 
       if (childBefore && taskId) this.captureChildLifecycleTx(taskId, childBefore, now);
       const postAtt = attemptId ? this.store.getAttempt(attemptId) : undefined;
+      if (taskId && this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(taskId))) {
+        this.syncMonetaryReservationStatesTx(this.monetaryRootTaskId(taskId), now);
+      }
       const terminalAttempt = postAtt
         ? this.toRouterTerminalAttempt(postAtt, workerId, msgTaskId)
         : undefined;
@@ -7354,6 +7471,9 @@ export class RouterService {
           updatedAt: now,
         });
       }
+      if (this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(taskId))) {
+        this.syncMonetaryReservationStatesTx(this.monetaryRootTaskId(taskId), now);
+      }
     });
 
     if (req.outcome === "failed" || req.outcome === "cancelled") {
@@ -8139,10 +8259,21 @@ export class RouterService {
     // rejection never leaves half a tree.
     const effectiveLimits = new Map<string, ChildPlanLimits>();
     const effectiveOwners = new Map<string, GoalOwnerRecord>();
+    const rootAuth = this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(parent.taskId));
     const validateLevel = (nodes: NormalizedChildTaskSpec[], ceiling: ChildPlanLimits, parentOwner?: GoalOwnerRecord) => {
       for (const node of nodes) {
         if (node.exclusiveWriteResources && (!this.store.childStarts || !this.store.dispatchRecovery)) {
           throw new Error("exclusive write-resource scheduling requires durable child-start receipts");
+        }
+        if (node.monetaryMaxSpend) {
+          if (!rootAuth) {
+            throw new Error("child monetaryMaxSpend requires root task monetaryBudget configuration");
+          }
+          if (node.monetaryMaxSpend.costUnit !== rootAuth.costUnit) {
+            throw new Error("monetary_currency_mismatch: child monetaryMaxSpend costUnit must match root envelope");
+          }
+        } else if (rootAuth && node.kind === "task" && rootAuth.defaultAttemptMaxSpend === null) {
+          throw new Error("monetary_max_spend_required: leaf child must declare monetaryMaxSpend when defaultAttemptMaxSpend is unset");
         }
         const before = node.ownerReviewBefore;
         if (before && (!parentOwner || Date.parse(before) > Date.parse(parentOwner.reviewBefore))) {
@@ -8540,6 +8671,26 @@ export class RouterService {
         blockers.add("plan_concurrency_limit");
       }
     }
+    const monetaryStore = this.store.monetaryBudget;
+    if (monetaryStore) {
+      const rootTaskId = this.monetaryRootTaskId(slot.taskId);
+      const auth = monetaryStore.getLatestAuthorization(rootTaskId);
+      const task = this.store.getTask(slot.taskId);
+      if (auth && task && !this.isPlanningNode(slot.taskId)) {
+        const nowMs = this.monetaryNow(rootTaskId, false);
+        for (const blocker of this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs)) {
+          blockers.add(blocker);
+        }
+        const req = this.requiredAttemptMonetarySpend(task, auth);
+        if (!req) {
+          blockers.add("monetary_max_spend_required");
+        } else if (req.costUnit !== auth.costUnit) {
+          blockers.add("monetary_currency_mismatch");
+        } else if (this.monetaryUnblockedHeadroom(monetaryStore.listReservations(rootTaskId), auth.capAmount) < req.maxAmount) {
+          blockers.add("monetary_budget_exhausted");
+        }
+      }
+    }
     return [...blockers];
   }
 
@@ -8646,6 +8797,12 @@ export class RouterService {
         if(!att || !task || att.status!=="DISPATCHING" || task.activeAttemptId!==att.attemptId ||
             !isDeepStrictEqual(safeParseJson(att.packetJson,null),packet) || !this.grantPacketCurrent(task,att,packet)) return false;
       }
+      if (packet.monetaryReservation || this.monetaryReservationPacket(att)) {
+        if (!att || !task || att.status !== "DISPATCHING" || task.status !== "DISPATCHING" ||
+            task.activeAttemptId !== att.attemptId || task.inputVersion !== packet.inputVersion ||
+            att.taskId !== taskId || !isDeepStrictEqual(safeParseJson(att.packetJson, null), packet) ||
+            !this.monetaryReservationDeliveryCurrent(taskId, att, packet)) return false;
+      }
     }
     // Recovery-derived reservations cannot bypass later permission changes at
     // any transport handoff (including a delayed or replayed assignment).
@@ -8722,7 +8879,10 @@ export class RouterService {
       ...this.childReviewPermissionBlockers(task, parent, source),
       ...(this.describeReworkBudget(task)?.blockers ?? []),
       // Concurrency is a queue condition, whereas an exhausted start budget cannot be exceeded.
-      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit" && !reason.startsWith("write_resource_conflict:")),
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) =>
+        reason !== "plan_concurrency_limit" &&
+        reason !== "monetary_budget_exhausted" &&
+        !reason.startsWith("write_resource_conflict:")),
     ])];
   }
 
@@ -9236,6 +9396,8 @@ export class RouterService {
 
     this.store.childStarts?.clock(Date.parse(now), true);
     const reserve = () => {
+      this.syncMonetaryReservationStatesTx(undefined, now);
+      this.retireInvalidMonetaryReservationsTx(now);
       this.retireInvalidGrantReservationsTx(now);
       this.retireInvalidProtectedNativeReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
@@ -9345,6 +9507,9 @@ export class RouterService {
         const attemptId = grants[0]?.grant.request.attemptId ?? newId("att");
         const writeLease = slot && this.effectiveChildWriteLease(slot);
         if(grants.length && this.store.getAttempt(attemptId)) continue;
+        const monetaryPlan = this.prepareAttemptMonetaryReservationTx(task, attemptId, now);
+        if (monetaryPlan.blocked) continue;
+        const monetaryReservation = monetaryPlan.packet;
         const dispatchContext = safeParseJson<Record<string, unknown>>(task.contextJson, {});
         if (this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice) {
           const staleOwner = this.store.listDecisionsByTask(task.taskId).filter((entry) =>
@@ -9377,6 +9542,7 @@ export class RouterService {
           ...(requiredDynamic.length ? { requiredDynamicResources: requiredDynamic } : {}),
           ...(grants.length ? {capabilityGrants:grants.map(r=>r.grant)} : {}),
           ...(writeLease ? {childWriteLease: {...writeLease,operationId:attemptId}} : {}),
+          ...(monetaryReservation ? { monetaryReservation } : {}),
           ...(this.nativeResultRecoveryConfigured && this.nativeRecoveryEligible(task,chosen.workerId) && (!this.nativeProtectedTree(task) || this.isProtectedNativeConnectionActive(chosen.workerId)) && this.nativeReviewer(task)?.principalId!==chosen.workerId ? {nativeResultRecovery:true as const,nativeResultReviewer:this.nativeReviewer(task)!, ...(this.nativeProtectedTree(task) ? {nativeResultProtectionSha256:this.nativeProtectionSnapshot(task)} : {})} : {}),
           ...(binding?.mode === "pinned"
             ? {
@@ -9423,9 +9589,10 @@ export class RouterService {
         if (control && this.childStartWindowClosed(control.limits.startBefore)) continue;
         if (!this.workerHasDynamicResources(chosen.workerId, requiredDynamic)) continue;
         this.store.insertAttempt(attempt);
+        if (monetaryPlan.record) this.store.monetaryBudget!.insertReservation(monetaryPlan.record);
         for(const r of grants) this.store.capabilityGrants!.bind(r.grant.request.grantId,{attemptId,workerId:chosen.workerId,boundAt:now});
         if (pick) this.store.recordChildDispatchChoice?.({ ...pick.choice, attemptId, taskId: task.taskId });
-        if (writeLease || packet.nativeResultProtectionSha256 || grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
+        if (writeLease || monetaryPlan.record || packet.nativeResultProtectionSha256 || grants.length || this.store.dispatchRecovery?.hasRecoveredInput(task.taskId,task.inputVersion) ||
             requiredDynamic.length || binding?.mode === "pinned" || ownerRework ||
             (control && (control.limits.maxConcurrent !== undefined ||
             control.limits.maxStarts !== undefined || control.limits.startBefore !== undefined))) {
@@ -9457,6 +9624,7 @@ export class RouterService {
       }
     };
     if (this.store.childStarts) this.store.childStarts.transaction(reserve);
+    else if (this.store.monetaryBudget) this.store.monetaryBudget.transaction(reserve);
     else this.store.transaction(reserve);
 
     for (const queued of unexposed) this.trySendOutbound(queued.workerId, queued.message);
@@ -9482,6 +9650,8 @@ export class RouterService {
     let retiredPinnedReservation = false;
 
     this.store.transaction(() => {
+      this.syncMonetaryReservationStatesTx(undefined, now);
+      this.retireInvalidMonetaryReservationsTx(now);
       this.retireInvalidGrantReservationsTx(now);
       this.retireInvalidProtectedNativeReservationsTx(now);
       this.retireExpiredChildReservationsTx(now);
@@ -9519,6 +9689,7 @@ export class RouterService {
       }
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
+      this.syncMonetaryReservationStatesTx(undefined, now);
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",
@@ -9681,13 +9852,13 @@ export class RouterService {
   private protectedDispatchAssignment(msg:RouterToWorkerMessage): boolean {
     const gate=this.store.dispatchRecovery;
     if (!gate || msg.type!=="attempt.assign") return false;
-    if (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || msg.packet.nativeResultProtectionSha256 || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
+    if (msg.packet.childWriteLease || msg.packet.capabilityGrants?.length || msg.packet.monetaryReservation || msg.packet.nativeResultProtectionSha256 || gate.hasRecoveredInput(msg.packet.taskId,msg.packet.inputVersion)) return true;
     const row=this.store.getMessage(msg.messageId);
     // A mismatched claimed task/version cannot declassify a protected
     // reservation identified by the original attempt or assignment ID.
     return [this.store.getAttempt(msg.packet.attemptId),
       row?.attemptId ? this.store.getAttempt(row.attemptId) : undefined].some(attempt=>
-        !!attempt && (!!this.writeLeasePacket(attempt) || !!this.attemptGrantPacket(attempt)?.length || !!this.protectedNativePacket(attempt) || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
+        !!attempt && (!!this.writeLeasePacket(attempt) || !!this.attemptGrantPacket(attempt)?.length || !!this.monetaryReservationPacket(attempt) || !!this.protectedNativePacket(attempt) || gate.hasRecoveredInput(attempt.taskId,attempt.dispatchedInputVersion)));
   }
 
   /** Trusted transport calls this at actual egress, including HTTP catch-up.
@@ -9720,10 +9891,14 @@ export class RouterService {
       if (exposure===null) return false; // a protected reservation must be durable
       if(msg.packet.capabilityGrants?.length && (!this.isGrantConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
       if(msg.packet.childWriteLease && exposure && !this.grantEgress.has(msg.messageId)) return false;
+      if(msg.packet.monetaryReservation && exposure && !this.grantEgress.has(msg.messageId)) return false;
       if(msg.packet.nativeResultProtectionSha256 && (!this.isProtectedNativeConnectionActive(workerId) || (exposure && !this.grantEgress.has(msg.messageId)))) return false;
       if (!exposure) {
         if (!this.workerCanExposeChildDispatch(this.store.getAttempt(msg.packet.attemptId)!.workerId,msg.packet.taskId)) return false;
         this.store.setChildDispatchExposure(msg.packet.attemptId,true);
+        if (msg.packet.monetaryReservation) {
+          this.store.monetaryBudget?.markReservationExposed(msg.packet.monetaryReservation.reservationId, this.nowIso());
+        }
       }
       return true;
     }));
@@ -9737,6 +9912,7 @@ export class RouterService {
       return this.store.getChildDispatchExposure(msg.packet.attemptId)===true &&
         exactAssignment(msg) && !!worker?.online && !!task && !!caps &&
         (!msg.packet.capabilityGrants?.length || (caps.supportsCapabilityGrants===true && this.isGrantConnectionActive(workerId))) &&
+        (!msg.packet.monetaryReservation || (caps.supportsMonetaryCaps===true && caps.supportsQuery===true)) &&
         (!msg.packet.nativeResultProtectionSha256 || (caps.supportsProtectedNativeResultRecovery===true && caps.supportsQuery===true && this.isProtectedNativeConnectionActive(workerId))) &&
         (!this.allowedWorkers || this.allowedWorkers.has(worker.workerId)) &&
         this.workerMatchesTaskRequirements(worker,task) &&
@@ -9752,7 +9928,7 @@ export class RouterService {
           this.grantExecutionGates(task);
       });
       const claimed=final.filter((msg):msg is AttemptAssignMessage=>msg.type==="attempt.assign" &&
-        (!!msg.packet.childWriteLease || !!msg.packet.capabilityGrants?.length || !!msg.packet.nativeResultProtectionSha256) && !this.grantEgress.has(msg.messageId));
+        (!!msg.packet.childWriteLease || !!msg.packet.monetaryReservation || !!msg.packet.capabilityGrants?.length || !!msg.packet.nativeResultProtectionSha256) && !this.grantEgress.has(msg.messageId));
       for(const msg of claimed)this.grantEgress.add(msg.messageId);
       try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
     });
@@ -9779,7 +9955,7 @@ export class RouterService {
             !this.dynamicDispatchAuthorized(task) || !this.workerHasDynamicResources(workerId, required)) return false;
       }
     }
-    if (msg.type==="attempt.assign" && msg.packet.childWriteLease && !this.isConnectionActive(workerId)) return false;
+    if (msg.type==="attempt.assign" && (msg.packet.childWriteLease || msg.packet.monetaryReservation) && !this.isConnectionActive(workerId)) return false;
     if (msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg)) {
       return this.withProtectedDispatchEgress([msg],workerId,current=>{
         if (!current.length) return false;
@@ -9885,6 +10061,7 @@ export class RouterService {
       });
       this.recordContinuationWorkerRecovery(task, att.attemptId, now);
     }
+    this.syncMonetaryReservationStatesTx(this.monetaryRootTaskId(att.taskId), now);
     this.insertNotificationTx(
       {
         idempotencyKey: `unknown:${att.attemptId}`,
@@ -11252,6 +11429,8 @@ export class RouterService {
     const lease = slot && this.childWriteResources(slot);
     if (lease && (!caps.supportsChildWriteLeases || !caps.supportsQuery ||
         !lease.resources.every(resource=>caps.resources.includes(resource)))) return false;
+    if (this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(task.taskId)) &&
+        (!caps.supportsMonetaryCaps || !caps.supportsQuery)) return false;
     if (requiredCaps.supportsAppendInput && !caps.supportsAppendInput)
       return false;
     if (requiredCaps.supportsQuery && !caps.supportsQuery) return false;
@@ -11597,6 +11776,9 @@ export class RouterService {
       },
       allowedActions: this.computeAllowedActions(task, latestAttempt),
       reworkBudget: this.describeReworkBudget(task),
+      ...(this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(task.taskId))
+        ? { monetaryBudget: this.buildMonetaryBudgetSummaryTx(this.monetaryRootTaskId(task.taskId), false) }
+        : {}),
       childPlan: this.childObserverPlan(task),
       latestResult: currentVerifiableAttempt
         ? {
@@ -11756,6 +11938,14 @@ export class RouterService {
       case "continuation_no_alternative": return { kind: "await_verified_progress", reason: "no_alternative" };
       case "continuation_deadline": return { kind: "review_goal", reason: "deadline" };
       case "continuation_budget_exhausted": return { kind: "review_goal", reason: "global_budget" };
+      case "monetary_budget_exhausted":
+      case "monetary_callback_not_supported":
+      case "monetary_authorization_revoked":
+      case "monetary_authorization_expired":
+      case "monetary_authorization_stale":
+      case "monetary_meter_missing":
+      case "monetary_conflict_unresolved":
+        return { kind: "review_goal", reason: "monetary_budget" };
       case "continuation_not_authorized": return { kind: "review_existing_permissions", reason: "permission" };
       case "continuation_result_unknown": return { kind: "inspect_indeterminate_call", reason: "executor_outcome_unknown", triggerId: callId };
       case "continuation_worker_outcome_unknown": {
@@ -11773,6 +11963,8 @@ export class RouterService {
     if ((rework?.reworkBefore !== undefined && now >= Date.parse(rework.reworkBefore)) ||
         (slot && this.childStartWindowClosed(this.childPlanStartBefore(slot), now))) return "continuation_deadline";
     if (rework?.remaining === 0) return "continuation_budget_exhausted";
+    const monetaryBlocker = this.continuationMonetaryBlocker(task, now);
+    if (monetaryBlocker) return monetaryBlocker;
     const application = ownerCase && this.store.goalOwners?.getBinding(task.taskId)?.applyAdvice;
     const exactApproval = application && (slot ? application.useChildApprovalGate && slot.approvalKey : application.approvalKey);
     if (application && (!exactApproval || !safeParseJson<string[]>(task.approvedKeysJson, []).includes(exactApproval) ||
@@ -11784,7 +11976,10 @@ export class RouterService {
     const reviewBlockers = ownerChild ? [
       ...this.childBlockers(task, slot),
       ...this.childReviewPermissionBlockers(task, this.store.getTask(slot.parentTaskId)!),
-      ...this.childPlanNewDispatchBlockers(slot).filter((reason) => reason !== "plan_concurrency_limit" && !reason.startsWith("write_resource_conflict:")),
+      ...this.childPlanNewDispatchBlockers(slot).filter((reason) =>
+        reason !== "plan_concurrency_limit" &&
+        reason !== "monetary_budget_exhausted" &&
+        !reason.startsWith("write_resource_conflict:")),
     ] : reviewSource === null ? [] : this.childReviewReworkBlockers(task, reviewSource);
     if (reviewBlockers.includes("start_budget_exhausted")) return "continuation_budget_exhausted";
     if (context.task.pendingApproval || context.task.revokedActions.some((a) => a === "dispatch_phase" || a === "rework") ||
@@ -11885,10 +12080,17 @@ export class RouterService {
           snapshot.snapshotSha256 !== sourceTrigger.snapshotSha256) {
         return reject("stale_continuation_source");
       }
-      const deadline = Math.min(Date.parse(policy.decideBefore), goalCase ? Date.parse(goalCase.owner.reviewBefore) : Infinity);
-      if (now >= deadline) return reject("continuation_deadline");
+      const monetaryAuth = this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
+      const deadline = Math.min(
+        Date.parse(policy.decideBefore),
+        goalCase ? Date.parse(goalCase.owner.reviewBefore) : Infinity,
+        monetaryAuth ? Date.parse(monetaryAuth.expiresAt) : Infinity,
+      );
+      if (now >= deadline) return reject(monetaryAuth && now >= Date.parse(monetaryAuth.expiresAt) ? "monetary_authorization_expired" : "continuation_deadline");
       if (call?.state === "returned") return { call, cached: true as const };
       if (!executor) return reject("continuation_executor_missing");
+      const preparedExecPrincipal = monetaryAuth ? this.plugins.getTrustedOwnerPrincipal(executor) : undefined;
+      if (monetaryAuth && !preparedExecPrincipal) return reject("monetary_role_separation_violated");
       const freshContext = this.buildDecisionPolicyContext(trigger, task);
       const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now, goalCase !== undefined);
       if (globalBlocker) return reject(globalBlocker);
@@ -11904,6 +12106,11 @@ export class RouterService {
         policy.strategy, store.getContinuationProgress(task.taskId), result.verification?.continuationProgress,
       );
       if (strategy?.blocked) return reject(strategy.blocked);
+      const monetaryRes = this.reserveMonetaryContinuationCallTx(
+        rootTaskId, task.taskId, "continuation_call", trigger.triggerId, snapshot.inputVersion, this.nowIso(),
+      );
+      if (monetaryRes.blocked) return reject(monetaryRes.blocked);
+      const continuationMonetaryView = monetaryRes.view;
       const request: ContinuationExecutorInput = Object.freeze({
         requestId: trigger.triggerId, taskId: task.taskId, inputVersion: task.inputVersion,
         title: task.title, goal: task.goal, phase: task.phase,
@@ -11915,6 +12122,7 @@ export class RouterService {
           ...(freshContext.allowedActions.includes("noop") ? ["noop" as const] : []), "rework" as const,
         ]),
         ...(strategy?.view ? { strategy: strategy.view } : {}),
+        ...(continuationMonetaryView ? { monetaryBudget: continuationMonetaryView } : {}),
         ...(goalCase ? { goalReview: Object.freeze({
           caseId: goalCase.triggerId, verifierPrincipalId: goalCase.verifier.principalId,
           evidenceSha256: goalCase.evidenceSha256, reviewBefore: goalCase.owner.reviewBefore,
@@ -11928,19 +12136,74 @@ export class RouterService {
         expiresAtMs: Math.min(deadline, now + this.decisionTimeoutMs),
       };
       store.reserveContinuationCall(reserved);
-      return { call: reserved, request, invoke: executor.decide.bind(executor),
-        timeoutMs: reserved.expiresAtMs - now, cached: false as const };
+      return {
+        call: reserved,
+        request,
+        invoke: executor.decide.bind(executor),
+        timeoutMs: reserved.expiresAtMs - now,
+        monetaryReservation: monetaryRes.record,
+        expectedExecutorPrincipalId: preparedExecPrincipal?.principalId,
+        expectedExecutorRevision: preparedExecPrincipal?.revision,
+        cached: false as const,
+      };
     });
     if (!prepared) return null;
     if (prepared.cached) return { proposal: JSON.parse(prepared.call.proposalJson!), call: prepared.call };
+
+    // Revalidate current envelope, deadline, and exact still-reserved call/monetary binding
+    // immediately before invoking the callback (no await between this check and invocation).
+    const entryCheck = store.transaction(() => {
+      if (!this.isContinuationTriggerPending(trigger.triggerId)) return { proceed: false as const };
+      if (store.getContinuationCall(trigger.triggerId)?.state !== "reserved") return { proceed: false as const };
+      const nowMs = this.continuationNow(rootTaskId);
+      const mRes = prepared.monetaryReservation;
+      if (mRes && this.store.monetaryBudget) {
+        const mStore = this.store.monetaryBudget;
+        const freshRes = mStore.getReservation(mRes.reservationId);
+        const freshAuth = mStore.getLatestAuthorization(rootTaskId);
+        const effectiveNow = Math.max(nowMs, this.monetaryNow(rootTaskId, true));
+        const blockers = freshAuth ? this.monetaryEnvelopeBlockers(rootTaskId, freshAuth, effectiveNow) : ["monetary_authorization_stale"];
+        const liveExec = this.plugins.getContinuationExecutor(policy.executor);
+        const liveExecPrincipal = liveExec ? this.plugins.getTrustedOwnerPrincipal(liveExec) : undefined;
+        const execDrift =
+          liveExec !== executor ||
+          !liveExecPrincipal ||
+          (prepared.expectedExecutorPrincipalId !== undefined &&
+            (liveExecPrincipal.principalId !== prepared.expectedExecutorPrincipalId ||
+              liveExecPrincipal.revision !== prepared.expectedExecutorRevision));
+        const invalidReason =
+          !freshRes || freshRes.status !== "reserved" || freshRes.operationId !== trigger.triggerId ||
+          !freshAuth || freshAuth.version !== mRes.authorizationVersion || freshAuth.authorizationId !== mRes.authorizationId
+            ? "monetary_authorization_stale"
+            : execDrift
+              ? "monetary_role_separation_violated"
+              : effectiveNow >= Date.parse(freshAuth.expiresAt)
+                ? "monetary_authorization_expired"
+                : blockers[0];
+        if (invalidReason) {
+          store.markContinuationRejected(trigger.triggerId);
+          mStore.markReservationReconcilePending(mRes.reservationId, invalidReason, this.nowIso());
+          this.finishContinuationTrigger(trigger, inputTask, policy, invalidReason);
+          return { proceed: false as const };
+        }
+      }
+      if (nowMs >= prepared.call.expiresAtMs) {
+        store.markContinuationRejected(trigger.triggerId);
+        if (mRes) this.store.monetaryBudget?.markReservationReconcilePending(mRes.reservationId, "continuation_deadline", this.nowIso());
+        this.finishContinuationTrigger(trigger, inputTask, policy, "continuation_deadline");
+        return { proceed: false as const };
+      }
+      return { proceed: true as const, remainingMs: Math.max(1, prepared.call.expiresAtMs - nowMs) };
+    });
+    if (!entryCheck.proceed) return null;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let raw: unknown;
     try {
       raw = await Promise.race([
-        Promise.resolve().then(() => prepared.invoke(prepared.request)),
+        Promise.resolve(prepared.invoke(prepared.request)),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), prepared.timeoutMs);
+          timer = setTimeout(() => reject(new Error("continuation invocation timed out")), entryCheck.remainingMs);
         }),
       ]);
     } catch {
@@ -11948,6 +12211,7 @@ export class RouterService {
         if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
         this.continuationNow(rootTaskId);
         store.markContinuationReconcilePending(trigger.triggerId);
+        this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
         this.finishContinuationTrigger(trigger, inputTask, policy, "continuation_result_unknown");
       });
       return null;
@@ -11963,10 +12227,12 @@ export class RouterService {
           (parsed.data.counterevidence && !goalCase?.owner.arbitration)) {
         const reason = now >= prepared.call.expiresAtMs ? "continuation_deadline" : "invalid_continuation_proposal";
         store.markContinuationRejected(trigger.triggerId);
+        this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
         this.finishContinuationTrigger(trigger, inputTask, policy, reason);
         return null;
       }
       if (!store.markContinuationReturned(trigger.triggerId, JSON.stringify(parsed.data))) return null;
+      this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
       return { proposal: parsed.data, call: prepared.call };
     });
   }
@@ -12166,6 +12432,10 @@ export class RouterService {
       if (strategy && !strategyUpdate) return reject(strategy.blocked ?? "continuation_strategy_not_allowed");
       let dispatch: { authority: string; before: number } | undefined;
       if (proposal.action === "rework") {
+        const strategySpendBlocker = this.strategyMonetaryBlockerTx(
+          current, proposal.strategyId ?? strategy?.view?.selected,
+        );
+        if (strategySpendBlocker) return reject(strategySpendBlocker);
         const affinity = this.taskReworkPolicy(current.taskId).affinity;
         const prior = affinity === "same_worker" ? this.resolveTrustedPriorAttemptForReworkTx(
           current, this.store.listAttemptsByTask(current.taskId), goalCase.attemptId) : undefined;
@@ -12394,6 +12664,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_parent_local_decision");
       if (store.countContinuationCalls(config!.rootTaskId) >= config!.policy.maxCalls) return current.fail("parent_local_budget_exhausted");
+      if (this.hasMonetaryBudget(config!.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: job.parentTaskId, rootTaskId: config!.rootTaskId,
@@ -12425,6 +12696,7 @@ export class RouterService {
         store.transaction(() => {
           if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
           store.markContinuationReconcilePending(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config!.rootTaskId, this.nowIso());
           this.finishGoalParentDecisionTx(trigger, job, "parent_local_result_unknown");
         });
         return;
@@ -12440,10 +12712,13 @@ export class RouterService {
         const result = GoalParentLocalDecisionSchema.safeParse(raw);
         if (!result.success) {
           store.markContinuationRejected(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config!.rootTaskId, this.nowIso());
           current.fail("invalid_parent_local_decision");
           return false;
         }
-        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        const ok = store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        if (ok) this.syncMonetaryReservationStatesTx(config!.rootTaskId, this.nowIso());
+        return ok;
       });
       if (!accepted) return;
     }
@@ -12655,6 +12930,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_parent_native_verdict");
       if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) return current.fail("parent_native_budget_exhausted");
+      if (this.hasMonetaryBudget(config.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: record.sourceParentTaskId, rootTaskId: config.rootTaskId,
@@ -12682,6 +12958,7 @@ export class RouterService {
         store.transaction(() => {
           if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
           store.markContinuationReconcilePending(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
           this.finishParentNativeTx(trigger, record, "parent_native_result_unknown");
         });
         return;
@@ -12692,10 +12969,13 @@ export class RouterService {
         const result = GoalParentNativeVerdictSchema.safeParse(raw);
         if (!result.success) {
           store.markContinuationRejected(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
           current.fail("invalid_parent_native_verdict");
           return false;
         }
-        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        const ok = store.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        if (ok) this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
+        return ok;
       });
       if (!accepted) return;
     }
@@ -12858,6 +13138,7 @@ export class RouterService {
       if (current.call?.state === "returned") return { cached: true as const };
       if (current.call?.state === "rejected") return current.fail("invalid_root_native_decision");
       if (calls.countContinuationCalls(job.rootTaskId) >= config.policy.maxCalls) return current.fail("root_native_budget_exhausted");
+      if (this.hasMonetaryBudget(job.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       calls.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: job.rootTaskId, rootTaskId: job.rootTaskId, inputVersion: job.rootInputVersion,
@@ -12884,6 +13165,7 @@ export class RouterService {
         calls.transaction(() => {
           if (!this.isContinuationTriggerPending(trigger.triggerId)) return;
           calls.markContinuationReconcilePending(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(job.rootTaskId, this.nowIso());
           this.finishRootNativeDecisionTx(trigger, job, "root_native_result_unknown");
         });
         return;
@@ -12894,10 +13176,13 @@ export class RouterService {
         const result = GoalParentLocalDecisionSchema.safeParse(raw);
         if (!result.success) {
           calls.markContinuationRejected(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(job.rootTaskId, this.nowIso());
           current.fail("invalid_root_native_decision");
           return false;
         }
-        return calls.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        const ok = calls.markContinuationReturned(trigger.triggerId, JSON.stringify(result.data));
+        if (ok) this.syncMonetaryReservationStatesTx(job.rootTaskId, this.nowIso());
+        return ok;
       });
       if (!accepted) return;
     }
@@ -12981,6 +13266,7 @@ export class RouterService {
       if (store.countContinuationCalls(config.rootTaskId) >= config.policy.maxCalls) {
         return current.fail("continuation_budget_exhausted");
       }
+      if (this.hasMonetaryBudget(config.rootTaskId)) return current.fail("monetary_callback_not_supported");
       const expiresAtMs = Math.min(current.deadline, current.now + this.decisionTimeoutMs);
       store.reserveContinuationCall({
         triggerId: trigger.triggerId, taskId: goalCase.taskId, rootTaskId: config.rootTaskId,
@@ -13016,6 +13302,7 @@ export class RouterService {
           const task = this.store.getTask(trigger.taskId);
           if (!task || !this.isContinuationTriggerPending(trigger.triggerId)) return;
           store.markContinuationReconcilePending(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
           this.finishContinuationTrigger(trigger, task, auditPolicy, "continuation_result_unknown");
         });
         return;
@@ -13034,10 +13321,13 @@ export class RouterService {
         const outcome = GoalArbitrationVerdictSchema.safeParse(raw);
         if (!outcome.success) {
           store.markContinuationRejected(trigger.triggerId);
+          this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
           current.fail("invalid_goal_arbitration_verdict");
           return false;
         }
-        return store.markContinuationReturned(trigger.triggerId, JSON.stringify(outcome.data));
+        const ok = store.markContinuationReturned(trigger.triggerId, JSON.stringify(outcome.data));
+        if (ok) this.syncMonetaryReservationStatesTx(config.rootTaskId, this.nowIso());
+        return ok;
       });
       if (!accepted) return;
     }
@@ -13360,6 +13650,13 @@ export class RouterService {
             return { outcome: "done" as const, needSchedule: false };
           }
           strategyUpdate = updated;
+          if (continuationProposal.data.action === "rework") {
+            const spendBlocker = this.strategyMonetaryBlockerTx(freshTask, updated.selected);
+            if (spendBlocker) {
+              this.finishContinuationTrigger(trigger, freshTask, config.policy, spendBlocker);
+              return { outcome: "done" as const, needSchedule: false };
+            }
+          }
         } else if (continuationProposal.data.action === "rework" && continuationProposal.data.strategyId !== undefined) {
           this.finishContinuationTrigger(trigger, freshTask, config.policy, "continuation_strategy_not_enabled");
           return { outcome: "done" as const, needSchedule: false };
@@ -13894,7 +14191,1626 @@ export class RouterService {
       this.schedulePendingTasks();
     }
   }
+
+  // ── Shared Monetary Budget & Metered Settlement (Opt-In) ──────────────────
+
+  private monetaryRootTaskId(taskId: string): string {
+    return this.childSlotChain(taskId).at(-1)?.parentTaskId ?? taskId;
+  }
+
+  private hasMonetaryBudget(rootTaskId: string): boolean {
+    return !!this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
+  }
+
+  private resolveTrustedContinuationExecutorPrincipal(executorName: string): TrustedGoalPrincipal | undefined {
+    const exec = this.plugins.getContinuationExecutor(executorName);
+    return exec ? this.plugins.getTrustedOwnerPrincipal(exec) : undefined;
+  }
+
+  private assertMonetaryBudgetOperator(
+    actorId: string,
+    rootTaskId?: string,
+    pinnedAuth?: MonetaryAuthorizationRecord,
+  ): void {
+    if (!this.store.monetaryBudget || !this.monetaryBudgetOperator || actorId !== this.monetaryBudgetOperator) {
+      throw new RouterAuthError("monetary budget operator unavailable");
+    }
+    if (pinnedAuth && actorId === pinnedAuth.meteringPrincipalId) {
+      throw new RouterAuthError("monetary budget operator must be distinct from pinned monetary metering principal");
+    }
+    if (!rootTaskId) return;
+    const auth = this.store.monetaryBudget.getLatestAuthorization(rootTaskId);
+    if (auth && actorId === auth.meteringPrincipalId) {
+      throw new RouterAuthError("monetary budget operator must be distinct from monetary metering principal");
+    }
+    const rootTask = this.store.getTask(rootTaskId);
+    const plugin = rootTask ? this.plugins.getWorkPlugin(rootTask.pluginName) : undefined;
+    const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    const contConfig = this.continuationConfig(rootTaskId);
+    const contExecPrincipal = contConfig
+      ? this.resolveTrustedContinuationExecutorPrincipal(contConfig.policy.executor)
+      : undefined;
+    const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
+    const distinctPrincipals = [
+      verifierPrincipal?.principalId,
+      contExecPrincipal?.principalId,
+      ownerBinding?.principalId,
+      ownerBinding?.arbitration?.principalId,
+      ownerBinding?.parentDecision?.principalId,
+      ownerBinding?.rootDecisionNotice?.principalId,
+      ownerBinding?.parentNativeReview?.principalId,
+    ].filter((id): id is string => typeof id === "string");
+    if (distinctPrincipals.includes(actorId)) {
+      throw new RouterAuthError("monetary budget operator must be distinct from verifier, continuation executor, and goal-owner principals");
+    }
+  }
+
+  private monetaryRoleSeparationViolation(
+    rootTaskId: string,
+    auth: Pick<MonetaryAuthorizationRecord, "principalId" | "meteringPrincipalId">,
+  ): string | null {
+    if (this.allowedWorkers.has(auth.principalId)) {
+      return "monetary budget principal cannot be an allowed worker";
+    }
+    if (this.allowedWorkers.has(auth.meteringPrincipalId)) {
+      return "monetary metering principal cannot be an allowed worker";
+    }
+    if (this.monetaryBudgetOperator && auth.meteringPrincipalId === this.monetaryBudgetOperator) {
+      return "monetary metering principal must be distinct from monetary budget operator";
+    }
+    const rootTask = this.store.getTask(rootTaskId);
+    const plugin = rootTask ? this.plugins.getWorkPlugin(rootTask.pluginName) : undefined;
+    const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    if (!rootTask || !plugin || !verifierPrincipal) {
+      return "trusted verifier principal unavailable for monetary role separation check";
+    }
+    const contConfig = this.continuationConfig(rootTaskId);
+    if (contConfig) {
+      const execPrincipal = this.resolveTrustedContinuationExecutorPrincipal(contConfig.policy.executor);
+      if (!execPrincipal) {
+        return "trusted continuation executor principal unavailable for monetary role separation check";
+      }
+      if (this.allowedWorkers.has(execPrincipal.principalId)) {
+        return "continuation executor principal cannot be an allowed worker";
+      }
+      if (execPrincipal.principalId === auth.meteringPrincipalId) {
+        return "monetary metering principal must be distinct from continuation executor principal";
+      }
+      if (this.monetaryBudgetOperator && execPrincipal.principalId === this.monetaryBudgetOperator) {
+        return "monetary budget operator must be distinct from continuation executor principal";
+      }
+    }
+    const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
+    const distinctPrincipals = [
+      verifierPrincipal.principalId,
+      ownerBinding?.principalId,
+      ownerBinding?.arbitration?.principalId,
+      ownerBinding?.parentDecision?.principalId,
+      ownerBinding?.rootDecisionNotice?.principalId,
+      ownerBinding?.parentNativeReview?.principalId,
+    ].filter((id): id is string => typeof id === "string");
+    if (distinctPrincipals.includes(auth.meteringPrincipalId)) {
+      return "monetary metering principal must be distinct from verifier and goal-owner principals";
+    }
+    if (this.monetaryBudgetOperator && distinctPrincipals.includes(this.monetaryBudgetOperator)) {
+      return "monetary budget operator must be distinct from verifier and goal-owner principals";
+    }
+    return null;
+  }
+
+  private assertDistinctMonetaryMeterPrincipal(
+    rootTaskId: string,
+    pluginName: string,
+    meterPrincipalId: string,
+    ErrorCtor: new (msg: string) => Error = Error,
+    continuationExecutorName?: string,
+  ): void {
+    if (this.allowedWorkers.has(meterPrincipalId)) {
+      throw new ErrorCtor("monetary metering principal cannot be an allowed worker");
+    }
+    if (this.monetaryBudgetOperator && meterPrincipalId === this.monetaryBudgetOperator) {
+      throw new ErrorCtor("monetary metering principal must be distinct from monetary budget operator");
+    }
+    const plugin = this.plugins.getWorkPlugin(pluginName);
+    const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    if (!plugin || !verifierPrincipal) {
+      throw new ErrorCtor("trusted verifier principal required for monetary role separation");
+    }
+    const execName = continuationExecutorName ?? this.continuationConfig(rootTaskId)?.policy.executor;
+    if (execName) {
+      const execPrincipal = this.resolveTrustedContinuationExecutorPrincipal(execName);
+      if (!execPrincipal) {
+        throw new ErrorCtor("trusted continuation executor principal required for monetary role separation");
+      }
+      if (this.allowedWorkers.has(execPrincipal.principalId)) {
+        throw new ErrorCtor("continuation executor principal cannot be an allowed worker");
+      }
+      if (execPrincipal.principalId === meterPrincipalId) {
+        throw new ErrorCtor("monetary metering principal must be distinct from continuation executor principal");
+      }
+      if (this.monetaryBudgetOperator && execPrincipal.principalId === this.monetaryBudgetOperator) {
+        throw new ErrorCtor("monetary budget operator must be distinct from continuation executor principal");
+      }
+    }
+    const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
+    const distinctPrincipals = [
+      verifierPrincipal.principalId,
+      ownerBinding?.principalId,
+      ownerBinding?.arbitration?.principalId,
+      ownerBinding?.parentDecision?.principalId,
+      ownerBinding?.rootDecisionNotice?.principalId,
+      ownerBinding?.parentNativeReview?.principalId,
+    ].filter((id): id is string => typeof id === "string");
+    if (distinctPrincipals.includes(meterPrincipalId)) {
+      throw new ErrorCtor("monetary metering principal must be distinct from verifier and goal-owner principals");
+    }
+    if (this.monetaryBudgetOperator && distinctPrincipals.includes(this.monetaryBudgetOperator)) {
+      throw new ErrorCtor("monetary budget operator must be distinct from verifier and goal-owner principals");
+    }
+  }
+
+  private monetaryNow(rootTaskId: string, observe = true): number {
+    const monoMs = this.continuationMonotonicNow();
+    const projected = this.continuationClockBase.wallMs + Math.max(0, monoMs - this.continuationClockBase.monoMs);
+    const wallMs = this.nowFn().getTime();
+    const store = this.store.monetaryBudget;
+    const savedMs = store ? store.getClock(rootTaskId) : 0;
+    const current = Math.max(projected, wallMs, savedMs);
+    if (current > projected) this.continuationClockBase = { wallMs: current, monoMs };
+    return store && observe ? store.observeClock(rootTaskId, current) : current;
+  }
+
+  private monetaryReservationPacket(attempt: AttemptRecord | undefined): TaskPacketMonetaryReservation | undefined {
+    return safeParseJson<TaskPacket | null>(attempt?.packetJson, null)?.monetaryReservation;
+  }
+
+  private monetaryEnvelopeBlockers(
+    rootTaskId: string,
+    auth: MonetaryAuthorizationRecord,
+    nowMs: number,
+  ): string[] {
+    const blockers: string[] = [];
+    const store = this.store.monetaryBudget;
+    if (!store) return ["monetary_store_unavailable"];
+    if (auth.status === "revoked") {
+      blockers.push("monetary_authorization_revoked");
+    } else if (auth.status === "superseded") {
+      blockers.push("monetary_authorization_stale");
+    }
+    const rootTask = this.store.getTask(rootTaskId);
+    if (!rootTask) {
+      blockers.push("monetary_authorization_stale");
+    } else {
+      const deliverable = safeParseJson(rootTask.deliverableSpecJson, {});
+      const scope = AuthScopeSchema.safeParse(safeParseJson(rootTask.authScopeJson, null));
+      if (
+        !scope.success ||
+        monetaryGoalDigest(rootTask.title, rootTask.goal, deliverable) !== auth.goalDigest ||
+        monetaryScopeDigest(scope.data) !== auth.scopeDigest
+      ) {
+        blockers.push("monetary_authorization_stale");
+      }
+    }
+    const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
+    if (
+      !meter ||
+      meter.principal.principalId !== auth.meteringPrincipalId ||
+      meter.principal.revision !== auth.meteringRevision
+    ) {
+      blockers.push("monetary_meter_missing");
+    }
+    if (this.monetaryRoleSeparationViolation(rootTaskId, auth)) {
+      blockers.push("monetary_role_separation_violated");
+    }
+    if (nowMs >= Date.parse(auth.expiresAt)) {
+      blockers.push("monetary_authorization_expired");
+    }
+    if (store.listConflicts(rootTaskId).some((c) => !c.resolved)) {
+      blockers.push("monetary_conflict_unresolved");
+    }
+    return blockers;
+  }
+
+  private monetaryUnblockedHeadroom(reservations: readonly MonetaryReservationRecord[], capAmount: number): number {
+    let actual = 0;
+    let outstanding = 0;
+    for (const r of reservations) {
+      if (r.status === "settled") actual += r.actualAmount ?? 0;
+      else if (r.status === "reserved" || r.status === "reconcile_pending") outstanding += r.reservedAmount;
+    }
+    return Math.max(0, capAmount - actual - outstanding);
+  }
+
+  private buildMonetaryBudgetSummaryTx(rootTaskId: string, observeClock = true): MonetaryBudgetSummary | undefined {
+    const store = this.store.monetaryBudget;
+    if (!store) return undefined;
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return undefined;
+    const nowMs = this.monetaryNow(rootTaskId, observeClock);
+    const blockers = this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs);
+    const reservations = store.listReservations(rootTaskId);
+    const conflicts = store.listConflicts(rootTaskId);
+    return computeMonetaryBudgetSummary(auth, reservations, conflicts, blockers, new Date(nowMs).toISOString());
+  }
+
+  describeTaskMonetaryBudget(taskId: string): { monetaryBudget?: MonetaryBudgetSummary } {
+    const store = this.store.monetaryBudget;
+    if (!store) return {};
+    const rootTaskId = this.monetaryRootTaskId(taskId);
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return {};
+    const summary = store.transaction(() => {
+      this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
+      return this.buildMonetaryBudgetSummaryTx(rootTaskId, true);
+    });
+    return summary ? { monetaryBudget: summary } : {};
+  }
+
+  private childMonetaryMaxSpend(slot: ChildSlotRecord): { costUnit: string; maxAmount: number } | undefined {
+    const plan = this.store.getChildPlan(slot.parentTaskId, slot.parentInputVersion);
+    return safeParseJson<NormalizedChildTaskSpec[]>(plan?.specJson, [])
+      .find((child) => child.key === slot.childKey)?.monetaryMaxSpend;
+  }
+
+  private requiredAttemptMonetarySpend(
+    task: TaskRecord,
+    auth: MonetaryAuthorizationRecord,
+    strategyOverride?: string,
+  ): { costUnit: string; maxAmount: number } | undefined {
+    const slot = this.store.getChildSlot(task.taskId);
+    if (slot) {
+      const childMax = this.childMonetaryMaxSpend(slot);
+      if (childMax) return childMax;
+    }
+    const strategyMax = parseStrategyMaxSpend(auth.strategyMaxSpendJson);
+    const strategyId = strategyOverride ?? this.store.continuation?.getContinuationProgress(task.taskId)?.selected ??
+      this.continuationConfig(task.taskId)?.policy.strategy?.initial;
+    if (strategyMax && strategyId && strategyMax[strategyId] !== undefined) {
+      return { costUnit: auth.costUnit, maxAmount: strategyMax[strategyId] };
+    }
+    if (auth.defaultAttemptMaxSpend !== null) {
+      return { costUnit: auth.costUnit, maxAmount: auth.defaultAttemptMaxSpend };
+    }
+    return undefined;
+  }
+
+  private strategyMonetaryBlockerTx(task: TaskRecord, strategyId?: string): string | undefined {
+    const store = this.store.monetaryBudget;
+    if (!store) return undefined;
+    const rootTaskId = this.monetaryRootTaskId(task.taskId);
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return undefined;
+    const nowMs = this.monetaryNow(rootTaskId, true);
+    const blockers = this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs);
+    if (blockers.length > 0) return blockers[0];
+    const req = this.requiredAttemptMonetarySpend(task, auth, strategyId);
+    if (!req) return "monetary_max_spend_required";
+    if (req.costUnit !== auth.costUnit) return "monetary_currency_mismatch";
+    const headroom = this.monetaryUnblockedHeadroom(store.listReservations(rootTaskId), auth.capAmount);
+    return headroom >= req.maxAmount ? undefined : "monetary_budget_exhausted";
+  }
+
+  private continuationMonetaryBlocker(task: TaskRecord, nowMs: number): string | undefined {
+    const store = this.store.monetaryBudget;
+    if (!store) return undefined;
+    const rootTaskId = this.monetaryRootTaskId(task.taskId);
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return undefined;
+    const effectiveNow = Math.max(nowMs, this.monetaryNow(rootTaskId, true));
+    const blockers = this.monetaryEnvelopeBlockers(rootTaskId, auth, effectiveNow);
+    if (blockers.length > 0) return blockers[0];
+    if (auth.continuationCallMaxSpend === null) return "monetary_budget_exhausted";
+    const headroom = this.monetaryUnblockedHeadroom(store.listReservations(rootTaskId), auth.capAmount);
+    return headroom >= auth.continuationCallMaxSpend ? undefined : "monetary_budget_exhausted";
+  }
+
+  private reserveMonetaryContinuationCallTx(
+    rootTaskId: string,
+    taskId: string,
+    operationKind: MonetaryOperationKind,
+    triggerId: string,
+    inputVersion: number,
+    now: string,
+  ): { blocked?: string; view?: ContinuationMonetaryBudgetView; record?: MonetaryReservationRecord } {
+    const store = this.store.monetaryBudget;
+    if (!store) return {};
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return {};
+    const nowMs = this.monetaryNow(rootTaskId, true);
+    const blockers = this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs);
+    if (blockers.length > 0) return { blocked: blockers[0] };
+    if (auth.continuationCallMaxSpend === null) return { blocked: "monetary_budget_exhausted" };
+    const existing = store.getReservationByOperation(rootTaskId, operationKind, triggerId);
+    if (existing) return { blocked: "monetary_reservation_exists" };
+    const reservations = store.listReservations(rootTaskId);
+    const headroom = this.monetaryUnblockedHeadroom(reservations, auth.capAmount);
+    if (headroom < auth.continuationCallMaxSpend) return { blocked: "monetary_budget_exhausted" };
+    const reservationId = newId("mres");
+    const record: MonetaryReservationRecord = {
+      reservationId,
+      rootTaskId,
+      taskId,
+      operationKind,
+      operationId: triggerId,
+      requestSha256: monetarySha256({ operationKind, operationId: triggerId, inputVersion, maxAmount: auth.continuationCallMaxSpend }),
+      inputVersion,
+      authorizationId: auth.authorizationId,
+      authorizationVersion: auth.version,
+      costUnit: auth.costUnit,
+      reservedAmount: auth.continuationCallMaxSpend,
+      status: "reserved",
+      exposed: true,
+      reservedAt: now,
+      expiresAt: auth.expiresAt,
+      actualAmount: null,
+      overrunAmount: null,
+      providerReceiptId: null,
+      receiptSha256: null,
+      meteredAt: null,
+      settledAt: null,
+      provisionalAmount: null,
+      provisionalReceiptId: null,
+      provisionalMeteredAt: null,
+      lateAfterExpiry: false,
+      lateAfterRevocation: false,
+      pendingReason: null,
+      updatedAt: now,
+    };
+    store.insertReservation(record);
+    const nextReservations = [...reservations, record];
+    const summary = computeMonetaryBudgetSummary(auth, nextReservations, store.listConflicts(rootTaskId), [], now);
+    const view: ContinuationMonetaryBudgetView = Object.freeze({
+      authorizationId: auth.authorizationId,
+      authorizationVersion: auth.version,
+      costUnit: auth.costUnit,
+      capAmount: auth.capAmount,
+      actualAmount: summary.actualAmount,
+      outstandingAmount: summary.outstandingAmount,
+      availableAmount: summary.availableAmount,
+      expiresAt: auth.expiresAt,
+      blockers: Object.freeze([...summary.blockers]),
+      ...(summary.defaultAttemptMaxSpend !== undefined ? { defaultAttemptMaxSpend: summary.defaultAttemptMaxSpend } : {}),
+      ...(summary.continuationCallMaxSpend !== undefined ? { continuationCallMaxSpend: summary.continuationCallMaxSpend } : {}),
+      ...(summary.strategyMaxSpend !== undefined ? { strategyMaxSpend: Object.freeze({ ...summary.strategyMaxSpend }) } : {}),
+      reservation: Object.freeze({
+        reservationId,
+        operationId: triggerId,
+        maxAmount: record.reservedAmount,
+      }),
+    });
+    return { view, record };
+  }
+
+  private prepareAttemptMonetaryReservationTx(
+    task: TaskRecord,
+    attemptId: string,
+    now: string,
+  ): { blocked?: boolean; packet?: TaskPacketMonetaryReservation; record?: MonetaryReservationRecord } {
+    const store = this.store.monetaryBudget;
+    if (!store) return {};
+    const rootTaskId = this.monetaryRootTaskId(task.taskId);
+    const auth = store.getLatestAuthorization(rootTaskId);
+    if (!auth) return {};
+    const nowMs = this.monetaryNow(rootTaskId, true);
+    if (this.monetaryEnvelopeBlockers(rootTaskId, auth, nowMs).length > 0) return { blocked: true };
+    const required = this.requiredAttemptMonetarySpend(task, auth);
+    if (!required || required.costUnit !== auth.costUnit) return { blocked: true };
+    const headroom = this.monetaryUnblockedHeadroom(store.listReservations(rootTaskId), auth.capAmount);
+    if (headroom < required.maxAmount) return { blocked: true };
+    const reservationId = newId("mres");
+    const record: MonetaryReservationRecord = {
+      reservationId,
+      rootTaskId,
+      taskId: task.taskId,
+      operationKind: "worker_attempt",
+      operationId: attemptId,
+      requestSha256: monetarySha256({
+        operationKind: "worker_attempt",
+        operationId: attemptId,
+        taskId: task.taskId,
+        inputVersion: task.inputVersion,
+        costUnit: required.costUnit,
+        maxAmount: required.maxAmount,
+      }),
+      inputVersion: task.inputVersion,
+      authorizationId: auth.authorizationId,
+      authorizationVersion: auth.version,
+      costUnit: auth.costUnit,
+      reservedAmount: required.maxAmount,
+      status: "reserved",
+      exposed: false,
+      reservedAt: now,
+      expiresAt: auth.expiresAt,
+      actualAmount: null,
+      overrunAmount: null,
+      providerReceiptId: null,
+      receiptSha256: null,
+      meteredAt: null,
+      settledAt: null,
+      provisionalAmount: null,
+      provisionalReceiptId: null,
+      provisionalMeteredAt: null,
+      lateAfterExpiry: false,
+      lateAfterRevocation: false,
+      pendingReason: null,
+      updatedAt: now,
+    };
+    const packet: TaskPacketMonetaryReservation = {
+      reservationId,
+      rootTaskId,
+      taskId: task.taskId,
+      operationId: attemptId,
+      inputVersion: task.inputVersion,
+      authorizationId: auth.authorizationId,
+      authorizationVersion: auth.version,
+      costUnit: auth.costUnit,
+      maxAmount: required.maxAmount,
+      expiresAt: auth.expiresAt,
+    };
+    return { packet, record };
+  }
+
+  private monetaryReservationDeliveryCurrent(
+    taskId: string,
+    attempt: AttemptRecord,
+    packet: TaskPacket,
+  ): boolean {
+    const store = this.store.monetaryBudget;
+    const pktRes = packet.monetaryReservation;
+    if (!store || !pktRes) return false;
+    const res = store.getReservation(pktRes.reservationId);
+    if (
+      !res ||
+      res.status !== "reserved" ||
+      res.operationKind !== "worker_attempt" ||
+      res.operationId !== attempt.attemptId ||
+      res.taskId !== taskId ||
+      res.inputVersion !== packet.inputVersion ||
+      res.costUnit !== pktRes.costUnit ||
+      res.reservedAmount !== pktRes.maxAmount ||
+      res.authorizationId !== pktRes.authorizationId ||
+      res.authorizationVersion !== pktRes.authorizationVersion
+    ) {
+      return false;
+    }
+    const auth = store.getLatestAuthorization(res.rootTaskId);
+    if (!auth || auth.version !== res.authorizationVersion || auth.authorizationId !== res.authorizationId) {
+      return false;
+    }
+    const nowMs = this.monetaryNow(res.rootTaskId, true);
+    return this.monetaryEnvelopeBlockers(res.rootTaskId, auth, nowMs).length === 0;
+  }
+
+  private syncMonetaryReservationStatesTx(rootTaskId?: string, now = this.nowIso()): void {
+    const store = this.store.monetaryBudget;
+    if (!store) return;
+    const roots = rootTaskId
+      ? [rootTaskId]
+      : [...new Set(this.store.listTasks().map((t) => this.monetaryRootTaskId(t.taskId)))];
+    for (const root of roots) {
+      const auth = store.getLatestAuthorization(root);
+      if (!auth) continue;
+      for (const res of store.listReservations(root)) {
+        if (res.status !== "reserved") continue;
+        if (res.operationKind === "worker_attempt") {
+          const att = this.store.getAttempt(res.operationId);
+          if (!att) continue;
+          if (att.status === "CANCELLED" && !res.exposed && this.store.getChildDispatchExposure(att.attemptId) === false) {
+            store.markReservationCancelledUnexposed(res.reservationId, att.error ?? "attempt_cancelled_unexposed", now);
+          } else if (
+            att.status === "COMPLETED" ||
+            att.status === "FAILED" ||
+            att.status === "CANCELLED" ||
+            att.status === "UNKNOWN" ||
+            att.status === "NEEDS_RECONCILE"
+          ) {
+            store.markReservationReconcilePending(res.reservationId, `attempt_${att.status.toLowerCase()}`, now);
+          }
+        } else if (res.operationKind === "continuation_call" && this.store.continuation) {
+          const call = this.store.continuation.getContinuationCall(res.operationId);
+          if (call && (call.state === "returned" || call.state === "rejected" || call.state === "reconcile_pending")) {
+            store.markReservationReconcilePending(res.reservationId, `continuation_${call.state}`, now);
+          }
+        }
+      }
+    }
+  }
+
+  private retireInvalidMonetaryReservationsTx(now: string): void {
+    const store = this.store.monetaryBudget;
+    if (!store) return;
+    for (const att of this.store.listAttemptsByStatuses(["DISPATCHING"])) {
+      const pktRes = this.monetaryReservationPacket(att);
+      if (!pktRes) continue;
+      if (this.store.getChildDispatchExposure(att.attemptId) !== false) continue;
+      const task = this.store.getTask(att.taskId);
+      if (!task || task.activeAttemptId !== att.attemptId) continue;
+      const res = store.getReservation(pktRes.reservationId);
+      const auth = res && store.getLatestAuthorization(res.rootTaskId);
+      const nowMs = res ? this.monetaryNow(res.rootTaskId, true) : this.nowFn().getTime();
+      const blockers = res && auth ? this.monetaryEnvelopeBlockers(res.rootTaskId, auth, nowMs) : ["monetary_authorization_stale"];
+      const invalid =
+        !res ||
+        !auth ||
+        res.status !== "reserved" ||
+        auth.version !== res.authorizationVersion ||
+        auth.authorizationId !== res.authorizationId ||
+        blockers.length > 0;
+      if (!invalid) continue;
+      const reason = blockers[0] ?? "monetary_authorization_stale";
+      store.markReservationCancelledUnexposed(res?.reservationId ?? pktRes.reservationId, reason, now);
+      this.store.updateAttempt(att.attemptId, { status: "CANCELLED", error: reason, updatedAt: now });
+      for (const message of this.store.listPendingOutboundMessages(att.workerId)) {
+        if (message.msgType === "attempt.assign" && message.attemptId === att.attemptId) {
+          this.store.updateMessageDelivery(message.messageId, "rejected", reason, now);
+        }
+      }
+      this.store.updateTask(task.taskId, { status: "OPEN", activeAttemptId: null, updatedAt: now });
+    }
+  }
+
+  private requireMonetaryBudgetStore() {
+    if (!this.store.monetaryBudget) {
+      throw new RouterConflictError("monetary budget store unavailable");
+    }
+    return this.store.monetaryBudget;
+  }
+
+  getMonetaryBudgetDetails(rootTaskId: string) {
+    const store = this.requireMonetaryBudgetStore();
+    return store.transaction(() => {
+      this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
+      const auth = store.getLatestAuthorization(rootTaskId);
+      if (!auth) throw new RouterNotFoundError(`monetary budget not found for task '${rootTaskId}'`);
+      const summary = this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!;
+      return {
+        summary,
+        authorizations: store.listAuthorizations(rootTaskId).map(toMonetaryAuthorizationView),
+        reservations: store.listReservations(rootTaskId).map(toMonetaryReservationReceipt),
+        conflicts: store.listConflicts(rootTaskId).map(toMonetaryConflictSummary),
+      };
+    });
+  }
+
+  getMonetaryReservationOutcome(rootTaskId: string, reservationId: string) {
+    const store = this.requireMonetaryBudgetStore();
+    return store.transaction(() => {
+      this.syncMonetaryReservationStatesTx(rootTaskId, this.nowIso());
+      const res = store.getReservation(reservationId);
+      if (!res || res.rootTaskId !== rootTaskId) {
+        throw new RouterNotFoundError(`monetary reservation '${reservationId}' not found`);
+      }
+      return {
+        reservation: toMonetaryReservationReceipt(res),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true),
+      };
+    });
+  }
+
+  reviseMonetaryAuthorization(
+    rootTaskId: string,
+    rawReq: MonetaryAuthorizationReviseRequest,
+    actorId: string,
+  ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
+    const req = MonetaryAuthorizationReviseRequestSchema.parse(rawReq);
+    const store = this.requireMonetaryBudgetStore();
+    const requestSha256 = monetarySha256(req);
+    const now = this.nowIso();
+
+    const result = store.transaction(() => {
+      const priorIdem = store.getAuthorizationByIdempotencyKey(rootTaskId, req.idempotencyKey);
+      if (priorIdem) {
+        if (priorIdem.requestSha256 !== requestSha256) {
+          throw new RouterConflictError("monetary authorization idempotencyKey reused with different request");
+        }
+        return {
+          idempotent: true,
+          authorization: toMonetaryAuthorizationView(priorIdem),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        };
+      }
+      const rootTask = this.store.getTask(rootTaskId);
+      if (!rootTask) throw new RouterNotFoundError(`task '${rootTaskId}' not found`);
+      if (rootTask.status === "COMPLETED" || rootTask.status === "CANCELLED") {
+        throw new RouterConflictError(`cannot revise monetary authorization for terminal task '${rootTaskId}'`);
+      }
+      const latest = store.getLatestAuthorization(rootTaskId);
+      if (!latest) throw new RouterNotFoundError(`monetary budget not found for task '${rootTaskId}'`);
+      if (latest.version !== req.expectedVersion) {
+        throw new RouterConflictError(
+          `monetary authorization version conflict: expected ${req.expectedVersion}, current ${latest.version}`,
+        );
+      }
+      if (latest.status === "revoked") {
+        throw new RouterConflictError("cannot revise a revoked monetary authorization");
+      }
+      if (req.costUnit !== latest.costUnit) {
+        throw new RouterConflictError("monetary_currency_mismatch: cannot change costUnit across revisions");
+      }
+      if (this.allowedWorkers.has(req.principalId)) {
+        throw new RouterConflictError("monetary budget principal cannot be an allowed worker");
+      }
+      const meter = this.plugins.getTrustedMonetaryMeteringAdapter(req.meteringAdapter);
+      if (!meter || meter.principal.principalId !== req.meteringPrincipalId) {
+        throw new RouterConflictError("monetary_meter_missing: trusted metering adapter unavailable");
+      }
+      this.assertDistinctMonetaryMeterPrincipal(
+        rootTaskId,
+        rootTask.pluginName,
+        meter.principal.principalId,
+        RouterConflictError,
+      );
+      if (this.continuationConfig(rootTaskId) && req.continuationCallMaxSpend === undefined) {
+        throw new RouterConflictError("monetary budget requires continuationCallMaxSpend when continuation is enabled");
+      }
+      if (req.strategyMaxSpend !== undefined) {
+        const allowedStrategies = this.continuationConfig(rootTaskId)?.policy.strategy?.allowed;
+        if (!allowedStrategies) {
+          throw new RouterConflictError("strategyMaxSpend requires continuation.strategy to be configured");
+        }
+        for (const strategyId of Object.keys(req.strategyMaxSpend)) {
+          if (!allowedStrategies.includes(strategyId)) {
+            throw new RouterConflictError(`strategyMaxSpend references unknown strategy '${strategyId}'`);
+          }
+        }
+      }
+      const deliverable = safeParseJson(rootTask.deliverableSpecJson, {});
+      const scope = AuthScopeSchema.parse(safeParseJson(rootTask.authScopeJson, null));
+      const goalDigest = monetaryGoalDigest(rootTask.title, rootTask.goal, deliverable);
+      const scopeDigest = monetaryScopeDigest(scope);
+      if (goalDigest !== latest.goalDigest || scopeDigest !== latest.scopeDigest) {
+        throw new RouterConflictError("monetary_authorization_stale: frozen goal or scope has drifted");
+      }
+
+      store.markAuthorizationSuperseded(rootTaskId, latest.version);
+      const next: MonetaryAuthorizationRecord = {
+        rootTaskId,
+        version: latest.version + 1,
+        authorizationId: req.authorizationId,
+        idempotencyKey: req.idempotencyKey,
+        requestSha256,
+        principalId: req.principalId,
+        costUnit: req.costUnit,
+        capAmount: req.capAmount,
+        expiresAt: req.expiresAt,
+        meteringAdapter: req.meteringAdapter,
+        meteringPrincipalId: req.meteringPrincipalId,
+        meteringRevision: meter.principal.revision,
+        defaultAttemptMaxSpend: req.defaultAttemptMaxSpend ?? null,
+        continuationCallMaxSpend: req.continuationCallMaxSpend ?? null,
+        strategyMaxSpendJson: req.strategyMaxSpend ? JSON.stringify(req.strategyMaxSpend) : null,
+        status: "active",
+        goalDigest,
+        scopeDigest,
+        issuedAt: now,
+        issuedBy: actorId,
+        reason: req.reason,
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        revokeDecisionRef: null,
+        revokeIdempotencyKey: null,
+        revokeRequestSha256: null,
+      };
+      store.insertAuthorization(next);
+      this.monetaryNow(rootTaskId, true);
+      return {
+        idempotent: false,
+        authorization: toMonetaryAuthorizationView(next),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+      };
+    });
+
+    if (!result.idempotent) {
+      this.schedulePendingTasks();
+    }
+    return result;
+  }
+
+  revokeMonetaryAuthorization(
+    rootTaskId: string,
+    rawReq: MonetaryAuthorizationRevokeRequest,
+    actorId: string,
+  ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
+    const req = MonetaryAuthorizationRevokeRequestSchema.parse(rawReq);
+    const store = this.requireMonetaryBudgetStore();
+    const requestSha256 = monetarySha256(req);
+    const now = this.nowIso();
+
+    return store.transaction(() => {
+      const priorRevoke = store.getRevocationByIdempotencyKey(rootTaskId, req.idempotencyKey);
+      if (priorRevoke) {
+        if (priorRevoke.revokeRequestSha256 !== requestSha256) {
+          throw new RouterConflictError("monetary revocation idempotencyKey reused with different request");
+        }
+        return {
+          idempotent: true,
+          authorization: toMonetaryAuthorizationView(priorRevoke),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        };
+      }
+      const latest = store.getLatestAuthorization(rootTaskId);
+      if (!latest) throw new RouterNotFoundError(`monetary budget not found for task '${rootTaskId}'`);
+      if (latest.version !== req.expectedVersion) {
+        throw new RouterConflictError(
+          `monetary authorization version conflict: expected ${req.expectedVersion}, current ${latest.version}`,
+        );
+      }
+      if (latest.status === "revoked") {
+        throw new RouterConflictError("monetary authorization already revoked");
+      }
+      store.revokeAuthorization(rootTaskId, latest.version, {
+        revokedAt: now,
+        revokedBy: actorId,
+        revokeReason: req.reason,
+        revokeDecisionRef: req.decisionRef,
+        revokeIdempotencyKey: req.idempotencyKey,
+        revokeRequestSha256: requestSha256,
+      });
+      this.retireInvalidMonetaryReservationsTx(now);
+      const updated = store.getAuthorizationVersion(rootTaskId, latest.version)!;
+      return {
+        idempotent: false,
+        authorization: toMonetaryAuthorizationView(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+      };
+    });
+  }
+
+  private finalizeMonetarySettlementTx(
+    rootTaskId: string,
+    reservationId: string,
+    verification: MonetaryUsageVerificationResult,
+    requestCostUnit: string | undefined,
+    now: string,
+  ): {
+    outcome: "settled" | "settled_overrun" | "duplicate" | "provisional" | "indeterminate" | "conflict";
+    reservation: ReturnType<typeof toMonetaryReservationReceipt>;
+    summary: MonetaryBudgetSummary;
+    conflict?: ReturnType<typeof toMonetaryConflictSummary>;
+    schedule: boolean;
+  } {
+    const store = this.requireMonetaryBudgetStore();
+    const res = store.getReservation(reservationId);
+    if (!res || res.rootTaskId !== rootTaskId) {
+      throw new RouterNotFoundError(`monetary reservation '${reservationId}' not found`);
+    }
+    const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+    if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+      throw new RouterConflictError("monetary_authorization_missing: pinned historical authorization unavailable");
+    }
+    const latestAuth = store.getLatestAuthorization(rootTaskId);
+    const nowMs = this.monetaryNow(rootTaskId, true);
+
+    const recordConflict = (
+      kind: MonetaryConflictRecord["kind"],
+      detail: string,
+      providerReceiptId: string | null,
+      receiptSha256: string | null,
+      incoming?: { actualAmount: number; costUnit: string; meteredAt: string },
+    ) => {
+      const existing = store.listConflicts(rootTaskId).find(
+        (c) =>
+          c.reservationId === res.reservationId &&
+          c.kind === kind &&
+          (receiptSha256 !== null ? c.receiptSha256 === receiptSha256 : c.receiptSha256 === null && c.detail === detail),
+      );
+      if (existing) {
+        return toMonetaryConflictSummary(existing);
+      }
+      const conflict: MonetaryConflictRecord = {
+        conflictId: newId("mconf"),
+        rootTaskId,
+        reservationId: res.reservationId,
+        kind,
+        providerReceiptId,
+        receiptSha256,
+        incomingAmount: incoming?.actualAmount ?? null,
+        incomingCostUnit: incoming?.costUnit ?? null,
+        incomingMeteredAt: incoming?.meteredAt ?? null,
+        detail,
+        recordedAt: now,
+        resolved: false,
+      };
+      store.insertConflict(conflict);
+      return toMonetaryConflictSummary(conflict);
+    };
+
+    if (verification.status === "indeterminate") {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, verification.reason ?? "indeterminate_usage", now);
+      }
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "indeterminate",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        schedule: false,
+      };
+    }
+
+    if (verification.status === "rejected") {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "receipt_rejected", now);
+      }
+      const conflict = recordConflict("conflicting_receipt", verification.reason, null, null);
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const receiptSha256 = monetarySha256({
+      providerReceiptId: verification.providerReceiptId,
+      costUnit: verification.costUnit,
+      actualAmount: verification.actualAmount,
+      meteredAt: verification.meteredAt,
+      final: verification.final,
+    });
+
+    const incomingEvidence = {
+      actualAmount: verification.actualAmount,
+      costUnit: verification.costUnit,
+      meteredAt: verification.meteredAt,
+    };
+
+    if ((requestCostUnit && requestCostUnit !== res.costUnit) || verification.costUnit !== res.costUnit) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "monetary_currency_mismatch", now);
+      }
+      const conflict = recordConflict(
+        "currency_mismatch",
+        `expected ${res.costUnit}, received ${verification.costUnit}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    if (res.operationKind === "worker_attempt" && !res.exposed) {
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        res.status === "cancelled_unexposed"
+          ? "usage receipt reported for unexposed cancelled reservation"
+          : "usage receipt reported for provably unexposed worker reservation",
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(res),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const knownById = store.getReceiptEvidence(res.reservationId, verification.providerReceiptId, verification.final);
+    if (knownById) {
+      if (knownById.receiptSha256 === receiptSha256) {
+        return {
+          outcome: verification.final || res.status === "settled" ? "duplicate" : "provisional",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          schedule: false,
+        };
+      }
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "conflicting_receipt_reuse", now);
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `conflicting receipt for providerReceiptId '${verification.providerReceiptId}' (previously verified=${knownById.actualAmount}, incoming=${verification.actualAmount})`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const otherEvidence = store.findReceiptEvidenceByProviderId(rootTaskId, verification.providerReceiptId);
+    if (otherEvidence && otherEvidence.reservationId !== res.reservationId) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "duplicate_provider_receipt", now);
+      }
+      const conflict = recordConflict(
+        "duplicate_receipt",
+        `providerReceiptId '${verification.providerReceiptId}' already recorded for reservation '${otherEvidence.reservationId}'`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    if (verification.final === false) {
+      if (res.status === "settled") {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          "provisional receipt received for already settled reservation",
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      if (
+        res.provisionalAmount !== null &&
+        res.provisionalAmount === verification.actualAmount &&
+        res.provisionalReceiptId === verification.providerReceiptId &&
+        res.provisionalMeteredAt === verification.meteredAt
+      ) {
+        return {
+          outcome: "provisional",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          schedule: false,
+        };
+      }
+      if (
+        res.provisionalReceiptId !== null &&
+        res.provisionalReceiptId === verification.providerReceiptId
+      ) {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `conflicting provisional receipt for providerReceiptId '${verification.providerReceiptId}'`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `provisional usage regression: incoming ${verification.actualAmount} is lower than previously verified ${res.provisionalAmount}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
+        }
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        const updated = store.getReservation(res.reservationId)!;
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(updated),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      const recorded = store.recordProvisionalUsage(res.reservationId, {
+        provisionalAmount: verification.actualAmount,
+        provisionalReceiptId: verification.providerReceiptId,
+        provisionalMeteredAt: verification.meteredAt,
+        updatedAt: now,
+      });
+      if (!recorded) {
+        const current = store.getReservation(res.reservationId) ?? res;
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `provisional usage regression: incoming ${verification.actualAmount} could not advance verified provisional ${current.provisionalAmount ?? "none"}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(current),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
+      store.insertReceiptEvidence({
+        reservationId: res.reservationId,
+        rootTaskId,
+        providerReceiptId: verification.providerReceiptId,
+        isFinal: false,
+        receiptSha256,
+        actualAmount: verification.actualAmount,
+        costUnit: verification.costUnit,
+        meteredAt: verification.meteredAt,
+        recordedAt: now,
+      });
+      let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
+      if (verification.actualAmount > res.reservedAmount) {
+        conflict = recordConflict(
+          "overrun",
+          `provisional overrun: reported ${verification.actualAmount} exceeded reservation ${res.reservedAmount}`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+      }
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "provisional",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        ...(conflict ? { conflict } : {}),
+        schedule: false,
+      };
+    }
+
+    if (res.status !== "settled") {
+      if (res.operationKind === "worker_attempt") {
+        const att = this.store.getAttempt(res.operationId);
+        if (!att || !FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES.has(att.status)) {
+          const conflict = recordConflict(
+            "conflicting_receipt",
+            `final receipt received while worker_attempt is in non-settleable state ${att?.status ?? "missing"}`,
+            verification.providerReceiptId,
+            receiptSha256,
+            incomingEvidence,
+          );
+          return {
+            outcome: "conflict",
+            reservation: toMonetaryReservationReceipt(res),
+            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+            conflict,
+            schedule: false,
+          };
+        }
+      } else if (res.operationKind === "continuation_call") {
+        const call = this.store.continuation?.getContinuationCall(res.operationId);
+        if (!call || !FINAL_SETTLEABLE_CONTINUATION_CALL_STATES.has(call.state)) {
+          const conflict = recordConflict(
+            "conflicting_receipt",
+            `final receipt received while continuation_call is in non-settleable state ${call?.state ?? "missing"}`,
+            verification.providerReceiptId,
+            receiptSha256,
+            incomingEvidence,
+          );
+          return {
+            outcome: "conflict",
+            reservation: toMonetaryReservationReceipt(res),
+            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+            conflict,
+            schedule: false,
+          };
+        }
+      }
+    }
+
+    if (res.status === "settled") {
+      if (res.receiptSha256 === receiptSha256 && res.providerReceiptId === verification.providerReceiptId) {
+        return {
+          outcome: "duplicate",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          schedule: false,
+        };
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `conflicting receipt for already settled reservation (original=${res.actualAmount}, incoming=${verification.actualAmount})`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(res),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const otherSettled = store.findSettledByProviderReceipt(rootTaskId, verification.providerReceiptId);
+    if (otherSettled && otherSettled.reservationId !== res.reservationId) {
+      store.markReservationReconcilePending(res.reservationId, "duplicate_provider_receipt", now);
+      const conflict = recordConflict(
+        "duplicate_receipt",
+        `providerReceiptId '${verification.providerReceiptId}' already settled reservation '${otherSettled.reservationId}'`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(
+          res.reservationId,
+          "conflicting_final_usage_below_provisional",
+          now,
+        );
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `final usage regression: final ${verification.actualAmount} is lower than previously verified provisional ${res.provisionalAmount}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const overrunAmount = Math.max(0, verification.actualAmount - res.reservedAmount);
+    const lateAfterExpiry = nowMs >= Date.parse(res.expiresAt);
+    const lateAfterRevocation = auth.status === "revoked" || latestAuth?.status === "revoked";
+
+    const settledOk = store.settleReservation(res.reservationId, {
+      actualAmount: verification.actualAmount,
+      overrunAmount,
+      providerReceiptId: verification.providerReceiptId,
+      receiptSha256,
+      meteredAt: verification.meteredAt,
+      settledAt: now,
+      lateAfterExpiry,
+      lateAfterRevocation,
+    });
+    if (!settledOk) {
+      const current = store.getReservation(res.reservationId) ?? res;
+      if (current.status === "reserved") {
+        store.markReservationReconcilePending(
+          current.reservationId,
+          "conflicting_final_usage_below_provisional",
+          now,
+        );
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `final usage regression: final ${verification.actualAmount} could not settle below verified provisional ${current.provisionalAmount ?? "none"}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId) ?? current;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+    store.insertReceiptEvidence({
+      reservationId: res.reservationId,
+      rootTaskId,
+      providerReceiptId: verification.providerReceiptId,
+      isFinal: true,
+      receiptSha256,
+      actualAmount: verification.actualAmount,
+      costUnit: verification.costUnit,
+      meteredAt: verification.meteredAt,
+      recordedAt: now,
+    });
+
+    let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
+    if (overrunAmount > 0) {
+      conflict = recordConflict(
+        "overrun",
+        `provider overrun: actual ${verification.actualAmount} exceeded reservation ${res.reservedAmount} by ${overrunAmount}`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+    }
+
+    const updated = store.getReservation(res.reservationId)!;
+    const summary = this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!;
+    return {
+      outcome: overrunAmount > 0 ? "settled_overrun" : "settled",
+      reservation: toMonetaryReservationReceipt(updated),
+      summary,
+      ...(conflict ? { conflict } : {}),
+      schedule: overrunAmount === 0 && summary.blockers.length === 0,
+    };
+  }
+
+  async settleMonetaryReservation(
+    rootTaskId: string,
+    rawReq: MonetarySettlementRequest,
+    actorId: string,
+  ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
+    const req = MonetarySettlementRequestSchema.parse(rawReq);
+    const store = this.requireMonetaryBudgetStore();
+    const now = this.nowIso();
+
+    const pre = store.transaction(() => {
+      const res = store.getReservation(req.reservationId);
+      if (!res || res.rootTaskId !== rootTaskId) {
+        throw new RouterNotFoundError(`monetary reservation '${req.reservationId}' not found`);
+      }
+      if (req.operationId !== undefined && req.operationId !== res.operationId) {
+        throw new RouterConflictError("monetary settlement operationId mismatch");
+      }
+      if (req.costUnit !== res.costUnit) {
+        throw new RouterConflictError("monetary_currency_mismatch");
+      }
+      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+      if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", now);
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, auth);
+      if (roleViolation) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", now);
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
+      const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
+      if (
+        !meter ||
+        meter.principal.principalId !== auth.meteringPrincipalId ||
+        meter.principal.revision !== auth.meteringRevision
+      ) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", now);
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter unavailable" as const };
+      }
+      const ctx: MonetaryUsageVerificationContext = Object.freeze({
+        rootTaskId: res.rootTaskId,
+        taskId: res.taskId,
+        reservationId: res.reservationId,
+        operationKind: res.operationKind,
+        operationId: res.operationId,
+        authorizationId: res.authorizationId,
+        authorizationVersion: res.authorizationVersion,
+        costUnit: res.costUnit,
+        reservedAmount: res.reservedAmount,
+        reservedAt: res.reservedAt,
+        expiresAt: res.expiresAt,
+      });
+      return { res, auth, meter, ctx };
+    });
+
+    if ("error" in pre) {
+      throw new RouterConflictError(pre.error!);
+    }
+
+    const controller = new AbortController();
+    const timeoutMs = Math.min(30_000, this.decisionTimeoutMs);
+    const startMono = performance.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let verification: MonetaryUsageVerificationResult;
+    try {
+      const raw = await Promise.race([
+        Promise.resolve().then(() =>
+          pre.meter.verify(
+            pre.ctx,
+            Object.freeze({
+              providerReceiptId: req.providerReceiptId,
+              costUnit: req.costUnit,
+              ...(req.reportedAmount !== undefined ? { reportedAmount: req.reportedAmount } : {}),
+              ...(req.receiptData !== undefined ? { receiptData: req.receiptData } : {}),
+            }),
+            controller.signal,
+          ),
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("monetary meter verification timed out"));
+          }, timeoutMs);
+        }),
+      ]);
+      if (controller.signal.aborted || performance.now() - startMono > timeoutMs) {
+        verification = { status: "indeterminate", reason: "meter_verification_timeout" };
+      } else {
+        const parsed = MonetaryUsageVerificationResultSchema.safeParse(raw);
+        if (!parsed.success) {
+          verification = { status: "indeterminate", reason: "invalid_meter_response" };
+        } else if (parsed.data.status === "verified" && parsed.data.providerReceiptId !== req.providerReceiptId) {
+          verification = { status: "indeterminate", reason: "meter_receipt_id_mismatch" };
+        } else {
+          verification = parsed.data;
+        }
+      }
+    } catch {
+      verification = { status: "indeterminate", reason: "meter_verification_unavailable" };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const outcome = store.transaction(() => {
+      const freshAuth = store.getAuthorizationVersion(rootTaskId, pre.res.authorizationVersion);
+      if (!freshAuth || freshAuth.authorizationId !== pre.res.authorizationId || freshAuth.costUnit !== pre.res.costUnit) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", this.nowIso());
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, freshAuth);
+      if (roleViolation) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", this.nowIso());
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
+      const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
+      if (
+        !currentMeter ||
+        currentMeter.principal.principalId !== pre.auth.meteringPrincipalId ||
+        currentMeter.principal.revision !== pre.auth.meteringRevision
+      ) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", this.nowIso());
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter changed during verification" as const };
+      }
+      return this.finalizeMonetarySettlementTx(
+        rootTaskId,
+        pre.res.reservationId,
+        verification,
+        req.costUnit,
+        this.nowIso(),
+      );
+    });
+
+    if ("error" in outcome) {
+      throw new RouterConflictError(outcome.error!);
+    }
+
+    if (outcome.schedule) {
+      this.schedulePendingTasks();
+    }
+    const { schedule: _, ...publicOutcome } = outcome;
+    return publicOutcome;
+  }
+
+  async reconcileMonetaryReservation(
+    rootTaskId: string,
+    reservationId: string,
+    actorId: string,
+  ) {
+    this.assertMonetaryBudgetOperator(actorId, rootTaskId);
+    const store = this.requireMonetaryBudgetStore();
+    const now = this.nowIso();
+
+    const pre = store.transaction(() => {
+      const res = store.getReservation(reservationId);
+      if (!res || res.rootTaskId !== rootTaskId) {
+        throw new RouterNotFoundError(`monetary reservation '${reservationId}' not found`);
+      }
+      const auth = store.getAuthorizationVersion(rootTaskId, res.authorizationVersion);
+      if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", now);
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, auth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, auth);
+      if (roleViolation) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", now);
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
+      const meter = this.plugins.getTrustedMonetaryMeteringAdapter(auth.meteringAdapter);
+      if (
+        !meter ||
+        meter.principal.principalId !== auth.meteringPrincipalId ||
+        meter.principal.revision !== auth.meteringRevision
+      ) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", now);
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter unavailable" as const };
+      }
+      if (!meter.read) {
+        throw new RouterConflictError("monetary metering adapter does not support readUsageReceipt");
+      }
+      const ctx: MonetaryUsageVerificationContext = Object.freeze({
+        rootTaskId: res.rootTaskId,
+        taskId: res.taskId,
+        reservationId: res.reservationId,
+        operationKind: res.operationKind,
+        operationId: res.operationId,
+        authorizationId: res.authorizationId,
+        authorizationVersion: res.authorizationVersion,
+        costUnit: res.costUnit,
+        reservedAmount: res.reservedAmount,
+        reservedAt: res.reservedAt,
+        expiresAt: res.expiresAt,
+      });
+      return { res, auth, meter, read: meter.read, ctx };
+    });
+
+    if ("error" in pre) {
+      throw new RouterConflictError(pre.error!);
+    }
+
+    const controller = new AbortController();
+    const timeoutMs = Math.min(30_000, this.decisionTimeoutMs);
+    const startMono = performance.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let verification: MonetaryUsageVerificationResult;
+    try {
+      const raw = await Promise.race([
+        Promise.resolve().then(() => pre.read(pre.ctx, controller.signal)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("monetary meter reconciliation timed out"));
+          }, timeoutMs);
+        }),
+      ]);
+      if (controller.signal.aborted || performance.now() - startMono > timeoutMs) {
+        verification = { status: "indeterminate", reason: "meter_reconciliation_timeout" };
+      } else {
+        const parsed = MonetaryUsageVerificationResultSchema.safeParse(raw);
+        verification = parsed.success
+          ? parsed.data
+          : { status: "indeterminate", reason: "invalid_meter_response" };
+      }
+    } catch {
+      verification = { status: "indeterminate", reason: "meter_reconciliation_unavailable" };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const outcome = store.transaction(() => {
+      const freshAuth = store.getAuthorizationVersion(rootTaskId, pre.res.authorizationVersion);
+      if (!freshAuth || freshAuth.authorizationId !== pre.res.authorizationId || freshAuth.costUnit !== pre.res.costUnit) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_authorization_missing", this.nowIso());
+        }
+        return { error: "monetary_authorization_missing: pinned historical authorization unavailable" as const };
+      }
+      this.assertMonetaryBudgetOperator(actorId, rootTaskId, freshAuth);
+      const roleViolation = this.monetaryRoleSeparationViolation(rootTaskId, freshAuth);
+      if (roleViolation) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_role_separation_violated", this.nowIso());
+        }
+        return { error: `monetary_role_separation_violated: ${roleViolation}` as const };
+      }
+      const currentMeter = this.plugins.getTrustedMonetaryMeteringAdapter(pre.auth.meteringAdapter);
+      if (
+        !currentMeter ||
+        currentMeter.principal.principalId !== pre.auth.meteringPrincipalId ||
+        currentMeter.principal.revision !== pre.auth.meteringRevision
+      ) {
+        const res = store.getReservation(pre.res.reservationId)!;
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_meter_missing", this.nowIso());
+        }
+        return { error: "monetary_meter_missing: trusted metering adapter changed during reconciliation" as const };
+      }
+      return this.finalizeMonetarySettlementTx(
+        rootTaskId,
+        pre.res.reservationId,
+        verification,
+        undefined,
+        this.nowIso(),
+      );
+    });
+
+    if ("error" in outcome) {
+      throw new RouterConflictError(outcome.error!);
+    }
+
+    if (outcome.schedule) {
+      this.schedulePendingTasks();
+    }
+    const { schedule: _, ...publicOutcome } = outcome;
+    return publicOutcome;
+  }
 }
+
+const FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES = new Set<AttemptStatus>([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+  "UNKNOWN",
+  "NEEDS_RECONCILE",
+]);
+const FINAL_SETTLEABLE_CONTINUATION_CALL_STATES = new Set<ContinuationCallRecord["state"]>([
+  "returned",
+  "reconcile_pending",
+  "rejected",
+]);
 
 function eventRecordToInbound(rec: EventRecord): InboundEvent {
   return {

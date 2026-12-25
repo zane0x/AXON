@@ -753,6 +753,33 @@ export class WorkerClient {
         this.abortedAttempts.add(packet.attemptId);
         this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
       }
+      if (
+        packet.monetaryReservation &&
+        (!this.adapter.capabilities.supportsMonetaryCaps ||
+          !this.adapter.capabilities.supportsQuery ||
+          packet.monetaryReservation.taskId !== packet.taskId ||
+          packet.monetaryReservation.operationId !== packet.attemptId ||
+          packet.monetaryReservation.inputVersion !== packet.inputVersion ||
+          packet.monetaryReservation.maxAmount <= 0 ||
+          Date.now() >= Date.parse(packet.monetaryReservation.expiresAt))
+      ) {
+        const reject: WorkerToRouterMessage = {
+          messageId: genMsgId("acc"),
+          timestamp: new Date().toISOString(),
+          type: "attempt.accept",
+          taskId: packet.taskId,
+          attemptId: packet.attemptId,
+          inReplyTo: msg.messageId,
+          accepted: false,
+          preExecutionRejected: true,
+          reason: "monetary spend limit contract unavailable",
+        };
+        this.abortedAttempts.add(packet.attemptId);
+        this.seenInbound.set(msg.messageId, [reject]);
+        this.persistState();
+        await this.enqueueReliable(reject);
+        return;
+      }
       if(packet.capabilityGrants?.length && (!this.adapter.capabilities.supportsCapabilityGrants ||
           packet.capabilityGrants.some(g=>Date.now()>=Date.parse(g.request.expiresAt) ||
             g.taskId!==packet.taskId || g.request.inputVersion!==packet.inputVersion || g.request.phase!==packet.phase ||

@@ -11,6 +11,9 @@ import {
   CancelTaskRequestSchema,
   GrantChildPlanStartsRequestSchema,
   IngestEventRequestSchema,
+  MonetaryAuthorizationReviseRequestSchema,
+  MonetaryAuthorizationRevokeRequestSchema,
+  MonetarySettlementRequestSchema,
   RebindTaskRequestSchema,
   ReconcileAttemptRequestSchema,
   RetryTaskRequestSchema,
@@ -43,6 +46,8 @@ export interface HttpWsServerOptions {
   dispatchRecovery?: { operatorId: string; authToken: string };
   /** Protected grant policy/operator credential; never shared with Workers. */
   capabilityGrants?: { operatorId:string; authToken:string };
+  /** Dedicated operator credential for opt-in shared monetary cap and settlement routes. */
+  monetaryBudget?: { operatorId: string; authToken: string };
   tls?: {
     key: string | Buffer;
     cert: string | Buffer;
@@ -70,6 +75,7 @@ export class HttpWsServer {
   private readonly resultRecovery?: { operatorId: string; authToken: string };
   private readonly dispatchRecovery?: { operatorId: string; authToken: string };
   private readonly capabilityGrants?: {operatorId:string;authToken:string};
+  private readonly monetaryBudget?: { operatorId: string; authToken: string };
   private readonly tls?: { key: string | Buffer; cert: string | Buffer };
   private readonly supervisorIntervalMs: number;
 
@@ -109,6 +115,25 @@ export class HttpWsServer {
           authToken===this.dispatchRecovery?.authToken) throw new Error("Capability grants require a distinct operator credential");
       this.router.configureCapabilityGrantOperator(operatorId);
       this.capabilityGrants={operatorId,authToken};
+    }
+    if (opts.monetaryBudget) {
+      const { operatorId, authToken } = opts.monetaryBudget;
+      if (
+        !operatorId?.trim() ||
+        operatorId !== operatorId.trim() ||
+        operatorId.length > 128 ||
+        !authToken ||
+        authToken !== authToken.trim() ||
+        Buffer.byteLength(authToken) < 32 ||
+        authToken === opts.authToken.trim() ||
+        authToken === this.resultRecovery?.authToken ||
+        authToken === this.dispatchRecovery?.authToken ||
+        authToken === this.capabilityGrants?.authToken
+      ) {
+        throw new Error("Monetary budget requires a distinct operator credential and operator ID");
+      }
+      this.router.configureMonetaryBudgetOperator(operatorId);
+      this.monetaryBudget = { operatorId, authToken };
     }
     this.router.setNativeResultRecoveryConfigured(!!this.resultRecovery);
     this.tls = opts.tls;
@@ -451,6 +476,83 @@ export class HttpWsServer {
       return;
     }
 
+    const monetaryPath = /^\/api\/v1\/monetary-budget\/tasks\/([^/]+)(?:\/(authorizations|reservations|settlements)(?:\/([^/]+))?(?:\/(reconcile))?)?$/.exec(url.pathname);
+    if (monetaryPath) {
+      res.setHeader("Cache-Control", "no-store");
+      if (!this.monetaryBudget) { sendJson(res, 404, { error: "not found" }); return; }
+      if (!this.isAuthorized(req, this.monetaryBudget.authToken)) { sendJson(res, 401, { error: "unauthorized" }); return; }
+      const actorId = this.monetaryBudget.operatorId;
+      let rootTaskId: string;
+      let sub: string | undefined;
+      let third: string | undefined;
+      let fourth: string | undefined;
+      let body: unknown;
+      try {
+        rootTaskId = decodeURIComponent(monetaryPath[1]);
+        sub = monetaryPath[2];
+        third = monetaryPath[3] ? decodeURIComponent(monetaryPath[3]) : undefined;
+        fourth = monetaryPath[4];
+        if (method === "POST") body = await readJsonBody(req, 65_536);
+      } catch {
+        sendJson(res, 400, { error: "invalid monetary budget request" });
+        return;
+      }
+      try {
+        if (method === "GET" && !sub && !url.search) {
+          sendJson(res, 200, this.router.getMonetaryBudgetDetails(rootTaskId));
+          return;
+        }
+        if (method === "POST" && sub === "authorizations" && !third && !fourth) {
+          const parsed = MonetaryAuthorizationReviseRequestSchema.safeParse(body);
+          if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary authorization revision" }); return; }
+          const out = this.router.reviseMonetaryAuthorization(rootTaskId, parsed.data, actorId);
+          sendJson(res, out.idempotent ? 200 : 201, out);
+          return;
+        }
+        if (method === "POST" && sub === "authorizations" && third === "revoke" && !fourth) {
+          const parsed = MonetaryAuthorizationRevokeRequestSchema.safeParse(body);
+          if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary authorization revocation" }); return; }
+          sendJson(res, 200, this.router.revokeMonetaryAuthorization(rootTaskId, parsed.data, actorId));
+          return;
+        }
+        if (method === "GET" && sub === "reservations" && third && !fourth && !url.search) {
+          sendJson(res, 200, this.router.getMonetaryReservationOutcome(rootTaskId, third));
+          return;
+        }
+        if (method === "POST" && sub === "reservations" && third && fourth === "reconcile") {
+          const out = await this.router.reconcileMonetaryReservation(rootTaskId, third, actorId);
+          const status =
+            out.outcome === "indeterminate" || out.outcome === "provisional"
+              ? 202
+              : out.outcome === "conflict"
+                ? 409
+                : 200;
+          sendJson(res, status, out);
+          return;
+        }
+        if (method === "POST" && sub === "settlements" && !third && !fourth) {
+          const parsed = MonetarySettlementRequestSchema.safeParse(body);
+          if (!parsed.success) { sendJson(res, 400, { error: "invalid monetary settlement request" }); return; }
+          const out = await this.router.settleMonetaryReservation(rootTaskId, parsed.data, actorId);
+          const status =
+            out.outcome === "indeterminate" || out.outcome === "provisional"
+              ? 202
+              : out.outcome === "conflict"
+                ? 409
+                : 200;
+          sendJson(res, status, out);
+          return;
+        }
+        sendJson(res, 404, { error: "not found" });
+      } catch (err) {
+        if (err instanceof RouterNotFoundError) sendJson(res, 404, { error: err.message });
+        else if (err instanceof RouterAuthError) sendJson(res, 403, { error: err.message });
+        else if (err instanceof RouterConflictError) sendJson(res, 409, { error: err.message });
+        else sendJson(res, 500, { error: "monetary budget unavailable" });
+      }
+      return;
+    }
+
     const dispatchRecovery = /^\/api\/v1\/dispatch-recovery\/tasks\/([^/]+)$/.exec(url.pathname);
     if (dispatchRecovery) {
       res.setHeader("Cache-Control","no-store");
@@ -676,6 +778,7 @@ export class HttpWsServer {
           ...this.router.describeTaskRework(taskId),
           ...this.router.describeCapabilityGrants(taskId),
           ...this.router.describeTaskContinuation(taskId),
+          ...this.router.describeTaskMonetaryBudget(taskId),
           ...this.router.describeGoalOwner(taskId),
           ...this.router.describeGoalParentHandoffs(taskId),
           ...this.router.describeGoalParentNativeHandoffs(taskId),

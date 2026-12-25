@@ -146,6 +146,11 @@ ancestor-budget/start proof, see [exclusive child write-resource starts](child-w
 The native scheduler reserves resources, budget and assignment together; a
 possibly exposed execution retains its reservation until definitive settlement.
 
+For an optional shared monetary spending cap with versioned, revocable
+authorizations and trusted receipt-based settlement across children,
+continuations, and external operations, see
+[shared monetary cap and metered settlement](monetary-budget.md).
+
 ## Grant starts to an existing plan
 
 A plan can be admitted before execution is authorized, for example with
