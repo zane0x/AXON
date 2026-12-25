@@ -1230,10 +1230,25 @@ export class WorkerClient {
       entry.cancelRequested ||
       entry.supersededByAttemptId ||
       entry.failed ||
+      entry.nativeUnresolvedReceipt !== undefined ||
+      entry.nativeUnresolvedDelivery !== undefined ||
       entry.inputVersion !== packet.inputVersion ||
-      entry.latestKnownInputVersion !== packet.inputVersion
+      entry.latestKnownInputVersion !== packet.inputVersion ||
+      this.findSubmittedResult(packet.attemptId, packet.inputVersion) !== undefined ||
+      this.pendingAppendInputVersions.has(packet.attemptId)
     ) {
       return false;
+    }
+    for (const m of this.outbox.values()) {
+      if (
+        (m.type === "attempt.result" && m.attemptId === packet.attemptId) ||
+        (m.type === "attempt.accept" && m.attemptId === packet.attemptId) ||
+        (m.type === "attempt.status" &&
+          m.attemptId === packet.attemptId &&
+          (m.kind === "started" || m.kind === "progress" || m.kind === "failed" || m.kind === "unresolved_result"))
+      ) {
+        return false;
+      }
     }
     return true;
   }

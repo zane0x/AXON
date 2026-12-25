@@ -1190,4 +1190,111 @@ describe("pre-start host authorization recheck (#152)", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("fences pending allowed reply and subsequent checks after callbacks.resultSubmitter.submit() records a local result", async () => {
+    let releasePending: (() => void) | undefined;
+    let requestSeen = false;
+    let submitOutcomeStatus: string | undefined;
+    let subsequentResult: WorkerAttemptAuthorizationCheckResult | undefined;
+    let pendingResult: WorkerAttemptAuthorizationCheckResult | undefined;
+    let done = false;
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes("/authorization")) {
+        const reqUrl = new URL(req.url, "http://127.0.0.1");
+        const requestId = reqUrl.searchParams.get("requestId") ?? "missing";
+        const body = JSON.stringify({
+          workerId: "w",
+          taskId: "t-submitter",
+          attemptId: "a-submitter",
+          inputVersion: 1,
+          dispatchedInputVersion: 1,
+          phase: "execute",
+          authScopeSha256: authScopeSha256(BASE_SCOPE),
+          requestId,
+          status: "allowed",
+          checkedAt: new Date().toISOString(),
+        });
+        releasePending = () => {
+          if (res.headersSent || res.writableEnded) return;
+          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          res.end(body);
+        };
+        requestSeen = true;
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const wss = new WebSocketServer({ server });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const client = new WorkerClient({
+      routerUrl: `http://127.0.0.1:${port}`,
+      authToken: "mock-token",
+      workerId: "w",
+      autoReconnect: false,
+      adapter: {
+        capabilities: BASE_CAPS,
+        async startAttempt(_packet, callbacks) {
+          const pending = callbacks.recheckAttemptAuthorization!();
+          await waitUntil(() => requestSeen);
+          const sub = await callbacks.resultSubmitter.submit({
+            conclusion: "synthetic submitted result",
+            evidence: [],
+            artifacts: [],
+            unresolved: [],
+          });
+          submitOutcomeStatus = sub.status;
+          subsequentResult = await callbacks.recheckAttemptAuthorization!();
+          releasePending?.();
+          pendingResult = await pending;
+          done = true;
+          return { accepted: false, preExecutionRejected: true, reason: "synthetic" };
+        },
+      },
+    });
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string };
+        if (msg.type === "worker.register") {
+          ws.send(JSON.stringify({
+            messageId: "reg-submitter",
+            timestamp: new Date().toISOString(),
+            type: "worker.registered",
+            workerId: "w",
+            serverInstanceId: "srv-submitter",
+            heartbeatIntervalMs: 30_000,
+            reconcileAttemptIds: [],
+          }));
+          ws.send(JSON.stringify({
+            messageId: "asg-submitter",
+            timestamp: new Date().toISOString(),
+            type: "attempt.assign",
+            packet: {
+              taskId: "t-submitter",
+              attemptId: "a-submitter",
+              inputVersion: 1,
+              phase: "execute",
+              goal: "synthetic",
+              context: {},
+              authScope: BASE_SCOPE,
+              deliverableSpec: {},
+            },
+          }));
+        }
+      });
+    });
+
+    try {
+      await client.connect();
+      await waitUntil(() => done);
+      expect(submitOutcomeStatus).toBe("accepted");
+      expect(subsequentResult).toMatchObject({ allowed: false, status: "conflict" });
+      expect(pendingResult).toMatchObject({ allowed: false, status: "conflict" });
+    } finally {
+      releasePending?.();
+      await client.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

@@ -124,9 +124,11 @@ registered connection, live local active Attempt entry, and live `startAttempt`
 invocation token invalidated synchronously on return, rejection, cancel,
 supersession, or lifecycle callbacks that end the pre-start phase such as
 `reportStarted` even without a handle, `reportProgress`, `deliverResult`,
-`reportUnresolvedResult`, or `reportFailed`) both before and after the
-`fetch`. It never caches positive outcomes and never falls back to
-`readAttemptAdvice`.
+`reportUnresolvedResult`, or `reportFailed`, and also checking local
+`findSubmittedResult`, `nativeUnresolvedReceipt`/`nativeUnresolvedDelivery`,
+`pendingAppendInputVersions`, and queued `outbox` accept/result/post-start
+status messages) both before and after the `fetch`. It never caches positive
+outcomes and never falls back to `readAttemptAdvice`.
 
 ## Point-in-time boundary
 
