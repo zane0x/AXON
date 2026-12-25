@@ -1,6 +1,69 @@
 import { conversationDigest as digest, conversationScopeKey } from "./conversation-reference.js";
 import { conversationMaxGoals, type ConversationBinding, type ConversationGoal,
   type ConversationJournal, type ConversationScope } from "./conversation.js";
+import {
+  GOAL_REF_RE,
+  SUGGESTION_NOTICE_CODE,
+  detailProjectionDigest,
+  detailSetHash,
+  matchesSynthesisClassification,
+  parseReasoningProposal,
+  reasoningCapabilitiesSet,
+  renderSynthesisText,
+  resolveScopedGoalRef,
+  scopedGoalRef,
+  scopedScopeKey,
+  scopedSnapshotRef,
+  synthesisViewHash,
+  validateGoalDetail,
+  validateGoalDetailDisclosure,
+  validateSynthesisView,
+  type ScopedGoalDetail,
+  type ScopedGoalDetailDisclosure,
+  type ScopedGoalDetailFact,
+  type ScopedGoalListFilter,
+  type ScopedReadProposal,
+  type ScopedReasoningCapability,
+  type ScopedReasoningGoalSummary,
+  type ScopedReasoningObservation,
+  type ScopedReasoningOptions,
+  type ScopedReasoningTarget,
+  type ScopedSynthesisClaimKind,
+  type ScopedSynthesisCoverage,
+  type ScopedSynthesisDisclosureCheck,
+  type ScopedSynthesisEvidence,
+  type ScopedSynthesisEvidenceRef,
+  type ScopedSynthesisSuggestion,
+  type ScopedSynthesisSuggestionNoticeCode,
+  type ScopedSynthesisTopicDependency,
+  type ScopedSynthesisView,
+  type ScopedSynthesizeProposal,
+  type ValidatedGoalDetailState,
+} from "./scoped-reasoning.js";
+
+export {
+  resolveScopedGoalRef,
+  type ScopedGoalDetail,
+  type ScopedGoalDetailDisclosure,
+  type ScopedGoalDetailFact,
+  type ScopedGoalListFilter,
+  type ScopedReadProposal,
+  type ScopedReasoningCapability,
+  type ScopedReasoningGoalSummary,
+  type ScopedReasoningObservation,
+  type ScopedReasoningOptions,
+  type ScopedReasoningTarget,
+  type ScopedSynthesisClaimKind,
+  type ScopedSynthesisCoverage,
+  type ScopedSynthesisDisclosureCheck,
+  type ScopedSynthesisEvidence,
+  type ScopedSynthesisEvidenceRef,
+  type ScopedSynthesisSuggestion,
+  type ScopedSynthesisSuggestionNoticeCode,
+  type ScopedSynthesisTopicDependency,
+  type ScopedSynthesisView,
+  type ScopedSynthesizeProposal,
+};
 
 export interface ScopedTopicRetentionOptions {
   readonly enabled: boolean;
@@ -74,13 +137,19 @@ export interface ScopedModelTurn {
   readonly outcomes: readonly ScopedToolOutcome[];
   /** Present only when `topicRetention.enabled === true` and an unexpired, in-budget confirmed topic exists. */
   readonly topic?: string;
+  /** Present only when `reasoning.enabled === true`: explicitly permitted typed read capabilities for this host. */
+  readonly capabilities?: readonly ScopedReasoningCapability[];
+  /** Present only when `reasoning.enabled === true`: minimal opaque-ref observations collected in this turn. */
+  readonly observations?: readonly ScopedReasoningObservation[];
 }
 export type ScopedModelProposal =
   { readonly kind: "direct"; readonly text: string; readonly topic?: string | null } |
   { readonly kind: "tool"; readonly name: ScopedReadTool; readonly target: { readonly title: string } | { readonly selected: true } } |
+  ScopedReadProposal |
+  ScopedSynthesizeProposal |
   { readonly kind: "finish" } | { readonly kind: "read_only" } | { readonly kind: "clarify" };
 
-export type ScopedConversationReplyCode = "direct" | "facts" | "read_only" | "clarify";
+export type ScopedConversationReplyCode = "direct" | "facts" | "synthesis" | "read_only" | "clarify";
 /** SDK-owned identifier for the required no-lookup disclosure on direct provider explanations. */
 export type ScopedDirectNoticeCode = "general_explanation_no_lookup";
 /** Immutable, proof-bound structured direct explanation view for opt-in localized rendering. */
@@ -120,6 +189,8 @@ export interface ScopedConversationReply {
   readonly facts?: ScopedFactView;
   /** Present only when `exposeDirect: true` and `code === "direct"`. */
   readonly direct?: ScopedDirectView;
+  /** Present only when `reasoning.enabled === true` and `code === "synthesis"`. */
+  readonly synthesis?: ScopedSynthesisView;
 }
 export interface ScopedTopicSourceProof {
   readonly topic: string;
@@ -153,7 +224,17 @@ export type ScopedDisclosure =
       readonly directHash?: string;
     }
   | { readonly kind: "snapshot"; readonly bindingHash: string; readonly snapshotHash: string }
-  | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string };
+  | { readonly kind: "snapshot_facts"; readonly bindingHash: string; readonly snapshotHash: string; readonly factsHash: string }
+  | {
+      readonly kind: "snapshot_synthesis";
+      readonly bindingHash: string;
+      readonly snapshotHash: string;
+      readonly synthesisHash: string;
+      readonly detailGoalRefs?: readonly string[];
+      readonly detailHash?: string;
+      readonly topicPolicyGeneration?: number;
+      readonly topicSource?: ScopedTopicSourceProof;
+    };
 export type ScopedConversationResult =
   { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
   { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "denied" |
@@ -183,6 +264,8 @@ export interface ScopedConversationOptions {
   readonly exposeDirect?: boolean;
   /** Opt-in bounded topic continuity across confirmed non-goal direct replies. Disabled by default. */
   readonly topicRetention?: ScopedTopicRetentionOptions;
+  /** Opt-in evidence-based reasoning over authorized goal sets with bounded typed read capabilities. Disabled by default. */
+  readonly reasoning?: ScopedReasoningOptions;
   readonly timeoutMs?: number;
   readonly maxInFlight?: number;
   readonly maxModelTurns?: number;
@@ -277,17 +360,21 @@ function directViewHash(bindingHash: string, view: ScopedDirectView): string {
  * `membership` or `membership_topic` proof, pass the exact `reply.direct` view as the 7th
  * argument (fail-closed if omitted, tampered, or supplied on a proof without `directHash`);
  * for task replies supply the current authorized bounded snapshot; for `snapshot_facts` proofs
- * also pass the exact `reply.facts` view as the 5th argument. Any new/removed/changed visible
- * card, completeness change, tampered/reordered/stripped observation, tampered/stripped direct
- * notice/body, or revoked/expired/replaced topic invalidates the proof. */
+ * also pass the exact `reply.facts` view as the 5th argument; for `snapshot_synthesis` proofs
+ * pass `synthesisCheck` (`{ synthesis, details? }`) as the 8th argument (fail-closed if omitted,
+ * tampered, stale, or cross-supplied on another proof kind). Any new/removed/changed visible card,
+ * completeness change, tampered/reordered/stripped observation, tampered/stripped direct
+ * notice/body, tampered/stale detail projection, or revoked/expired/replaced topic invalidates
+ * the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
   authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView,
-  topicCheck?: ScopedTopicDisclosureCheck, direct?: ScopedDirectView): boolean {
+  topicCheck?: ScopedTopicDisclosureCheck, direct?: ScopedDirectView,
+  synthesisCheck?: ScopedSynthesisDisclosureCheck): boolean {
   try {
     if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
     if (proof.kind === "membership") {
-      if (facts !== undefined) return false;
+      if (facts !== undefined || synthesisCheck !== undefined) return false;
       const hasDirect = Object.hasOwn(proof, "directHash");
       if (hasDirect) {
         if (!exact(proof, ["kind", "bindingHash", "directHash"])) return false;
@@ -297,7 +384,7 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       return exact(proof, ["kind", "bindingHash"]) && direct === undefined;
     }
     if (proof.kind === "membership_topic") {
-      if (facts !== undefined) return false;
+      if (facts !== undefined || synthesisCheck !== undefined) return false;
       const hasSource = Object.hasOwn(proof, "source");
       const hasDirect = Object.hasOwn(proof, "directHash");
       const expectedKeys = [
@@ -365,31 +452,176 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       return true;
     }
     if (proof.kind === "snapshot") {
-      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || direct !== undefined || !scope) return false;
+      if (!exact(proof, ["kind", "bindingHash", "snapshotHash"]) || facts !== undefined || direct !== undefined ||
+          synthesisCheck !== undefined || !scope) return false;
       if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
       const current = snapshot(scope);
       return current !== null && proof.snapshotHash === snapshotHash(current);
     }
-    if (proof.kind !== "snapshot_facts" || !exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"]) || direct !== undefined) return false;
+    if (proof.kind === "snapshot_facts") {
+      if (!exact(proof, ["kind", "bindingHash", "snapshotHash", "factsHash"]) || direct !== undefined ||
+          synthesisCheck !== undefined) return false;
+      if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
+          typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
+      const current = snapshot(scope);
+      if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
+      if (!validateFactView(facts)) return false;
+      if (facts.snapshotHash !== proof.snapshotHash || facts.complete !== current.complete) return false;
+      for (const obs of facts.observations) {
+        if (obs.outcome === "found") {
+          const exists = current.goals.some(
+            (g) => g.title === obs.goal.title && g.phase === obs.goal.phase && g.blocker === obs.goal.blocker,
+          );
+          if (!exists) return false;
+        }
+      }
+      return factViewHash(proof.bindingHash, facts) === proof.factsHash;
+    }
+    if (proof.kind !== "snapshot_synthesis") return false;
+    if (facts !== undefined || direct !== undefined || !scope || !isPlainObject(synthesisCheck)) return false;
+    const hasDetailRefs = Object.hasOwn(proof, "detailGoalRefs");
+    const hasDetailHash = Object.hasOwn(proof, "detailHash");
+    if (hasDetailRefs !== hasDetailHash) return false;
+    const hasTopicGen = Object.hasOwn(proof, "topicPolicyGeneration");
+    const hasTopicSource = Object.hasOwn(proof, "topicSource");
+    if (hasTopicGen !== hasTopicSource) return false;
+    const expectedProofKeys = [
+      "kind",
+      "bindingHash",
+      "snapshotHash",
+      "synthesisHash",
+      ...(hasDetailHash ? ["detailGoalRefs", "detailHash"] : []),
+      ...(hasTopicSource ? ["topicPolicyGeneration", "topicSource"] : []),
+    ];
+    if (!exact(proof, expectedProofKeys)) return false;
     if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
-        typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
+        typeof proof.synthesisHash !== "string" || !HEX64.test(proof.synthesisHash)) return false;
     const current = snapshot(scope);
     if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
-    if (!validateFactView(facts)) return false;
-    if (facts.snapshotHash !== proof.snapshotHash || facts.complete !== current.complete) return false;
-    for (const obs of facts.observations) {
-      if (obs.outcome === "found") {
-        const exists = current.goals.some(
-          (g) => g.title === obs.goal.title && g.phase === obs.goal.phase && g.blocker === obs.goal.blocker,
-        );
-        if (!exists) return false;
+    if (hasTopicSource) {
+      if (typeof proof.topicPolicyGeneration !== "number" || !Number.isSafeInteger(proof.topicPolicyGeneration) ||
+          proof.topicPolicyGeneration < 1) return false;
+      const s = proof.topicSource;
+      if (!isPlainObject(s) || !exact(s, ["topic", "sequence", "expiresAt"])) return false;
+      if (!opaqueTopicId(s.topic) ||
+          typeof s.sequence !== "number" || !Number.isSafeInteger(s.sequence) || s.sequence < 1 ||
+          typeof s.expiresAt !== "number" || !Number.isSafeInteger(s.expiresAt) || s.expiresAt < 1) return false;
+      if (!isPlainObject(topicCheck)) return false;
+      const auth = topicCheck.authorizedTopics;
+      const hasTopic = auth instanceof Set ? auth.has(s.topic) : Array.isArray(auth) ? auth.includes(s.topic) : false;
+      if (!hasTopic) return false;
+      if (typeof topicCheck.policyGeneration !== "number" || !Number.isSafeInteger(topicCheck.policyGeneration) ||
+          topicCheck.policyGeneration !== proof.topicPolicyGeneration) return false;
+      if (typeof topicCheck.nowMs !== "number" || !Number.isFinite(topicCheck.nowMs) ||
+          topicCheck.nowMs < 0 || topicCheck.nowMs >= s.expiresAt) return false;
+      const ct = topicCheck.currentTopic;
+      if (!isPlainObject(ct) || !exact(ct, ["topic", "sequence", "policyGeneration", "expiresAt"])) return false;
+      if (
+        ct.topic !== s.topic ||
+        ct.sequence !== s.sequence ||
+        ct.policyGeneration !== proof.topicPolicyGeneration ||
+        ct.expiresAt !== s.expiresAt
+      ) {
+        return false;
       }
     }
-    return factViewHash(proof.bindingHash, facts) === proof.factsHash;
+    const hasDetails = Object.hasOwn(synthesisCheck, "details");
+    if (!exact(synthesisCheck, hasDetails ? ["synthesis", "details"] : ["synthesis"])) return false;
+    const synthesis = synthesisCheck.synthesis;
+    if (!validateSynthesisView(synthesis)) return false;
+    if (hasTopicSource) {
+      const s = proof.topicSource as ScopedTopicSourceProof;
+      if (
+        !synthesis.topicDependency ||
+        synthesis.topicDependency.policyGeneration !== proof.topicPolicyGeneration ||
+        synthesis.topicDependency.topic !== s.topic ||
+        synthesis.topicDependency.sequence !== s.sequence ||
+        synthesis.topicDependency.expiresAt !== s.expiresAt
+      ) {
+        return false;
+      }
+    } else if (synthesis.topicDependency !== undefined) {
+      return false;
+    }
+    if (synthesis.snapshotHash !== proof.snapshotHash || synthesis.scopeComplete !== current.complete) return false;
+    const scopeKey = scopedScopeKey(proof.bindingHash);
+    const goalByRef = new Map<string, ConversationGoal>();
+    const refByGoalId = new Map<string, string>();
+    for (const g of current.goals) {
+      const ref = scopedGoalRef(scopeKey, proof.snapshotHash, g.id);
+      goalByRef.set(ref, g);
+      refByGoalId.set(g.id, ref);
+    }
+    for (const e of synthesis.evidence) {
+      const g = goalByRef.get(e.goalRef);
+      if (
+        !g ||
+        g.title !== e.title ||
+        (e.phase !== undefined && g.phase !== e.phase) ||
+        (e.blocker !== undefined && g.blocker !== e.blocker)
+      ) {
+        return false;
+      }
+    }
+    if (synthesis.coverage === "full" && (synthesis.evidence.length !== current.goals.length || !current.complete)) {
+      return false;
+    }
+    if (hasDetailHash) {
+      if (typeof proof.detailHash !== "string" || !HEX64.test(proof.detailHash)) return false;
+      if (synthesis.detailHash !== proof.detailHash) return false;
+      if (!Array.isArray(proof.detailGoalRefs) || proof.detailGoalRefs.length < 1 ||
+          proof.detailGoalRefs.length > conversationMaxGoals) return false;
+      const requiredRefs = new Set<string>();
+      for (let i = 0; i < proof.detailGoalRefs.length; i++) {
+        const ref = proof.detailGoalRefs[i];
+        if (typeof ref !== "string" || !GOAL_REF_RE.test(ref) || !goalByRef.has(ref)) return false;
+        if (i > 0 && !(proof.detailGoalRefs[i - 1] < ref)) return false;
+        requiredRefs.add(ref);
+      }
+      if (!hasDetails || !Array.isArray(synthesisCheck.details) ||
+          synthesisCheck.details.length !== proof.detailGoalRefs.length) return false;
+      const validatedDetails: ValidatedGoalDetailState[] = [];
+      const validatedByRef = new Map<string, ValidatedGoalDetailState>();
+      for (const rawDetail of synthesisCheck.details) {
+        if (!isPlainObject(rawDetail) ||
+            (rawDetail.status !== "visible" && rawDetail.status !== "not_found") ||
+            typeof rawDetail.goalId !== "string") {
+          return false;
+        }
+        const ref = refByGoalId.get(rawDetail.goalId);
+        if (!ref || !requiredRefs.has(ref) || validatedByRef.has(ref)) return false;
+        const validated = validateGoalDetailDisclosure(rawDetail, rawDetail.goalId);
+        validatedDetails.push(validated);
+        validatedByRef.set(ref, validated);
+      }
+      if (validatedByRef.size !== requiredRefs.size) return false;
+      if (detailSetHash(scopeKey, proof.snapshotHash, validatedDetails) !== proof.detailHash) return false;
+      const allDetailsVisibleAndComplete = validatedDetails.every((d) => d.status === "visible" && d.complete);
+      if (synthesis.coverage === "full" && (!allDetailsVisibleAndComplete || !synthesis.complete)) return false;
+      if (!allDetailsVisibleAndComplete && (synthesis.coverage !== "partial" || synthesis.complete !== false)) return false;
+      for (const e of synthesis.evidence) {
+        const hasDetailFields = Object.hasOwn(e, "detailComplete") || Object.hasOwn(e, "detailFacts");
+        if (hasDetailFields) {
+          const validated = validatedByRef.get(e.goalRef);
+          if (!validated || validated.status !== "visible" || e.detailComplete !== validated.complete || !e.detailFacts ||
+              e.detailFacts.length !== validated.facts.length ||
+              !e.detailFacts.every((f, idx) => f.key === validated.facts[idx].key && f.value === validated.facts[idx].value)) {
+            return false;
+          }
+        }
+      }
+    } else {
+      if (synthesis.detailHash !== undefined || hasDetails) return false;
+      if (synthesis.coverage === "full" && synthesis.complete !== current.complete) return false;
+      if (synthesis.evidence.some((e) => Object.hasOwn(e, "detailComplete") || Object.hasOwn(e, "detailFacts"))) {
+        return false;
+      }
+    }
+    return synthesisViewHash(proof.bindingHash, synthesis) === proof.synthesisHash;
   } catch { return false; }
 }
 
-function parse(value: unknown, allowTopic: boolean): ScopedModelProposal | undefined {
+function parse(value: unknown, allowTopic: boolean, allowReasoning: boolean): ScopedModelProposal | undefined {
   if (!value || typeof value !== "object") return;
   const p = value as {kind?: unknown;text?: unknown;topic?: unknown;name?: ScopedReadTool;target?: {title?: unknown;selected?: unknown}};
   if ((p.kind==="finish" || p.kind==="read_only" || p.kind==="clarify") && exact(p,["kind"])) return {kind:p.kind};
@@ -400,6 +632,9 @@ function parse(value: unknown, allowTopic: boolean): ScopedModelProposal | undef
       return {kind:"direct",text:p.text.trim(),topic:p.topic};
     }
     return;
+  }
+  if (allowReasoning && (p.kind==="read" || p.kind==="synthesize")) {
+    return parseReasoningProposal(p as Record<string, unknown>);
   }
   if (p.kind!=="tool" || !p.name || !tools.has(p.name) || !exact(p,["kind","name","target"]) ||
       !p.target || typeof p.target!=="object") return;
@@ -440,6 +675,10 @@ export class ScopedConversationHost {
   private readonly allowed: readonly ScopedReadTool[];
   private readonly exposeFacts: boolean;
   private readonly exposeDirect: boolean;
+  private readonly reasoningEnabled: boolean;
+  private readonly reasoningCapabilities: readonly ScopedReasoningCapability[];
+  private readonly reasoningCapabilitySet: ReadonlySet<ScopedReasoningCapability>;
+  private readonly reasoningMaxReads: number;
   private readonly topicEnabled: boolean;
   private readonly explicitTopicOptOut: boolean;
   private readonly allowedTopics: ReadonlySet<string>;
@@ -451,7 +690,39 @@ export class ScopedConversationHost {
   constructor(private readonly options: ScopedConversationOptions) {
     this.timeout = bounded(options.timeoutMs ?? 5000,30_000);
     this.limit = bounded(options.maxInFlight ?? 8,32);
-    this.rounds = bounded(options.maxModelTurns ?? 4,4);
+    const ro = options.reasoning;
+    if (ro !== undefined) {
+      if (!ro || typeof ro !== "object" || typeof ro.enabled !== "boolean") {
+        throw new RangeError("Invalid reasoning option");
+      }
+      this.reasoningEnabled = ro.enabled;
+      this.reasoningMaxReads = bounded(ro.maxReads ?? 3, 5);
+      if (this.reasoningEnabled) {
+        if (
+          !Array.isArray(ro.capabilities) ||
+          ro.capabilities.length === 0 ||
+          ro.capabilities.length > reasoningCapabilitiesSet.size ||
+          !ro.capabilities.every((c) => typeof c === "string" && reasoningCapabilitiesSet.has(c as ScopedReasoningCapability)) ||
+          new Set(ro.capabilities).size !== ro.capabilities.length
+        ) {
+          throw new RangeError("Invalid reasoning capabilities allowlist");
+        }
+        if (ro.capabilities.includes("goal_detail") && typeof ro.readDetail !== "function") {
+          throw new RangeError("readDetail callback is required when goal_detail capability is enabled");
+        }
+        this.reasoningCapabilities = Object.freeze([...ro.capabilities]);
+        this.reasoningCapabilitySet = new Set(this.reasoningCapabilities);
+      } else {
+        this.reasoningCapabilities = Object.freeze([]);
+        this.reasoningCapabilitySet = new Set();
+      }
+    } else {
+      this.reasoningEnabled = false;
+      this.reasoningCapabilities = Object.freeze([]);
+      this.reasoningCapabilitySet = new Set();
+      this.reasoningMaxReads = 3;
+    }
+    this.rounds = bounded(options.maxModelTurns ?? 4, this.reasoningEnabled ? 6 : 4);
     if (options.exposeFacts !== undefined && typeof options.exposeFacts !== "boolean") {
       throw new RangeError("Invalid exposeFacts option");
     }
@@ -553,6 +824,9 @@ export class ScopedConversationHost {
       if (!current) throw new TurnFailure("denied");
       return current;
     };
+    const readDetailFresh=async(goalId:string):Promise<ValidatedGoalDetailState | "not_found" | null>=>{
+      return await call("tool_error",async()=>validateGoalDetail(await this.options.reasoning!.readDetail!(binding,goalId,abort.signal),goalId));
+    };
     this.active++;
     try {
       await authorize();
@@ -600,15 +874,86 @@ export class ScopedConversationHost {
       let pendingTopicUpdate: string | null | undefined;
       let directBody: string | undefined;
       const facts: Fact[]=[];
+      const reasoningObservations: ScopedReasoningObservation[]=[];
+      const observedGoalRefs=new Set<string>();
+      const obsGoalRefs=new Map<string, Set<string>>();
+      const obsPhaseGoals=new Map<string, Set<string>>();
+      const obsBlockerGoals=new Map<string, Set<string>>();
+      const obsDetailGoals=new Map<string, Set<string>>();
+      const inspectedDetails=new Map<string, ValidatedGoalDetailState>();
+      const goalByRef=new Map<string, ConversationGoal>();
+      const refByGoalId=new Map<string, string>();
       let initial: Snapshot | undefined;
+      let initialHash: string | undefined;
+      let initialSnapRef: string | undefined;
+      let synthesisView: ScopedSynthesisView | undefined;
+      let synthesisGoalIds: string[]=[];
+      let sawEmptyCollection=false;
+      let sawFilteredList=false;
+      let sawUnfilteredList=false;
+      let sawMissingOrAmbiguous=false;
       let answer: {code:ScopedConversationReplyCode;text:string}|undefined;
+      const ensureInitial=async()=>{
+        if (initial) return initial;
+        initial=await readFresh();
+        initialHash=snapshotHash(initial);
+        initialSnapRef=scopedSnapshotRef(scope,initialHash);
+        for (const g of initial.goals) {
+          const ref=scopedGoalRef(scope,initialHash,g.id);
+          goalByRef.set(ref,g);
+          refByGoalId.set(g.id,ref);
+        }
+        return initial;
+      };
+      // Recheck live membership, live retained topic (if exposed), exact snapshot, and all inspected
+      // detail states (including negative not_found entries) before every observation-bearing proposal
+      // and again at egress readiness.
+      const verifyReasoningFreshness=async()=>{
+        await authorize();
+        if (usedTopicSnapshot!==undefined) {
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+          if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+        }
+        const fresh=await readFresh();
+        if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
+        if (inspectedDetails.size>0) {
+          const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
+          for (const goalId of sortedIds) {
+            const freshDetail=await readDetailFresh(goalId);
+            if (freshDetail===null) throw new TurnFailure("denied");
+            const normalizedDetail: ValidatedGoalDetailState=freshDetail==="not_found"
+              ? Object.freeze({status:"not_found" as const,goalId})
+              : freshDetail;
+            if (detailProjectionDigest(normalizedDetail)!==detailProjectionDigest(inspectedDetails.get(goalId)!)) {
+              throw new TurnFailure("stale");
+            }
+          }
+        }
+        if (usedTopicSnapshot!==undefined) {
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+          if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+        }
+        if (inspectedDetails.size>0 || usedTopicSnapshot!==undefined) {
+          const rechecked=await readFresh();
+          if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
+        }
+        await authorize();
+        if (usedTopicSnapshot!==undefined) {
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+        }
+      };
       // Narrow deterministic refusal for common assent. The provider must classify other action requests.
       if (/^(continue|approve|agree|同意|批准|继续)[。.!！]?$/i.test(text)) answer={code:"read_only",text:readOnlyText};
       for (let step=0; !answer && step<this.rounds;step++) {
+        // Never hand previously read observations to the provider after revocation, topic change,
+        // or snapshot/detail drift during async callbacks.
+        if (reasoningObservations.length > 0) {
+          await verifyReasoningFreshness();
+        }
         // Never carry retained topic context into subsequent task-tool rounds, and recheck
         // live topic permission, live membership, and exact recorded liveness right before provider exposure.
         let exposedTopic: string | undefined;
-        if (step === 0 && facts.length === 0 && capturedTopic !== undefined && isCapturedTopicLive()) {
+        if (step === 0 && facts.length === 0 && reasoningObservations.length === 0 && capturedTopic !== undefined && isCapturedTopicLive()) {
           const allowedNow = await checkTopic(capturedTopic.topic);
           if (allowedNow) {
             await authorize();
@@ -624,8 +969,12 @@ export class ScopedConversationHost {
           allowedTools:this.allowed,
           outcomes:Object.freeze(facts.map(f=>f.outcome)),
           ...(exposedTopic!==undefined ? {topic:exposedTopic} : {}),
+          ...(this.reasoningEnabled ? {
+            capabilities:this.reasoningCapabilities,
+            observations:Object.freeze([...reasoningObservations]),
+          } : {}),
         });
-        const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal),this.topicEnabled));
+        const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal),this.topicEnabled,this.reasoningEnabled));
         if (!plan) throw new TurnFailure("model_error");
         if (plan.kind==="read_only") { answer={code:"read_only",text:readOnlyText}; break; }
         if (plan.kind==="clarify") {
@@ -634,7 +983,7 @@ export class ScopedConversationHost {
           break;
         }
         if (plan.kind==="direct") {
-          if (facts.length) throw new TurnFailure("model_error");
+          if (facts.length || reasoningObservations.length) throw new TurnFailure("model_error");
           if (this.topicEnabled && plan.topic!==undefined) {
             if (plan.topic!==null) {
               if (!this.allowedTopics.has(plan.topic)) throw new TurnFailure("model_error");
@@ -645,18 +994,270 @@ export class ScopedConversationHost {
           directBody=plan.text;
           answer={code:"direct",text:`${directNoticeText}\n${plan.text}`}; break;
         }
+        if (plan.kind==="read") {
+          if (!this.reasoningEnabled || facts.length || !this.reasoningCapabilitySet.has(plan.capability)) {
+            throw new TurnFailure("model_error");
+          }
+          if (reasoningObservations.length>=this.reasoningMaxReads || step+1>=this.rounds) {
+            throw new TurnFailure("budget");
+          }
+          await authorize();
+          const current=await ensureInitial();
+          const obsRef=`obs:${reasoningObservations.length+1}`;
+          if (plan.capability==="list_goals") {
+            const filter=plan.filter;
+            const hasFilterFields=Boolean(filter && (
+              filter.phase!==undefined ||
+              filter.blocker!==undefined ||
+              filter.onlyBlocked!==undefined ||
+              filter.onlyPending!==undefined
+            ));
+            if (hasFilterFields) sawFilteredList=true;
+            else sawUnfilteredList=true;
+            const filtered=[...current.goals]
+              .sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)
+              .filter(g=>{
+                if (!filter) return true;
+                if (filter.phase!==undefined && g.phase!==filter.phase) return false;
+                if (filter.blocker!==undefined && g.blocker!==filter.blocker) return false;
+                if (filter.onlyBlocked!==undefined && (g.blocker!=="none")!==filter.onlyBlocked) return false;
+                if (filter.onlyPending!==undefined && (g.phase==="waiting_input" || g.phase==="waiting_approval")!==filter.onlyPending) return false;
+                return true;
+              });
+            const refs=new Set<string>();
+            const items: ScopedReasoningGoalSummary[]=filtered.map(g=>{
+              const goalRef=refByGoalId.get(g.id)!;
+              observedGoalRefs.add(goalRef);
+              refs.add(goalRef);
+              return Object.freeze({goalRef,title:g.title,phase:g.phase,blocker:g.blocker});
+            });
+            obsGoalRefs.set(obsRef,refs);
+            obsPhaseGoals.set(obsRef,new Set(refs));
+            obsBlockerGoals.set(obsRef,new Set(refs));
+            if (items.length===0) sawEmptyCollection=true;
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"list_goals",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              totalVisible:current.goals.length,
+              ...(filter ? {filter} : {}),
+              items:Object.freeze(items),
+            }));
+            continue;
+          }
+          const target=plan.target;
+          let matches: ConversationGoal[];
+          if ("ref" in target) {
+            if (!observedGoalRefs.has(target.ref)) throw new TurnFailure("stale");
+            const g=goalByRef.get(target.ref);
+            if (!g) throw new TurnFailure("stale");
+            matches=[g];
+          } else if ("title" in target) {
+            matches=current.goals.filter(g=>normalize(g.title)===normalize(target.title));
+          } else {
+            matches=current.goals.filter(g=>previous!==undefined && digest([scope,g.id])===previous);
+          }
+          if (matches.length!==1) {
+            sawMissingOrAmbiguous=true;
+            obsGoalRefs.set(obsRef,new Set());
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:plan.capability,
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              outcome:matches.length>1 ? "ambiguous" : "not_found",
+            }));
+            continue;
+          }
+          const g=matches[0];
+          const goalRef=refByGoalId.get(g.id)!;
+          if (plan.capability==="goal_detail") {
+            const detail=await readDetailFresh(g.id);
+            if (detail===null) throw new TurnFailure("denied");
+            if (detail==="not_found" || detail.status==="not_found") {
+              if ("ref" in target) throw new TurnFailure("stale");
+              const notFoundState: ValidatedGoalDetailState=Object.freeze({status:"not_found" as const,goalId:g.id});
+              const existing=inspectedDetails.get(g.id);
+              if (existing && detailProjectionDigest(existing)!==detailProjectionDigest(notFoundState)) {
+                throw new TurnFailure("stale");
+              }
+              inspectedDetails.set(g.id,notFoundState);
+              sawMissingOrAmbiguous=true;
+              obsGoalRefs.set(obsRef,new Set());
+              reasoningObservations.push(Object.freeze({
+                ref:obsRef,
+                capability:"goal_detail",
+                snapshotRef:initialSnapRef!,
+                complete:current.complete,
+                outcome:"not_found",
+              }));
+              continue;
+            }
+            const existing=inspectedDetails.get(g.id);
+            if (existing && detailProjectionDigest(existing)!==detailProjectionDigest(detail)) {
+              throw new TurnFailure("stale");
+            }
+            inspectedDetails.set(g.id,detail);
+            observedGoalRefs.add(goalRef);
+            obsGoalRefs.set(obsRef,new Set([goalRef]));
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
+            obsDetailGoals.set(obsRef,new Set([goalRef]));
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"goal_detail",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              detailComplete:detail.complete,
+              outcome:"found",
+              goal:Object.freeze({goalRef,title:g.title,phase:g.phase,blocker:g.blocker}),
+              facts:detail.facts,
+            }));
+            continue;
+          }
+          observedGoalRefs.add(goalRef);
+          obsGoalRefs.set(obsRef,new Set([goalRef]));
+          if (plan.capability==="goal_status") {
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"goal_status",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              outcome:"found",
+              goal:Object.freeze({goalRef,title:g.title,phase:g.phase}),
+            }));
+          } else if (plan.capability==="goal_blocker") {
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"goal_blocker",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              outcome:"found",
+              goal:Object.freeze({goalRef,title:g.title,blocker:g.blocker}),
+            }));
+          } else {
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"goal_risk",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              outcome:"found",
+              goal:Object.freeze({goalRef,title:g.title,phase:g.phase,blocker:g.blocker}),
+            }));
+          }
+          continue;
+        }
+        if (plan.kind==="synthesize") {
+          if (!this.reasoningEnabled || facts.length || !reasoningObservations.length || !initial) {
+            throw new TurnFailure("model_error");
+          }
+          if (
+            plan.evidence.length===0 &&
+            !sawEmptyCollection &&
+            plan.needsClarification!==true &&
+            !reasoningObservations.every(o=>o.capability!=="list_goals" && o.outcome!=="found")
+          ) {
+            throw new TurnFailure("model_error");
+          }
+          const evidenceItems: ScopedSynthesisEvidence[]=[];
+          const evidenceRefSet=new Set<string>();
+          const ids: string[]=[];
+          for (const refEntry of plan.evidence) {
+            if (!observedGoalRefs.has(refEntry.goalRef)) throw new TurnFailure("stale");
+            const g=goalByRef.get(refEntry.goalRef);
+            if (!g) throw new TurnFailure("stale");
+            for (const obsRef of refEntry.observationRefs) {
+              const allowedRefs=obsGoalRefs.get(obsRef);
+              if (!allowedRefs) throw new TurnFailure("stale");
+              if (!allowedRefs.has(refEntry.goalRef)) throw new TurnFailure("model_error");
+            }
+            const hasPhaseObs=refEntry.observationRefs.some(r=>obsPhaseGoals.get(r)?.has(refEntry.goalRef)===true);
+            const hasBlockerObs=refEntry.observationRefs.some(r=>obsBlockerGoals.get(r)?.has(refEntry.goalRef)===true);
+            const hasDetailObs=refEntry.observationRefs.some(r=>obsDetailGoals.get(r)?.has(refEntry.goalRef)===true);
+            if (!hasPhaseObs && !hasBlockerObs) throw new TurnFailure("model_error");
+            if (refEntry.classification!==undefined &&
+                !matchesSynthesisClassification(
+                  refEntry.classification,
+                  hasPhaseObs ? g.phase : undefined,
+                  hasBlockerObs ? g.blocker : undefined,
+                  hasDetailObs,
+                )) {
+              throw new TurnFailure("model_error");
+            }
+            const rawDetail=hasDetailObs ? inspectedDetails.get(g.id) : undefined;
+            const visibleDetail=rawDetail && rawDetail.status==="visible" ? rawDetail : undefined;
+            evidenceRefSet.add(refEntry.goalRef);
+            ids.push(g.id);
+            evidenceItems.push(Object.freeze({
+              goalRef:refEntry.goalRef,
+              title:g.title,
+              ...(hasPhaseObs ? {phase:g.phase} : {}),
+              ...(hasBlockerObs ? {blocker:g.blocker} : {}),
+              observationRefs:Object.freeze([...refEntry.observationRefs]),
+              ...(refEntry.classification!==undefined ? {classification:refEntry.classification} : {}),
+              ...(visibleDetail!==undefined ? {detailComplete:visibleDetail.complete,detailFacts:visibleDetail.facts} : {}),
+            }));
+          }
+          const suggestions: ScopedSynthesisSuggestion[]=[];
+          for (const s of plan.suggestions ?? []) {
+            if (s.goalRef!==undefined) {
+              if (!observedGoalRefs.has(s.goalRef)) throw new TurnFailure("stale");
+              if (!evidenceRefSet.has(s.goalRef)) throw new TurnFailure("model_error");
+            }
+            suggestions.push(Object.freeze(s.goalRef!==undefined ? {goalRef:s.goalRef,text:s.text} : {text:s.text}));
+          }
+          const inspectedList=[...inspectedDetails.values()];
+          const detailHash=inspectedList.length>0 ? detailSetHash(scope,initialHash!,inspectedList) : undefined;
+          const allDetailsVisibleAndComplete=inspectedList.every(d=>d.status==="visible" && d.complete);
+          const coverage: ScopedSynthesisCoverage=
+            (!initial.complete || !allDetailsVisibleAndComplete || sawMissingOrAmbiguous || evidenceItems.length!==initial.goals.length)
+              ? "partial"
+              : (sawFilteredList && !sawUnfilteredList)
+                ? "filtered"
+                : "full";
+          const complete=coverage==="full" && initial.complete && allDetailsVisibleAndComplete;
+          synthesisGoalIds=ids;
+          synthesisView=Object.freeze({
+            complete,
+            scopeComplete:initial.complete,
+            coverage,
+            snapshotHash:initialHash!,
+            ...(detailHash!==undefined ? {detailHash} : {}),
+            ...(usedTopicSnapshot!==undefined
+              ? {
+                  topicDependency:Object.freeze({
+                    policyGeneration:this.topicPolicyGeneration,
+                    topic:usedTopicSnapshot.topic,
+                    sequence:usedTopicSnapshot.sequence,
+                    expiresAt:usedTopicSnapshot.expiresAt,
+                  }),
+                }
+              : {}),
+            evidence:Object.freeze(evidenceItems),
+            suggestions:Object.freeze(suggestions),
+            ...(suggestions.length>0 ? {suggestionsNotice:SUGGESTION_NOTICE_CODE} : {}),
+            needsClarification:plan.needsClarification===true,
+          });
+          answer={code:"synthesis",text:renderSynthesisText(synthesisView)};
+          break;
+        }
         if (plan.kind==="finish") {
-          if (!facts.length || !initial) throw new TurnFailure("model_error");
+          if (!facts.length || !initial || reasoningObservations.length) throw new TurnFailure("model_error");
           answer={code:"facts",text:facts.map(f=>render(f,initial!.complete)).join("\n")+"\nThis run did not change any goal."};
           break;
         }
-        if (!this.allowed.includes(plan.name)) throw new TurnFailure("model_error");
+        if (reasoningObservations.length || !this.allowed.includes(plan.name)) throw new TurnFailure("model_error");
         // Leave a model turn for explicit finish. Never execute a tool past the configured budget.
         if (step+1>=this.rounds) throw new TurnFailure("budget");
         await authorize();
-        initial??=await readFresh();
+        await ensureInitial();
         const target=plan.target;
-        const matches=initial.goals.filter(g=>"title" in target ? normalize(g.title)===normalize(target.title) :
+        const matches=initial!.goals.filter(g=>"title" in target ? normalize(g.title)===normalize(target.title) :
           previous!==undefined && digest([scope,g.id])===previous);
         facts.push({outcome:matches.length===1?"found":matches.length?"ambiguous":"not_found",goal:matches.length===1?matches[0]:undefined,name:plan.name});
       }
@@ -667,9 +1268,13 @@ export class ScopedConversationHost {
       let factView: ScopedFactView | undefined;
       let directView: ScopedDirectView | undefined;
       if (initial) {
-        const fresh=await readFresh();
-        const hash=snapshotHash(initial);
-        if (snapshotHash(fresh)!==hash) return {status:"stale"};
+        const hash=initialHash ?? snapshotHash(initial);
+        if (reasoningObservations.length>0 || inspectedDetails.size>0) {
+          await verifyReasoningFreshness();
+        } else {
+          const fresh=await readFresh();
+          if (snapshotHash(fresh)!==hash) return {status:"stale"};
+        }
         proof={kind:"snapshot",bindingHash,snapshotHash:hash};
         if (this.exposeFacts && answer.code==="facts") {
           const observations: ScopedFactObservation[]=facts.map(f=>f.outcome==="found" && f.goal ?
@@ -690,6 +1295,41 @@ export class ScopedConversationHost {
             observations:Object.freeze(observations),
           });
           proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
+        } else if (answer.code==="synthesis" && synthesisView) {
+          const synHash=synthesisViewHash(bindingHash,synthesisView);
+          const topicFields=usedTopicSnapshot!==undefined
+            ? {
+                topicPolicyGeneration:this.topicPolicyGeneration,
+                topicSource:Object.freeze({
+                  topic:usedTopicSnapshot.topic,
+                  sequence:usedTopicSnapshot.sequence,
+                  expiresAt:usedTopicSnapshot.expiresAt,
+                }),
+              }
+            : {};
+          if (inspectedDetails.size>0) {
+            const detailGoalRefs=Object.freeze(
+              [...inspectedDetails.keys()].map(gid=>refByGoalId.get(gid)!).sort((a,b)=>a<b?-1:a>b?1:0),
+            );
+            const dHash=detailSetHash(scope,hash,[...inspectedDetails.values()]);
+            proof=Object.freeze({
+              kind:"snapshot_synthesis",
+              bindingHash,
+              snapshotHash:hash,
+              synthesisHash:synHash,
+              detailGoalRefs,
+              detailHash:dHash,
+              ...topicFields,
+            });
+          } else {
+            proof=Object.freeze({
+              kind:"snapshot_synthesis",
+              bindingHash,
+              snapshotHash:hash,
+              synthesisHash:synHash,
+              ...topicFields,
+            });
+          }
         }
       } else if (answer.code==="direct") {
         let directHash: string | undefined;
@@ -739,14 +1379,17 @@ export class ScopedConversationHost {
         ...answer,
         ...(factView ? {facts:factView} : {}),
         ...(directView ? {direct:directView} : {}),
+        ...(synthesisView ? {synthesis:synthesisView} : {}),
       });
       try {
         if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
       } catch {return {status:"uncertain"};}
-      if (answer.code==="facts" || answer.code==="clarify") {
-        const goals=[...new Set(facts.map(f=>f.goal?.id))];
-        const confirmed=answer.code==="facts" && goals.length===1 && goals[0]!==undefined ? [digest([scope,goals[0]])] : [];
-        // Only a confirmed single-goal reply selects; any confirmed clarification clears.
+      if (answer.code==="facts" || answer.code==="synthesis" || answer.code==="clarify") {
+        const goals=answer.code==="synthesis" ? synthesisGoalIds : [...new Set(facts.map(f=>f.goal?.id))];
+        const canSelect=answer.code==="facts" || (answer.code==="synthesis" && synthesisView?.needsClarification!==true);
+        const confirmed=canSelect && goals.length===1 && goals[0]!==undefined ?
+          [digest([scope,goals[0]])] : [];
+        // Only a confirmed, unambiguous single-goal reply selects; needsClarification, multi-goal/empty replies, and any confirmed clarification clear.
         // General explanations and plain refusals preserve the previous selection.
         try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
       }

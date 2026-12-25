@@ -1,9 +1,10 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversationHost, matchesScopedDisclosure,
+import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversationHost, matchesScopedDisclosure, resolveScopedGoalRef,
   type ScopedConversationOptions, type ScopedConversationTransport, type ScopedConversationReply,
-  type ScopedDisclosure, type ScopedDirectView, type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
+  type ScopedDisclosure, type ScopedDirectView, type ScopedGoalDetail, type ScopedReasoningObservation,
+  type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
 import { createTempDbPath } from "./helpers.js";
 const binding={actorId:"actor:a",conversationId:"room:a"};
 const alpha: ConversationGoal={id:"a",title:"Compile",phase:"running",blocker:"none"};
@@ -2464,6 +2465,1582 @@ describe("optional scoped conversation runtime",()=>{
           { notice: "general_explanation_no_lookup", body: "Rivers flow." },
         ),
       ).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("keeps reasoning disabled by default and validates reasoning configuration", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const invalidConfigs: unknown[] = [
+        null,
+        "yes",
+        { enabled: "true" },
+        { enabled: true },
+        { enabled: true, capabilities: [] },
+        { enabled: true, capabilities: ["unknown"] },
+        { enabled: true, capabilities: ["list_goals", "list_goals"] },
+        { enabled: true, capabilities: ["goal_detail"] },
+        { enabled: true, capabilities: ["list_goals"], maxReads: 0 },
+        { enabled: true, capabilities: ["list_goals"], maxReads: 6 },
+      ];
+      for (const bad of invalidConfigs) {
+        expect(
+          () =>
+            new ScopedConversationHost({
+              journal,
+              allowedTools: ["status"],
+              reasoning: bad as ScopedConversationOptions["reasoning"],
+              authorize: () => true,
+              readScope: () => visible(alpha),
+              propose: () => ({ kind: "clarify" }),
+            }),
+        ).toThrow(RangeError);
+      }
+      expect(
+        () =>
+          new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            maxModelTurns: 5,
+            authorize: () => true,
+            readScope: () => visible(alpha),
+            propose: () => ({ kind: "clarify" }),
+          }),
+      ).toThrow(RangeError);
+      expect(
+        () =>
+          new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            reasoning: { enabled: false, capabilities: ["list_goals"] },
+            maxModelTurns: 5,
+            authorize: () => true,
+            readScope: () => visible(alpha),
+            propose: () => ({ kind: "clarify" }),
+          }),
+      ).toThrow(RangeError);
+
+      // Default host omits capabilities/observations and rejects read/synthesize proposals
+      let sawCapabilities = false;
+      let sawObservations = false;
+      const defaultHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        authorize: () => true,
+        readScope: () => {
+          throw new Error("readScope must not be called");
+        },
+        propose: (turn) => {
+          sawCapabilities = "capabilities" in turn;
+          sawObservations = "observations" in turn;
+          return turn.text === "r"
+            ? { kind: "read", capability: "list_goals" }
+            : { kind: "synthesize", evidence: [], needsClarification: true };
+        },
+      });
+      const b = { actorId: "actor:def-r", conversationId: "room:def-r" };
+      expect((await defaultHost.handle({ binding: b, messageId: "dr-1", text: "r" }, { send: () => true })).status).toBe("model_error");
+      expect((await defaultHost.handle({ binding: b, messageId: "dr-2", text: "s" }, { send: () => true })).status).toBe("model_error");
+      expect(sawCapabilities).toBe(false);
+      expect(sawObservations).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("supports adaptive opt-in reasoning over authorized goal sets with opaque refs and explicit partial coverage", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const secretDepId = "goal-secret-dep-1";
+      const secretInputId = "goal-secret-input-2";
+      const runReasoningScenario = async (goalDepPhase: ConversationGoal["phase"], goalDepBlocker: ConversationGoal["blocker"], scopeComplete: boolean, detailComplete: boolean) => {
+        const g1: ConversationGoal = { id: secretDepId, title: "Migrate Schema", phase: goalDepPhase, blocker: goalDepBlocker };
+        const g2: ConversationGoal = { id: secretInputId, title: "Draft Spec", phase: "waiting_input", blocker: "input" };
+        const scope: ConversationScope = { status: "visible", complete: scopeComplete, goals: [g1, g2] };
+        const detailsMap = new Map<string, Extract<ScopedGoalDetail, { status: "visible" }>>([
+          [
+            secretDepId,
+            {
+              status: "visible",
+              goalId: secretDepId,
+              complete: detailComplete,
+              facts: [{ key: "stage", value: goalDepPhase === "completed" ? "done" : "blocked_on_upstream" }],
+            },
+          ],
+          [
+            secretInputId,
+            {
+              status: "visible",
+              goalId: secretInputId,
+              complete: detailComplete,
+              facts: [{ key: "missing", value: "owner_confirmation" }],
+            },
+          ],
+        ]);
+        const inspectedGoalIds: string[] = [];
+        const observedTraces: Array<readonly ScopedReasoningObservation[]> = [];
+        let lastReply: ScopedConversationReply | undefined;
+        let lastProof: ScopedDisclosure | undefined;
+
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status", "blocker", "risk"],
+          maxModelTurns: 5,
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail"],
+            maxReads: 4,
+            readDetail: (_b, goalId) => {
+              inspectedGoalIds.push(goalId);
+              return detailsMap.get(goalId) ?? { status: "not_found" };
+            },
+          },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            observedTraces.push(obs);
+            expect(Object.isFrozen(turn.capabilities)).toBe(true);
+            expect(Object.isFrozen(obs)).toBe(true);
+            expect(JSON.stringify(obs)).not.toContain(secretDepId);
+            expect(JSON.stringify(obs)).not.toContain(secretInputId);
+
+            if (obs.length === 0) {
+              return { kind: "read", capability: "list_goals" };
+            }
+            const listObs = obs[0];
+            if (listObs.capability !== "list_goals") return { kind: "clarify" };
+            if (obs.length === 1) {
+              // Adaptive branch: inspect the completed goal if any, otherwise inspect the waiting_input goal
+              const completed = listObs.items.find((i) => i.phase === "completed");
+              const waiting = listObs.items.find((i) => i.phase === "waiting_input");
+              const chosen = completed ?? waiting ?? listObs.items[0];
+              return { kind: "read", capability: "goal_detail", target: { ref: chosen.goalRef } };
+            }
+            if (obs.length === 2 && turn.text === "compare with blocker and risk") {
+              const other = listObs.items.find((i) => i.title === "Draft Spec")!;
+              return { kind: "read", capability: "goal_blocker", target: { ref: other.goalRef } };
+            }
+            const detailObs = obs[1];
+            const firstCompleted = listObs.items.find((i) => i.phase === "completed");
+            const inputItem = listObs.items.find((i) => i.phase === "waiting_input")!;
+            const depItem = listObs.items.find((i) => i.title === "Migrate Schema")!;
+            if (detailObs.capability === "goal_detail" && detailObs.outcome === "found") {
+              const evidence = [
+                {
+                  goalRef: depItem.goalRef,
+                  observationRefs: firstCompleted ? [listObs.ref, detailObs.ref] : [listObs.ref],
+                  classification: firstCompleted ? ("completed" as const) : ("blocked" as const),
+                },
+                {
+                  goalRef: inputItem.goalRef,
+                  observationRefs: firstCompleted ? [listObs.ref] : [listObs.ref, detailObs.ref],
+                  classification: "needs_input" as const,
+                },
+              ];
+              return {
+                kind: "synthesize",
+                evidence,
+                suggestions: [
+                  {
+                    goalRef: (firstCompleted ?? inputItem).goalRef,
+                    text: firstCompleted ? "Confirm follow-on verification." : "Provide the requested input to unblock progress.",
+                  },
+                ],
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+
+        const b = {
+          actorId: "actor:reason",
+          conversationId: `room:${goalDepPhase}:${scopeComplete}:${detailComplete}`,
+        };
+        const result = await host.handle(
+          { binding: b, messageId: "m-1", text: "which work could move forward and why?" },
+          {
+            send: (actual, reply, _signal, proof) => {
+              lastReply = reply;
+              lastProof = proof;
+              const freshDetails =
+                proof.kind === "snapshot_synthesis" && proof.detailGoalRefs
+                  ? proof.detailGoalRefs.map((ref) => {
+                      const resolved = resolveScopedGoalRef(actual, scope, ref)!;
+                      return detailsMap.get(resolved.id)!;
+                    })
+                  : undefined;
+              return matchesScopedDisclosure(proof, actual, true, scope, undefined, undefined, undefined, {
+                synthesis: reply.synthesis!,
+                ...(freshDetails ? { details: freshDetails } : {}),
+              });
+            },
+          },
+        );
+        return { result, reply: lastReply!, proof: lastProof!, inspectedGoalIds, observedTraces, scope, detailsMap, b };
+      };
+
+      // Session A: g1 waiting on dependency -> inspects g2 (waiting_input)
+      const sessionA = await runReasoningScenario("queued", "dependency", true, true);
+      expect(sessionA.result).toMatchObject({ status: "delivered", code: "synthesis" });
+      expect(sessionA.inspectedGoalIds).toEqual([secretInputId, secretInputId, secretInputId]); // initial + pre-proposal recheck + readiness recheck
+      expect(sessionA.reply.text).not.toContain(secretDepId);
+      expect(sessionA.reply.text).not.toContain(secretInputId);
+      expect(sessionA.reply.synthesis?.complete).toBe(true);
+      expect(sessionA.reply.synthesis?.coverage).toBe("full");
+      expect(sessionA.reply.synthesis?.suggestionsNotice).toBe("provider_suggestion_unverified");
+      expect(sessionA.reply.text).toContain("Provider suggestions (unverified model commentary; no action taken or authorized):");
+      expect(sessionA.reply.text).toContain("Provide the requested input");
+      expect(sessionA.proof.kind).toBe("snapshot_synthesis");
+
+      // Session B: identical question & titles, g1 completed -> adaptive next read switches to g1!
+      const sessionB = await runReasoningScenario("completed", "none", true, true);
+      expect(sessionB.result).toMatchObject({ status: "delivered", code: "synthesis" });
+      expect(sessionB.inspectedGoalIds).toEqual([secretDepId, secretDepId, secretDepId]);
+      expect(sessionB.reply.text).toContain("[completed]");
+      expect(sessionB.reply.text).toContain("Confirm follow-on verification.");
+
+      // Session C: partial scope + partial detail coverage surfaced explicitly
+      const sessionC = await runReasoningScenario("queued", "dependency", false, false);
+      expect(sessionC.result).toMatchObject({ status: "delivered", code: "synthesis" });
+      expect(sessionC.reply.synthesis?.complete).toBe(false);
+      expect(sessionC.reply.synthesis?.coverage).toBe("partial");
+      expect(sessionC.reply.synthesis?.scopeComplete).toBe(false);
+      expect(sessionC.reply.text).toContain("Partial result:");
+      expect(sessionC.reply.text).toContain("details (partial):");
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("preserves zero goal reads on general questions, scoped follow-up semantics, clarification, and failure isolation", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      let scopeReads = 0;
+      let detailReads = 0;
+      let failScope = false;
+      const scope = visible(alpha, beta);
+      const dupScope = visible(alpha, { ...beta, title: "COMPILE" });
+      let currentScope = scope;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: true,
+        reasoning: {
+          enabled: true,
+          capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail"],
+          readDetail: (_b, goalId) => {
+            detailReads++;
+            return { status: "visible", goalId, complete: true, facts: [{ key: "phase_note", value: "active" }] };
+          },
+        },
+        authorize: () => true,
+        readScope: () => {
+          scopeReads++;
+          if (failScope) throw new Error("private backend error");
+          return currentScope;
+        },
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (turn.text === "general") return { kind: "direct", text: "A goal tracks desired state." };
+          if (turn.text === "one") {
+            if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Compile" } };
+            const found = obs[0];
+            if (found.capability === "goal_status" && found.outcome === "found") {
+              return {
+                kind: "synthesize",
+                evidence: [{ goalRef: found.goal.goalRef, observationRefs: [found.ref], classification: "in_progress" }],
+              };
+            }
+            return { kind: "clarify" };
+          }
+          if (turn.text === "selected") {
+            if (obs.length === 0) return { kind: "read", capability: "goal_blocker", target: { selected: true } };
+            const found = obs[0];
+            if (found.capability === "goal_blocker" && found.outcome === "found") {
+              return {
+                kind: "synthesize",
+                evidence: [{ goalRef: found.goal.goalRef, observationRefs: [found.ref] }],
+              };
+            }
+            return { kind: "synthesize", evidence: [], needsClarification: true };
+          }
+          if (turn.text === "both") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return {
+                kind: "synthesize",
+                evidence: l.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [l.ref] })),
+              };
+            }
+          }
+          if (turn.text === "dup") {
+            if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Compile" } };
+            return { kind: "synthesize", evidence: [], needsClarification: true };
+          }
+          return { kind: "clarify" };
+        },
+      });
+      const send: ScopedConversationTransport["send"] = (actual, reply, _s, proof) => {
+        if (proof.kind === "snapshot_synthesis") {
+          return matchesScopedDisclosure(proof, actual, true, currentScope, undefined, undefined, undefined, {
+            synthesis: reply.synthesis!,
+          });
+        }
+        return matchesScopedDisclosure(proof, actual, true, currentScope, reply.facts, undefined, reply.direct);
+      };
+
+      const b = { actorId: "actor:iso", conversationId: "room:iso" };
+      // 1. General question -> zero goal reads
+      expect((await host.handle({ binding: b, messageId: "i-1", text: "general" }, { send })).status).toBe("delivered");
+      expect(scopeReads).toBe(0);
+      expect(detailReads).toBe(0);
+
+      // 2. Failing read does NOT disable next general question
+      failScope = true;
+      expect((await host.handle({ binding: b, messageId: "i-2", text: "one" }, { send })).status).toBe("tool_error");
+      failScope = false;
+      expect((await host.handle({ binding: b, messageId: "i-3", text: "general" }, { send })).status).toBe("delivered");
+
+      // 3. Single-goal confirmed synthesis sets scoped selection (uncertain does NOT)
+      expect((await host.handle({ binding: b, messageId: "i-4", text: "one" }, { send: () => false })).status).toBe("uncertain");
+      let seenReply: ScopedConversationReply | undefined;
+      await host.handle(
+        { binding: b, messageId: "i-5", text: "selected" },
+        {
+          send: (a, r, s, p) => {
+            seenReply = r;
+            return send(a, r, s, p);
+          },
+        },
+      );
+      expect(seenReply?.synthesis?.evidence).toHaveLength(0);
+
+      expect((await host.handle({ binding: b, messageId: "i-6", text: "one" }, { send })).status).toBe("delivered");
+      // Same binding resolves selection
+      await host.handle(
+        { binding: b, messageId: "i-7", text: "selected" },
+        {
+          send: (a, r, s, p) => {
+            seenReply = r;
+            return send(a, r, s, p);
+          },
+        },
+      );
+      expect(seenReply?.synthesis?.evidence[0]?.title).toBe("Compile");
+
+      // Different actor or conversation does NOT cross selection
+      for (const other of [
+        { actorId: "actor:other", conversationId: b.conversationId },
+        { actorId: b.actorId, conversationId: "room:other" },
+      ]) {
+        await host.handle(
+          { binding: other, messageId: "i-other", text: "selected" },
+          {
+            send: (a, r, s, p) => {
+              seenReply = r;
+              return send(a, r, s, p);
+            },
+          },
+        );
+        expect(seenReply?.synthesis?.evidence).toHaveLength(0);
+      }
+
+      // 4. Multi-goal synthesis clears single-goal selection
+      expect((await host.handle({ binding: b, messageId: "i-8", text: "both" }, { send })).status).toBe("delivered");
+      await host.handle(
+        { binding: b, messageId: "i-9", text: "selected" },
+        {
+          send: (a, r, s, p) => {
+            seenReply = r;
+            return send(a, r, s, p);
+          },
+        },
+      );
+      expect(seenReply?.synthesis?.evidence).toHaveLength(0);
+
+      // 5. Ambiguous duplicate title yields needsClarification synthesis
+      currentScope = dupScope;
+      await host.handle(
+        { binding: b, messageId: "i-10", text: "dup" },
+        {
+          send: (a, r, s, p) => {
+            seenReply = r;
+            return send(a, r, s, p);
+          },
+        },
+      );
+      expect(seenReply?.synthesis?.needsClarification).toBe(true);
+      expect(seenReply?.synthesis?.evidence).toHaveLength(0);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("rejects stale refs, untrusted detail content, contradictory claims, mixed tools, and budget overruns", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:sec", conversationId: "room:sec" };
+      const scope = visible(alpha, beta);
+      const validRef = `g_${"a".repeat(16)}`;
+      let detailBehavior: () => unknown = () => ({ status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "ok", value: "yes" }] });
+      let currentScope = scope;
+
+      const makeHost = (proposeFn: ScopedConversationOptions["propose"], maxReads = 2, maxModelTurns = 4) =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          maxModelTurns,
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_status", "goal_detail"],
+            maxReads,
+            readDetail: () => detailBehavior() as ScopedGoalDetail,
+          },
+          authorize: () => true,
+          readScope: () => currentScope,
+          propose: proposeFn,
+        });
+
+      // Untrusted readDetail payloads fail closed as tool_error
+      const badDetails: unknown[] = [
+        { status: "visible", goalId: beta.id, complete: true, facts: [] },
+        { status: "visible", goalId: alpha.id, complete: true, facts: [], secret: "token" },
+        { status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "BAD", value: "x" }] },
+        { status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "ok", value: "line1\nline2" }] },
+        { status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "ok", value: "a".repeat(121) }] },
+        { status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "dup", value: "1" }, { key: "dup", value: "2" }] },
+        { status: "visible", goalId: alpha.id, complete: true, facts: Array.from({ length: 9 }, (_, i) => ({ key: `k${i}`, value: "v" })) },
+      ];
+      for (const [idx, bad] of badDetails.entries()) {
+        detailBehavior = () => bad;
+        const h = makeHost(() => ({ kind: "read", capability: "goal_detail", target: { title: "Compile" } }));
+        expect((await h.handle({ binding: b, messageId: `bd-${idx}`, text: "x" }, { send: () => true })).status).toBe("tool_error");
+      }
+
+      // readDetail denied -> denied
+      detailBehavior = () => ({ status: "denied" });
+      expect(
+        (await makeHost(() => ({ kind: "read", capability: "goal_detail", target: { title: "Compile" } })).handle(
+          { binding: b, messageId: "dd-1", text: "x" },
+          { send: () => true },
+        )).status,
+      ).toBe("denied");
+
+      // Scope mutation at readiness -> stale (send not called)
+      let sent = 0;
+      const scopeChangeHost = makeHost((turn) => {
+        const obs = turn.observations ?? [];
+        if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Compile" } };
+        const f = obs[0];
+        if (f.capability === "goal_status" && f.outcome === "found") {
+          return { kind: "synthesize", evidence: [{ goalRef: f.goal.goalRef, observationRefs: [f.ref] }] };
+        }
+        return { kind: "clarify" };
+      });
+      expect(
+        (await scopeChangeHost.handle(
+          { binding: b, messageId: "sc-1", text: "x" },
+          {
+            ready: () => {
+              currentScope = visible({ ...alpha, phase: "failed" }, beta);
+              return true;
+            },
+            send: () => {
+              sent++;
+              return true;
+            },
+          },
+        )).status,
+      ).toBe("stale");
+      expect(sent).toBe(0);
+      currentScope = scope;
+
+      // Detail mutation at readiness -> stale
+      let detailCalls = 0;
+      detailBehavior = () => {
+        detailCalls++;
+        return { status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "step", value: detailCalls === 1 ? "one" : "two" }] };
+      };
+      const detailChangeHost = makeHost((turn) => {
+        const obs = turn.observations ?? [];
+        if (obs.length === 0) return { kind: "read", capability: "goal_detail", target: { title: "Compile" } };
+        const f = obs[0];
+        if (f.capability === "goal_detail" && f.outcome === "found") {
+          return { kind: "synthesize", evidence: [{ goalRef: f.goal.goalRef, observationRefs: [f.ref] }] };
+        }
+        return { kind: "clarify" };
+      });
+      expect((await detailChangeHost.handle({ binding: b, messageId: "dc-1", text: "x" }, { send: () => true })).status).toBe("stale");
+
+      // Unobserved goalRef in read or synthesize -> stale
+      expect(
+        (await makeHost(() => ({ kind: "read", capability: "goal_status", target: { ref: validRef } })).handle(
+          { binding: b, messageId: "sr-1", text: "x" },
+          { send: () => true },
+        )).status,
+      ).toBe("stale");
+      expect(
+        (await makeHost((turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+          return { kind: "synthesize", evidence: [{ goalRef: validRef, observationRefs: [obs[0].ref] }] };
+        }).handle({ binding: b, messageId: "sr-2", text: "x" }, { send: () => true })).status,
+      ).toBe("stale");
+
+      // Contradictory classification -> model_error
+      expect(
+        (await makeHost((turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Compile" } };
+          const f = obs[0];
+          if (f.capability === "goal_status" && f.outcome === "found") {
+            return {
+              kind: "synthesize",
+              evidence: [{ goalRef: f.goal.goalRef, observationRefs: [f.ref], classification: "blocked" }],
+            };
+          }
+          return { kind: "clarify" };
+        }).handle({ binding: b, messageId: "cc-1", text: "x" }, { send: () => true })).status,
+      ).toBe("model_error");
+
+      // detail_observed without goal_detail -> model_error
+      expect(
+        (await makeHost((turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Compile" } };
+          const f = obs[0];
+          if (f.capability === "goal_status" && f.outcome === "found") {
+            return {
+              kind: "synthesize",
+              evidence: [{ goalRef: f.goal.goalRef, observationRefs: [f.ref], classification: "detail_observed" }],
+            };
+          }
+          return { kind: "clarify" };
+        }).handle({ binding: b, messageId: "cc-2", text: "x" }, { send: () => true })).status,
+      ).toBe("model_error");
+
+      // Direct prose after read -> model_error
+      expect(
+        (await makeHost((turn) =>
+          (turn.observations ?? []).length ? { kind: "direct", text: "unsafe prose" } : { kind: "read", capability: "list_goals" },
+        ).handle({ binding: b, messageId: "dp-1", text: "x" }, { send: () => true })).status,
+      ).toBe("model_error");
+
+      // Mixing classic tool and reasoning read -> model_error
+      expect(
+        (await makeHost((turn) =>
+          (turn.observations ?? []).length ? tool("status", { title: "Compile" }) : { kind: "read", capability: "list_goals" },
+        ).handle({ binding: b, messageId: "mix-1", text: "x" }, { send: () => true })).status,
+      ).toBe("model_error");
+
+      // Exceeding maxReads -> budget
+      expect(
+        (await makeHost(() => ({ kind: "read", capability: "list_goals" }), 1, 4).handle(
+          { binding: b, messageId: "bg-1", text: "x" },
+          { send: () => true },
+        )).status,
+      ).toBe("budget");
+
+      // Duplicate & conflict idempotency on reasoning turn
+      detailBehavior = () => ({ status: "visible", goalId: alpha.id, complete: true, facts: [] });
+      const okHost = makeHost((turn) => {
+        const obs = turn.observations ?? [];
+        if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+        const l = obs[0];
+        if (l.capability === "list_goals") {
+          return { kind: "synthesize", evidence: [{ goalRef: l.items[0].goalRef, observationRefs: [l.ref] }] };
+        }
+        return { kind: "clarify" };
+      });
+      expect((await okHost.handle({ binding: b, messageId: "idem-r", text: "same" }, { send: () => true })).status).toBe("delivered");
+      expect((await okHost.handle({ binding: b, messageId: "idem-r", text: "same" }, { send: () => true })).status).toBe("duplicate");
+      expect((await okHost.handle({ binding: b, messageId: "idem-r", text: "diff" }, { send: () => true })).status).toBe("conflict");
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces strict 8-arg matchesScopedDisclosure and resolveScopedGoalRef on snapshot_synthesis proofs", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:proof", conversationId: "room:proof" };
+      const scope = visible(alpha, beta);
+      const alphaDetail: Extract<ScopedGoalDetail, { status: "visible" }> = {
+        status: "visible",
+        goalId: alpha.id,
+        complete: true,
+        facts: [{ key: "stage", value: "running" }],
+      };
+      let synProof: ScopedDisclosure | undefined;
+      let synView: ScopedConversationReply["synthesis"] | undefined;
+      let plainMemberProof: ScopedDisclosure | undefined;
+      let snapProof: ScopedDisclosure | undefined;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: {
+          enabled: true,
+          capabilities: ["list_goals", "goal_detail"],
+          readDetail: () => alphaDetail,
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (turn.text === "clarify") return { kind: "clarify" };
+          if (turn.text === "classic") return turn.outcomes.length ? { kind: "finish" } : tool("status", { title: "Compile" });
+          if (obs.length === 0) return { kind: "read", capability: "goal_detail", target: { title: "Compile" } };
+          const d = obs[0];
+          if (d.capability === "goal_detail" && d.outcome === "found") {
+            return {
+              kind: "synthesize",
+              evidence: [{ goalRef: d.goal.goalRef, observationRefs: [d.ref], classification: "detail_observed" }],
+              suggestions: [{ goalRef: d.goal.goalRef, text: "Check next step." }],
+            };
+          }
+          return { kind: "clarify" };
+        },
+      });
+      await host.handle(
+        { binding: b, messageId: "p-1", text: "syn" },
+        {
+          send: (actual, r, _s, p) => {
+            synProof = p;
+            synView = r.synthesis;
+            return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+              synthesis: r.synthesis!,
+              details: [alphaDetail],
+            });
+          },
+        },
+      );
+      await host.handle(
+        { binding: b, messageId: "p-2", text: "clarify" },
+        {
+          send: (_a, _r, _s, p) => {
+            plainMemberProof = p;
+            return true;
+          },
+        },
+      );
+      await host.handle(
+        { binding: b, messageId: "p-3", text: "classic" },
+        {
+          send: (_a, _r, _s, p) => {
+            snapProof = p;
+            return true;
+          },
+        },
+      );
+
+      const goodCheck = { synthesis: synView!, details: [alphaDetail] };
+      // Valid baseline
+      expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, goodCheck)).toBe(true);
+      // resolveScopedGoalRef resolves valid ref and rejects stale/cross-binding/denied
+      const ref = synView!.evidence[0].goalRef;
+      expect(resolveScopedGoalRef(b, scope, ref)).toEqual(alpha);
+      expect(resolveScopedGoalRef({ ...b, actorId: "other" }, scope, ref)).toBeUndefined();
+      expect(resolveScopedGoalRef(b, visible(beta), ref)).toBeUndefined();
+      expect(resolveScopedGoalRef(b, { status: "denied" }, ref)).toBeUndefined();
+      expect(resolveScopedGoalRef(b, scope, "bad-ref")).toBeUndefined();
+
+      // Missing synthesisCheck or missing details
+      expect(matchesScopedDisclosure(synProof!, b, true, scope)).toBe(false);
+      expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, { synthesis: synView! })).toBe(false);
+      // Tampered details
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, {
+          synthesis: synView!,
+          details: [{ ...alphaDetail, facts: [{ key: "stage", value: "tampered" }] }],
+        }),
+      ).toBe(false);
+      // Tampered synthesis fields
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, {
+          synthesis: { ...synView!, suggestions: [{ goalRef: ref, text: "Tampered." }] },
+          details: [alphaDetail],
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, {
+          synthesis: { ...synView!, complete: true, coverage: "full" },
+          details: [alphaDetail],
+        }),
+      ).toBe(false);
+      // Cross-proof rejections
+      expect(matchesScopedDisclosure(plainMemberProof!, b, true, scope, undefined, undefined, undefined, goodCheck)).toBe(false);
+      expect(matchesScopedDisclosure(snapProof!, b, true, scope, undefined, undefined, undefined, goodCheck)).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          synProof!,
+          b,
+          true,
+          scope,
+          { complete: true, snapshotHash: synView!.snapshotHash, observations: [{ tool: "status", outcome: "not_found", complete: true }] },
+          undefined,
+          undefined,
+          goodCheck,
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          synProof!,
+          b,
+          true,
+          scope,
+          undefined,
+          undefined,
+          { notice: "general_explanation_no_lookup", body: "x" },
+          goodCheck,
+        ),
+      ).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces strict can_progress vs non_terminal and clears selection on needsClarification: true", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:cls", conversationId: "room:cls" };
+      const runWithGoal = async (
+        mid: string,
+        goal: ConversationGoal,
+        classification: "can_progress" | "non_terminal" | "needs_approval",
+        needsClarification = false,
+      ) => {
+        const scope = visible(goal);
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: { enabled: true, capabilities: ["list_goals"] },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return {
+                kind: "synthesize",
+                evidence: [{ goalRef: l.items[0].goalRef, observationRefs: [l.ref], classification }],
+                needsClarification,
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        return await host.handle(
+          { binding: b, messageId: mid, text: "check" },
+          {
+            send: (actual, r, _s, p) =>
+              p.kind === "snapshot_synthesis"
+                ? matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, { synthesis: r.synthesis! })
+                : matchesScopedDisclosure(p, actual, true, scope),
+          },
+        );
+      };
+
+      // Reject can_progress on pending/blocked/unknown/terminal states
+      expect((await runWithGoal("cp-1", { id: "g1", title: "Approve", phase: "waiting_approval", blocker: "approval" }, "can_progress")).status).toBe("model_error");
+      expect((await runWithGoal("cp-2", { id: "g2", title: "Input", phase: "waiting_input", blocker: "input" }, "can_progress")).status).toBe("model_error");
+      expect((await runWithGoal("cp-3", { id: "g3", title: "Dep", phase: "queued", blocker: "dependency" }, "can_progress")).status).toBe("model_error");
+      expect((await runWithGoal("cp-4", { id: "g4", title: "Unk", phase: "running", blocker: "unknown" }, "can_progress")).status).toBe("model_error");
+      expect((await runWithGoal("cp-5", { id: "g5", title: "Done", phase: "completed", blocker: "none" }, "can_progress")).status).toBe("model_error");
+      // Accept can_progress on active/queued with no blocker
+      expect((await runWithGoal("cp-6", { id: "g6", title: "Go", phase: "queued", blocker: "none" }, "can_progress")).status).toBe("delivered");
+      expect((await runWithGoal("cp-7", { id: "g7", title: "Run", phase: "running", blocker: "none" }, "can_progress")).status).toBe("delivered");
+      // non_terminal accepts waiting_approval and rejects completed
+      expect((await runWithGoal("nt-1", { id: "g8", title: "Wait", phase: "waiting_approval", blocker: "approval" }, "non_terminal")).status).toBe("delivered");
+      expect((await runWithGoal("nt-2", { id: "g9", title: "Done", phase: "completed", blocker: "none" }, "non_terminal")).status).toBe("model_error");
+
+      // Selection semantics: normal single-goal synthesis selects; needsClarification: true clears!
+      const seenHasSelection: boolean[] = [];
+      const scopeSel = visible({ id: "gs1", title: "Approve", phase: "waiting_approval", blocker: "approval" });
+      const selHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals"] },
+        authorize: () => true,
+        readScope: () => scopeSel,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) seenHasSelection.push(turn.hasSelection);
+          if (turn.text === "normal") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return { kind: "synthesize", evidence: [{ goalRef: l.items[0].goalRef, observationRefs: [l.ref], classification: "needs_approval" }] };
+            }
+          }
+          if (turn.text === "clarify-syn") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return {
+                kind: "synthesize",
+                evidence: [{ goalRef: l.items[0].goalRef, observationRefs: [l.ref], classification: "needs_approval" }],
+                needsClarification: true,
+              };
+            }
+          }
+          return { kind: "direct", text: "general" };
+        },
+      });
+      const selBinding = { actorId: "actor:cls-sel", conversationId: "room:cls-sel" };
+      expect((await selHost.handle({ binding: selBinding, messageId: "s1", text: "normal" }, { send: () => true })).status).toBe("delivered");
+      expect((await selHost.handle({ binding: selBinding, messageId: "s2", text: "clarify-syn" }, { send: () => true })).status).toBe("delivered");
+      expect((await selHost.handle({ binding: selBinding, messageId: "s3", text: "general" }, { send: () => true })).status).toBe("delivered");
+      expect(seenHasSelection).toEqual([false, true, false]);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("rechecks membership, snapshot, and details before every observation-bearing proposal", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const scope = visible(alpha, beta);
+      // 1. readScope revokes membership while returning previously visible goals -> denied; step 1 propose never called
+      {
+        let authorized = true;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: { enabled: true, capabilities: ["list_goals"] },
+          authorize: () => authorized,
+          readScope: () => {
+            authorized = false;
+            return scope;
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "read", capability: "list_goals" };
+          },
+        });
+        expect((await host.handle({ binding: { actorId: "actor:r1", conversationId: "room:r1" }, messageId: "1", text: "list" }, { send: () => true })).status).toBe("denied");
+        expect(proposeCalls).toBe(1);
+      }
+
+      // 2. readScope removes visible goal for subsequent reads while returning prior snapshot -> stale; step 1 propose never called
+      {
+        let readCount = 0;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: { enabled: true, capabilities: ["list_goals"] },
+          authorize: () => true,
+          readScope: () => {
+            readCount++;
+            return readCount === 1 ? scope : visible(beta);
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "read", capability: "list_goals" };
+          },
+        });
+        expect((await host.handle({ binding: { actorId: "actor:r2", conversationId: "room:r2" }, messageId: "1", text: "list" }, { send: () => true })).status).toBe("stale");
+        expect(proposeCalls).toBe(1);
+      }
+
+      // 3. readDetail revokes membership while returning prior detail -> denied; step 2 propose never called
+      {
+        let authorized = true;
+        let proposeCalls = 0;
+        let scopeReads = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_detail"],
+            readDetail: (_b, goalId) => {
+              authorized = false;
+              return { status: "visible", goalId, complete: true, facts: [{ key: "stage", value: "ok" }] };
+            },
+          },
+          authorize: () => authorized,
+          readScope: () => {
+            scopeReads++;
+            return scope;
+          },
+          propose: (turn) => {
+            proposeCalls++;
+            if (turn.text === "general") return { kind: "direct", text: "General answer." };
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return { kind: "read", capability: "goal_detail", target: { ref: l.items[0].goalRef } };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        const b = { actorId: "actor:r3", conversationId: "room:r3" };
+        // General question still performs zero goal reads
+        expect((await host.handle({ binding: b, messageId: "g", text: "general" }, { send: () => true })).status).toBe("delivered");
+        expect(scopeReads).toBe(0);
+        // Revocation during readDetail stops before step 2 proposal
+        authorized = true;
+        proposeCalls = 0;
+        expect((await host.handle({ binding: b, messageId: "d", text: "detail" }, { send: () => true })).status).toBe("denied");
+        expect(proposeCalls).toBe(2);
+      }
+
+      // 4. Scope removal during fresh readDetail callback (while returning unchanged detail & authorized=true)
+      // must return stale with NO observation-bearing proposal after the callback.
+      {
+        let currentScope = scope;
+        let detailCalls = 0;
+        let proposeCalls = 0;
+        let sawDetailObs = false;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_detail"],
+            readDetail: (_b, goalId) => {
+              detailCalls++;
+              if (detailCalls === 2) {
+                currentScope = visible(beta); // removes alpha during fresh detail callback!
+              }
+              return { status: "visible", goalId, complete: true, facts: [{ key: "stage", value: "unchanged" }] };
+            },
+          },
+          authorize: () => true,
+          readScope: () => currentScope,
+          propose: (turn) => {
+            proposeCalls++;
+            const obs = turn.observations ?? [];
+            if (obs.some((o) => o.capability === "goal_detail")) sawDetailObs = true;
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (l.capability === "list_goals") {
+              return { kind: "read", capability: "goal_detail", target: { ref: l.items[0].goalRef } };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        expect(
+          (await host.handle({ binding: { actorId: "actor:r4", conversationId: "room:r4" }, messageId: "1", text: "detail" }, { send: () => true }))
+            .status,
+        ).toBe("stale");
+        expect(detailCalls).toBe(2);
+        expect(proposeCalls).toBe(2);
+        expect(sawDetailObs).toBe(false);
+      }
+
+      // 5. Scope removal during async authorizeTopic callback (while returning true)
+      // must return stale with NO observation-bearing proposal after the callback.
+      {
+        const allowedCatalog = ["topic:trees"] as const;
+        const b5 = { actorId: "actor:r5", conversationId: "room:r5" };
+        let currentScope = scope;
+        let topicChecks = 0;
+        let dropOnFreshTopic = false;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          topicRetention: {
+            enabled: true,
+            allowedTopics: allowedCatalog,
+            authorizeTopic: async () => {
+              topicChecks++;
+              if (dropOnFreshTopic && topicChecks === 3) {
+                currentScope = visible(beta); // removes alpha during post-scope topic recheck!
+              }
+              return true;
+            },
+            policyGeneration: 1,
+            ttlMs: 60_000,
+          },
+          reasoning: { enabled: true, capabilities: ["list_goals"] },
+          authorize: () => true,
+          readScope: () => currentScope,
+          propose: (turn) => {
+            proposeCalls++;
+            if (turn.text === "seed") return { kind: "direct", text: "Trees.", topic: "topic:trees" };
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            return { kind: "clarify" };
+          },
+        });
+        expect((await host.handle({ binding: b5, messageId: "seed", text: "seed" }, { send: () => true })).status).toBe("delivered");
+        topicChecks = 0;
+        dropOnFreshTopic = true;
+        proposeCalls = 0;
+        expect((await host.handle({ binding: b5, messageId: "list", text: "list" }, { send: () => true })).status).toBe("stale");
+        expect(proposeCalls).toBe(1);
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("emits and validates only capability-observed fields in synthesis evidence", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:cap", conversationId: "room:cap" };
+      const statusGoal: ConversationGoal = { id: "sg1", title: "Build", phase: "queued", blocker: "approval" };
+      const blockerGoal: ConversationGoal = { id: "bg1", title: "Deploy", phase: "waiting_approval", blocker: "none" };
+
+      // Status-only host: blocker is unobserved -> emitted evidence omits blocker; claiming needs_approval/blocked/can_progress fails
+      const makeStatusHost = (classification: "in_progress" | "non_terminal" | "needs_approval" | "blocked" | "can_progress") =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: { enabled: true, capabilities: ["goal_status"] },
+          authorize: () => true,
+          readScope: () => visible(statusGoal),
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "goal_status", target: { title: "Build" } };
+            const s = obs[0];
+            if (s.capability === "goal_status" && s.outcome === "found") {
+              return { kind: "synthesize", evidence: [{ goalRef: s.goal.goalRef, observationRefs: [s.ref], classification }] };
+            }
+            return { kind: "clarify" };
+          },
+        });
+      for (const bad of ["needs_approval", "blocked", "can_progress"] as const) {
+        expect((await makeStatusHost(bad).handle({ binding: b, messageId: `st-bad-${bad}`, text: "x" }, { send: () => true })).status).toBe("model_error");
+      }
+      let statusReply: ScopedConversationReply | undefined;
+      let statusProof: ScopedDisclosure | undefined;
+      expect(
+        (
+          await makeStatusHost("non_terminal").handle(
+            { binding: b, messageId: "st-ok", text: "x" },
+            {
+              send: (actual, r, _s, p) => {
+                statusReply = r;
+                statusProof = p;
+                return matchesScopedDisclosure(p, actual, true, visible(statusGoal), undefined, undefined, undefined, { synthesis: r.synthesis! });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(statusReply?.synthesis?.evidence[0]?.phase).toBe("queued");
+      expect("blocker" in statusReply!.synthesis!.evidence[0]).toBe(false);
+      expect(statusReply?.text).not.toContain("Approval needed");
+      // Injecting unobserved blocker into matchesScopedDisclosure fails closed
+      expect(
+        matchesScopedDisclosure(statusProof!, b, true, visible(statusGoal), undefined, undefined, undefined, {
+          synthesis: {
+            ...statusReply!.synthesis!,
+            evidence: [{ ...statusReply!.synthesis!.evidence[0], blocker: "approval" }],
+          },
+        }),
+      ).toBe(false);
+
+      // Blocker-only host: phase is unobserved -> emitted evidence omits phase; claiming needs_approval/in_progress/non_terminal fails
+      const makeBlockerHost = (classification: "needs_approval" | "in_progress" | "non_terminal" | undefined) =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["blocker"],
+          reasoning: { enabled: true, capabilities: ["goal_blocker"] },
+          authorize: () => true,
+          readScope: () => visible(blockerGoal),
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "goal_blocker", target: { title: "Deploy" } };
+            const s = obs[0];
+            if (s.capability === "goal_blocker" && s.outcome === "found") {
+              return {
+                kind: "synthesize",
+                evidence: [
+                  {
+                    goalRef: s.goal.goalRef,
+                    observationRefs: [s.ref],
+                    ...(classification ? { classification } : {}),
+                  },
+                ],
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+      for (const bad of ["needs_approval", "in_progress", "non_terminal"] as const) {
+        expect((await makeBlockerHost(bad).handle({ binding: b, messageId: `bl-bad-${bad}`, text: "x" }, { send: () => true })).status).toBe("model_error");
+      }
+      let blockerReply: ScopedConversationReply | undefined;
+      let blockerProof: ScopedDisclosure | undefined;
+      expect(
+        (
+          await makeBlockerHost(undefined).handle(
+            { binding: b, messageId: "bl-ok", text: "x" },
+            {
+              send: (actual, r, _s, p) => {
+                blockerReply = r;
+                blockerProof = p;
+                return matchesScopedDisclosure(p, actual, true, visible(blockerGoal), undefined, undefined, undefined, { synthesis: r.synthesis! });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(blockerReply?.synthesis?.evidence[0]?.blocker).toBe("none");
+      expect("phase" in blockerReply!.synthesis!.evidence[0]).toBe(false);
+      expect(blockerReply?.text).not.toContain("Waiting for approval");
+      expect(
+        matchesScopedDisclosure(blockerProof!, b, true, visible(blockerGoal), undefined, undefined, undefined, {
+          synthesis: {
+            ...blockerReply!.synthesis!,
+            evidence: [{ ...blockerReply!.synthesis!.evidence[0], phase: "waiting_approval" }],
+          },
+        }),
+      ).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("tracks negative not_found detail outcomes and distinguishes full, filtered, and partial coverage", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:neg", conversationId: "room:neg" };
+      const scopeOne = visible(alpha);
+      const scopeTwo = visible(alpha, beta);
+
+      // 1. not_found detail outcome is proof-bound, sets partial coverage, and fails stale if detail becomes visible
+      let detailVisible = false;
+      let negReply: ScopedConversationReply | undefined;
+      let negProof: ScopedDisclosure | undefined;
+      const negHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: {
+          enabled: true,
+          capabilities: ["goal_detail"],
+          readDetail: (_b, goalId) =>
+            detailVisible
+              ? { status: "visible", goalId, complete: true, facts: [{ key: "stage", value: "now_visible" }] }
+              : { status: "not_found" },
+        },
+        authorize: () => true,
+        readScope: () => scopeOne,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "goal_detail", target: { title: "Compile" } };
+          return { kind: "synthesize", evidence: [], needsClarification: true };
+        },
+      });
+      expect(
+        (
+          await negHost.handle(
+            { binding: b, messageId: "neg-1", text: "x" },
+            {
+              send: (actual, r, _s, p) => {
+                negReply = r;
+                negProof = p;
+                return matchesScopedDisclosure(p, actual, true, scopeOne, undefined, undefined, undefined, {
+                  synthesis: r.synthesis!,
+                  details: [{ status: "not_found", goalId: alpha.id }],
+                });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(negReply?.synthesis?.coverage).toBe("partial");
+      expect(negReply?.synthesis?.complete).toBe(false);
+      expect(negProof?.kind === "snapshot_synthesis" && negProof.detailGoalRefs?.length === 1).toBe(true);
+      // If detail flips not_found -> visible at egress, matchesScopedDisclosure fails closed
+      expect(
+        matchesScopedDisclosure(negProof!, b, true, scopeOne, undefined, undefined, undefined, {
+          synthesis: negReply!.synthesis!,
+          details: [{ status: "visible", goalId: alpha.id, complete: true, facts: [{ key: "stage", value: "now_visible" }] }],
+        }),
+      ).toBe(false);
+
+      // Flipping not_found -> visible before readiness fails stale with zero sends
+      let detailCalls = 0;
+      let sent = 0;
+      const flipHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: {
+          enabled: true,
+          capabilities: ["goal_detail"],
+          readDetail: (_b, goalId) => {
+            detailCalls++;
+            return detailCalls === 1
+              ? { status: "not_found" }
+              : { status: "visible", goalId, complete: true, facts: [{ key: "stage", value: "appeared" }] };
+          },
+        },
+        authorize: () => true,
+        readScope: () => scopeOne,
+        propose: (turn) =>
+          (turn.observations ?? []).length === 0
+            ? { kind: "read", capability: "goal_detail", target: { title: "Compile" } }
+            : { kind: "synthesize", evidence: [], needsClarification: true },
+      });
+      expect(
+        (
+          await flipHost.handle(
+            { binding: b, messageId: "neg-2", text: "x" },
+            {
+              send: () => {
+                sent++;
+                return true;
+              },
+            },
+          )
+        ).status,
+      ).toBe("stale");
+      expect(sent).toBe(0);
+
+      // 2. Filtered-only list_goals matching all visible goals sets coverage: "filtered", complete: false
+      const filterHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals"] },
+        authorize: () => true,
+        readScope: () => scopeOne,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals", filter: { onlyBlocked: false } };
+          const l = obs[0];
+          if (l.capability === "list_goals") {
+            return { kind: "synthesize", evidence: l.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [l.ref] })) };
+          }
+          return { kind: "clarify" };
+        },
+      });
+      let filterReply: ScopedConversationReply | undefined;
+      expect(
+        (
+          await filterHost.handle(
+            { binding: b, messageId: "flt-1", text: "x" },
+            {
+              send: (actual, r, _s, p) => {
+                filterReply = r;
+                return matchesScopedDisclosure(p, actual, true, scopeOne, undefined, undefined, undefined, { synthesis: r.synthesis! });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(filterReply?.synthesis?.scopeComplete).toBe(true);
+      expect(filterReply?.synthesis?.coverage).toBe("filtered");
+      expect(filterReply?.synthesis?.complete).toBe(false);
+      expect(filterReply?.text).toContain("Filtered result:");
+
+      // 3. Subset evidence (1 of 2 visible goals) sets coverage: "partial", complete: false
+      const subsetHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals"] },
+        authorize: () => true,
+        readScope: () => scopeTwo,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+          const l = obs[0];
+          if (l.capability === "list_goals") {
+            return { kind: "synthesize", evidence: [{ goalRef: l.items[0].goalRef, observationRefs: [l.ref] }] };
+          }
+          return { kind: "clarify" };
+        },
+      });
+      let subsetReply: ScopedConversationReply | undefined;
+      expect(
+        (
+          await subsetHost.handle(
+            { binding: b, messageId: "sub-1", text: "x" },
+            {
+              send: (actual, r, _s, p) => {
+                subsetReply = r;
+                return matchesScopedDisclosure(p, actual, true, scopeTwo, undefined, undefined, undefined, { synthesis: r.synthesis! });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(subsetReply?.synthesis?.scopeComplete).toBe(true);
+      expect(subsetReply?.synthesis?.coverage).toBe("partial");
+      expect(subsetReply?.synthesis?.complete).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("binds retained topic source/generation and live authorization into snapshot_synthesis proofs", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const allowedCatalog = ["topic:trees", "topic:rivers"] as const;
+      const scope = visible(alpha);
+      const b = { actorId: "actor:tr", conversationId: "room:tr" };
+      let topicAuth = true;
+      let reads = 0;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => topicAuth,
+          policyGeneration: 1,
+          maxTurns: 4,
+          ttlMs: 60_000,
+        },
+        reasoning: { enabled: true, capabilities: ["list_goals"] },
+        authorize: () => true,
+        readScope: () => {
+          reads++;
+          return scope;
+        },
+        propose: (turn) => {
+          if (turn.text === "trees") return { kind: "direct", text: "About trees.", topic: "topic:trees" };
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+          const l = obs[0];
+          if (l.capability === "list_goals") {
+            return {
+              kind: "synthesize",
+              evidence: l.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [l.ref] })),
+              suggestions: [{ goalRef: l.items[0].goalRef, text: `Relate to ${turn.topic ?? "none"}.` }],
+            };
+          }
+          return { kind: "clarify" };
+        },
+      });
+
+      // Turn 1: retains topic:trees with zero goal reads
+      expect((await host.handle({ binding: b, messageId: "tr-1", text: "trees" }, { send: () => true })).status).toBe("delivered");
+      expect(reads).toBe(0);
+
+      // Turn 2: reasoning synthesis exposes topic:trees on step 0 and binds it into snapshot_synthesis proof
+      let synProof: ScopedDisclosure | undefined;
+      let synReply: ScopedConversationReply | undefined;
+      const liveBefore = journal.readLiveTopicState(b);
+      expect(
+        (
+          await host.handle(
+            { binding: b, messageId: "tr-2", text: "reason" },
+            {
+              send: (actual, r, _s, p) => {
+                synProof = p;
+                synReply = r;
+                const live = journal.readLiveTopicState(actual);
+                return matchesScopedDisclosure(
+                  p,
+                  actual,
+                  true,
+                  scope,
+                  undefined,
+                  { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: live.nowMs, currentTopic: live.retained },
+                  undefined,
+                  { synthesis: r.synthesis! },
+                );
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(synProof?.kind).toBe("snapshot_synthesis");
+      expect(synProof?.kind === "snapshot_synthesis" && synProof.topicPolicyGeneration === 1 && synProof.topicSource?.topic === "topic:trees").toBe(true);
+      expect(synReply?.synthesis?.topicDependency).toEqual({
+        policyGeneration: 1,
+        topic: "topic:trees",
+        sequence: liveBefore.retained!.sequence,
+        expiresAt: liveBefore.retained!.expiresAt,
+      });
+
+      const goodTopicCheck = {
+        authorizedTopics: allowedCatalog,
+        policyGeneration: 1,
+        nowMs: liveBefore.nowMs,
+        currentTopic: liveBefore.retained,
+      };
+      // Missing, revoked, wrong generation, expired, or cleared topicCheck fails closed
+      expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, undefined, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      // Stripping both topicPolicyGeneration and topicSource from a copied proof (with original synthesis/hash) fails closed
+      const strippedProof = { ...(synProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>) };
+      delete (strippedProof as { topicPolicyGeneration?: number }).topicPolicyGeneration;
+      delete (strippedProof as { topicSource?: unknown }).topicSource;
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, undefined, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, goodTopicCheck, undefined, { synthesis: synReply!.synthesis! })).toBe(false);
+      // Also stripping topicDependency from synthesis fails hash commitment check
+      const strippedView = { ...synReply!.synthesis! };
+      delete (strippedView as { topicDependency?: unknown }).topicDependency;
+      expect(matchesScopedDisclosure(strippedProof, b, true, scope, undefined, undefined, undefined, { synthesis: strippedView })).toBe(false);
+      // Substituting topic / generation / sequence / expiresAt in proof or topicDependency fails closed
+      const proofObj = synProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+      expect(
+        matchesScopedDisclosure(
+          { ...proofObj, topicSource: { ...proofObj.topicSource!, topic: "topic:rivers" } },
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          { synthesis: synReply!.synthesis! },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, policyGeneration: 2 },
+            },
+          },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, sequence: proofObj.topicSource!.sequence + 1 },
+            },
+          },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          proofObj,
+          b,
+          true,
+          scope,
+          undefined,
+          goodTopicCheck,
+          undefined,
+          {
+            synthesis: {
+              ...synReply!.synthesis!,
+              topicDependency: { ...synReply!.synthesis!.topicDependency!, expiresAt: proofObj.topicSource!.expiresAt + 1000 },
+            },
+          },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, { ...goodTopicCheck, authorizedTopics: [] }, undefined, { synthesis: synReply!.synthesis! }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, { ...goodTopicCheck, policyGeneration: 2 }, undefined, { synthesis: synReply!.synthesis! }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          synProof!,
+          b,
+          true,
+          scope,
+          undefined,
+          { ...goodTopicCheck, nowMs: liveBefore.retained!.expiresAt },
+          undefined,
+          { synthesis: synReply!.synthesis! },
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(synProof!, b, true, scope, undefined, { ...goodTopicCheck, currentTopic: null }, undefined, { synthesis: synReply!.synthesis! }),
+      ).toBe(false);
+      expect(matchesScopedDisclosure(synProof!, b, true, scope, undefined, goodTopicCheck, undefined, { synthesis: synReply!.synthesis! })).toBe(true);
+
+      // Reset + re-select same topic ID invalidates the original proof's topicSource/topicDependency
+      const resetHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => true,
+          policyGeneration: 1,
+          maxTurns: 4,
+          ttlMs: 60_000,
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) =>
+          turn.text === "clear" ? { kind: "direct", text: "Cleared.", topic: null } : { kind: "direct", text: "Trees again.", topic: "topic:trees" },
+      });
+      expect((await resetHost.handle({ binding: b, messageId: "tr-clear", text: "clear" }, { send: () => true })).status).toBe("delivered");
+      expect((await resetHost.handle({ binding: b, messageId: "tr-reseed", text: "reseed" }, { send: () => true })).status).toBe("delivered");
+      const liveAfterReselect = journal.readLiveTopicState(b);
+      expect(liveAfterReselect.retained?.topic).toBe("topic:trees");
+      expect(liveAfterReselect.retained?.sequence).not.toBe(liveBefore.retained!.sequence);
+      expect(
+        matchesScopedDisclosure(
+          synProof!,
+          b,
+          true,
+          scope,
+          undefined,
+          { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: liveAfterReselect.nowMs, currentTopic: liveAfterReselect.retained },
+          undefined,
+          { synthesis: synReply!.synthesis! },
+        ),
+      ).toBe(false);
+
+      // Revoking topic at readiness returns denied with zero sends
+      let sent = 0;
+      expect(
+        (
+          await host.handle(
+            { binding: b, messageId: "tr-3", text: "reason" },
+            {
+              ready: () => {
+                topicAuth = false;
+                return true;
+              },
+              send: () => {
+                sent++;
+                return true;
+              },
+            },
+          )
+        ).status,
+      ).toBe("denied");
+      expect(sent).toBe(0);
     } finally {
       journal.close();
       tmp.cleanup();
