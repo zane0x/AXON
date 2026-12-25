@@ -121,6 +121,7 @@ export type ScopedReasoningObservation =
 
 export type ScopedSynthesisClaimKind =
   | "can_progress"
+  | "non_terminal"
   | "blocked"
   | "needs_input"
   | "needs_approval"
@@ -129,6 +130,12 @@ export type ScopedSynthesisClaimKind =
   | "failed"
   | "cancelled"
   | "detail_observed";
+
+export type ScopedSynthesisCoverage = "full" | "filtered" | "partial";
+
+export type ScopedGoalDetailDisclosure =
+  | Extract<ScopedGoalDetail, { readonly status: "visible" }>
+  | { readonly status: "not_found"; readonly goalId: string };
 
 export interface ScopedSynthesisEvidenceRef {
   readonly goalRef: string;
@@ -146,8 +153,8 @@ export type ScopedSynthesisSuggestionNoticeCode = "provider_suggestion_unverifie
 export interface ScopedSynthesisEvidence {
   readonly goalRef: string;
   readonly title: string;
-  readonly phase: ConversationPhase;
-  readonly blocker: ConversationBlocker;
+  readonly phase?: ConversationPhase;
+  readonly blocker?: ConversationBlocker;
   readonly observationRefs: readonly string[];
   readonly classification?: ScopedSynthesisClaimKind;
   readonly detailComplete?: boolean;
@@ -157,6 +164,7 @@ export interface ScopedSynthesisEvidence {
 export interface ScopedSynthesisView {
   readonly complete: boolean;
   readonly scopeComplete: boolean;
+  readonly coverage: ScopedSynthesisCoverage;
   readonly snapshotHash: string;
   readonly detailHash?: string;
   readonly evidence: readonly ScopedSynthesisEvidence[];
@@ -167,8 +175,8 @@ export interface ScopedSynthesisView {
 
 export interface ScopedSynthesisDisclosureCheck {
   readonly synthesis: ScopedSynthesisView;
-  /** Required when `proof.detailHash` / `proof.detailGoalRefs` is present: fresh authorized visible detail projections for each inspected goal. */
-  readonly details?: readonly Extract<ScopedGoalDetail, { readonly status: "visible" }>[];
+  /** Required when `proof.detailHash` / `proof.detailGoalRefs` is present: fresh authorized detail projections (including `not_found`) for each inspected goal. */
+  readonly details?: readonly ScopedGoalDetailDisclosure[];
 }
 
 export type ScopedReasoningTarget =
@@ -195,11 +203,17 @@ export type ScopedSynthesizeProposal = {
   readonly needsClarification?: boolean;
 };
 
-export interface ValidatedGoalDetail {
-  readonly goalId: string;
-  readonly complete: boolean;
-  readonly facts: readonly ScopedGoalDetailFact[];
-}
+export type ValidatedGoalDetailState =
+  | {
+      readonly status: "visible";
+      readonly goalId: string;
+      readonly complete: boolean;
+      readonly facts: readonly ScopedGoalDetailFact[];
+    }
+  | {
+      readonly status: "not_found";
+      readonly goalId: string;
+    };
 
 export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
   "list_goals",
@@ -211,6 +225,7 @@ export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
 
 const claimKindsSet = new Set<ScopedSynthesisClaimKind>([
   "can_progress",
+  "non_terminal",
   "blocked",
   "needs_input",
   "needs_approval",
@@ -220,6 +235,8 @@ const claimKindsSet = new Set<ScopedSynthesisClaimKind>([
   "cancelled",
   "detail_observed",
 ]);
+
+const coverageSet = new Set<ScopedSynthesisCoverage>(["full", "filtered", "partial"]);
 
 const phaseSet = new Set<string>([
   "queued",
@@ -374,7 +391,7 @@ function validateDetailFactsArray(value: unknown): readonly ScopedGoalDetailFact
 export function validateGoalDetail(
   value: unknown,
   expectedGoalId: string,
-): ValidatedGoalDetail | "not_found" | null {
+): ValidatedGoalDetailState | "not_found" | null {
   if (!isPlainObject(value) || !isId(expectedGoalId)) {
     throw new Error("Invalid goal detail");
   }
@@ -404,15 +421,40 @@ export function validateGoalDetail(
     throw new Error("Invalid goal detail");
   }
   return Object.freeze({
+    status: "visible",
     goalId: expectedGoalId,
     complete: value.complete === true,
     facts,
   });
 }
 
-export function detailProjectionDigest(detail: ValidatedGoalDetail): string {
+export function validateGoalDetailDisclosure(
+  value: unknown,
+  expectedGoalId: string,
+): ValidatedGoalDetailState {
+  if (!isPlainObject(value) || !isId(expectedGoalId)) {
+    throw new Error("Invalid goal detail disclosure");
+  }
+  if (value.status === "not_found") {
+    if (!exactKeys(value, ["status", "goalId"]) || value.goalId !== expectedGoalId) {
+      throw new Error("Invalid goal detail disclosure");
+    }
+    return Object.freeze({ status: "not_found", goalId: expectedGoalId });
+  }
+  const validated = validateGoalDetail(value, expectedGoalId);
+  if (validated === null || validated === "not_found") {
+    throw new Error("Invalid goal detail disclosure");
+  }
+  return validated;
+}
+
+export function detailProjectionDigest(detail: ValidatedGoalDetailState): string {
+  if (detail.status === "not_found") {
+    return digest(["axon.scoped-reasoning.detail.v1", "not_found", detail.goalId]);
+  }
   return digest([
     "axon.scoped-reasoning.detail.v1",
+    "visible",
     detail.goalId,
     String(detail.complete),
     ...detail.facts.map((f) => JSON.stringify([f.key, f.value])),
@@ -422,7 +464,7 @@ export function detailProjectionDigest(detail: ValidatedGoalDetail): string {
 export function detailSetHash(
   scopeKey: string,
   snapHash: string,
-  details: readonly ValidatedGoalDetail[],
+  details: readonly ValidatedGoalDetailState[],
 ): string {
   const sorted = [...details].sort((a, b) => (a.goalId < b.goalId ? -1 : a.goalId > b.goalId ? 1 : 0));
   return digest([
@@ -435,13 +477,13 @@ export function detailSetHash(
 
 export function matchesSynthesisClassification(
   kind: ScopedSynthesisClaimKind,
-  phase: ConversationPhase,
-  blocker: ConversationBlocker,
+  phase: ConversationPhase | undefined,
+  blocker: ConversationBlocker | undefined,
   hasDetail: boolean,
 ): boolean {
   switch (kind) {
     case "blocked":
-      return blocker !== "none";
+      return blocker !== undefined && blocker !== "none";
     case "needs_input":
       return phase === "waiting_input" || blocker === "input";
     case "needs_approval":
@@ -454,8 +496,15 @@ export function matchesSynthesisClassification(
       return phase === "failed";
     case "cancelled":
       return phase === "cancelled";
+    case "non_terminal":
+      return phase !== undefined && phase !== "completed" && phase !== "failed" && phase !== "cancelled";
     case "can_progress":
-      return phase !== "completed" && phase !== "failed" && phase !== "cancelled";
+      return (
+        phase !== undefined &&
+        blocker !== undefined &&
+        (phase === "queued" || phase === "running" || phase === "verifying") &&
+        blocker === "none"
+      );
     case "detail_observed":
       return hasDetail === true;
   }
@@ -606,6 +655,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   const expectedKeys = [
     "complete",
     "scopeComplete",
+    "coverage",
     "snapshotHash",
     "evidence",
     "suggestions",
@@ -615,6 +665,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   ];
   if (!exactKeys(value, expectedKeys)) return false;
   if (typeof value.complete !== "boolean" || typeof value.scopeComplete !== "boolean") return false;
+  if (typeof value.coverage !== "string" || !coverageSet.has(value.coverage as ScopedSynthesisCoverage)) return false;
   if (typeof value.needsClarification !== "boolean") return false;
   if (typeof value.snapshotHash !== "string" || !HEX64_RE.test(value.snapshotHash)) return false;
   if (hasDetailHash && (typeof value.detailHash !== "string" || !HEX64_RE.test(value.detailHash))) return false;
@@ -631,24 +682,28 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   let anyPartialDetail = false;
   for (const e of value.evidence) {
     if (!isPlainObject(e)) return false;
+    const hasPhase = Object.hasOwn(e, "phase");
+    const hasBlocker = Object.hasOwn(e, "blocker");
     const hasClassification = Object.hasOwn(e, "classification");
     const hasDetailComplete = Object.hasOwn(e, "detailComplete");
     const hasDetailFacts = Object.hasOwn(e, "detailFacts");
+    if (!hasPhase && !hasBlocker) return false;
     if (hasDetailComplete !== hasDetailFacts) return false;
+    if (hasDetailComplete && (!hasPhase || !hasBlocker)) return false;
     const keys = [
       "goalRef",
       "title",
-      "phase",
-      "blocker",
       "observationRefs",
+      ...(hasPhase ? ["phase"] : []),
+      ...(hasBlocker ? ["blocker"] : []),
       ...(hasClassification ? ["classification"] : []),
       ...(hasDetailComplete ? ["detailComplete", "detailFacts"] : []),
     ];
     if (!exactKeys(e, keys)) return false;
     if (typeof e.goalRef !== "string" || !GOAL_REF_RE.test(e.goalRef) || seenRefs.has(e.goalRef)) return false;
     if (!isSafeTitle(e.title)) return false;
-    if (typeof e.phase !== "string" || !phaseSet.has(e.phase)) return false;
-    if (typeof e.blocker !== "string" || !blockerSet.has(e.blocker)) return false;
+    if (hasPhase && (typeof e.phase !== "string" || !phaseSet.has(e.phase))) return false;
+    if (hasBlocker && (typeof e.blocker !== "string" || !blockerSet.has(e.blocker))) return false;
     if (
       !Array.isArray(e.observationRefs) ||
       e.observationRefs.length < 1 ||
@@ -674,8 +729,8 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
       if (
         !matchesSynthesisClassification(
           e.classification as ScopedSynthesisClaimKind,
-          e.phase as ConversationPhase,
-          e.blocker as ConversationBlocker,
+          hasPhase ? (e.phase as ConversationPhase) : undefined,
+          hasBlocker ? (e.blocker as ConversationBlocker) : undefined,
           hasDetailComplete,
         )
       ) {
@@ -703,7 +758,11 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     }
   }
 
-  if (value.complete && (!value.scopeComplete || anyPartialDetail)) return false;
+  if (value.coverage === "full") {
+    if (!value.complete || !value.scopeComplete || anyPartialDetail) return false;
+  } else {
+    if (value.complete) return false;
+  }
   return true;
 }
 
@@ -715,14 +774,15 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
     view.detailHash ?? "",
     String(view.complete),
     String(view.scopeComplete),
+    view.coverage,
     String(view.needsClarification),
     view.suggestionsNotice ?? "",
     ...view.evidence.map((e) =>
       JSON.stringify([
         e.goalRef,
         e.title,
-        e.phase,
-        e.blocker,
+        e.phase ?? null,
+        e.blocker ?? null,
         e.observationRefs,
         e.classification ?? null,
         e.detailComplete ?? null,
@@ -735,11 +795,13 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
 
 export function renderSynthesisText(view: ScopedSynthesisView): string {
   const lines: string[] = [];
-  if (!view.complete) {
+  if (view.coverage === "filtered") {
+    lines.push("Filtered result: based on a filtered view; overall coverage is not confirmed full.");
+  } else if (view.coverage === "partial" || !view.complete) {
     const reasons: string[] = [];
     if (!view.scopeComplete) reasons.push("goal snapshot is partial");
     if (view.evidence.some((e) => e.detailComplete === false) || (view.scopeComplete && view.detailHash !== undefined)) {
-      reasons.push("detail coverage may be partial");
+      reasons.push("detail or read coverage may be partial");
     }
     lines.push(
       reasons.length > 0
@@ -751,6 +813,9 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
     lines.push("No matching visible goal evidence.");
   } else {
     for (const e of view.evidence) {
+      const fields: string[] = [];
+      if (e.phase !== undefined) fields.push(phaseTextMap[e.phase]);
+      if (e.blocker !== undefined) fields.push(blockerTextMap[e.blocker]);
       const cls = e.classification ? ` [${e.classification}]` : "";
       const refs = ` (refs: ${e.observationRefs.join(", ")})`;
       let detail = "";
@@ -762,7 +827,7 @@ export function renderSynthesisText(view: ScopedSynthesisView): string {
             : `; details${partial}: none`;
       }
       lines.push(
-        `Evidence [${e.goalRef}] ${JSON.stringify(e.title)}: ${phaseTextMap[e.phase]}; ${blockerTextMap[e.blocker]}${cls}${refs}${detail}.`,
+        `Evidence [${e.goalRef}] ${JSON.stringify(e.title)}: ${fields.join("; ")}${cls}${refs}${detail}.`,
       );
     }
   }

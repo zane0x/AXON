@@ -16,8 +16,10 @@ import {
   scopedSnapshotRef,
   synthesisViewHash,
   validateGoalDetail,
+  validateGoalDetailDisclosure,
   validateSynthesisView,
   type ScopedGoalDetail,
+  type ScopedGoalDetailDisclosure,
   type ScopedGoalDetailFact,
   type ScopedGoalListFilter,
   type ScopedReadProposal,
@@ -27,6 +29,7 @@ import {
   type ScopedReasoningOptions,
   type ScopedReasoningTarget,
   type ScopedSynthesisClaimKind,
+  type ScopedSynthesisCoverage,
   type ScopedSynthesisDisclosureCheck,
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
@@ -34,12 +37,13 @@ import {
   type ScopedSynthesisSuggestionNoticeCode,
   type ScopedSynthesisView,
   type ScopedSynthesizeProposal,
-  type ValidatedGoalDetail,
+  type ValidatedGoalDetailState,
 } from "./scoped-reasoning.js";
 
 export {
   resolveScopedGoalRef,
   type ScopedGoalDetail,
+  type ScopedGoalDetailDisclosure,
   type ScopedGoalDetailFact,
   type ScopedGoalListFilter,
   type ScopedReadProposal,
@@ -49,6 +53,7 @@ export {
   type ScopedReasoningOptions,
   type ScopedReasoningTarget,
   type ScopedSynthesisClaimKind,
+  type ScopedSynthesisCoverage,
   type ScopedSynthesisDisclosureCheck,
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
@@ -225,6 +230,8 @@ export type ScopedDisclosure =
       readonly synthesisHash: string;
       readonly detailGoalRefs?: readonly string[];
       readonly detailHash?: string;
+      readonly topicPolicyGeneration?: number;
+      readonly topicSource?: ScopedTopicSourceProof;
     };
 export type ScopedConversationResult =
   { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
@@ -473,14 +480,49 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     const hasDetailRefs = Object.hasOwn(proof, "detailGoalRefs");
     const hasDetailHash = Object.hasOwn(proof, "detailHash");
     if (hasDetailRefs !== hasDetailHash) return false;
-    const expectedProofKeys = hasDetailHash
-      ? ["kind", "bindingHash", "snapshotHash", "synthesisHash", "detailGoalRefs", "detailHash"]
-      : ["kind", "bindingHash", "snapshotHash", "synthesisHash"];
+    const hasTopicGen = Object.hasOwn(proof, "topicPolicyGeneration");
+    const hasTopicSource = Object.hasOwn(proof, "topicSource");
+    if (hasTopicGen !== hasTopicSource) return false;
+    const expectedProofKeys = [
+      "kind",
+      "bindingHash",
+      "snapshotHash",
+      "synthesisHash",
+      ...(hasDetailHash ? ["detailGoalRefs", "detailHash"] : []),
+      ...(hasTopicSource ? ["topicPolicyGeneration", "topicSource"] : []),
+    ];
     if (!exact(proof, expectedProofKeys)) return false;
     if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
         typeof proof.synthesisHash !== "string" || !HEX64.test(proof.synthesisHash)) return false;
     const current = snapshot(scope);
     if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
+    if (hasTopicSource) {
+      if (typeof proof.topicPolicyGeneration !== "number" || !Number.isSafeInteger(proof.topicPolicyGeneration) ||
+          proof.topicPolicyGeneration < 1) return false;
+      const s = proof.topicSource;
+      if (!isPlainObject(s) || !exact(s, ["topic", "sequence", "expiresAt"])) return false;
+      if (!opaqueTopicId(s.topic) ||
+          typeof s.sequence !== "number" || !Number.isSafeInteger(s.sequence) || s.sequence < 1 ||
+          typeof s.expiresAt !== "number" || !Number.isSafeInteger(s.expiresAt) || s.expiresAt < 1) return false;
+      if (!isPlainObject(topicCheck)) return false;
+      const auth = topicCheck.authorizedTopics;
+      const hasTopic = auth instanceof Set ? auth.has(s.topic) : Array.isArray(auth) ? auth.includes(s.topic) : false;
+      if (!hasTopic) return false;
+      if (typeof topicCheck.policyGeneration !== "number" || !Number.isSafeInteger(topicCheck.policyGeneration) ||
+          topicCheck.policyGeneration !== proof.topicPolicyGeneration) return false;
+      if (typeof topicCheck.nowMs !== "number" || !Number.isFinite(topicCheck.nowMs) ||
+          topicCheck.nowMs < 0 || topicCheck.nowMs >= s.expiresAt) return false;
+      const ct = topicCheck.currentTopic;
+      if (!isPlainObject(ct) || !exact(ct, ["topic", "sequence", "policyGeneration", "expiresAt"])) return false;
+      if (
+        ct.topic !== s.topic ||
+        ct.sequence !== s.sequence ||
+        ct.policyGeneration !== proof.topicPolicyGeneration ||
+        ct.expiresAt !== s.expiresAt
+      ) {
+        return false;
+      }
+    }
     const hasDetails = Object.hasOwn(synthesisCheck, "details");
     if (!exact(synthesisCheck, hasDetails ? ["synthesis", "details"] : ["synthesis"])) return false;
     const synthesis = synthesisCheck.synthesis;
@@ -496,7 +538,17 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     }
     for (const e of synthesis.evidence) {
       const g = goalByRef.get(e.goalRef);
-      if (!g || g.title !== e.title || g.phase !== e.phase || g.blocker !== e.blocker) return false;
+      if (
+        !g ||
+        g.title !== e.title ||
+        (e.phase !== undefined && g.phase !== e.phase) ||
+        (e.blocker !== undefined && g.blocker !== e.blocker)
+      ) {
+        return false;
+      }
+    }
+    if (synthesis.coverage === "full" && (synthesis.evidence.length !== current.goals.length || !current.complete)) {
+      return false;
     }
     if (hasDetailHash) {
       if (typeof proof.detailHash !== "string" || !HEX64.test(proof.detailHash)) return false;
@@ -512,27 +564,30 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       }
       if (!hasDetails || !Array.isArray(synthesisCheck.details) ||
           synthesisCheck.details.length !== proof.detailGoalRefs.length) return false;
-      const validatedDetails: ValidatedGoalDetail[] = [];
-      const validatedByRef = new Map<string, ValidatedGoalDetail>();
+      const validatedDetails: ValidatedGoalDetailState[] = [];
+      const validatedByRef = new Map<string, ValidatedGoalDetailState>();
       for (const rawDetail of synthesisCheck.details) {
-        if (!isPlainObject(rawDetail) || rawDetail.status !== "visible" || typeof rawDetail.goalId !== "string") {
+        if (!isPlainObject(rawDetail) ||
+            (rawDetail.status !== "visible" && rawDetail.status !== "not_found") ||
+            typeof rawDetail.goalId !== "string") {
           return false;
         }
         const ref = refByGoalId.get(rawDetail.goalId);
         if (!ref || !requiredRefs.has(ref) || validatedByRef.has(ref)) return false;
-        const validated = validateGoalDetail(rawDetail, rawDetail.goalId);
-        if (validated === null || validated === "not_found") return false;
+        const validated = validateGoalDetailDisclosure(rawDetail, rawDetail.goalId);
         validatedDetails.push(validated);
         validatedByRef.set(ref, validated);
       }
       if (validatedByRef.size !== requiredRefs.size) return false;
       if (detailSetHash(scopeKey, proof.snapshotHash, validatedDetails) !== proof.detailHash) return false;
-      if (synthesis.complete !== (current.complete && validatedDetails.every((d) => d.complete))) return false;
+      const allDetailsVisibleAndComplete = validatedDetails.every((d) => d.status === "visible" && d.complete);
+      if (synthesis.coverage === "full" && (!allDetailsVisibleAndComplete || !synthesis.complete)) return false;
+      if (!allDetailsVisibleAndComplete && (synthesis.coverage !== "partial" || synthesis.complete !== false)) return false;
       for (const e of synthesis.evidence) {
         const hasDetailFields = Object.hasOwn(e, "detailComplete") || Object.hasOwn(e, "detailFacts");
         if (hasDetailFields) {
           const validated = validatedByRef.get(e.goalRef);
-          if (!validated || e.detailComplete !== validated.complete || !e.detailFacts ||
+          if (!validated || validated.status !== "visible" || e.detailComplete !== validated.complete || !e.detailFacts ||
               e.detailFacts.length !== validated.facts.length ||
               !e.detailFacts.every((f, idx) => f.key === validated.facts[idx].key && f.value === validated.facts[idx].value)) {
             return false;
@@ -540,7 +595,8 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         }
       }
     } else {
-      if (synthesis.detailHash !== undefined || hasDetails || synthesis.complete !== current.complete) return false;
+      if (synthesis.detailHash !== undefined || hasDetails) return false;
+      if (synthesis.coverage === "full" && synthesis.complete !== current.complete) return false;
       if (synthesis.evidence.some((e) => Object.hasOwn(e, "detailComplete") || Object.hasOwn(e, "detailFacts"))) {
         return false;
       }
@@ -752,7 +808,7 @@ export class ScopedConversationHost {
       if (!current) throw new TurnFailure("denied");
       return current;
     };
-    const readDetailFresh=async(goalId:string):Promise<ValidatedGoalDetail | "not_found" | null>=>{
+    const readDetailFresh=async(goalId:string):Promise<ValidatedGoalDetailState | "not_found" | null>=>{
       return await call("tool_error",async()=>validateGoalDetail(await this.options.reasoning!.readDetail!(binding,goalId,abort.signal),goalId));
     };
     this.active++;
@@ -805,8 +861,10 @@ export class ScopedConversationHost {
       const reasoningObservations: ScopedReasoningObservation[]=[];
       const observedGoalRefs=new Set<string>();
       const obsGoalRefs=new Map<string, Set<string>>();
+      const obsPhaseGoals=new Map<string, Set<string>>();
+      const obsBlockerGoals=new Map<string, Set<string>>();
       const obsDetailGoals=new Map<string, Set<string>>();
-      const inspectedDetails=new Map<string, ValidatedGoalDetail>();
+      const inspectedDetails=new Map<string, ValidatedGoalDetailState>();
       const goalByRef=new Map<string, ConversationGoal>();
       const refByGoalId=new Map<string, string>();
       let initial: Snapshot | undefined;
@@ -815,6 +873,9 @@ export class ScopedConversationHost {
       let synthesisView: ScopedSynthesisView | undefined;
       let synthesisGoalIds: string[]=[];
       let sawEmptyCollection=false;
+      let sawFilteredList=false;
+      let sawUnfilteredList=false;
+      let sawMissingOrAmbiguous=false;
       let answer: {code:ScopedConversationReplyCode;text:string}|undefined;
       const ensureInitial=async()=>{
         if (initial) return initial;
@@ -828,9 +889,46 @@ export class ScopedConversationHost {
         }
         return initial;
       };
+      // Recheck live membership, live retained topic (if exposed), exact snapshot, and all inspected
+      // detail states (including negative not_found entries) before every observation-bearing proposal
+      // and again at egress readiness.
+      const verifyReasoningFreshness=async()=>{
+        await authorize();
+        if (usedTopicSnapshot!==undefined) {
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+          if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+        }
+        const fresh=await readFresh();
+        if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
+        if (inspectedDetails.size>0) {
+          const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
+          for (const goalId of sortedIds) {
+            const freshDetail=await readDetailFresh(goalId);
+            if (freshDetail===null) throw new TurnFailure("denied");
+            const normalizedDetail: ValidatedGoalDetailState=freshDetail==="not_found"
+              ? Object.freeze({status:"not_found" as const,goalId})
+              : freshDetail;
+            if (detailProjectionDigest(normalizedDetail)!==detailProjectionDigest(inspectedDetails.get(goalId)!)) {
+              throw new TurnFailure("stale");
+            }
+          }
+        }
+        await authorize();
+        if (usedTopicSnapshot!==undefined) {
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+          if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+          await authorize();
+          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+        }
+      };
       // Narrow deterministic refusal for common assent. The provider must classify other action requests.
       if (/^(continue|approve|agree|同意|批准|继续)[。.!！]?$/i.test(text)) answer={code:"read_only",text:readOnlyText};
       for (let step=0; !answer && step<this.rounds;step++) {
+        // Never hand previously read observations to the provider after revocation, topic change,
+        // or snapshot/detail drift during async callbacks.
+        if (reasoningObservations.length > 0) {
+          await verifyReasoningFreshness();
+        }
         // Never carry retained topic context into subsequent task-tool rounds, and recheck
         // live topic permission, live membership, and exact recorded liveness right before provider exposure.
         let exposedTopic: string | undefined;
@@ -887,6 +985,14 @@ export class ScopedConversationHost {
           const obsRef=`obs:${reasoningObservations.length+1}`;
           if (plan.capability==="list_goals") {
             const filter=plan.filter;
+            const hasFilterFields=Boolean(filter && (
+              filter.phase!==undefined ||
+              filter.blocker!==undefined ||
+              filter.onlyBlocked!==undefined ||
+              filter.onlyPending!==undefined
+            ));
+            if (hasFilterFields) sawFilteredList=true;
+            else sawUnfilteredList=true;
             const filtered=[...current.goals]
               .sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)
               .filter(g=>{
@@ -905,6 +1011,8 @@ export class ScopedConversationHost {
               return Object.freeze({goalRef,title:g.title,phase:g.phase,blocker:g.blocker});
             });
             obsGoalRefs.set(obsRef,refs);
+            obsPhaseGoals.set(obsRef,new Set(refs));
+            obsBlockerGoals.set(obsRef,new Set(refs));
             if (items.length===0) sawEmptyCollection=true;
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
@@ -930,6 +1038,7 @@ export class ScopedConversationHost {
             matches=current.goals.filter(g=>previous!==undefined && digest([scope,g.id])===previous);
           }
           if (matches.length!==1) {
+            sawMissingOrAmbiguous=true;
             obsGoalRefs.set(obsRef,new Set());
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
@@ -945,8 +1054,15 @@ export class ScopedConversationHost {
           if (plan.capability==="goal_detail") {
             const detail=await readDetailFresh(g.id);
             if (detail===null) throw new TurnFailure("denied");
-            if (detail==="not_found") {
+            if (detail==="not_found" || detail.status==="not_found") {
               if ("ref" in target) throw new TurnFailure("stale");
+              const notFoundState: ValidatedGoalDetailState=Object.freeze({status:"not_found" as const,goalId:g.id});
+              const existing=inspectedDetails.get(g.id);
+              if (existing && detailProjectionDigest(existing)!==detailProjectionDigest(notFoundState)) {
+                throw new TurnFailure("stale");
+              }
+              inspectedDetails.set(g.id,notFoundState);
+              sawMissingOrAmbiguous=true;
               obsGoalRefs.set(obsRef,new Set());
               reasoningObservations.push(Object.freeze({
                 ref:obsRef,
@@ -964,6 +1080,8 @@ export class ScopedConversationHost {
             inspectedDetails.set(g.id,detail);
             observedGoalRefs.add(goalRef);
             obsGoalRefs.set(obsRef,new Set([goalRef]));
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
             obsDetailGoals.set(obsRef,new Set([goalRef]));
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
@@ -980,6 +1098,7 @@ export class ScopedConversationHost {
           observedGoalRefs.add(goalRef);
           obsGoalRefs.set(obsRef,new Set([goalRef]));
           if (plan.capability==="goal_status") {
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
               capability:"goal_status",
@@ -989,6 +1108,7 @@ export class ScopedConversationHost {
               goal:Object.freeze({goalRef,title:g.title,phase:g.phase}),
             }));
           } else if (plan.capability==="goal_blocker") {
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
               capability:"goal_blocker",
@@ -998,6 +1118,8 @@ export class ScopedConversationHost {
               goal:Object.freeze({goalRef,title:g.title,blocker:g.blocker}),
             }));
           } else {
+            obsPhaseGoals.set(obsRef,new Set([goalRef]));
+            obsBlockerGoals.set(obsRef,new Set([goalRef]));
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
               capability:"goal_risk",
@@ -1033,22 +1155,31 @@ export class ScopedConversationHost {
               if (!allowedRefs) throw new TurnFailure("stale");
               if (!allowedRefs.has(refEntry.goalRef)) throw new TurnFailure("model_error");
             }
+            const hasPhaseObs=refEntry.observationRefs.some(r=>obsPhaseGoals.get(r)?.has(refEntry.goalRef)===true);
+            const hasBlockerObs=refEntry.observationRefs.some(r=>obsBlockerGoals.get(r)?.has(refEntry.goalRef)===true);
             const hasDetailObs=refEntry.observationRefs.some(r=>obsDetailGoals.get(r)?.has(refEntry.goalRef)===true);
+            if (!hasPhaseObs && !hasBlockerObs) throw new TurnFailure("model_error");
             if (refEntry.classification!==undefined &&
-                !matchesSynthesisClassification(refEntry.classification,g.phase,g.blocker,hasDetailObs)) {
+                !matchesSynthesisClassification(
+                  refEntry.classification,
+                  hasPhaseObs ? g.phase : undefined,
+                  hasBlockerObs ? g.blocker : undefined,
+                  hasDetailObs,
+                )) {
               throw new TurnFailure("model_error");
             }
-            const detail=hasDetailObs ? inspectedDetails.get(g.id) : undefined;
+            const rawDetail=hasDetailObs ? inspectedDetails.get(g.id) : undefined;
+            const visibleDetail=rawDetail && rawDetail.status==="visible" ? rawDetail : undefined;
             evidenceRefSet.add(refEntry.goalRef);
             ids.push(g.id);
             evidenceItems.push(Object.freeze({
               goalRef:refEntry.goalRef,
               title:g.title,
-              phase:g.phase,
-              blocker:g.blocker,
+              ...(hasPhaseObs ? {phase:g.phase} : {}),
+              ...(hasBlockerObs ? {blocker:g.blocker} : {}),
               observationRefs:Object.freeze([...refEntry.observationRefs]),
               ...(refEntry.classification!==undefined ? {classification:refEntry.classification} : {}),
-              ...(detail!==undefined ? {detailComplete:detail.complete,detailFacts:detail.facts} : {}),
+              ...(visibleDetail!==undefined ? {detailComplete:visibleDetail.complete,detailFacts:visibleDetail.facts} : {}),
             }));
           }
           const suggestions: ScopedSynthesisSuggestion[]=[];
@@ -1061,11 +1192,19 @@ export class ScopedConversationHost {
           }
           const inspectedList=[...inspectedDetails.values()];
           const detailHash=inspectedList.length>0 ? detailSetHash(scope,initialHash!,inspectedList) : undefined;
-          const complete=initial.complete && inspectedList.every(d=>d.complete);
+          const allDetailsVisibleAndComplete=inspectedList.every(d=>d.status==="visible" && d.complete);
+          const coverage: ScopedSynthesisCoverage=
+            (!initial.complete || !allDetailsVisibleAndComplete || sawMissingOrAmbiguous || evidenceItems.length!==initial.goals.length)
+              ? "partial"
+              : (sawFilteredList && !sawUnfilteredList)
+                ? "filtered"
+                : "full";
+          const complete=coverage==="full" && initial.complete && allDetailsVisibleAndComplete;
           synthesisGoalIds=ids;
           synthesisView=Object.freeze({
             complete,
             scopeComplete:initial.complete,
+            coverage,
             snapshotHash:initialHash!,
             ...(detailHash!==undefined ? {detailHash} : {}),
             evidence:Object.freeze(evidenceItems),
@@ -1098,19 +1237,12 @@ export class ScopedConversationHost {
       let factView: ScopedFactView | undefined;
       let directView: ScopedDirectView | undefined;
       if (initial) {
-        const fresh=await readFresh();
         const hash=initialHash ?? snapshotHash(initial);
-        if (snapshotHash(fresh)!==hash) return {status:"stale"};
-        if (inspectedDetails.size>0) {
-          const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
-          for (const goalId of sortedIds) {
-            const freshDetail=await readDetailFresh(goalId);
-            if (freshDetail===null) return {status:"denied"};
-            if (freshDetail==="not_found" ||
-                detailProjectionDigest(freshDetail)!==detailProjectionDigest(inspectedDetails.get(goalId)!)) {
-              return {status:"stale"};
-            }
-          }
+        if (reasoningObservations.length>0 || inspectedDetails.size>0) {
+          await verifyReasoningFreshness();
+        } else {
+          const fresh=await readFresh();
+          if (snapshotHash(fresh)!==hash) return {status:"stale"};
         }
         proof={kind:"snapshot",bindingHash,snapshotHash:hash};
         if (this.exposeFacts && answer.code==="facts") {
@@ -1134,6 +1266,16 @@ export class ScopedConversationHost {
           proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView)};
         } else if (answer.code==="synthesis" && synthesisView) {
           const synHash=synthesisViewHash(bindingHash,synthesisView);
+          const topicFields=usedTopicSnapshot!==undefined
+            ? {
+                topicPolicyGeneration:this.topicPolicyGeneration,
+                topicSource:Object.freeze({
+                  topic:usedTopicSnapshot.topic,
+                  sequence:usedTopicSnapshot.sequence,
+                  expiresAt:usedTopicSnapshot.expiresAt,
+                }),
+              }
+            : {};
           if (inspectedDetails.size>0) {
             const detailGoalRefs=Object.freeze(
               [...inspectedDetails.keys()].map(gid=>refByGoalId.get(gid)!).sort((a,b)=>a<b?-1:a>b?1:0),
@@ -1146,6 +1288,7 @@ export class ScopedConversationHost {
               synthesisHash:synHash,
               detailGoalRefs,
               detailHash:dHash,
+              ...topicFields,
             });
           } else {
             proof=Object.freeze({
@@ -1153,6 +1296,7 @@ export class ScopedConversationHost {
               bindingHash,
               snapshotHash:hash,
               synthesisHash:synHash,
+              ...topicFields,
             });
           }
         }
@@ -1211,9 +1355,10 @@ export class ScopedConversationHost {
       } catch {return {status:"uncertain"};}
       if (answer.code==="facts" || answer.code==="synthesis" || answer.code==="clarify") {
         const goals=answer.code==="synthesis" ? synthesisGoalIds : [...new Set(facts.map(f=>f.goal?.id))];
-        const confirmed=(answer.code==="facts" || answer.code==="synthesis") && goals.length===1 && goals[0]!==undefined ?
+        const canSelect=answer.code==="facts" || (answer.code==="synthesis" && synthesisView?.needsClarification!==true);
+        const confirmed=canSelect && goals.length===1 && goals[0]!==undefined ?
           [digest([scope,goals[0]])] : [];
-        // Only a confirmed single-goal reply selects; multi-goal/empty replies and any confirmed clarification clear.
+        // Only a confirmed, unambiguous single-goal reply selects; needsClarification, multi-goal/empty replies, and any confirmed clarification clear.
         // General explanations and plain refusals preserve the previous selection.
         try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
       }

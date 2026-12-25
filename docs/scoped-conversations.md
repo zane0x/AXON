@@ -237,45 +237,70 @@ reasoning: {
     mismatched `goalId`, or malformed content fail closed as `tool_error`
     without leaking diagnostics.
 - **Adaptive multi-step synthesis**:
+  - Before every observation-bearing `propose` call (including after
+    asynchronous `readScope` or `readDetail` callbacks), the host rechecks
+    live membership, any retained topic exposed on step 0, exact snapshot
+    freshness, and all inspected detail states (including negative `not_found`
+    results) so revoked or stale observations are never handed to the
+    provider. Trusted provider integrations should still enforce final
+    authorization atomically at their own boundary.
   - On each turn the provider sees `turn.capabilities` and deeply frozen
     `turn.observations` (each tagged `obs:1`, `obs:2`, …). Direct prose after
     any read and mixing classic `tool`/`finish` with reasoning
     `read`/`synthesize` in one turn are rejected as `model_error`.
   - `{ kind: "synthesize", evidence, suggestions?, needsClarification? }`
     binds each evidence item to observed `goalRef` and `observationRefs` and
-    deterministically verifies optional `classification` values
-    (`can_progress`, `blocked`, `needs_input`, `needs_approval`, `in_progress`,
-    `completed`, `failed`, `cancelled`, `detail_observed`). Contradictory
-    classifications are rejected as `model_error`.
+    emits/verifies **only observed fields**: `goal_status` contributes `phase`
+    only, `goal_blocker` contributes `blocker` only, and
+    `list_goals`/`goal_risk`/`goal_detail` contribute both.
+  - Optional `classification` values are deterministically checked against
+    observed fields only: `can_progress` requires a non-terminal active phase
+    (`queued`, `running`, `verifying`) with observed `blocker: "none"` (no
+    pending gate or unknown/reported blocker); `non_terminal` marks any phase
+    other than `completed`/`failed`/`cancelled`; other classifications are
+    `blocked`, `needs_input`, `needs_approval`, `in_progress`, `completed`,
+    `failed`, `cancelled`, and `detail_observed`. Contradictory or
+    unobserved-field claims are rejected as `model_error`.
   - Optional `suggestions` (up to 5 single-line items, ≤ 240 UTF-8 bytes) are
     always separated from verified evidence and labeled with
     `suggestionsNotice: "provider_suggestion_unverified"`.
-  - Partial coverage is explicit: `scopeComplete`, per-evidence
-    `detailComplete`, and overall `complete` are surfaced in both
-    `reply.synthesis` and the deterministic `reply.text`.
+  - Coverage is explicit and distinct from `scopeComplete`: `coverage` is
+    `"full"` only when the scope is complete, unfiltered, free of
+    missing/ambiguous reads, all inspected details are visible and complete,
+    and every visible goal is cited; `"filtered"` when a filtered-only view
+    matched all visible goals (`complete: false`); and `"partial"` otherwise
+    (`complete: false`).
 - **Freshness & egress verification**:
   - At readiness, the host re-reads the authorized goal snapshot and every
-    inspected goal detail, returning `denied` or `stale` if anything changed or
-    was revoked, then rechecks live membership.
+    inspected goal detail (including negative `not_found` outcomes on
+    `{ title }` / `{ selected: true }`), rechecks any retained topic exposed
+    on step 0, fails with `denied` or `stale` if anything changed or was
+    revoked, and rechecks live membership.
   - `ScopedDisclosure` uses `kind: "snapshot_synthesis"` binding
-    `snapshotHash`, `synthesisHash`, and (when `goal_detail` was inspected)
-    sorted `detailGoalRefs` plus `detailHash`.
+    `snapshotHash`, `synthesisHash`, (when any `goal_detail` outcome was
+    observed, including `not_found`) sorted `detailGoalRefs` plus `detailHash`,
+    and (when a retained topic was exposed on step 0) `topicPolicyGeneration`
+    plus exact `topicSource`.
   - Pass `{ synthesis: reply.synthesis, details }` as the **8th argument** to
     `matchesScopedDisclosure(disclosure, binding, currentAuthorized, currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck)`.
-    Supply `details` whenever `detailHash` is present. Missing/tampered/stale
-    evidence, details, or classifications, or cross-supplying `synthesisCheck`
-    on any other proof kind, fail closed. Use `resolveScopedGoalRef(binding,
-    scope, goalRef)` to resolve an opaque `goalRef` back to the exact currently
-    authorized card. `matchesScopedDisclosure` remains a pure in-process
-    validator, not a standalone authentication mechanism or atomic
-    external-send implementation.
+    Supply `details` (using `{ status: "not_found", goalId }` for negative
+    detail outcomes) whenever `detailHash` is present, and pass `topicCheck`
+    as the 6th argument whenever `topicSource` is present. Missing, tampered,
+    stale, or revoked evidence/details/topic, or cross-supplying
+    `synthesisCheck` on any other proof kind, fail closed. Use
+    `resolveScopedGoalRef(binding, scope, goalRef)` to resolve an opaque
+    `goalRef` back to the exact currently authorized card.
+    `matchesScopedDisclosure` remains a pure in-process validator, not a
+    standalone authentication mechanism or atomic external-send implementation.
 - **Follow-up, idempotency, and isolation**:
   - General questions still perform zero `readScope` / `readDetail` calls.
   - A failing read (`tool_error`) does not disable subsequent general
     questions.
-  - Only a confirmed single-goal `synthesis` sets the scoped `{ selected: true }`
-    follow-up selection; multi-goal or empty `synthesis` clears it (matching
-    `facts` semantics), and uncertain deliveries never promote selection.
+  - Only a confirmed, unambiguous single-goal `synthesis`
+    (`needsClarification !== true`) sets the scoped `{ selected: true }`
+    follow-up selection; `needsClarification: true`, multi-goal, or empty
+    `synthesis` clears it (matching `clarify`/`facts` semantics), and
+    uncertain deliveries never promote selection.
 
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
