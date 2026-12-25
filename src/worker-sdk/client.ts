@@ -1254,6 +1254,7 @@ export class WorkerClient {
     const w = encodeURIComponent(this.workerId);
     const t = encodeURIComponent(packet.taskId);
     const a = encodeURIComponent(packet.attemptId);
+    const startedAtMs = performance.now();
     const signal = callerSignal
       ? AbortSignal.any([callerSignal, AbortSignal.timeout(2_500)])
       : AbortSignal.timeout(2_500);
@@ -1274,7 +1275,7 @@ export class WorkerClient {
         return { allowed: false, status: "unavailable" };
       }
       const parsed = WorkerAttemptAuthorizationResponseSchema.safeParse(await response.json());
-      if (signal.aborted || callerSignal?.aborted) {
+      if (signal.aborted || callerSignal?.aborted || performance.now() - startedAtMs >= 2_500) {
         return { allowed: false, status: "unavailable" };
       }
       if (
@@ -1346,6 +1347,7 @@ export class WorkerClient {
       }),
       resultSubmitter,
       reportStarted: async (executionHandle?: string) => {
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const entry = this.activeAttempts.get(attemptId);
         if (entry && executionHandle) entry.executionHandle = executionHandle;
         await this.enqueueReliable({
@@ -1364,6 +1366,7 @@ export class WorkerClient {
         evidence?: EvidenceRef[];
         executionHandle?: string;
       }) => {
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const entry = this.activeAttempts.get(attemptId);
         if (entry && opts.executionHandle) {
           entry.executionHandle = opts.executionHandle;
@@ -1396,6 +1399,7 @@ export class WorkerClient {
       },
       deliverResult: async (result: AttemptResultPayload) => {
         if (this.activeAttempts.get(attemptId)?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const messageId = this.getOrCreateResultMessageId(
           taskId,
           attemptId,
@@ -1456,6 +1460,7 @@ export class WorkerClient {
         entry.terminal = true;
         entry.nativeUnresolvedReceipt = receipt;
         entry.nativeUnresolvedDelivery = "queued";
+        if (preStartBinding) preStartBinding.invocation.active = false;
         await this.enqueueReliable({messageId: genMsgId("native"), timestamp: new Date().toISOString(),
           type: "attempt.status", taskId, attemptId, kind: "unresolved_result",
           executionHandle: receipt.externalJobId, decodeFailureReceipt: receipt});
@@ -1464,6 +1469,7 @@ export class WorkerClient {
       reportFailed: async (error, decodeFailureReceipt) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
+        if (preStartBinding) preStartBinding.invocation.active = false;
         if (entry) {
           entry.terminal = true;
           entry.failed = true;

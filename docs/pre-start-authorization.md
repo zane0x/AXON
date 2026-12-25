@@ -118,11 +118,15 @@ Two opt-in entry points are provided:
 The SDK generates a fresh per-call `requestId` nonce, validates HTTP status,
 strict response schema, exact binding fields (`workerId`, `taskId`,
 `attemptId`, `inputVersion`, `dispatchedInputVersion`, `phase`, canonical
-`authScopeSha256`, and echoed `requestId`), post-parse abort status, and exact
-local pre-start liveness (requiring an active registered connection, live local
-active Attempt entry, and live `startAttempt` invocation token invalidated on
-return/rejection/cancel/supersession) both before and after the `fetch`. It
-never caches positive outcomes and never falls back to `readAttemptAdvice`.
+`authScopeSha256`, and echoed `requestId`), post-parse abort status, monotonic
+2.5 s elapsed deadline, and exact local pre-start liveness (requiring an active
+registered connection, live local active Attempt entry, and live `startAttempt`
+invocation token invalidated synchronously on return, rejection, cancel,
+supersession, or lifecycle callbacks that end the pre-start phase such as
+`reportStarted` even without a handle, `reportProgress`, `deliverResult`,
+`reportUnresolvedResult`, or `reportFailed`) both before and after the
+`fetch`. It never caches positive outcomes and never falls back to
+`readAttemptAdvice`.
 
 ## Point-in-time boundary
 

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import {
@@ -988,6 +988,203 @@ describe("pre-start host authorization recheck (#152)", () => {
       });
     } finally {
       releaseLate?.();
+      await client.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it.each(["started", "progress"] as const)(
+    "invalidates local pre-start lifetime synchronously on %s signal without handle and fences pending allowed reply",
+    async (signalKind) => {
+      let releasePending: (() => void) | undefined;
+      let requestSeen = false;
+      let pendingResult: WorkerAttemptAuthorizationCheckResult | undefined;
+      let subsequentResult: WorkerAttemptAuthorizationCheckResult | undefined;
+      let done = false;
+      const server = http.createServer((req, res) => {
+        if (req.method === "GET" && req.url?.includes("/authorization")) {
+          const reqUrl = new URL(req.url, "http://127.0.0.1");
+          const requestId = reqUrl.searchParams.get("requestId") ?? "missing";
+          const body = JSON.stringify({
+            workerId: "w",
+            taskId: `t-${signalKind}`,
+            attemptId: `a-${signalKind}`,
+            inputVersion: 1,
+            dispatchedInputVersion: 1,
+            phase: "execute",
+            authScopeSha256: authScopeSha256(BASE_SCOPE),
+            requestId,
+            status: "allowed",
+            checkedAt: new Date().toISOString(),
+          });
+          releasePending = () => {
+            if (res.headersSent || res.writableEnded) return;
+            res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+            res.end(body);
+          };
+          requestSeen = true;
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      const wss = new WebSocketServer({ server });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as { port: number }).port;
+      const client = new WorkerClient({
+        routerUrl: `http://127.0.0.1:${port}`,
+        authToken: "mock-token",
+        workerId: "w",
+        autoReconnect: false,
+        adapter: {
+          capabilities: BASE_CAPS,
+          async startAttempt(_packet, callbacks) {
+            const pending = callbacks.recheckAttemptAuthorization!();
+            await waitUntil(() => requestSeen);
+            // Signal start/progress WITHOUT an execution handle while HTTP 200 "allowed" is still in flight
+            if (signalKind === "started") {
+              await callbacks.reportStarted();
+            } else {
+              await callbacks.reportProgress({ summary: "fake progress without handle" });
+            }
+            subsequentResult = await callbacks.recheckAttemptAuthorization!();
+            releasePending?.();
+            pendingResult = await pending;
+            done = true;
+            return { accepted: false, preExecutionRejected: true, reason: "synthetic" };
+          },
+        },
+      });
+      wss.on("connection", (ws) => {
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(raw.toString()) as { type: string };
+          if (msg.type === "worker.register") {
+            ws.send(JSON.stringify({
+              messageId: `reg-${signalKind}`,
+              timestamp: new Date().toISOString(),
+              type: "worker.registered",
+              workerId: "w",
+              serverInstanceId: `srv-${signalKind}`,
+              heartbeatIntervalMs: 30_000,
+              reconcileAttemptIds: [],
+            }));
+            ws.send(JSON.stringify({
+              messageId: `asg-${signalKind}`,
+              timestamp: new Date().toISOString(),
+              type: "attempt.assign",
+              packet: {
+                taskId: `t-${signalKind}`,
+                attemptId: `a-${signalKind}`,
+                inputVersion: 1,
+                phase: "execute",
+                goal: "synthetic",
+                context: {},
+                authScope: BASE_SCOPE,
+                deliverableSpec: {},
+              },
+            }));
+          }
+        });
+      });
+
+      try {
+        await client.connect();
+        await waitUntil(() => done);
+        expect(subsequentResult).toMatchObject({ allowed: false, status: "conflict" });
+        expect(pendingResult).toMatchObject({ allowed: false, status: "conflict" });
+      } finally {
+        releasePending?.();
+        await client.stop();
+        wss.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
+  it("fails closed as unavailable on WorkerClient when monotonic elapsed time exceeds 2.5s after response parsing", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes("/authorization")) {
+        const reqUrl = new URL(req.url, "http://127.0.0.1");
+        const requestId = reqUrl.searchParams.get("requestId") ?? "missing";
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({
+          workerId: "w",
+          taskId: "t-mono-w",
+          attemptId: "a-mono-w",
+          inputVersion: 1,
+          dispatchedInputVersion: 1,
+          phase: "execute",
+          authScopeSha256: authScopeSha256(BASE_SCOPE),
+          requestId,
+          status: "allowed",
+          checkedAt: new Date().toISOString(),
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const wss = new WebSocketServer({ server });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const origNow = performance.now.bind(performance);
+    let clockCalls = 0;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      clockCalls++;
+      return clockCalls === 1 ? origNow() : origNow() + 2_600;
+    });
+    let outcome: WorkerAttemptAuthorizationCheckResult | undefined;
+    const client = new WorkerClient({
+      routerUrl: `http://127.0.0.1:${port}`,
+      authToken: "mock-token",
+      workerId: "w",
+      autoReconnect: false,
+      adapter: {
+        capabilities: BASE_CAPS,
+        async startAttempt(_packet, callbacks) {
+          clockCalls = 0;
+          outcome = await callbacks.recheckAttemptAuthorization!();
+          return { accepted: false, preExecutionRejected: true, reason: "synthetic" };
+        },
+      },
+    });
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string };
+        if (msg.type === "worker.register") {
+          ws.send(JSON.stringify({
+            messageId: "reg-mono-w",
+            timestamp: new Date().toISOString(),
+            type: "worker.registered",
+            workerId: "w",
+            serverInstanceId: "srv-mono-w",
+            heartbeatIntervalMs: 30_000,
+            reconcileAttemptIds: [],
+          }));
+          ws.send(JSON.stringify({
+            messageId: "asg-mono-w",
+            timestamp: new Date().toISOString(),
+            type: "attempt.assign",
+            packet: {
+              taskId: "t-mono-w",
+              attemptId: "a-mono-w",
+              inputVersion: 1,
+              phase: "execute",
+              goal: "synthetic",
+              context: {},
+              authScope: BASE_SCOPE,
+              deliverableSpec: {},
+            },
+          }));
+        }
+      });
+    });
+
+    try {
+      await client.connect();
+      await waitUntil(() => outcome !== undefined);
+      expect(outcome).toMatchObject({ allowed: false, status: "unavailable" });
+    } finally {
+      spy.mockRestore();
       await client.stop();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
