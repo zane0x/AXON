@@ -235,6 +235,42 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(topicOut.trim()).toBe("topic continuity ok");
 
+      // Exercise opt-in exposeDirect through the installed package.
+      const directOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./scoped-direct-smoke.db");
+        try {
+          let reads = 0;
+          const host = new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            exposeDirect: true,
+            authorize: () => true,
+            readScope: () => { reads++; throw new Error("unexpected lookup"); },
+            propose: () => ({ kind: "direct", text: "Bonjour." }),
+          });
+          const res = await host.handle(
+            { binding: { actorId: "fixture", conversationId: "fixture-direct" }, messageId: "d1", text: "salut" },
+            {
+              send: (actual, reply, _signal, proof) => {
+                assert.equal(reply.code, "direct");
+                assert.equal(proof.kind, "membership");
+                assert.ok(reply.direct);
+                assert.equal(Object.isFrozen(reply.direct), true);
+                assert.deepEqual(reply.direct, { notice: "general_explanation_no_lookup", body: "Bonjour." });
+                assert.equal(matchesScopedDisclosure(proof, actual, true), false);
+                return matchesScopedDisclosure(proof, actual, true, undefined, undefined, undefined, reply.direct);
+              },
+            },
+          );
+          assert.equal(res.status, "delivered");
+          assert.equal(reads, 0);
+          console.log("scoped direct ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(directOut.trim()).toBe("scoped direct ok");
+
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,

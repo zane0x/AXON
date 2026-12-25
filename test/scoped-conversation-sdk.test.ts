@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversationHost, matchesScopedDisclosure,
   type ScopedConversationOptions, type ScopedConversationTransport, type ScopedConversationReply,
-  type ScopedDisclosure, type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
+  type ScopedDisclosure, type ScopedDirectView, type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
 import { createTempDbPath } from "./helpers.js";
 const binding={actorId:"actor:a",conversationId:"room:a"};
 const alpha: ConversationGoal={id:"a",title:"Compile",phase:"running",blocker:"none"};
@@ -1882,6 +1882,587 @@ describe("optional scoped conversation runtime",()=>{
           nowMs: liveAfter.nowMs,
           currentTopic: liveAfter.retained,
         }),
+      ).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("keeps default direct reply and membership proof unchanged when exposeDirect is omitted or false, and validates option type", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      for (const bad of ["true", 1, null, {}]) {
+        expect(
+          () =>
+            new ScopedConversationHost({
+              journal,
+              allowedTools: ["status"],
+              exposeDirect: bad as unknown as boolean,
+              authorize: () => true,
+              readScope: () => {
+                throw new Error("readScope must not be called");
+              },
+              propose: () => ({ kind: "direct", text: "Bonjour." }),
+            }),
+        ).toThrow(RangeError);
+      }
+
+      const defaultHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        authorize: () => true,
+        readScope: () => {
+          throw new Error("readScope must not be called");
+        },
+        propose: () => ({ kind: "direct", text: "Bonjour." }),
+      });
+      const falseHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: false,
+        authorize: () => true,
+        readScope: () => {
+          throw new Error("readScope must not be called");
+        },
+        propose: () => ({ kind: "direct", text: "Bonjour." }),
+      });
+
+      const forgedDirect: ScopedDirectView = { notice: "general_explanation_no_lookup", body: "Bonjour." };
+      for (const [label, host] of [
+        ["omitted", defaultHost],
+        ["false", falseHost],
+      ] as const) {
+        let seenReply: ScopedConversationReply | undefined;
+        let seenProof: ScopedDisclosure | undefined;
+        const b = { actorId: "actor:default", conversationId: `room:${label}` };
+        const res = await host.handle(
+          { binding: b, messageId: `def-${label}`, text: "salut" },
+          {
+            send: (actual, reply, _signal, proof) => {
+              seenReply = reply;
+              seenProof = proof;
+              expect(matchesScopedDisclosure(proof, actual, true)).toBe(true);
+              expect(matchesScopedDisclosure(proof, actual, true, undefined, undefined, undefined, forgedDirect)).toBe(false);
+              return true;
+            },
+          },
+        );
+        expect(res).toMatchObject({ status: "delivered", code: "direct" });
+        expect(Object.keys(seenReply!).sort()).toEqual(["code", "id", "text"]);
+        expect(seenReply?.direct).toBeUndefined();
+        expect(seenReply?.text).toBe("General provider explanation (this run performed no task lookup or action):\nBonjour.");
+        expect(seenProof?.kind).toBe("membership");
+        expect(Object.keys(seenProof!).sort()).toEqual(["bindingHash", "kind"]);
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("supports opt-in exposeDirect for localized no-lookup notices with zero goal reads and leaves controls unchanged", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const englishNotice = "General provider explanation (this run performed no task lookup or action):";
+      const localizedNotices = {
+        general_explanation_no_lookup: "Explication générale du fournisseur (aucune recherche ni action sur les tâches) :",
+      } as const;
+      let reads = 0;
+      const bodyWithNotice = `${englishNotice}\nLigne 1\nLigne 2`;
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: true,
+        authorize: () => true,
+        readScope: () => {
+          reads++;
+          throw new Error("readScope must not be called");
+        },
+        propose: (turn) => {
+          if (turn.text === "bonjour") return { kind: "direct", text: "Bonjour." };
+          if (turn.text === "embedded") return { kind: "direct", text: bodyWithNotice };
+          if (turn.text === "trimmed") return { kind: "direct", text: "  Bonjour.\nSuite  " };
+          if (turn.text === "action") return { kind: "read_only" };
+          return { kind: "clarify" };
+        },
+      });
+      const b = { actorId: "actor:fr", conversationId: "room:fr" };
+      const deliver = async (messageId: string, text: string) => {
+        let reply: ScopedConversationReply | undefined;
+        let proof: ScopedDisclosure | undefined;
+        const result = await host.handle(
+          { binding: b, messageId, text },
+          {
+            send: (actual, r, _signal, p) => {
+              reply = r;
+              proof = p;
+              return matchesScopedDisclosure(p, actual, true, undefined, undefined, undefined, r.direct);
+            },
+          },
+        );
+        return { result, reply: reply!, proof: proof! };
+      };
+
+      // 1. Short non-English direct reply
+      const d1 = await deliver("fr-1", "bonjour");
+      expect(d1.result).toMatchObject({ status: "delivered", code: "direct" });
+      expect(Object.keys(d1.reply).sort()).toEqual(["code", "direct", "id", "text"]);
+      expect(Object.isFrozen(d1.reply)).toBe(true);
+      expect(Object.isFrozen(d1.reply.direct)).toBe(true);
+      expect(d1.reply.text).toBe(`${englishNotice}\nBonjour.`);
+      expect(d1.reply.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Bonjour." });
+      expect(d1.proof.kind).toBe("membership");
+      expect(Object.keys(d1.proof).sort()).toEqual(["bindingHash", "directHash", "kind"]);
+      expect((d1.proof as { directHash: string }).directHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(`${localizedNotices[d1.reply.direct!.notice]}\n${d1.reply.direct!.body}`).toBe(
+        `${localizedNotices.general_explanation_no_lookup}\nBonjour.`,
+      );
+
+      // 2. Body containing the English notice and newlines emits localized notice exactly once
+      const d2 = await deliver("fr-2", "embedded");
+      expect(d2.result).toMatchObject({ status: "delivered", code: "direct" });
+      expect(d2.reply.text).toBe(`${englishNotice}\n${bodyWithNotice}`);
+      expect(d2.reply.direct).toEqual({ notice: "general_explanation_no_lookup", body: bodyWithNotice });
+      const localized = `${localizedNotices[d2.reply.direct!.notice]}\n${d2.reply.direct!.body}`;
+      expect(localized.split(localizedNotices.general_explanation_no_lookup).length - 1).toBe(1);
+      expect(localized.endsWith(bodyWithNotice)).toBe(true);
+
+      // 3. Leading/trailing whitespace is trimmed consistently in reply.text and reply.direct.body
+      const d3 = await deliver("fr-3", "trimmed");
+      expect(d3.reply.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Bonjour.\nSuite" });
+      expect(d3.reply.text).toBe(`${englishNotice}\nBonjour.\nSuite`);
+
+      // 4. Controls (clarify, read_only, deterministic assent) omit reply.direct and proof.directHash
+      for (const [mid, txt, expectedCode] of [
+        ["fr-4", "clarify me", "clarify"],
+        ["fr-5", "action", "read_only"],
+        ["fr-6", "approve", "read_only"],
+      ] as const) {
+        const ctrl = await deliver(mid, txt);
+        expect(ctrl.result).toMatchObject({ status: "delivered", code: expectedCode });
+        expect(Object.keys(ctrl.reply).sort()).toEqual(["code", "id", "text"]);
+        expect(ctrl.reply.direct).toBeUndefined();
+        expect(ctrl.proof.kind).toBe("membership");
+        expect(Object.keys(ctrl.proof).sort()).toEqual(["bindingHash", "kind"]);
+      }
+      expect(reads).toBe(0);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("forbids model control over notice, preserves post-lookup rejection, facts, selection, idempotency, and live membership checks", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:guard", conversationId: "room:guard" };
+      let scope = visible(alpha, beta);
+      let authorized = true;
+      let sent = 0;
+
+      // Extra fields on direct proposal rejected both with and without topicRetention
+      for (const badProposal of [
+        { kind: "direct", text: "Bonjour.", notice: "custom" },
+        { kind: "direct", text: "Bonjour.", direct: { notice: "general_explanation_no_lookup", body: "Bonjour." } },
+      ]) {
+        const h1 = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          exposeDirect: true,
+          authorize: () => true,
+          readScope: () => {
+            throw new Error("must not read");
+          },
+          propose: () => badProposal,
+        });
+        expect((await h1.handle({ binding: b, messageId: `bad-${Math.random()}`, text: "x" }, { send: () => true })).status).toBe("model_error");
+
+        const h2 = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          exposeDirect: true,
+          topicRetention: {
+            enabled: true,
+            allowedTopics: ["topic:alpha"],
+            authorizeTopic: () => true,
+          },
+          authorize: () => true,
+          readScope: () => {
+            throw new Error("must not read");
+          },
+          propose: () => badProposal,
+        });
+        expect((await h2.handle({ binding: b, messageId: `bad-t-${Math.random()}`, text: "x" }, { send: () => true })).status).toBe("model_error");
+      }
+
+      // Direct reply after a tool call remains rejected as model_error
+      const afterLookup = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: true,
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => (turn.outcomes.length ? { kind: "direct", text: "Bonjour." } : tool("status", { title: "Compile" })),
+      });
+      expect((await afterLookup.handle({ binding: b, messageId: "after-1", text: "x" }, { send: () => true })).status).toBe("model_error");
+
+      // Facts replies stay unchanged with exposeDirect: true (both exposeFacts false and true)
+      for (const exposeFacts of [false, true]) {
+        let seenReply: ScopedConversationReply | undefined;
+        let seenProof: ScopedDisclosure | undefined;
+        const factHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status", "risk"],
+          exposeDirect: true,
+          exposeFacts,
+          authorize: () => authorized,
+          readScope: () => scope,
+          propose: (turn) => {
+            if (turn.outcomes.length) return { kind: "finish" };
+            if (turn.text === "select") return tool("status", { title: "Compile" });
+            if (turn.text === "risk") return tool("risk", { selected: true });
+            return { kind: "direct", text: "Bonjour." };
+          },
+        });
+        const send = (actual: ConversationBinding, r: ScopedConversationReply, _s: AbortSignal, p: ScopedDisclosure) => {
+          sent++;
+          seenReply = r;
+          seenProof = p;
+          return matchesScopedDisclosure(p, actual, authorized, scope, r.facts, undefined, r.direct);
+        };
+        expect((await factHost.handle({ binding: b, messageId: `sel-${exposeFacts}`, text: "select" }, { send })).status).toBe("delivered");
+        expect(seenReply?.code).toBe("facts");
+        expect(seenReply?.direct).toBeUndefined();
+        expect(seenProof?.kind).toBe(exposeFacts ? "snapshot_facts" : "snapshot");
+        expect("directHash" in seenProof!).toBe(false);
+        expect(Boolean(seenReply?.facts)).toBe(exposeFacts);
+
+        // Direct reply preserves selection and idempotency
+        expect((await factHost.handle({ binding: b, messageId: `dir-${exposeFacts}`, text: "explain" }, { send })).status).toBe("delivered");
+        expect(seenReply?.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Bonjour." });
+        expect((await factHost.handle({ binding: b, messageId: `dir-${exposeFacts}`, text: "explain" }, { send })).status).toBe("duplicate");
+        expect((await factHost.handle({ binding: b, messageId: `dir-${exposeFacts}`, text: "other" }, { send })).status).toBe("conflict");
+
+        expect((await factHost.handle({ binding: b, messageId: `risk-${exposeFacts}`, text: "risk" }, { send })).status).toBe("delivered");
+        expect(seenReply?.text).toContain('Visible goal "Compile"');
+
+        // Revoked membership at readiness returns denied without invoking send
+        const beforeSent = sent;
+        expect(
+          (
+            await factHost.handle(
+              { binding: b, messageId: `revoked-${exposeFacts}`, text: "explain" },
+              {
+                ready: () => {
+                  authorized = false;
+                  return true;
+                },
+                send,
+              },
+            )
+          ).status,
+        ).toBe("denied");
+        expect(sent).toBe(beforeSent);
+        authorized = true;
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("fails closed in matchesScopedDisclosure on missing, tampered, invalid, or cross-proof direct views", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const b = { actorId: "actor:verify", conversationId: "room:verify" };
+      const scope = visible(alpha);
+      let directProof: ScopedDisclosure | undefined;
+      let directView: ScopedDirectView | undefined;
+      let snapProof: ScopedDisclosure | undefined;
+      let snapFactsProof: ScopedDisclosure | undefined;
+      let snapFactsView: ScopedConversationReply["facts"] | undefined;
+      let plainMemberProof: ScopedDisclosure | undefined;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: true,
+        exposeFacts: true,
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          if (turn.outcomes.length) return { kind: "finish" };
+          if (turn.text === "direct") return { kind: "direct", text: "Bonjour." };
+          if (turn.text === "facts") return tool("status", { title: "Compile" });
+          return { kind: "clarify" };
+        },
+      });
+      await host.handle(
+        { binding: b, messageId: "v-1", text: "direct" },
+        {
+          send: (actual, r, _s, p) => {
+            directProof = p;
+            directView = r.direct;
+            return matchesScopedDisclosure(p, actual, true, undefined, undefined, undefined, r.direct);
+          },
+        },
+      );
+      await host.handle(
+        { binding: b, messageId: "v-2", text: "facts" },
+        {
+          send: (actual, r, _s, p) => {
+            snapFactsProof = p;
+            snapFactsView = r.facts;
+            return matchesScopedDisclosure(p, actual, true, scope, r.facts);
+          },
+        },
+      );
+      await host.handle(
+        { binding: b, messageId: "v-3", text: "clarify" },
+        {
+          send: (actual, _r, _s, p) => {
+            plainMemberProof = p;
+            return matchesScopedDisclosure(p, actual, true);
+          },
+        },
+      );
+      const plainFactHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: false,
+        exposeFacts: false,
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => (turn.outcomes.length ? { kind: "finish" } : tool("status", { title: "Compile" })),
+      });
+      await plainFactHost.handle(
+        { binding: b, messageId: "v-4", text: "facts" },
+        {
+          send: (actual, _r, _s, p) => {
+            snapProof = p;
+            return matchesScopedDisclosure(p, actual, true, scope);
+          },
+        },
+      );
+
+      // Valid baseline
+      expect(matchesScopedDisclosure(directProof!, b, true, undefined, undefined, undefined, directView)).toBe(true);
+      // Missing 7th arg
+      expect(matchesScopedDisclosure(directProof!, b, true)).toBe(false);
+      // Wrong auth / binding / facts passed
+      expect(matchesScopedDisclosure(directProof!, b, false, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure(directProof!, { ...b, actorId: "other" }, true, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure(directProof!, b, true, undefined, snapFactsView, undefined, directView)).toBe(false);
+      // Tampered direct views
+      const badDirects: unknown[] = [
+        { notice: "custom", body: "Bonjour." },
+        { notice: "general_explanation_no_lookup", body: "Bonsoir." },
+        { notice: "general_explanation_no_lookup", body: "Bonjour.", extra: true },
+        { notice: "general_explanation_no_lookup", body: " Bonjour. " },
+        { notice: "general_explanation_no_lookup", body: "" },
+        { notice: "general_explanation_no_lookup", body: "a".repeat(2049) },
+        { notice: "general_explanation_no_lookup", body: "bad\u0007text" },
+        "not-an-object",
+      ];
+      for (const bad of badDirects) {
+        expect(matchesScopedDisclosure(directProof!, b, true, undefined, undefined, undefined, bad as ScopedDirectView)).toBe(false);
+      }
+      // Tampered proofs
+      expect(matchesScopedDisclosure({ ...directProof!, directHash: "0".repeat(64) } as ScopedDisclosure, b, true, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure({ ...directProof!, directHash: "not-hex" } as ScopedDisclosure, b, true, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure({ ...directProof!, extra: 1 } as unknown as ScopedDisclosure, b, true, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure({ kind: "membership", bindingHash: directProof!.bindingHash }, b, true, undefined, undefined, undefined, directView)).toBe(false);
+      // Cross-proof rejection
+      expect(matchesScopedDisclosure(plainMemberProof!, b, true, undefined, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure(snapProof!, b, true, scope, undefined, undefined, directView)).toBe(false);
+      expect(matchesScopedDisclosure(snapFactsProof!, b, true, scope, snapFactsView, undefined, directView)).toBe(false);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("composes exposeDirect, exposeFacts, and topicRetention on one host with strict 7-arg matchesScopedDisclosure", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const allowedCatalog = ["topic:trees", "topic:rivers"] as const;
+      const scope = visible(alpha, beta);
+      const b = { actorId: "actor:triple", conversationId: "room:triple" };
+      let topicAuth = true;
+      let reads = 0;
+      let lastReply: ScopedConversationReply | undefined;
+      let lastProof: ScopedDisclosure | undefined;
+
+      const host = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: true,
+        exposeFacts: true,
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => topicAuth,
+          policyGeneration: 1,
+          maxTurns: 4,
+          ttlMs: 60_000,
+        },
+        authorize: () => true,
+        readScope: () => {
+          reads++;
+          return scope;
+        },
+        propose: (turn) => {
+          if (turn.outcomes.length) return { kind: "finish" };
+          if (turn.text === "trees") return { kind: "direct", text: "Trees absorb CO2.", topic: "topic:trees" };
+          if (turn.text === "more") return { kind: "direct", text: `Follow ${turn.topic ?? "none"}` };
+          if (turn.text === "clear") return { kind: "direct", text: "Cleared.", topic: null };
+          if (turn.text === "status") return tool("status", { title: "Compile" });
+          return { kind: "clarify" };
+        },
+      });
+      const send = (actual: ConversationBinding, reply: ScopedConversationReply, _s: AbortSignal, proof: ScopedDisclosure) => {
+        lastReply = reply;
+        lastProof = proof;
+        const live = journal.readLiveTopicState(actual);
+        return matchesScopedDisclosure(
+          proof,
+          actual,
+          true,
+          scope,
+          reply.facts,
+          {
+            authorizedTopics: allowedCatalog,
+            policyGeneration: 1,
+            nowMs: live.nowMs,
+            currentTopic: live.retained,
+          },
+          reply.direct,
+        );
+      };
+
+      // 1. Direct turn proposing topic -> membership_topic with directHash, zero goal reads
+      expect((await host.handle({ binding: b, messageId: "t-1", text: "trees" }, { send })).status).toBe("delivered");
+      expect(lastProof?.kind).toBe("membership_topic");
+      expect("directHash" in lastProof!).toBe(true);
+      expect(lastReply?.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Trees absorb CO2." });
+      expect(reads).toBe(0);
+      const live1 = journal.readLiveTopicState(b);
+      const validTopicCheck1 = { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: live1.nowMs, currentTopic: live1.retained };
+      expect(matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, undefined, lastReply!.direct)).toBe(false);
+      expect(matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, validTopicCheck1, undefined)).toBe(false);
+      expect(
+        matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, validTopicCheck1, {
+          notice: "general_explanation_no_lookup",
+          body: "Tampered",
+        }),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          lastProof!,
+          b,
+          true,
+          undefined,
+          undefined,
+          { ...validTopicCheck1, authorizedTopics: [] },
+          lastReply!.direct,
+        ),
+      ).toBe(false);
+      expect(matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, validTopicCheck1, lastReply!.direct)).toBe(true);
+
+      // 2. Follow-up direct turn using retained topic -> membership_topic with source AND directHash, zero goal reads
+      expect((await host.handle({ binding: b, messageId: "t-2", text: "more" }, { send })).status).toBe("delivered");
+      expect(lastProof?.kind).toBe("membership_topic");
+      expect("source" in lastProof! && "directHash" in lastProof!).toBe(true);
+      expect(lastReply?.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Follow topic:trees" });
+      expect(reads).toBe(0);
+      const live2 = journal.readLiveTopicState(b);
+      const validTopicCheck2 = { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: live2.nowMs, currentTopic: live2.retained };
+      expect(matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, validTopicCheck2, undefined)).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          lastProof!,
+          b,
+          true,
+          undefined,
+          undefined,
+          { ...validTopicCheck2, nowMs: live2.retained!.expiresAt },
+          lastReply!.direct,
+        ),
+      ).toBe(false);
+      expect(
+        matchesScopedDisclosure(
+          lastProof!,
+          b,
+          true,
+          undefined,
+          undefined,
+          { ...validTopicCheck2, currentTopic: null },
+          lastReply!.direct,
+        ),
+      ).toBe(false);
+      expect(matchesScopedDisclosure(lastProof!, b, true, undefined, undefined, validTopicCheck2, lastReply!.direct)).toBe(true);
+
+      // 3. Direct turn clearing topic when no retained topic is exposed -> membership with directHash
+      const bClear = { actorId: "actor:triple", conversationId: "room:clear" };
+      expect((await host.handle({ binding: bClear, messageId: "t-3", text: "clear" }, { send })).status).toBe("delivered");
+      expect(lastProof?.kind).toBe("membership");
+      expect("directHash" in lastProof!).toBe(true);
+      expect(lastReply?.direct).toEqual({ notice: "general_explanation_no_lookup", body: "Cleared." });
+      expect(matchesScopedDisclosure(lastProof!, bClear, true, undefined, undefined, undefined, lastReply!.direct)).toBe(true);
+      expect(matchesScopedDisclosure(lastProof!, bClear, true)).toBe(false);
+      expect(reads).toBe(0);
+
+      // 4. Fact turn on same host -> snapshot_facts without reply.direct or directHash
+      expect((await host.handle({ binding: b, messageId: "t-4", text: "status" }, { send })).status).toBe("delivered");
+      expect(lastProof?.kind).toBe("snapshot_facts");
+      expect(lastReply?.facts).toBeDefined();
+      expect(lastReply?.direct).toBeUndefined();
+      expect("directHash" in lastProof!).toBe(false);
+      expect(
+        matchesScopedDisclosure(lastProof!, b, true, scope, lastReply!.facts, undefined, {
+          notice: "general_explanation_no_lookup",
+          body: "Forged",
+        }),
+      ).toBe(false);
+      expect(matchesScopedDisclosure(lastProof!, b, true, scope, lastReply!.facts)).toBe(true);
+      expect(reads).toBe(2);
+
+      // 5. membership_topic without directHash rejects a supplied direct arg
+      const noDirectTopicHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        exposeDirect: false,
+        topicRetention: {
+          enabled: true,
+          allowedTopics: allowedCatalog,
+          authorizeTopic: () => topicAuth,
+          policyGeneration: 1,
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: () => ({ kind: "direct", text: "Rivers flow.", topic: "topic:rivers" }),
+      });
+      const bPlainTopic = { actorId: "actor:triple", conversationId: "room:plaintopic" };
+      expect((await noDirectTopicHost.handle({ binding: bPlainTopic, messageId: "t-5", text: "rivers" }, { send })).status).toBe("delivered");
+      expect(lastProof?.kind).toBe("membership_topic");
+      expect("directHash" in lastProof!).toBe(false);
+      const livePlain = journal.readLiveTopicState(bPlainTopic);
+      expect(
+        matchesScopedDisclosure(
+          lastProof!,
+          bPlainTopic,
+          true,
+          undefined,
+          undefined,
+          { authorizedTopics: allowedCatalog, policyGeneration: 1, nowMs: livePlain.nowMs, currentTopic: livePlain.retained },
+          { notice: "general_explanation_no_lookup", body: "Rivers flow." },
+        ),
       ).toBe(false);
     } finally {
       journal.close();
