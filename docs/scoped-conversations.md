@@ -210,8 +210,10 @@ arbitrary tool execution:
 ```ts
 reasoning: {
   enabled: true,
-  capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail"],
+  capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail", "goal_facts_batch"],
   readDetail: (binding, goalId, signal) => readAuthorizedDetailFacts(binding, goalId, signal),
+  allowedFactKeys: ["viewer_role"], // 1..8 predeclared safe keys (required for goal_facts_batch)
+  maxBatchGoals: 10,              // default 10, range 1..20 observed goals per batch read
   maxReads: 3, // default 3, range 1..5 (enables maxModelTurns up to 6)
 }
 ```
@@ -236,6 +238,26 @@ reasoning: {
     chars without control or line/paragraph separators). Extra fields,
     mismatched `goalId`, or malformed content fail closed as `tool_error`
     without leaking diagnostics.
+  - `goal_facts_batch` (`{ kind: "read", capability: "goal_facts_batch", goalRefs, keys }`)
+    is opt-in and reuses `readDetail` to read a predeclared allowlist of safe
+    fact keys (`allowedFactKeys`, 1..8 unique keys) across up to
+    `maxBatchGoals` (default 10, range 1..20) previously observed `goalRef`s in
+    one logical read round. Physically, the host invokes `readDetail`
+    sequentially per goal (bounded by `maxBatchGoals` and the shared turn
+    deadline/callback limit), running a shared guard before **every** goal
+    detail read in batch and freshness-recheck loops (including `i = 0`, right
+    after provider callbacks): check live `authorize`, await fresh `readScope`
+    matching the original snapshot digest, and recheck live `authorize` again
+    before invoking `readDetail`. Separate host callbacks cannot prove
+    atomicity against arbitrary external races, so host callbacks must still
+    enforce scoped access atomically on each read. It strips
+    unrequested keys from both provider observations and `evidence.detailFacts`,
+    preserves per-goal attribution (`found` with `detailComplete`, projected
+    `facts`, and `missingKeys`, or `not_found`), and reports `requestedCount`,
+    `coveredCount` (counting **only** `found` goals with `detailComplete: true`
+    and zero `missingKeys`), and `batchComplete`. Unobserved `goalRef`s fail
+    with `stale`, disallowed keys with `model_error`, over-budget batches with
+    `budget`, and denied goals with `denied`.
 - **Adaptive multi-step synthesis**:
   - Before every observation-bearing `propose` call (including after
     asynchronous `readScope`, `readDetail`, or `authorizeTopic` callbacks), the
@@ -271,9 +293,21 @@ reasoning: {
   - Coverage is explicit and distinct from `scopeComplete`: `coverage` is
     `"full"` only when the scope is complete, unfiltered, free of
     missing/ambiguous reads, all inspected details are visible and complete,
-    and every visible goal is cited; `"filtered"` when a filtered-only view
-    matched all visible goals (`complete: false`); and `"partial"` otherwise
-    (`complete: false`).
+    any requested batch fact coverage is complete, and every visible goal is
+    cited; `"filtered"` when a filtered-only view matched all visible goals
+    (`complete: false`); and `"partial"` otherwise (`complete: false`).
+  - When `"goal_facts_batch"` was used, `ScopedSynthesisView.factCoverage`
+    (`{ keys, inspectedGoals, completeGoals, totalVisible, complete, goals }`)
+    explicitly records per-goal requested fact-field coverage (`complete`,
+    `missing_keys` with sorted `missingKeys`, `partial_detail`, or `not_found`)
+    separately from visible collection coverage. A requested key absent from a
+    goal's detail marks that goal `missing_keys` (never counted complete),
+    forcing `factCoverage.complete: false`, `coverage: "partial"`, and
+    `complete: false`. `factCoverage` is committed inside `synthesisHash` and
+    every per-goal outcome is revalidated against fresh `details` in
+    `matchesScopedDisclosure`. Empty `evidence: []` is rendered honestly as
+    `"No goal evidence cited"` (not a verified zero-match predicate) alongside
+    the observed fact coverage status.
 - **Freshness & egress verification**:
   - At readiness, the host re-reads the authorized goal snapshot and every
     inspected goal detail (including negative `not_found` outcomes on

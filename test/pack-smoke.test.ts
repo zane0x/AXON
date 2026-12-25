@@ -338,6 +338,88 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(reasoningOut.trim()).toBe("scoped reasoning ok");
 
+      // Exercise opt-in bounded goal_facts_batch and factCoverage through the installed package.
+      const batchOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import {ScopedConversationHost,SqliteConversationJournal,matchesScopedDisclosure,resolveScopedGoalRef} from "axon/sdk";
+        const journal = new SqliteConversationJournal("./scoped-batch-smoke.db");
+        try {
+          const scope = {
+            status: "visible",
+            complete: true,
+            goals: [1, 2, 3, 4, 5].map((i) => ({ id: "bg-" + i, title: "Goal " + i, phase: "waiting_input", blocker: "input" })),
+          };
+          const details = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [
+            "bg-" + i,
+            {
+              status: "visible",
+              goalId: "bg-" + i,
+              complete: true,
+              facts: [
+                { key: "viewer_role", value: i === 5 ? "self" : "other" },
+                { key: "internal_note", value: "strip-me" },
+              ],
+            },
+          ]));
+          const host = new ScopedConversationHost({
+            journal,
+            allowedTools: ["status"],
+            reasoning: {
+              enabled: true,
+              capabilities: ["list_goals", "goal_facts_batch"],
+              allowedFactKeys: ["viewer_role"],
+              maxBatchGoals: 5,
+              readDetail: (_b, goalId) => details[goalId] ?? { status: "not_found" },
+            },
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              if (obs.length === 1) {
+                return { kind: "read", capability: "goal_facts_batch", goalRefs: obs[0].items.map((i) => i.goalRef), keys: ["viewer_role"] };
+              }
+              const list = obs[0];
+              const batch = obs[1];
+              const mine = batch.items.filter((i) => i.outcome === "found" && i.facts.some((f) => f.key === "viewer_role" && f.value === "self"));
+              assert.equal(mine.length, 1);
+              return {
+                kind: "synthesize",
+                evidence: list.items.map((g) => ({
+                  goalRef: g.goalRef,
+                  observationRefs: [list.ref, batch.ref],
+                  classification: "needs_input",
+                })),
+              };
+            },
+          });
+          const res = await host.handle(
+            { binding: { actorId: "fixture", conversationId: "fixture-batch" }, messageId: "b1", text: "which wait on me?" },
+            {
+              send: (actual, reply, _signal, proof) => {
+                assert.equal(reply.code, "synthesis");
+                assert.equal(reply.synthesis.factCoverage.complete, true);
+                assert.equal(reply.synthesis.factCoverage.inspectedGoals, 5);
+                assert.equal(reply.synthesis.factCoverage.completeGoals, 5);
+                assert.equal(reply.synthesis.factCoverage.totalVisible, 5);
+                assert.deepEqual(reply.synthesis.factCoverage.keys, ["viewer_role"]);
+                assert.equal(reply.synthesis.factCoverage.goals.length, 5);
+                assert.ok(reply.synthesis.factCoverage.goals.every((g) => g.outcome === "complete"));
+                assert.ok(!reply.text.includes("strip-me"));
+                const freshDetails = proof.detailGoalRefs.map((ref) => details[resolveScopedGoalRef(actual, scope, ref).id]);
+                return matchesScopedDisclosure(proof, actual, true, scope, undefined, undefined, undefined, {
+                  synthesis: reply.synthesis,
+                  details: freshDetails,
+                });
+              },
+            },
+          );
+          assert.equal(res.status, "delivered");
+          console.log("scoped batch ok");
+        } finally { journal.close(); }
+      `], {cwd:consumerDir,encoding:"utf8"});
+      expect(batchOut.trim()).toBe("scoped batch ok");
+
       // Exercise opt-in requireResolvedSelection through the installed package.
       const resolvedOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
         import assert from "node:assert/strict";

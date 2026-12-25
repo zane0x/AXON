@@ -5040,4 +5040,836 @@ describe("optional scoped conversation runtime",()=>{
       }
     }
   });
+
+  it("supports opt-in bounded goal_facts_batch with per-goal attribution and distinct factCoverage (#147)", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const fiveGoals: ConversationGoal[] = [1, 2, 3, 4, 5].map((i) => ({
+        id: `batch-g-${i}`,
+        title: `Task ${i}`,
+        phase: "waiting_input",
+        blocker: "input",
+      }));
+      const scope = visible(...fiveGoals);
+      const makeDetails = (fifthRole: "other" | "self", extraKey = "internal_note") =>
+        Object.fromEntries(
+          fiveGoals.map((g, idx) => [
+            g.id,
+            {
+              status: "visible" as const,
+              goalId: g.id,
+              complete: true,
+              facts: [
+                { key: "viewer_role", value: idx === 4 ? fifthRole : "other" },
+                { key: extraKey, value: "do-not-expose" },
+              ],
+            },
+          ]),
+        );
+
+      // 1. Constructor validation & disabled default behavior
+      for (const bad of [
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: ["viewer_role"] }, // missing readDetail
+        { enabled: true, capabilities: ["goal_facts_batch"], readDetail: () => ({ status: "not_found" }) }, // missing allowedFactKeys
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: [], readDetail: () => ({ status: "not_found" }) },
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: ["BAD-KEY"], readDetail: () => ({ status: "not_found" }) },
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: ["a", "a"], readDetail: () => ({ status: "not_found" }) },
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: ["a"], maxBatchGoals: 0, readDetail: () => ({ status: "not_found" }) },
+        { enabled: true, capabilities: ["goal_facts_batch"], allowedFactKeys: ["a"], maxBatchGoals: 21, readDetail: () => ({ status: "not_found" }) },
+      ]) {
+        expect(
+          () =>
+            new ScopedConversationHost({
+              journal,
+              allowedTools: ["status"],
+              reasoning: bad as unknown as ScopedConversationOptions["reasoning"],
+              authorize: () => true,
+              readScope: () => scope,
+              propose: () => ({ kind: "clarify" }),
+            }),
+        ).toThrow(RangeError);
+      }
+
+      // Host without goal_facts_batch omits allowedFactKeys/maxBatchGoals and rejects batch proposals
+      let sawBatchMeta = false;
+      const noBatchHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals"] },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          sawBatchMeta = "allowedFactKeys" in turn || "maxBatchGoals" in turn;
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+          const l = obs[0];
+          if (l.capability === "list_goals") {
+            return {
+              kind: "read",
+              capability: "goal_facts_batch",
+              goalRefs: [l.items[0].goalRef],
+              keys: ["viewer_role"],
+            };
+          }
+          return { kind: "clarify" };
+        },
+      });
+      expect(
+        (await noBatchHost.handle({ binding: { actorId: "actor:nb", conversationId: "room:nb" }, messageId: "1", text: "x" }, { send: () => true }))
+          .status,
+      ).toBe("model_error");
+      expect(sawBatchMeta).toBe(false);
+
+      // 2. Exact Issue #147 5-goal reproduction: changing 5th viewer_role changes observation & comparison,
+      // strips unrequested keys, and reports full factCoverage; zero-match case also succeeds with full coverage.
+      const runFiveGoal = async (mid: string, fifthRole: "other" | "self", zeroMatchWhenEmpty = false) => {
+        const details = makeDetails(fifthRole);
+        let scopeReads = 0;
+        let detailReads = 0;
+        let batchObs: Extract<ScopedReasoningObservation, { capability: "goal_facts_batch" }> | undefined;
+        let lastReply: ScopedConversationReply | undefined;
+        let lastProof: ScopedDisclosure | undefined;
+        const b = { actorId: "actor:b147", conversationId: `room:${mid}` };
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              detailReads++;
+              return details[gid] ?? { status: "not_found" };
+            },
+          },
+          authorize: () => true,
+          readScope: () => {
+            scopeReads++;
+            return scope;
+          },
+          propose: (turn) => {
+            if (turn.text === "general") return { kind: "direct", text: "General explanation." };
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) {
+              expect(turn.allowedFactKeys).toEqual(["viewer_role"]);
+              expect(turn.maxBatchGoals).toBe(5);
+              return { kind: "read", capability: "list_goals" };
+            }
+            const list = obs[0];
+            if (obs.length === 1 && list.capability === "list_goals") {
+              return {
+                kind: "read",
+                capability: "goal_facts_batch",
+                goalRefs: list.items.map((i) => i.goalRef),
+                keys: ["viewer_role"],
+              };
+            }
+            const batch = obs[1];
+            if (list.capability === "list_goals" && batch.capability === "goal_facts_batch") {
+              batchObs = batch;
+              const matches = batch.items.filter(
+                (i) => i.outcome === "found" && i.facts.some((f) => f.key === "viewer_role" && f.value === "self"),
+              );
+              if (zeroMatchWhenEmpty && matches.length === 0) {
+                return { kind: "synthesize", evidence: [] };
+              }
+              return {
+                kind: "synthesize",
+                evidence: list.items.map((g) => ({
+                  goalRef: g.goalRef,
+                  observationRefs: [list.ref, batch.ref],
+                  classification: "needs_input",
+                })),
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        const send = (actual: ConversationBinding, r: ScopedConversationReply, _s: AbortSignal, p: ScopedDisclosure) => {
+          lastReply = r;
+          lastProof = p;
+          if (p.kind === "snapshot_synthesis") {
+            const freshDetails = (p.detailGoalRefs ?? []).map((ref) => details[resolveScopedGoalRef(actual, scope, ref)!.id]);
+            return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+              synthesis: r.synthesis!,
+              details: freshDetails,
+            });
+          }
+          return matchesScopedDisclosure(p, actual, true);
+        };
+        const res = await host.handle({ binding: b, messageId: mid, text: zeroMatchWhenEmpty ? "match" : mid }, { send });
+        const mainReply = lastReply!;
+        const mainProof = lastProof!;
+        const scopeReadsBeforeGeneral = scopeReads;
+        const detailReadsBeforeGeneral = detailReads;
+        const generalRes = await host.handle({ binding: b, messageId: `${mid}-gen`, text: "general" }, { send });
+        expect(scopeReads).toBe(scopeReadsBeforeGeneral);
+        expect(detailReads).toBe(detailReadsBeforeGeneral);
+        return { res, generalRes, batchObs: batchObs!, reply: mainReply, proof: mainProof, details, b, scopeReads, detailReads };
+      };
+
+      const runOther = await runFiveGoal("other5", "other");
+      const runSelf = await runFiveGoal("self5", "self");
+      const runZero = await runFiveGoal("zero5", "other", true);
+      expect(runOther.res.status).toBe("delivered");
+      expect(runSelf.res.status).toBe("delivered");
+      expect(runZero.res.status).toBe("delivered");
+      expect(runOther.batchObs.items.filter((i) => i.outcome === "found" && i.facts.some((f) => f.value === "self")).length).toBe(0);
+      expect(runSelf.batchObs.items.filter((i) => i.outcome === "found" && i.facts.some((f) => f.value === "self")).length).toBe(1);
+      expect(runSelf.batchObs.batchComplete).toBe(true);
+      expect(runSelf.batchObs.coveredCount).toBe(5);
+      expect(runSelf.reply.synthesis?.factCoverage).toMatchObject({
+        keys: ["viewer_role"],
+        inspectedGoals: 5,
+        completeGoals: 5,
+        totalVisible: 5,
+        complete: true,
+      });
+      expect(runSelf.reply.synthesis?.factCoverage?.goals.length).toBe(5);
+      expect(runSelf.reply.synthesis?.factCoverage?.goals.every((g) => g.outcome === "complete")).toBe(true);
+      expect(runSelf.reply.synthesis?.coverage).toBe("full");
+      expect(runSelf.reply.synthesis?.complete).toBe(true);
+      expect(runZero.reply.synthesis?.evidence).toEqual([]);
+      expect(runZero.reply.synthesis?.factCoverage?.complete).toBe(true);
+      expect(runZero.reply.text).toContain("No goal evidence cited");
+      expect(runZero.reply.text).not.toContain("No matching visible goal evidence");
+      expect(runZero.reply.text).toContain("observed fact coverage: complete, 5/5 visible goals complete for viewer_role");
+      // Unrequested internal_note is stripped from both provider observations and reply evidence/text
+      expect(JSON.stringify(runSelf.batchObs)).not.toContain("do-not-expose");
+      expect(JSON.stringify(runSelf.reply.synthesis)).not.toContain("do-not-expose");
+      expect(runSelf.reply.text).not.toContain("do-not-expose");
+      // Ordinary chat performs zero reads
+      expect(runSelf.generalRes.status).toBe("delivered");
+
+      // 3. Insufficient bounds (maxBatchGoals: 3, maxReads: 2): distinguishes partial factCoverage from full 0-match
+      {
+        const details = makeDetails("self");
+        let partialReply: ScopedConversationReply | undefined;
+        let partialProof: ScopedDisclosure | undefined;
+        const b = { actorId: "actor:p147", conversationId: "room:partial" };
+        const partialHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 3,
+            maxReads: 2,
+            readDetail: (_b, gid) => details[gid] ?? { status: "not_found" },
+          },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const list = obs[0];
+            if (obs.length === 1 && list.capability === "list_goals") {
+              if (turn.text === "over-budget") {
+                return { kind: "read", capability: "goal_facts_batch", goalRefs: list.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+              }
+              return {
+                kind: "read",
+                capability: "goal_facts_batch",
+                goalRefs: list.items.slice(0, 3).map((i) => i.goalRef),
+                keys: ["viewer_role"],
+              };
+            }
+            return { kind: "synthesize", evidence: [] };
+          },
+        });
+        expect((await partialHost.handle({ binding: b, messageId: "ob", text: "over-budget" }, { send: () => true })).status).toBe("budget");
+        expect(
+          (
+            await partialHost.handle(
+              { binding: b, messageId: "pt", text: "partial" },
+              {
+                send: (actual, r, _s, p) => {
+                  partialReply = r;
+                  partialProof = p;
+                  const freshDetails = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => details[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: freshDetails,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(partialReply?.synthesis?.scopeComplete).toBe(true);
+        expect(partialReply?.synthesis?.factCoverage).toMatchObject({
+          keys: ["viewer_role"],
+          inspectedGoals: 3,
+          completeGoals: 3,
+          totalVisible: 5,
+          complete: false,
+        });
+        expect(partialReply?.synthesis?.factCoverage?.goals.length).toBe(3);
+        expect(partialReply?.synthesis?.coverage).toBe("partial");
+        expect(partialReply?.synthesis?.complete).toBe(false);
+        expect(partialReply?.text).toContain("requested fact coverage is partial (3/5 visible goals complete for viewer_role)");
+        expect(partialProof?.kind).toBe("snapshot_synthesis");
+      }
+
+      // 4. Multi-batch reads combine to complete 5/5 factCoverage
+      {
+        const details = makeDetails("self");
+        let multiReply: ScopedConversationReply | undefined;
+        const multiHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 3,
+            maxReads: 3,
+            readDetail: (_b, gid) => details[gid] ?? { status: "not_found" },
+          },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const list = obs[0];
+            if (obs.length === 1 && list.capability === "list_goals") {
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: list.items.slice(0, 3).map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            if (obs.length === 2 && list.capability === "list_goals") {
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: list.items.slice(3, 5).map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            if (list.capability === "list_goals") {
+              const b1 = obs[1];
+              const b2 = obs[2];
+              return {
+                kind: "synthesize",
+                evidence: list.items.map((g, idx) => ({
+                  goalRef: g.goalRef,
+                  observationRefs: [list.ref, idx < 3 ? b1.ref : b2.ref],
+                })),
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        expect(
+          (
+            await multiHost.handle(
+              { binding: { actorId: "actor:m147", conversationId: "room:multi" }, messageId: "m1", text: "multi" },
+              {
+                send: (actual, r, _s, p) => {
+                  multiReply = r;
+                  const freshDetails = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => details[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: freshDetails,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(multiReply?.synthesis?.factCoverage).toMatchObject({
+          keys: ["viewer_role"],
+          inspectedGoals: 5,
+          completeGoals: 5,
+          totalVisible: 5,
+          complete: true,
+        });
+        expect(multiReply?.synthesis?.factCoverage?.goals.length).toBe(5);
+        expect(multiReply?.synthesis?.coverage).toBe("full");
+      }
+
+      // 5. Proof integrity fail-closed checks on factCoverage & projected detailFacts
+      {
+        const p = runSelf.proof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+        const freshDetails = p.detailGoalRefs!.map((ref) => runSelf.details[resolveScopedGoalRef(runSelf.b, scope, ref)!.id]);
+        expect(matchesScopedDisclosure(p, runSelf.b, true, scope, undefined, undefined, undefined, { synthesis: runSelf.reply.synthesis!, details: freshDetails })).toBe(true);
+        // Strip factCoverage
+        const stripped = { ...runSelf.reply.synthesis! };
+        delete (stripped as { factCoverage?: unknown }).factCoverage;
+        expect(matchesScopedDisclosure(p, runSelf.b, true, scope, undefined, undefined, undefined, { synthesis: stripped, details: freshDetails })).toBe(false);
+        // Alter factCoverage
+        expect(
+          matchesScopedDisclosure(p, runSelf.b, true, scope, undefined, undefined, undefined, {
+            synthesis: { ...runSelf.reply.synthesis!, factCoverage: { ...runSelf.reply.synthesis!.factCoverage!, completeGoals: 4, complete: false }, coverage: "partial", complete: false },
+            details: freshDetails,
+          }),
+        ).toBe(false);
+        // Missing details
+        expect(matchesScopedDisclosure(p, runSelf.b, true, scope, undefined, undefined, undefined, { synthesis: runSelf.reply.synthesis! })).toBe(false);
+        // Altered detail fact value
+        const tamperedDetails = freshDetails.map((d, idx) =>
+          idx === 0 ? { ...d, facts: [{ key: "viewer_role", value: "forged" }] } : d,
+        );
+        expect(matchesScopedDisclosure(p, runSelf.b, true, scope, undefined, undefined, undefined, { synthesis: runSelf.reply.synthesis!, details: tamperedDetails })).toBe(false);
+      }
+
+      // 6. Security/freshness fail-closed: not_found, partial detail, denied, mismatched goalId, disallowed key, unobserved ref, mutation during recheck
+      const makeEdgeHost = (
+        readDetail: NonNullable<ScopedConversationOptions["reasoning"]>["readDetail"],
+        propose: ScopedConversationOptions["propose"],
+        readScope: ScopedConversationOptions["readScope"] = () => scope,
+      ) =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role", "stage"],
+            maxBatchGoals: 5,
+            readDetail,
+          },
+          authorize: () => true,
+          readScope,
+          propose,
+        });
+
+      const bEdge = { actorId: "actor:edge147", conversationId: "room:edge" };
+      // not_found item cannot be cited as found evidence and forces partial factCoverage
+      let nfReply: ScopedConversationReply | undefined;
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => (gid === fiveGoals[0].id ? { status: "not_found" } : { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const list = obs[0];
+              if (obs.length === 1 && list.capability === "list_goals") {
+                return { kind: "read", capability: "goal_facts_batch", goalRefs: list.items.map((i) => i.goalRef), keys: ["viewer_role", "stage"] };
+              }
+              const batch = obs[1];
+              if (turn.text === "cite-nf" && batch.capability === "goal_facts_batch") {
+                const nfRef = batch.items.find((i) => i.outcome === "not_found")!.goalRef;
+                return { kind: "synthesize", evidence: [{ goalRef: nfRef, observationRefs: [batch.ref] }] };
+              }
+              return { kind: "synthesize", evidence: [] };
+            },
+          ).handle(
+            { binding: bEdge, messageId: "nf-ok", text: "ok" },
+            {
+              send: (actual, r, _s, p) => {
+                nfReply = r;
+                const fresh = p.kind === "snapshot_synthesis"
+                  ? (p.detailGoalRefs ?? []).map((ref) => {
+                      const g = resolveScopedGoalRef(actual, scope, ref)!;
+                      return g.id === fiveGoals[0].id
+                        ? ({ status: "not_found" as const, goalId: g.id })
+                        : ({ status: "visible" as const, goalId: g.id, complete: true, facts: [{ key: "viewer_role", value: "other" }] });
+                    })
+                  : undefined;
+                return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, { synthesis: r.synthesis!, details: fresh });
+              },
+            },
+          )
+        ).status,
+      ).toBe("delivered");
+      expect(nfReply?.synthesis?.factCoverage).toMatchObject({
+        keys: ["stage", "viewer_role"],
+        inspectedGoals: 5,
+        completeGoals: 0,
+        totalVisible: 5,
+        complete: false,
+      });
+      expect(nfReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "not_found").length).toBe(1);
+      expect(nfReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "missing_keys").length).toBe(4);
+      expect(nfReply?.synthesis?.coverage).toBe("partial");
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => (gid === fiveGoals[0].id ? { status: "not_found" } : { status: "visible", goalId: gid, complete: true, facts: [] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const list = obs[0];
+              if (obs.length === 1 && list.capability === "list_goals") {
+                return { kind: "read", capability: "goal_facts_batch", goalRefs: list.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+              }
+              const batch = obs[1];
+              if (batch.capability === "goal_facts_batch") {
+                const nfRef = batch.items.find((i) => i.outcome === "not_found")!.goalRef;
+                return { kind: "synthesize", evidence: [{ goalRef: nfRef, observationRefs: [batch.ref] }] };
+              }
+              return { kind: "clarify" };
+            },
+          ).handle({ binding: bEdge, messageId: "nf-bad", text: "cite-nf" }, { send: () => true })
+        ).status,
+      ).toBe("model_error");
+
+      // Revoked item -> denied; mismatched goalId -> tool_error; disallowed key -> model_error; unobserved ref -> stale
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => (gid === fiveGoals[2].id ? { status: "denied" } : { status: "visible", goalId: gid, complete: true, facts: [] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const l = obs[0];
+              return l.capability === "list_goals"
+                ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+                : { kind: "clarify" };
+            },
+          ).handle({ binding: bEdge, messageId: "e-den", text: "x" }, { send: () => true })
+        ).status,
+      ).toBe("denied");
+      expect(
+        (
+          await makeEdgeHost(
+            () => ({ status: "visible", goalId: "wrong-id", complete: true, facts: [] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const l = obs[0];
+              return l.capability === "list_goals"
+                ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+                : { kind: "clarify" };
+            },
+          ).handle({ binding: bEdge, messageId: "e-mis", text: "x" }, { send: () => true })
+        ).status,
+      ).toBe("tool_error");
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => ({ status: "visible", goalId: gid, complete: true, facts: [] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const l = obs[0];
+              return l.capability === "list_goals"
+                ? { kind: "read", capability: "goal_facts_batch", goalRefs: [l.items[0].goalRef], keys: ["internal_note"] }
+                : { kind: "clarify" };
+            },
+          ).handle({ binding: bEdge, messageId: "e-key", text: "x" }, { send: () => true })
+        ).status,
+      ).toBe("model_error");
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => ({ status: "visible", goalId: gid, complete: true, facts: [] }),
+            (turn) => {
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: ["g_0000000000000000"], keys: ["viewer_role"] };
+            },
+          ).handle({ binding: bEdge, messageId: "e-ref", text: "x" }, { send: () => true })
+        ).status,
+      ).toBe("stale");
+
+      // Scope removal during fresh batch detail callback -> stale, stops before touching subsequent goals,
+      // zero observation-bearing proposal after callback
+      let mutScope = scope;
+      let calls = 0;
+      let proposeCount = 0;
+      expect(
+        (
+          await makeEdgeHost(
+            (_b, gid) => {
+              calls++;
+              if (calls === 6) mutScope = visible(...fiveGoals.slice(0, 4));
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+            (turn) => {
+              proposeCount++;
+              const obs = turn.observations ?? [];
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const l = obs[0];
+              if (obs.length === 1 && l.capability === "list_goals") {
+                return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+              }
+              return { kind: "clarify" };
+            },
+            () => mutScope,
+          ).handle({ binding: bEdge, messageId: "e-stale", text: "x" }, { send: () => true })
+        ).status,
+      ).toBe("stale");
+      expect(proposeCount).toBe(2);
+      expect(calls).toBe(6); // stopped immediately after first fresh recheck callback removed a goal
+
+      // 7. Requested key absent on complete:true detail is NOT covered (missing_keys), proof revalidates per-goal presence,
+      // all-self empty citation uses honest "No goal evidence cited" wording, and async revocation stops at goal 1.
+      {
+        const bAdv = { actorId: "actor:adv147", conversationId: "room:adv" };
+        // 7a. 4 other + 1 visible complete:true facts:[] -> coveredCount=4, batchComplete=false, missing_keys
+        const missingDetails = Object.fromEntries(
+          fiveGoals.map((g, idx) => [
+            g.id,
+            {
+              status: "visible" as const,
+              goalId: g.id,
+              complete: true,
+              facts: idx === 4 ? [] : [{ key: "viewer_role", value: "other" }],
+            },
+          ]),
+        );
+        let missBatchObs: Extract<ScopedReasoningObservation, { capability: "goal_facts_batch" }> | undefined;
+        let missReply: ScopedConversationReply | undefined;
+        let missProof: ScopedDisclosure | undefined;
+        const missHost = makeEdgeHost(
+          (_b, gid) => missingDetails[gid],
+          (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (obs.length === 1 && l.capability === "list_goals") {
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            missBatchObs = obs[1] as Extract<ScopedReasoningObservation, { capability: "goal_facts_batch" }>;
+            return { kind: "synthesize", evidence: [] };
+          },
+        );
+        expect(
+          (
+            await missHost.handle(
+              { binding: bAdv, messageId: "miss-1", text: "x" },
+              {
+                send: (actual, r, _s, p) => {
+                  missReply = r;
+                  missProof = p;
+                  const fresh = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => missingDetails[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: fresh,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(missBatchObs?.coveredCount).toBe(4);
+        expect(missBatchObs?.batchComplete).toBe(false);
+        expect(missReply?.synthesis?.factCoverage?.completeGoals).toBe(4);
+        expect(missReply?.synthesis?.factCoverage?.complete).toBe(false);
+        expect(missReply?.synthesis?.coverage).toBe("partial");
+        expect(missReply?.synthesis?.factCoverage?.goals.filter((g) => g.outcome === "missing_keys")).toEqual([
+          { goalRef: expect.stringMatching(/^g_[a-f0-9]{16}$/), outcome: "missing_keys", missingKeys: ["viewer_role"] },
+        ]);
+        expect(missReply?.text).toContain("1 missing requested keys");
+        expect(missReply?.text).toContain("No goal evidence cited");
+        expect(missReply?.text).not.toContain("No matching visible goal evidence");
+        // Forging missing_keys -> complete fails matchesScopedDisclosure
+        const forgedCoverage = {
+          ...missReply!.synthesis!.factCoverage!,
+          completeGoals: 5,
+          complete: true,
+          goals: missReply!.synthesis!.factCoverage!.goals.map((g) => ({ goalRef: g.goalRef, outcome: "complete" as const })),
+        };
+        const mp = missProof as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+        const missFresh = mp.detailGoalRefs!.map((ref) => missingDetails[resolveScopedGoalRef(bAdv, scope, ref)!.id]);
+        expect(
+          matchesScopedDisclosure(mp, bAdv, true, scope, undefined, undefined, undefined, {
+            synthesis: { ...missReply!.synthesis!, factCoverage: forgedCoverage, coverage: "full", complete: true },
+            details: missFresh,
+          }),
+        ).toBe(false);
+
+        // 7b. All-self empty citation uses honest "No goal evidence cited" wording (never claims zero matches)
+        const allSelfDetails = Object.fromEntries(
+          fiveGoals.map((g) => [
+            g.id,
+            { status: "visible" as const, goalId: g.id, complete: true, facts: [{ key: "viewer_role", value: "self" }] },
+          ]),
+        );
+        let allSelfReply: ScopedConversationReply | undefined;
+        expect(
+          (
+            await makeEdgeHost(
+              (_b, gid) => allSelfDetails[gid],
+              (turn) => {
+                const obs = turn.observations ?? [];
+                if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+                const l = obs[0];
+                if (obs.length === 1 && l.capability === "list_goals") {
+                  return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+                }
+                return { kind: "synthesize", evidence: [] };
+              },
+            ).handle(
+              { binding: bAdv, messageId: "all-self", text: "x" },
+              {
+                send: (actual, r, _s, p) => {
+                  allSelfReply = r;
+                  const fresh = p.kind === "snapshot_synthesis"
+                    ? (p.detailGoalRefs ?? []).map((ref) => allSelfDetails[resolveScopedGoalRef(actual, scope, ref)!.id])
+                    : undefined;
+                  return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                    synthesis: r.synthesis!,
+                    details: fresh,
+                  });
+                },
+              },
+            )
+          ).status,
+        ).toBe("delivered");
+        expect(allSelfReply?.text).toContain("No goal evidence cited");
+        expect(allSelfReply?.text).not.toContain("No matching visible goal evidence");
+
+        // 7c. Async revocation during first batch detail callback stops immediately (detailReads === 1, NOT 5)
+        let authorized = true;
+        let revokedReads = 0;
+        const revokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              revokedReads++;
+              authorized = false;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => authorized,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await revokeHost.handle({ binding: bAdv, messageId: "rev-batch", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(revokedReads).toBe(1);
+
+        // 7d. Provider removes first requested goal from readScope while membership stays true -> stale, 0 detail reads
+        let driftScope = scope;
+        let driftDetailReads = 0;
+        const driftHost = makeEdgeHost(
+          (_b, gid) => {
+            driftDetailReads++;
+            return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+          },
+          (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            if (obs.length === 1 && l.capability === "list_goals") {
+              driftScope = visible(...fiveGoals.slice(1));
+              return { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] };
+            }
+            return { kind: "clarify" };
+          },
+          () => driftScope,
+        );
+        expect((await driftHost.handle({ binding: bAdv, messageId: "drift-first", text: "x" }, { send: () => true })).status).toBe("stale");
+        expect(driftDetailReads).toBe(0);
+
+        // 7e. readScope revokes membership while returning unchanged snapshot before 2nd batch item -> denied, 1 detail read (not 2)
+        let batchAuth = true;
+        let batchDetailReads = 0;
+        const batchScopeRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              batchDetailReads++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => batchAuth,
+          readScope: () => {
+            if (batchDetailReads === 1) batchAuth = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await batchScopeRevokeHost.handle({ binding: bAdv, messageId: "rev-batch-scope", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(batchDetailReads).toBe(1);
+
+        // 7f. readScope revokes membership while returning unchanged snapshot during first refresh read (i=0) -> denied, 5 detail reads (not 6)
+        let refAuthFirst = true;
+        let refDetailReadsFirst = 0;
+        const refFirstRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              refDetailReadsFirst++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => refAuthFirst,
+          readScope: () => {
+            if (refDetailReadsFirst === 5) refAuthFirst = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await refFirstRevokeHost.handle({ binding: bAdv, messageId: "rev-refresh-first", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(refDetailReadsFirst).toBe(5);
+
+        // 7g. readScope revokes membership while returning unchanged snapshot during second refresh read (i=1) -> denied, 6 detail reads (not 7)
+        let refAuthSecond = true;
+        let refDetailReadsSecond = 0;
+        const refSecondRevokeHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_facts_batch"],
+            allowedFactKeys: ["viewer_role"],
+            maxBatchGoals: 5,
+            readDetail: (_b, gid) => {
+              refDetailReadsSecond++;
+              return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "other" }] };
+            },
+          },
+          authorize: () => refAuthSecond,
+          readScope: () => {
+            if (refDetailReadsSecond === 6) refAuthSecond = false;
+            return scope;
+          },
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0];
+            return l.capability === "list_goals"
+              ? { kind: "read", capability: "goal_facts_batch", goalRefs: l.items.map((i) => i.goalRef), keys: ["viewer_role"] }
+              : { kind: "clarify" };
+          },
+        });
+        expect((await refSecondRevokeHost.handle({ binding: bAdv, messageId: "rev-refresh-second", text: "x" }, { send: () => true })).status).toBe("denied");
+        expect(refDetailReadsSecond).toBe(6);
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
 });

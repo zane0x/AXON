@@ -2,6 +2,7 @@ import { conversationDigest as digest, conversationScopeKey } from "./conversati
 import { conversationMaxGoals, type ConversationBinding, type ConversationGoal,
   type ConversationJournal, type ConversationScope } from "./conversation.js";
 import {
+  DETAIL_FACT_KEY_RE,
   GOAL_REF_RE,
   SUGGESTION_NOTICE_CODE,
   detailProjectionDigest,
@@ -23,6 +24,7 @@ import {
   type ScopedGoalDetailFact,
   type ScopedGoalListFilter,
   type ScopedReadProposal,
+  type ScopedReasoningBatchFactItem,
   type ScopedReasoningCapability,
   type ScopedReasoningGoalSummary,
   type ScopedReasoningObservation,
@@ -33,6 +35,8 @@ import {
   type ScopedSynthesisDisclosureCheck,
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
+  type ScopedSynthesisFactCoverage,
+  type ScopedSynthesisFactCoverageGoal,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
   type ScopedSynthesisTopicDependency,
@@ -48,6 +52,7 @@ export {
   type ScopedGoalDetailFact,
   type ScopedGoalListFilter,
   type ScopedReadProposal,
+  type ScopedReasoningBatchFactItem,
   type ScopedReasoningCapability,
   type ScopedReasoningGoalSummary,
   type ScopedReasoningObservation,
@@ -58,6 +63,8 @@ export {
   type ScopedSynthesisDisclosureCheck,
   type ScopedSynthesisEvidence,
   type ScopedSynthesisEvidenceRef,
+  type ScopedSynthesisFactCoverage,
+  type ScopedSynthesisFactCoverageGoal,
   type ScopedSynthesisSuggestion,
   type ScopedSynthesisSuggestionNoticeCode,
   type ScopedSynthesisTopicDependency,
@@ -147,6 +154,10 @@ export interface ScopedModelTurn {
   readonly capabilities?: readonly ScopedReasoningCapability[];
   /** Present only when `reasoning.enabled === true`: minimal opaque-ref observations collected in this turn. */
   readonly observations?: readonly ScopedReasoningObservation[];
+  /** Present only when `reasoning.enabled === true` and `"goal_facts_batch"` is enabled. */
+  readonly allowedFactKeys?: readonly string[];
+  /** Present only when `reasoning.enabled === true` and `"goal_facts_batch"` is enabled. */
+  readonly maxBatchGoals?: number;
   /** Present and `true` only when `requireResolvedSelection: true` and an unresolved intervening
    * turn suppressed an older confirmed goal selection. */
   readonly selectionClarificationRequired?: boolean;
@@ -579,6 +590,21 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     if (synthesis.coverage === "full" && (synthesis.evidence.length !== current.goals.length || !current.complete)) {
       return false;
     }
+    if (synthesis.factCoverage !== undefined) {
+      if (synthesis.factCoverage.totalVisible !== current.goals.length) return false;
+      if (synthesis.factCoverage.complete === true) {
+        if (
+          !current.complete ||
+          synthesis.factCoverage.inspectedGoals !== current.goals.length ||
+          synthesis.factCoverage.completeGoals !== current.goals.length
+        ) {
+          return false;
+        }
+        if (current.goals.length > 0 && !hasDetailHash) return false;
+      } else if (synthesis.coverage === "full" || synthesis.complete === true) {
+        return false;
+      }
+    }
     if (hasDetailHash) {
       if (typeof proof.detailHash !== "string" || !HEX64.test(proof.detailHash)) return false;
       if (synthesis.detailHash !== proof.detailHash) return false;
@@ -609,17 +635,80 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       }
       if (validatedByRef.size !== requiredRefs.size) return false;
       if (detailSetHash(scopeKey, proof.snapshotHash, validatedDetails) !== proof.detailHash) return false;
-      const allDetailsVisibleAndComplete = validatedDetails.every((d) => d.status === "visible" && d.complete);
+      const visibleCompleteCount = validatedDetails.filter((d) => d.status === "visible" && d.complete).length;
+      const allDetailsVisibleAndComplete = visibleCompleteCount === validatedDetails.length;
+      if (synthesis.factCoverage !== undefined) {
+        if (
+          synthesis.factCoverage.inspectedGoals > validatedDetails.length ||
+          synthesis.factCoverage.completeGoals > visibleCompleteCount
+        ) {
+          return false;
+        }
+        const fcKeys = synthesis.factCoverage.keys;
+        let recomputedComplete = 0;
+        for (const fg of synthesis.factCoverage.goals) {
+          if (!goalByRef.has(fg.goalRef)) return false;
+          const validated = validatedByRef.get(fg.goalRef);
+          if (!validated) return false;
+          if (validated.status === "not_found") {
+            if (fg.outcome !== "not_found") return false;
+          } else if (!validated.complete) {
+            if (fg.outcome !== "partial_detail") return false;
+          } else {
+            const actualMissing = fcKeys.filter((k) => !validated.facts.some((f) => f.key === k));
+            if (actualMissing.length > 0) {
+              if (
+                fg.outcome !== "missing_keys" ||
+                fg.missingKeys.length !== actualMissing.length ||
+                !fg.missingKeys.every((k, idx) => k === actualMissing[idx])
+              ) {
+                return false;
+              }
+            } else {
+              if (fg.outcome !== "complete") return false;
+              recomputedComplete++;
+            }
+          }
+        }
+        if (recomputedComplete !== synthesis.factCoverage.completeGoals) return false;
+        if (
+          synthesis.factCoverage.complete === true &&
+          (validatedDetails.length !== current.goals.length ||
+            !allDetailsVisibleAndComplete ||
+            recomputedComplete !== current.goals.length)
+        ) {
+          return false;
+        }
+      }
       if (synthesis.coverage === "full" && (!allDetailsVisibleAndComplete || !synthesis.complete)) return false;
       if (!allDetailsVisibleAndComplete && (synthesis.coverage !== "partial" || synthesis.complete !== false)) return false;
       for (const e of synthesis.evidence) {
         const hasDetailFields = Object.hasOwn(e, "detailComplete") || Object.hasOwn(e, "detailFacts");
         if (hasDetailFields) {
           const validated = validatedByRef.get(e.goalRef);
-          if (!validated || validated.status !== "visible" || e.detailComplete !== validated.complete || !e.detailFacts ||
-              e.detailFacts.length !== validated.facts.length ||
-              !e.detailFacts.every((f, idx) => f.key === validated.facts[idx].key && f.value === validated.facts[idx].value)) {
+          if (!validated || validated.status !== "visible" || e.detailComplete !== validated.complete || !e.detailFacts) {
             return false;
+          }
+          if (synthesis.factCoverage === undefined) {
+            if (
+              e.detailFacts.length !== validated.facts.length ||
+              !e.detailFacts.every((f, idx) => f.key === validated.facts[idx].key && f.value === validated.facts[idx].value)
+            ) {
+              return false;
+            }
+          } else {
+            let cursor = 0;
+            for (const f of e.detailFacts) {
+              let matched = false;
+              while (cursor < validated.facts.length) {
+                const vf = validated.facts[cursor++];
+                if (vf.key === f.key && vf.value === f.value) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched) return false;
+            }
           }
         }
       }
@@ -691,6 +780,9 @@ export class ScopedConversationHost {
   private readonly reasoningEnabled: boolean;
   private readonly reasoningCapabilities: readonly ScopedReasoningCapability[];
   private readonly reasoningCapabilitySet: ReadonlySet<ScopedReasoningCapability>;
+  private readonly reasoningAllowedFactKeys: readonly string[];
+  private readonly reasoningAllowedFactKeySet: ReadonlySet<string>;
+  private readonly reasoningMaxBatchGoals: number;
   private readonly reasoningMaxReads: number;
   private readonly requireResolvedSelection: boolean;
   private readonly topicEnabled: boolean;
@@ -711,6 +803,18 @@ export class ScopedConversationHost {
       }
       this.reasoningEnabled = ro.enabled;
       this.reasoningMaxReads = bounded(ro.maxReads ?? 3, 5);
+      this.reasoningMaxBatchGoals = bounded(ro.maxBatchGoals ?? 10, conversationMaxGoals);
+      if (ro.allowedFactKeys !== undefined) {
+        if (
+          !Array.isArray(ro.allowedFactKeys) ||
+          ro.allowedFactKeys.length === 0 ||
+          ro.allowedFactKeys.length > 8 ||
+          !ro.allowedFactKeys.every((k) => typeof k === "string" && DETAIL_FACT_KEY_RE.test(k)) ||
+          new Set(ro.allowedFactKeys).size !== ro.allowedFactKeys.length
+        ) {
+          throw new RangeError("Invalid reasoning allowedFactKeys allowlist");
+        }
+      }
       if (this.reasoningEnabled) {
         if (
           !Array.isArray(ro.capabilities) ||
@@ -721,19 +825,34 @@ export class ScopedConversationHost {
         ) {
           throw new RangeError("Invalid reasoning capabilities allowlist");
         }
-        if (ro.capabilities.includes("goal_detail") && typeof ro.readDetail !== "function") {
-          throw new RangeError("readDetail callback is required when goal_detail capability is enabled");
+        if (
+          (ro.capabilities.includes("goal_detail") || ro.capabilities.includes("goal_facts_batch")) &&
+          typeof ro.readDetail !== "function"
+        ) {
+          throw new RangeError("readDetail callback is required when goal_detail or goal_facts_batch capability is enabled");
+        }
+        if (ro.capabilities.includes("goal_facts_batch") && !Array.isArray(ro.allowedFactKeys)) {
+          throw new RangeError("allowedFactKeys is required when goal_facts_batch capability is enabled");
         }
         this.reasoningCapabilities = Object.freeze([...ro.capabilities]);
         this.reasoningCapabilitySet = new Set(this.reasoningCapabilities);
+        this.reasoningAllowedFactKeys = ro.capabilities.includes("goal_facts_batch")
+          ? Object.freeze([...ro.allowedFactKeys!].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)))
+          : Object.freeze([]);
+        this.reasoningAllowedFactKeySet = new Set(this.reasoningAllowedFactKeys);
       } else {
         this.reasoningCapabilities = Object.freeze([]);
         this.reasoningCapabilitySet = new Set();
+        this.reasoningAllowedFactKeys = Object.freeze([]);
+        this.reasoningAllowedFactKeySet = new Set();
       }
     } else {
       this.reasoningEnabled = false;
       this.reasoningCapabilities = Object.freeze([]);
       this.reasoningCapabilitySet = new Set();
+      this.reasoningAllowedFactKeys = Object.freeze([]);
+      this.reasoningAllowedFactKeySet = new Set();
+      this.reasoningMaxBatchGoals = 10;
       this.reasoningMaxReads = 3;
     }
     this.rounds = bounded(options.maxModelTurns ?? 4, this.reasoningEnabled ? 6 : 4);
@@ -915,6 +1034,10 @@ export class ScopedConversationHost {
       const obsPhaseGoals=new Map<string, Set<string>>();
       const obsBlockerGoals=new Map<string, Set<string>>();
       const obsDetailGoals=new Map<string, Set<string>>();
+      const obsDetailFullGoals=new Map<string, Set<string>>();
+      const obsDetailProjectedKeys=new Map<string, Map<string, Set<string>>>();
+      const batchInspectedKeysByGoalId=new Map<string, Set<string>>();
+      const allBatchRequestedKeys=new Set<string>();
       const inspectedDetails=new Map<string, ValidatedGoalDetailState>();
       const goalByRef=new Map<string, ConversationGoal>();
       const refByGoalId=new Map<string, string>();
@@ -926,6 +1049,7 @@ export class ScopedConversationHost {
       let sawEmptyCollection=false;
       let sawFilteredList=false;
       let sawUnfilteredList=false;
+      let sawBatchFactRead=false;
       let sawMissingOrAmbiguous=false;
       let answer: {code:ScopedConversationReplyCode;text:string}|undefined;
       const ensureInitial=async()=>{
@@ -940,6 +1064,18 @@ export class ScopedConversationHost {
         }
         return initial;
       };
+      // Narrow shared guard before every batch and refresh detail callback:
+      // verify live membership, await fresh scoped snapshot matching initialHash,
+      // then recheck live membership after the awaited scope read before calling readDetail.
+      const readAuthorizedDetail=async(goalId:string):Promise<ValidatedGoalDetailState | "not_found">=>{
+        await authorize();
+        const freshScope=await readFresh();
+        if (snapshotHash(freshScope)!==initialHash) throw new TurnFailure("stale");
+        await authorize();
+        const detail=await readDetailFresh(goalId);
+        if (detail===null) throw new TurnFailure("denied");
+        return detail;
+      };
       // Recheck live membership, live retained topic (if exposed), exact snapshot, and all inspected
       // detail states (including negative not_found entries) before every observation-bearing proposal
       // and again at egress readiness.
@@ -949,13 +1085,10 @@ export class ScopedConversationHost {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
-        const fresh=await readFresh();
-        if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         if (inspectedDetails.size>0) {
           const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
           for (const goalId of sortedIds) {
-            const freshDetail=await readDetailFresh(goalId);
-            if (freshDetail===null) throw new TurnFailure("denied");
+            const freshDetail=await readAuthorizedDetail(goalId);
             const normalizedDetail: ValidatedGoalDetailState=freshDetail==="not_found"
               ? Object.freeze({status:"not_found" as const,goalId})
               : freshDetail;
@@ -963,6 +1096,9 @@ export class ScopedConversationHost {
               throw new TurnFailure("stale");
             }
           }
+        } else {
+          const fresh=await readFresh();
+          if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         }
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
@@ -1007,6 +1143,10 @@ export class ScopedConversationHost {
           ...(this.reasoningEnabled ? {
             capabilities:this.reasoningCapabilities,
             observations:Object.freeze([...reasoningObservations]),
+            ...(this.reasoningCapabilitySet.has("goal_facts_batch") ? {
+              allowedFactKeys:this.reasoningAllowedFactKeys,
+              maxBatchGoals:this.reasoningMaxBatchGoals,
+            } : {}),
           } : {}),
           ...(selectionClarificationRequired ? {selectionClarificationRequired:true} : {}),
         });
@@ -1082,6 +1222,84 @@ export class ScopedConversationHost {
             }));
             continue;
           }
+          if (plan.capability==="goal_facts_batch") {
+            if (!plan.keys.every(k=>this.reasoningAllowedFactKeySet.has(k))) {
+              throw new TurnFailure("model_error");
+            }
+            if (plan.goalRefs.length>this.reasoningMaxBatchGoals) {
+              throw new TurnFailure("budget");
+            }
+            const resolvedGoals: Array<{goalRef:string; goal:ConversationGoal}>=[];
+            for (const ref of plan.goalRefs) {
+              if (!observedGoalRefs.has(ref)) throw new TurnFailure("stale");
+              const g=goalByRef.get(ref);
+              if (!g) throw new TurnFailure("stale");
+              resolvedGoals.push({goalRef:ref,goal:g});
+            }
+            const requestedKeys=Object.freeze([...plan.keys].sort((a,b)=>a<b?-1:a>b?1:0));
+            const requestedKeySet=new Set(requestedKeys);
+            sawBatchFactRead=true;
+            for (const k of requestedKeys) allBatchRequestedKeys.add(k);
+            const refs=new Set<string>();
+            const detailRefs=new Set<string>();
+            const projMap=new Map<string, Set<string>>();
+            const items: ScopedReasoningBatchFactItem[]=[];
+            for (const {goalRef,goal:g} of resolvedGoals) {
+              const detail=await readAuthorizedDetail(g.id);
+              let keySet=batchInspectedKeysByGoalId.get(g.id);
+              if (!keySet) {
+                keySet=new Set<string>();
+                batchInspectedKeysByGoalId.set(g.id,keySet);
+              }
+              for (const k of requestedKeys) keySet.add(k);
+              if (detail==="not_found" || detail.status==="not_found") {
+                const notFoundState: ValidatedGoalDetailState=Object.freeze({status:"not_found" as const,goalId:g.id});
+                const existing=inspectedDetails.get(g.id);
+                if (existing && detailProjectionDigest(existing)!==detailProjectionDigest(notFoundState)) {
+                  throw new TurnFailure("stale");
+                }
+                inspectedDetails.set(g.id,notFoundState);
+                sawMissingOrAmbiguous=true;
+                items.push(Object.freeze({goalRef,outcome:"not_found" as const}));
+                continue;
+              }
+              const existing=inspectedDetails.get(g.id);
+              if (existing && detailProjectionDigest(existing)!==detailProjectionDigest(detail)) {
+                throw new TurnFailure("stale");
+              }
+              inspectedDetails.set(g.id,detail);
+              const projectedFacts=Object.freeze(detail.facts.filter(f=>requestedKeySet.has(f.key)));
+              const missingKeys=Object.freeze(requestedKeys.filter(k=>!projectedFacts.some(f=>f.key===k)));
+              refs.add(goalRef);
+              detailRefs.add(goalRef);
+              projMap.set(goalRef,new Set(requestedKeys));
+              items.push(Object.freeze({
+                goalRef,
+                outcome:"found" as const,
+                detailComplete:detail.complete,
+                facts:projectedFacts,
+                missingKeys,
+              }));
+            }
+            const coveredCount=items.filter(i=>i.outcome==="found" && i.detailComplete && i.missingKeys.length===0).length;
+            const batchComplete=current.complete && coveredCount===current.goals.length;
+            obsGoalRefs.set(obsRef,refs);
+            obsDetailGoals.set(obsRef,detailRefs);
+            obsDetailProjectedKeys.set(obsRef,projMap);
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"goal_facts_batch",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              totalVisible:current.goals.length,
+              requestedKeys,
+              requestedCount:items.length,
+              coveredCount,
+              batchComplete,
+              items:Object.freeze(items),
+            }));
+            continue;
+          }
           const target=plan.target;
           let matches: ConversationGoal[];
           if ("ref" in target) {
@@ -1140,6 +1358,7 @@ export class ScopedConversationHost {
             obsPhaseGoals.set(obsRef,new Set([goalRef]));
             obsBlockerGoals.set(obsRef,new Set([goalRef]));
             obsDetailGoals.set(obsRef,new Set([goalRef]));
+            obsDetailFullGoals.set(obsRef,new Set([goalRef]));
             reasoningObservations.push(Object.freeze({
               ref:obsRef,
               capability:"goal_detail",
@@ -1195,8 +1414,9 @@ export class ScopedConversationHost {
           if (
             plan.evidence.length===0 &&
             !sawEmptyCollection &&
+            !sawBatchFactRead &&
             plan.needsClarification!==true &&
-            !reasoningObservations.every(o=>o.capability!=="list_goals" && o.outcome!=="found")
+            !reasoningObservations.every(o=>o.capability!=="list_goals" && o.capability!=="goal_facts_batch" && o.outcome!=="found")
           ) {
             throw new TurnFailure("model_error");
           }
@@ -1227,6 +1447,20 @@ export class ScopedConversationHost {
             }
             const rawDetail=hasDetailObs ? inspectedDetails.get(g.id) : undefined;
             const visibleDetail=rawDetail && rawDetail.status==="visible" ? rawDetail : undefined;
+            let detailFacts: readonly ScopedGoalDetailFact[] | undefined;
+            if (visibleDetail!==undefined) {
+              const hasFullDetailObs=refEntry.observationRefs.some(r=>obsDetailFullGoals.get(r)?.has(refEntry.goalRef)===true);
+              if (hasFullDetailObs) {
+                detailFacts=visibleDetail.facts;
+              } else {
+                const allowedProjectedKeys=new Set<string>();
+                for (const r of refEntry.observationRefs) {
+                  const ks=obsDetailProjectedKeys.get(r)?.get(refEntry.goalRef);
+                  if (ks) for (const k of ks) allowedProjectedKeys.add(k);
+                }
+                detailFacts=Object.freeze(visibleDetail.facts.filter(f=>allowedProjectedKeys.has(f.key)));
+              }
+            }
             evidenceRefSet.add(refEntry.goalRef);
             ids.push(g.id);
             evidenceItems.push(Object.freeze({
@@ -1236,7 +1470,7 @@ export class ScopedConversationHost {
               ...(hasBlockerObs ? {blocker:g.blocker} : {}),
               observationRefs:Object.freeze([...refEntry.observationRefs]),
               ...(refEntry.classification!==undefined ? {classification:refEntry.classification} : {}),
-              ...(visibleDetail!==undefined ? {detailComplete:visibleDetail.complete,detailFacts:visibleDetail.facts} : {}),
+              ...(visibleDetail!==undefined ? {detailComplete:visibleDetail.complete,detailFacts:detailFacts!} : {}),
             }));
           }
           const suggestions: ScopedSynthesisSuggestion[]=[];
@@ -1250,13 +1484,47 @@ export class ScopedConversationHost {
           const inspectedList=[...inspectedDetails.values()];
           const detailHash=inspectedList.length>0 ? detailSetHash(scope,initialHash!,inspectedList) : undefined;
           const allDetailsVisibleAndComplete=inspectedList.every(d=>d.status==="visible" && d.complete);
+          let factCoverage: ScopedSynthesisFactCoverage | undefined;
+          if (sawBatchFactRead && allBatchRequestedKeys.size>0) {
+            const keys=Object.freeze([...allBatchRequestedKeys].sort((a,b)=>a<b?-1:a>b?1:0));
+            const coverageGoals: ScopedSynthesisFactCoverageGoal[]=[];
+            let completeGoals=0;
+            for (const g of initial.goals) {
+              const seenKeys=batchInspectedKeysByGoalId.get(g.id);
+              if (!seenKeys || !keys.every(k=>seenKeys.has(k))) continue;
+              const goalRef=refByGoalId.get(g.id)!;
+              const d=inspectedDetails.get(g.id);
+              if (!d || d.status==="not_found") {
+                coverageGoals.push(Object.freeze({goalRef,outcome:"not_found" as const}));
+              } else if (!d.complete) {
+                coverageGoals.push(Object.freeze({goalRef,outcome:"partial_detail" as const}));
+              } else {
+                const missingKeys=Object.freeze(keys.filter(k=>!d.facts.some(f=>f.key===k)));
+                if (missingKeys.length>0) {
+                  coverageGoals.push(Object.freeze({goalRef,outcome:"missing_keys" as const,missingKeys}));
+                } else {
+                  coverageGoals.push(Object.freeze({goalRef,outcome:"complete" as const}));
+                  completeGoals++;
+                }
+              }
+            }
+            coverageGoals.sort((a,b)=>a.goalRef<b.goalRef?-1:a.goalRef>b.goalRef?1:0);
+            factCoverage=Object.freeze({
+              keys,
+              inspectedGoals:coverageGoals.length,
+              completeGoals,
+              totalVisible:initial.goals.length,
+              complete:initial.complete && completeGoals===initial.goals.length,
+              goals:Object.freeze(coverageGoals),
+            });
+          }
           const coverage: ScopedSynthesisCoverage=
-            (!initial.complete || !allDetailsVisibleAndComplete || sawMissingOrAmbiguous || evidenceItems.length!==initial.goals.length)
+            (!initial.complete || !allDetailsVisibleAndComplete || (factCoverage!==undefined && !factCoverage.complete) || sawMissingOrAmbiguous || evidenceItems.length!==initial.goals.length)
               ? "partial"
               : (sawFilteredList && !sawUnfilteredList)
                 ? "filtered"
                 : "full";
-          const complete=coverage==="full" && initial.complete && allDetailsVisibleAndComplete;
+          const complete=coverage==="full" && initial.complete && allDetailsVisibleAndComplete && (factCoverage===undefined || factCoverage.complete);
           synthesisGoalIds=ids;
           synthesisView=Object.freeze({
             complete,
@@ -1264,6 +1532,7 @@ export class ScopedConversationHost {
             coverage,
             snapshotHash:initialHash!,
             ...(detailHash!==undefined ? {detailHash} : {}),
+            ...(factCoverage!==undefined ? {factCoverage} : {}),
             ...(usedTopicSnapshot!==undefined
               ? {
                   topicDependency:Object.freeze({
