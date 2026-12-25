@@ -46,7 +46,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
           message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL,
           claimed_at INTEGER NOT NULL DEFAULT 0, claim_turn INTEGER NOT NULL DEFAULT 0,
-          resolved INTEGER NOT NULL DEFAULT 0
+          resolved INTEGER NOT NULL DEFAULT 0, selection_fenced INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS conversation_claim_expiry ON conversation_claims(expires_at);
         CREATE INDEX IF NOT EXISTS conversation_claim_scope ON conversation_claims(scope);
@@ -95,6 +95,9 @@ export class SqliteConversationJournal implements ConversationJournal {
           )
         `);
       }
+      if (!names.has("selection_fenced")) {
+        this.db.exec("ALTER TABLE conversation_claims ADD COLUMN selection_fenced INTEGER NOT NULL DEFAULT 0");
+      }
       const topicCols = this.db.prepare("PRAGMA table_info(conversation_topic_state)").all() as Array<{ name: string }>;
       const topicNames = new Set(topicCols.map((c) => c.name));
       if (!topicNames.has("claim_count")) {
@@ -126,73 +129,76 @@ export class SqliteConversationJournal implements ConversationJournal {
   }
 
   /** Purge expired claims/replies, scrub expired topic values immediately, persist bounded
-   * selection fences before dropping shorter-TTL unresolved claims that precede still-live
-   * older selections, and collect obsolete fence/topic rows once no longer needed. */
+   * opt-in selection fences before dropping shorter-TTL unresolved claims that precede still-live
+   * older selections or live pending claims, and collect obsolete fence/topic rows once no longer needed. */
   private purgeExpired(now: number): void {
     const expiringUnresolved = this.db
       .prepare(
         `SELECT c.scope AS scope,
                 max(c.sequence) AS unresolved_seq,
-                max((
-                  SELECT max(r.expires_at)
-                  FROM conversation_replies r
-                  WHERE r.scope = c.scope
-                    AND r.sequence < c.sequence
-                    AND r.expires_at > ?
-                    AND r.ids != '[]'
-                    AND r.sequence >= COALESCE(
-                      (SELECT f.superseded_before_sequence
-                       FROM conversation_selection_fence f
-                       WHERE f.scope = c.scope AND f.superseded_expires_at > ?),
-                      0
-                    )
+                max(max(
+                  COALESCE((
+                    SELECT max(r.expires_at)
+                    FROM conversation_replies r
+                    WHERE r.scope = c.scope
+                      AND r.sequence < c.sequence
+                      AND r.expires_at > @now
+                      AND r.ids != '[]'
+                      AND r.sequence >= COALESCE(
+                        (SELECT f.superseded_before_sequence
+                         FROM conversation_selection_fence f
+                         WHERE f.scope = c.scope AND f.superseded_expires_at > @now),
+                        0
+                      )
+                  ), 0),
+                  COALESCE((
+                    SELECT max(o.expires_at)
+                    FROM conversation_claims o
+                    WHERE o.scope = c.scope
+                      AND o.sequence < c.sequence
+                      AND o.expires_at > @now
+                      AND o.resolved = 0
+                      AND o.sequence >= COALESCE(
+                        (SELECT f.superseded_before_sequence
+                         FROM conversation_selection_fence f
+                         WHERE f.scope = c.scope AND f.superseded_expires_at > @now),
+                        0
+                      )
+                  ), 0)
                 )) AS max_older_exp
          FROM conversation_claims c
-         WHERE c.expires_at <= ? AND c.resolved = 0
-           AND EXISTS (
-             SELECT 1 FROM conversation_replies r
-             WHERE r.scope = c.scope
-               AND r.sequence < c.sequence
-               AND r.expires_at > ?
-               AND r.ids != '[]'
-               AND r.sequence >= COALESCE(
-                 (SELECT f.superseded_before_sequence
-                  FROM conversation_selection_fence f
-                  WHERE f.scope = c.scope AND f.superseded_expires_at > ?),
-                 0
-               )
+         WHERE c.expires_at <= @now AND c.resolved = 0
+           AND (
+             c.selection_fenced = 1
+             OR EXISTS (
+               SELECT 1 FROM conversation_claims fc
+               WHERE fc.scope = c.scope
+                 AND fc.sequence < c.sequence
+                 AND fc.expires_at > @now
+                 AND fc.selection_fenced = 1
+             )
            )
-         GROUP BY c.scope`,
+         GROUP BY c.scope
+         HAVING max_older_exp > @now`,
       )
-      .all(now, now, now, now, now) as Array<{ scope: string; unresolved_seq: number; max_older_exp: number | null }>;
+      .all({ now }) as Array<{ scope: string; unresolved_seq: number; max_older_exp: number }>;
+    const upsertUnresolvedFence = this.db.prepare(
+      `INSERT INTO conversation_selection_fence(
+         scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
+       ) VALUES(@scope, 0, 0, @seq, @exp)
+       ON CONFLICT(scope) DO UPDATE SET
+         unresolved_sequence = CASE WHEN unresolved_expires_at > @now THEN max(unresolved_sequence, excluded.unresolved_sequence) ELSE excluded.unresolved_sequence END,
+         unresolved_expires_at = CASE WHEN unresolved_expires_at > @now THEN max(unresolved_expires_at, excluded.unresolved_expires_at) ELSE excluded.unresolved_expires_at END`,
+    );
     for (const row of expiringUnresolved) {
-      if (row.max_older_exp === null || row.max_older_exp <= now) continue;
-      const existingFence = this.db
-        .prepare("SELECT 1 FROM conversation_selection_fence WHERE scope = ?")
-        .get(row.scope);
-      if (existingFence) {
-        this.db
-          .prepare(
-            `UPDATE conversation_selection_fence
-             SET unresolved_sequence = CASE WHEN unresolved_expires_at > ? THEN max(unresolved_sequence, ?) ELSE ? END,
-                 unresolved_expires_at = CASE WHEN unresolved_expires_at > ? THEN max(unresolved_expires_at, ?) ELSE ? END
-             WHERE scope = ?`,
-          )
-          .run(now, row.unresolved_seq, row.unresolved_seq, now, row.max_older_exp, row.max_older_exp, row.scope);
-      } else {
-        const totalFences = this.db
-          .prepare("SELECT count(*) as n FROM conversation_selection_fence")
-          .get() as { n: number };
-        if (totalFences.n < this.capacity) {
-          this.db
-            .prepare(
-              `INSERT INTO conversation_selection_fence(
-                 scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
-               ) VALUES(?, 0, 0, ?, ?)`,
-            )
-            .run(row.scope, row.unresolved_seq, row.max_older_exp);
-        }
-      }
+      // Never silently drop a required fence when reopened with a smaller capacity:
+      // every fence row is bounded by existing live claims/replies and GC'd once expired.
+      upsertUnresolvedFence.run({
+        scope: row.scope,
+        seq: row.unresolved_seq,
+        exp: row.max_older_exp,
+        now,
+      });
     }
     this.db.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(now);
     this.db.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(now);
@@ -273,10 +279,16 @@ export class SqliteConversationJournal implements ConversationJournal {
       const claim = this.claim(scope, key, fingerprint);
       if (claim.status !== "claimed") return claim;
       const now = this.observedNow(false);
-      const latest = this.latestSelectionEntry(scope, claim.sequence, now);
+      const enforceFence = options?.requireResolvedSelection === true;
+      if (enforceFence) {
+        this.db
+          .prepare("UPDATE conversation_claims SET selection_fenced = 1 WHERE scope = ? AND sequence = ?")
+          .run(scope, claim.sequence);
+      }
+      const latest = this.latestSelectionEntry(scope, claim.sequence, now, enforceFence);
       let selection: readonly string[] = latest ? Object.freeze([...latest.ids]) : Object.freeze([]);
       let selectionClarificationRequired = false;
-      if (options?.requireResolvedSelection === true && latest && latest.ids.length > 0) {
+      if (enforceFence && latest && latest.ids.length > 0) {
         const unresolved = this.db
           .prepare(
             `SELECT 1 FROM conversation_claims
@@ -461,14 +473,18 @@ export class SqliteConversationJournal implements ConversationJournal {
     scope: string,
     before: number,
     now: number,
+    enforceFence: boolean,
   ): { sequence: number; ids: readonly string[] } | undefined {
     if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
-    const fence = this.db
-      .prepare(
-        "SELECT superseded_before_sequence FROM conversation_selection_fence WHERE scope = ? AND superseded_expires_at > ?",
-      )
-      .get(scope, now) as { superseded_before_sequence: number } | undefined;
-    const minSeq = fence?.superseded_before_sequence ?? 0;
+    const minSeq = enforceFence
+      ? ((
+          this.db
+            .prepare(
+              "SELECT superseded_before_sequence FROM conversation_selection_fence WHERE scope = ? AND superseded_expires_at > ?",
+            )
+            .get(scope, now) as { superseded_before_sequence: number } | undefined
+        )?.superseded_before_sequence ?? 0)
+      : 0;
     const row = this.db
       .prepare(
         "SELECT sequence, ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND sequence >= ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1",
@@ -485,8 +501,8 @@ export class SqliteConversationJournal implements ConversationJournal {
       const now = this.observedNow(true);
       this.purgeExpired(now);
       const claimRow = this.db
-        .prepare("SELECT expires_at FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
-        .get(scope, sequence, now) as { expires_at: number } | undefined;
+        .prepare("SELECT expires_at, selection_fenced FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
+        .get(scope, sequence, now) as { expires_at: number; selection_fenced: number } | undefined;
       if (!claimRow) return;
       this.db.prepare(`
         INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
@@ -495,37 +511,38 @@ export class SqliteConversationJournal implements ConversationJournal {
       this.db.prepare(
         "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
       ).run(scope, sequence, now);
-      const maxOlder = this.db
-        .prepare(
-          "SELECT max(expires_at) as max_exp FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
-        )
-        .get(scope, sequence, now) as { max_exp: number | null } | undefined;
-      if (maxOlder?.max_exp !== null && maxOlder !== undefined && maxOlder.max_exp > claimRow.expires_at) {
-        const existingFence = this.db
-          .prepare("SELECT 1 FROM conversation_selection_fence WHERE scope = ?")
-          .get(scope);
-        if (existingFence) {
+      const shouldFence =
+        claimRow.selection_fenced === 1 ||
+        this.db
+          .prepare(
+            "SELECT 1 FROM conversation_claims WHERE scope = ? AND sequence < ? AND expires_at > ? AND selection_fenced = 1 LIMIT 1",
+          )
+          .get(scope, sequence, now) !== undefined;
+      if (shouldFence) {
+        const maxOlderReply = this.db
+          .prepare(
+            "SELECT max(expires_at) as max_exp FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
+          )
+          .get(scope, sequence, now) as { max_exp: number | null } | undefined;
+        const maxOlderPending = this.db
+          .prepare(
+            "SELECT max(expires_at) as max_exp FROM conversation_claims WHERE scope = ? AND sequence < ? AND expires_at > ? AND resolved = 0",
+          )
+          .get(scope, sequence, now) as { max_exp: number | null } | undefined;
+        const maxOlderExp = Math.max(maxOlderReply?.max_exp ?? 0, maxOlderPending?.max_exp ?? 0);
+        if (maxOlderExp > claimRow.expires_at) {
+          // Never silently drop a required fence when reopened with a smaller capacity:
+          // every fence row is bounded by existing live claims/replies and GC'd once expired.
           this.db
             .prepare(
-              `UPDATE conversation_selection_fence
-               SET superseded_before_sequence = CASE WHEN superseded_expires_at > ? THEN max(superseded_before_sequence, ?) ELSE ? END,
-                   superseded_expires_at = CASE WHEN superseded_expires_at > ? THEN max(superseded_expires_at, ?) ELSE ? END
-               WHERE scope = ?`,
+              `INSERT INTO conversation_selection_fence(
+                 scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
+               ) VALUES(@scope, @seq, @exp, 0, 0)
+               ON CONFLICT(scope) DO UPDATE SET
+                 superseded_before_sequence = CASE WHEN superseded_expires_at > @now THEN max(superseded_before_sequence, excluded.superseded_before_sequence) ELSE excluded.superseded_before_sequence END,
+                 superseded_expires_at = CASE WHEN superseded_expires_at > @now THEN max(superseded_expires_at, excluded.superseded_expires_at) ELSE excluded.superseded_expires_at END`,
             )
-            .run(now, sequence, sequence, now, maxOlder.max_exp, maxOlder.max_exp, scope);
-        } else {
-          const totalFences = this.db
-            .prepare("SELECT count(*) as n FROM conversation_selection_fence")
-            .get() as { n: number };
-          if (totalFences.n < this.capacity) {
-            this.db
-              .prepare(
-                `INSERT INTO conversation_selection_fence(
-                   scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
-                 ) VALUES(?, ?, ?, 0, 0)`,
-              )
-              .run(scope, sequence, maxOlder.max_exp);
-          }
+            .run({ scope, seq: sequence, exp: maxOlderExp, now });
         }
       }
     });

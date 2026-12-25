@@ -338,13 +338,19 @@ silently reusing an older confirmed goal selection:
   Invalid or unauthenticated requests, pre-claim `authorize` denials,
   busy/budget rejections, duplicates/conflicts, and claim failures create no
   durable unresolved marker and do not fence prior selection.
-- If a journal is reopened with a shorter `ttlMs` while an older confirmed
-  selection is still live, `SqliteConversationJournal` persists a bounded
-  per-scope fence in `conversation_selection_fence` until that older reply's
-  expiry (bounded by global `capacity` and garbage-collected once expired;
-  retention is never extended indefinitely). A shorter-TTL unresolved turn,
-  confirmed `clarify`, or confirmed newer selection expiring earlier cannot
-  silently resurrect the older goal.
+- Selection fence creation and enforcement are opt-in with
+  `requireResolvedSelection: true` (`ReadOnlyConversationHost` and default
+  `requireResolvedSelection` omitted/`false` neither write nor consult
+  `conversation_selection_fence`, preserving legacy mixed-TTL behavior). When a
+  journal is reopened with a shorter `ttlMs` (or run concurrently alongside a
+  longer-TTL journal instance), `SqliteConversationJournal` fences both older
+  confirmed selections and older live pending claims in
+  `conversation_selection_fence` strictly until those older live claims'/replies'
+  expirations (without silent omission if reopened with a smaller `capacity`,
+  and garbage-collected once expired; retention is never extended
+  indefinitely). A shorter-TTL unresolved turn, confirmed `clarify`, or
+  confirmed newer selection expiring earlier cannot silently resurrect an older
+  goal, including across delayed ACKs.
 - Explicit `{ title }` lookups still work and establish a new confirmed
   selection; a confirmed `clarify` clears the ambiguity. Duplicates, stale
   out-of-order completions, and failures in other actor/conversation scopes

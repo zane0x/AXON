@@ -4465,4 +4465,272 @@ describe("optional scoped conversation runtime",()=>{
       }
     }
   });
+
+  it("fences delayed-ACK pending claims across concurrent mixed-TTL journals, survives smaller capacity, and stays opt-in (#146)", async () => {
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const countFences = (dbPath: string): number => {
+      const db = new Sqlite(dbPath, { readonly: true });
+      try {
+        return (db.prepare("SELECT count(*) as n FROM conversation_selection_fence").get() as { n: number }).n;
+      } finally {
+        db.close();
+      }
+    };
+    const scope = visible(alpha, beta);
+
+    // 1. Concurrent mixed-TTL journals: delayed-ACK long-TTL A pending while short-TTL B runs first
+    for (const mode of ["confirmed_b", "confirmed_clarify", "unresolved_b"] as const) {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_700_000_000;
+      const longJournal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      const shortJournal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+      try {
+        const b = { actorId: "actor:mixed", conversationId: `room:${mode}` };
+        let lastTurn: { hasSelection: boolean; selectionClarificationRequired?: boolean } | undefined;
+        let lastReply: ScopedConversationReply | undefined;
+        const makeHost = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            exposeFacts: true,
+            requireResolvedSelection: true,
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              lastTurn = {
+                hasSelection: turn.hasSelection,
+                ...(turn.selectionClarificationRequired !== undefined
+                  ? { selectionClarificationRequired: turn.selectionClarificationRequired }
+                  : {}),
+              };
+              if (turn.text === "select-a") return tool("status", { title: "Compile" });
+              if (turn.text === "select-b") return tool("status", { title: "Test" });
+              if (turn.text === "clarify") return { kind: "clarify" };
+              return tool("status", { selected: true });
+            },
+          });
+        const send = (actual: ConversationBinding, reply: ScopedConversationReply, _s: AbortSignal, proof: ScopedDisclosure) => {
+          lastReply = reply;
+          return matchesScopedDisclosure(proof, actual, true, scope, reply.facts);
+        };
+
+        // Start long-TTL A (180s) and pause inside transport.send before ACK reaches remember()
+        let enteredA!: () => void;
+        let releaseA!: () => void;
+        const aEntered = new Promise<void>((r) => { enteredA = r; });
+        const aGate = new Promise<void>((r) => { releaseA = r; });
+        const pendingA = makeHost(longJournal).handle(
+          { binding: b, messageId: "a", text: "select-a" },
+          {
+            send: async (actual, reply, _s, proof) => {
+              enteredA();
+              await aGate;
+              return matchesScopedDisclosure(proof, actual, true, scope, reply.facts);
+            },
+          },
+        );
+        await aEntered;
+
+        // At t=1s, run short-TTL B (30s) on the concurrent journal BEFORE A ACKs
+        nowMs += 1_000;
+        if (mode === "confirmed_b") {
+          expect((await makeHost(shortJournal).handle({ binding: b, messageId: "b", text: "select-b" }, { send })).status).toBe("delivered");
+          expect(countFences(tmp.dbPath)).toBe(1);
+          // A ACKs at t=2s (inserts older seq=1 reply after B's fence)
+          nowMs += 1_000;
+          releaseA();
+          expect((await pendingA).status).toBe("delivered");
+          // Advance past B's 30s TTL (t=32s) while A (180s) is still live
+          nowMs += 30_000;
+        } else if (mode === "confirmed_clarify") {
+          expect((await makeHost(shortJournal).handle({ binding: b, messageId: "b", text: "clarify" }, { send })).status).toBe("delivered");
+          expect(countFences(tmp.dbPath)).toBe(1);
+          nowMs += 1_000;
+          releaseA();
+          expect((await pendingA).status).toBe("delivered");
+          nowMs += 30_000;
+        } else {
+          // Unresolved B fails at t=1s, then expires/purges at t=32s BEFORE A ACKs at t=33s!
+          expect((await makeHost(shortJournal).handle({ binding: b, messageId: "b", text: "select-b" }, { send: () => false })).status).toBe("uncertain");
+          nowMs += 31_000;
+          // Trigger purgeExpired on an unrelated scope so B is deleted BEFORE A ACKs
+          expect(
+            (await makeHost(shortJournal).handle({ binding: { actorId: "actor:gc", conversationId: "room:gc" }, messageId: "gc", text: "clarify" }, { send }))
+              .status,
+          ).toBe("delivered");
+          expect(countFences(tmp.dbPath)).toBe(1);
+          nowMs += 1_000;
+          releaseA();
+          expect((await pendingA).status).toBe("delivered");
+          nowMs += 1_000;
+        }
+
+        // Next turn MUST NOT resurrect A
+        lastReply = undefined;
+        expect((await makeHost(shortJournal).handle({ binding: b, messageId: "follow", text: "follow" }, { send })).status).toBe("delivered");
+        if (mode === "unresolved_b") {
+          expect(lastTurn).toEqual({ hasSelection: false, selectionClarificationRequired: true });
+        } else {
+          expect(lastTurn).toEqual({ hasSelection: false });
+        }
+        expect(lastReply?.text).not.toContain("Compile");
+        expect(lastReply?.text).not.toContain("Test");
+        expect(lastReply?.facts?.observations[0]?.outcome).toBe("not_found");
+        expect(countFences(tmp.dbPath)).toBe(1);
+
+        // After A expires (> 180s), fence is garbage-collected
+        nowMs += 155_000;
+        expect((await makeHost(shortJournal).handle({ binding: b, messageId: "after-gc", text: "follow" }, { send })).status).toBe("delivered");
+        expect(countFences(tmp.dbPath)).toBe(0);
+      } finally {
+        longJournal.close();
+        shortJournal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 2. Reopening with smaller capacity (capacity: 1) must NOT silently drop required fences
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_710_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, capacity: 10, now: () => nowMs });
+      try {
+        const b1 = { actorId: "actor:cap", conversationId: "room:1" };
+        const b2 = { actorId: "actor:cap", conversationId: "room:2" };
+        const makeHost = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            requireResolvedSelection: true,
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              if (turn.text === "select-a") return tool("status", { title: "Compile" });
+              if (turn.text === "select-b") return tool("status", { title: "Test" });
+              return tool("status", { selected: true });
+            },
+          });
+        expect((await makeHost(journal).handle({ binding: b1, messageId: "a1", text: "select-a" }, { send: () => true })).status).toBe("delivered");
+        expect((await makeHost(journal).handle({ binding: b2, messageId: "a2", text: "select-a" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, capacity: 1, now: () => nowMs });
+        const s1 = "1".repeat(64);
+        const k1 = "a".repeat(64);
+        const s2 = "2".repeat(64);
+        const k2 = "b".repeat(64);
+        const fp = "f".repeat(64);
+        const g1 = "c".repeat(64);
+        const g2 = "d".repeat(64);
+        // Simulate 2 scopes exceeding capacity: 1 using direct journal calls on the reopened DB
+        const raw = new Sqlite(tmp.dbPath);
+        const oldExp = nowMs + 179_000;
+        const shortExp = nowMs + 30_000;
+        const oldCount = (raw.prepare("SELECT max(sequence) as m FROM conversation_claims").get() as { m: number }).m;
+        const scopeRows = raw.prepare("SELECT DISTINCT scope FROM conversation_claims ORDER BY sequence ASC").all() as Array<{ scope: string }>;
+        raw.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved,selection_fenced) VALUES(?,?,?,?,?,0,0,1)")
+          .run(scopeRows[0].scope, k1, fp, shortExp, nowMs);
+        raw.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved,selection_fenced) VALUES(?,?,?,?,?,0,0,1)")
+          .run(scopeRows[1].scope, k2, fp, shortExp, nowMs);
+        expect(oldExp).toBeGreaterThan(shortExp);
+        raw.close();
+
+        // Advance past shortExp while both long-TTL replies stay live -> purge creates 2 fences (> capacity 1)
+        nowMs += 31_000;
+        journal.resolveClaim(s1, 1); // triggers purgeExpired even though capacity is 1
+        expect(countFences(tmp.dbPath)).toBe(2);
+        const dbCheck = new Sqlite(tmp.dbPath, { readonly: true });
+        try {
+          const rows = dbCheck.prepare("SELECT unresolved_sequence FROM conversation_selection_fence ORDER BY unresolved_sequence ASC").all() as Array<{ unresolved_sequence: number }>;
+          expect(rows.map((r) => r.unresolved_sequence)).toEqual([oldCount + 1, oldCount + 2]);
+          expect(g1).not.toBe(g2);
+        } finally {
+          dbCheck.close();
+        }
+        // After both long-TTL replies expire (> 180s), both fences are GC'd to 0
+        nowMs += 155_000;
+        journal.resolveClaim(s1, 1);
+        expect(countFences(tmp.dbPath)).toBe(0);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 3. Default (requireResolvedSelection omitted & false) mixed-TTL control: zero fences, legacy behavior preserved
+    for (const mode of ["omitted", "false"] as const) {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_720_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "actor:legacy-ttl", conversationId: `room:${mode}` };
+        let lastTurn: { hasSelection: boolean; hasFlag: boolean } | undefined;
+        let lastReply: ScopedConversationReply | undefined;
+        const makeHost = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            ...(mode === "false" ? { requireResolvedSelection: false } : {}),
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              lastTurn = { hasSelection: turn.hasSelection, hasFlag: "selectionClarificationRequired" in turn };
+              if (turn.text === "select-a") return tool("status", { title: "Compile" });
+              if (turn.text === "select-b") return tool("status", { title: "Test" });
+              if (turn.text === "clarify") return { kind: "clarify" };
+              return tool("status", { selected: true });
+            },
+          });
+        const send = (_a: ConversationBinding, r: ScopedConversationReply) => {
+          lastReply = r;
+          return true;
+        };
+        expect((await makeHost(journal).handle({ binding: b, messageId: "a", text: "select-a" }, { send })).status).toBe("delivered");
+        journal.close();
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        expect((await makeHost(journal).handle({ binding: b, messageId: "b", text: "select-b" }, { send })).status).toBe("delivered");
+        expect((await makeHost(journal).handle({ binding: b, messageId: "c", text: "clarify" }, { send })).status).toBe("delivered");
+        expect((await makeHost(journal).handle({ binding: b, messageId: "u", text: "select-b" }, { send: () => false })).status).toBe("uncertain");
+        expect(countFences(tmp.dbPath)).toBe(0);
+        nowMs += 31_000;
+        expect((await makeHost(journal).handle({ binding: b, messageId: "follow", text: "follow" }, { send })).status).toBe("delivered");
+        expect(countFences(tmp.dbPath)).toBe(0);
+        expect(lastTurn).toEqual({ hasSelection: true, hasFlag: false });
+        expect(lastReply?.text).toContain('Visible goal "Compile"');
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 4. Quote-only ReadOnlyConversationHost mixed-TTL control: untouched and zero fence rows
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 1_766_730_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "actor:ro", conversationId: "room:ro" };
+        const makeRo = (j: SqliteConversationJournal) =>
+          new ReadOnlyConversationHost({
+            journal: j,
+            readScope: () => scope,
+            propose: () => ({ kind: "overview" }),
+          });
+        expect((await makeRo(journal).handle({ binding: b, messageId: "ro-1", text: "list" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 30_000, now: () => nowMs });
+        expect((await makeRo(journal).handle({ binding: b, messageId: "ro-2", text: "list" }, { send: () => true })).status).toBe("delivered");
+        expect(countFences(tmp.dbPath)).toBe(0);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+  });
 });
