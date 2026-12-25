@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
+  MONETARY_MAX_RECEIPTS_PER_RESERVATION,
   MonetaryAuthorizationReviseRequestSchema,
   MonetaryAuthorizationRevokeRequestSchema,
   MonetarySettlementRequestSchema,
@@ -1727,7 +1728,13 @@ export class RouterService {
       if (!meter || meter.principal.principalId !== cfg.meteringPrincipalId) {
         throw new Error("monetary budget requires a host-registered trusted metering adapter");
       }
-      this.assertDistinctMonetaryMeterPrincipal(candidateTaskId, plugin.name, meter.principal.principalId);
+      this.assertDistinctMonetaryMeterPrincipal(
+        candidateTaskId,
+        plugin.name,
+        meter.principal.principalId,
+        Error,
+        plan.continuation?.executor,
+      );
       if (plan.continuation && cfg.continuationCallMaxSpend === undefined) {
         throw new Error("monetary budget requires continuationCallMaxSpend when continuation is enabled");
       }
@@ -12082,6 +12089,8 @@ export class RouterService {
       if (now >= deadline) return reject(monetaryAuth && now >= Date.parse(monetaryAuth.expiresAt) ? "monetary_authorization_expired" : "continuation_deadline");
       if (call?.state === "returned") return { call, cached: true as const };
       if (!executor) return reject("continuation_executor_missing");
+      const preparedExecPrincipal = monetaryAuth ? this.plugins.getTrustedOwnerPrincipal(executor) : undefined;
+      if (monetaryAuth && !preparedExecPrincipal) return reject("monetary_role_separation_violated");
       const freshContext = this.buildDecisionPolicyContext(trigger, task);
       const globalBlocker = this.continuationGlobalBlocker(task, freshContext, reviewSource, now, goalCase !== undefined);
       if (globalBlocker) return reject(globalBlocker);
@@ -12133,6 +12142,8 @@ export class RouterService {
         invoke: executor.decide.bind(executor),
         timeoutMs: reserved.expiresAtMs - now,
         monetaryReservation: monetaryRes.record,
+        expectedExecutorPrincipalId: preparedExecPrincipal?.principalId,
+        expectedExecutorRevision: preparedExecPrincipal?.revision,
         cached: false as const,
       };
     });
@@ -12152,13 +12163,23 @@ export class RouterService {
         const freshAuth = mStore.getLatestAuthorization(rootTaskId);
         const effectiveNow = Math.max(nowMs, this.monetaryNow(rootTaskId, true));
         const blockers = freshAuth ? this.monetaryEnvelopeBlockers(rootTaskId, freshAuth, effectiveNow) : ["monetary_authorization_stale"];
+        const liveExec = this.plugins.getContinuationExecutor(policy.executor);
+        const liveExecPrincipal = liveExec ? this.plugins.getTrustedOwnerPrincipal(liveExec) : undefined;
+        const execDrift =
+          liveExec !== executor ||
+          !liveExecPrincipal ||
+          (prepared.expectedExecutorPrincipalId !== undefined &&
+            (liveExecPrincipal.principalId !== prepared.expectedExecutorPrincipalId ||
+              liveExecPrincipal.revision !== prepared.expectedExecutorRevision));
         const invalidReason =
           !freshRes || freshRes.status !== "reserved" || freshRes.operationId !== trigger.triggerId ||
           !freshAuth || freshAuth.version !== mRes.authorizationVersion || freshAuth.authorizationId !== mRes.authorizationId
             ? "monetary_authorization_stale"
-            : effectiveNow >= Date.parse(freshAuth.expiresAt)
-              ? "monetary_authorization_expired"
-              : blockers[0];
+            : execDrift
+              ? "monetary_role_separation_violated"
+              : effectiveNow >= Date.parse(freshAuth.expiresAt)
+                ? "monetary_authorization_expired"
+                : blockers[0];
         if (invalidReason) {
           store.markContinuationRejected(trigger.triggerId);
           mStore.markReservationReconcilePending(mRes.reservationId, invalidReason, this.nowIso());
@@ -14181,6 +14202,11 @@ export class RouterService {
     return !!this.store.monetaryBudget?.getLatestAuthorization(rootTaskId);
   }
 
+  private resolveTrustedContinuationExecutorPrincipal(executorName: string): TrustedGoalPrincipal | undefined {
+    const exec = this.plugins.getContinuationExecutor(executorName);
+    return exec ? this.plugins.getTrustedOwnerPrincipal(exec) : undefined;
+  }
+
   private assertMonetaryBudgetOperator(
     actorId: string,
     rootTaskId?: string,
@@ -14200,9 +14226,14 @@ export class RouterService {
     const rootTask = this.store.getTask(rootTaskId);
     const plugin = rootTask ? this.plugins.getWorkPlugin(rootTask.pluginName) : undefined;
     const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
+    const contConfig = this.continuationConfig(rootTaskId);
+    const contExecPrincipal = contConfig
+      ? this.resolveTrustedContinuationExecutorPrincipal(contConfig.policy.executor)
+      : undefined;
     const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
     const distinctPrincipals = [
       verifierPrincipal?.principalId,
+      contExecPrincipal?.principalId,
       ownerBinding?.principalId,
       ownerBinding?.arbitration?.principalId,
       ownerBinding?.parentDecision?.principalId,
@@ -14210,7 +14241,7 @@ export class RouterService {
       ownerBinding?.parentNativeReview?.principalId,
     ].filter((id): id is string => typeof id === "string");
     if (distinctPrincipals.includes(actorId)) {
-      throw new RouterAuthError("monetary budget operator must be distinct from verifier and goal-owner principals");
+      throw new RouterAuthError("monetary budget operator must be distinct from verifier, continuation executor, and goal-owner principals");
     }
   }
 
@@ -14232,6 +14263,22 @@ export class RouterService {
     const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
     if (!rootTask || !plugin || !verifierPrincipal) {
       return "trusted verifier principal unavailable for monetary role separation check";
+    }
+    const contConfig = this.continuationConfig(rootTaskId);
+    if (contConfig) {
+      const execPrincipal = this.resolveTrustedContinuationExecutorPrincipal(contConfig.policy.executor);
+      if (!execPrincipal) {
+        return "trusted continuation executor principal unavailable for monetary role separation check";
+      }
+      if (this.allowedWorkers.has(execPrincipal.principalId)) {
+        return "continuation executor principal cannot be an allowed worker";
+      }
+      if (execPrincipal.principalId === auth.meteringPrincipalId) {
+        return "monetary metering principal must be distinct from continuation executor principal";
+      }
+      if (this.monetaryBudgetOperator && execPrincipal.principalId === this.monetaryBudgetOperator) {
+        return "monetary budget operator must be distinct from continuation executor principal";
+      }
     }
     const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
     const distinctPrincipals = [
@@ -14256,6 +14303,7 @@ export class RouterService {
     pluginName: string,
     meterPrincipalId: string,
     ErrorCtor: new (msg: string) => Error = Error,
+    continuationExecutorName?: string,
   ): void {
     if (this.allowedWorkers.has(meterPrincipalId)) {
       throw new ErrorCtor("monetary metering principal cannot be an allowed worker");
@@ -14267,6 +14315,22 @@ export class RouterService {
     const verifierPrincipal = plugin ? this.plugins.getTrustedVerifierPrincipal(plugin) : undefined;
     if (!plugin || !verifierPrincipal) {
       throw new ErrorCtor("trusted verifier principal required for monetary role separation");
+    }
+    const execName = continuationExecutorName ?? this.continuationConfig(rootTaskId)?.policy.executor;
+    if (execName) {
+      const execPrincipal = this.resolveTrustedContinuationExecutorPrincipal(execName);
+      if (!execPrincipal) {
+        throw new ErrorCtor("trusted continuation executor principal required for monetary role separation");
+      }
+      if (this.allowedWorkers.has(execPrincipal.principalId)) {
+        throw new ErrorCtor("continuation executor principal cannot be an allowed worker");
+      }
+      if (execPrincipal.principalId === meterPrincipalId) {
+        throw new ErrorCtor("monetary metering principal must be distinct from continuation executor principal");
+      }
+      if (this.monetaryBudgetOperator && execPrincipal.principalId === this.monetaryBudgetOperator) {
+        throw new ErrorCtor("monetary budget operator must be distinct from continuation executor principal");
+      }
     }
     const ownerBinding = this.store.goalOwners?.getBinding(rootTaskId);
     const distinctPrincipals = [
@@ -15036,6 +15100,58 @@ export class RouterService {
       };
     }
 
+    const knownById = store.getReceiptEvidence(res.reservationId, verification.providerReceiptId, verification.final);
+    if (knownById) {
+      if (knownById.receiptSha256 === receiptSha256) {
+        return {
+          outcome: verification.final || res.status === "settled" ? "duplicate" : "provisional",
+          reservation: toMonetaryReservationReceipt(res),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          schedule: false,
+        };
+      }
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "conflicting_receipt_reuse", now);
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `conflicting receipt for providerReceiptId '${verification.providerReceiptId}' (previously verified=${knownById.actualAmount}, incoming=${verification.actualAmount})`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
+    const otherEvidence = store.findReceiptEvidenceByProviderId(rootTaskId, verification.providerReceiptId);
+    if (otherEvidence && otherEvidence.reservationId !== res.reservationId) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "duplicate_provider_receipt", now);
+      }
+      const conflict = recordConflict(
+        "duplicate_receipt",
+        `providerReceiptId '${verification.providerReceiptId}' already recorded for reservation '${otherEvidence.reservationId}'`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
     if (verification.final === false) {
       if (res.status === "settled") {
         const conflict = recordConflict(
@@ -15101,6 +15217,26 @@ export class RouterService {
           schedule: false,
         };
       }
+      if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
+        if (res.status === "reserved") {
+          store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
+        }
+        const conflict = recordConflict(
+          "conflicting_receipt",
+          `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
+          verification.providerReceiptId,
+          receiptSha256,
+          incomingEvidence,
+        );
+        const updated = store.getReservation(res.reservationId)!;
+        return {
+          outcome: "conflict",
+          reservation: toMonetaryReservationReceipt(updated),
+          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+          conflict,
+          schedule: false,
+        };
+      }
       const recorded = store.recordProvisionalUsage(res.reservationId, {
         provisionalAmount: verification.actualAmount,
         provisionalReceiptId: verification.providerReceiptId,
@@ -15124,6 +15260,17 @@ export class RouterService {
           schedule: false,
         };
       }
+      store.insertReceiptEvidence({
+        reservationId: res.reservationId,
+        rootTaskId,
+        providerReceiptId: verification.providerReceiptId,
+        isFinal: false,
+        receiptSha256,
+        actualAmount: verification.actualAmount,
+        costUnit: verification.costUnit,
+        meteredAt: verification.meteredAt,
+        recordedAt: now,
+      });
       let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
       if (verification.actualAmount > res.reservedAmount) {
         conflict = recordConflict(
@@ -15254,6 +15401,27 @@ export class RouterService {
       };
     }
 
+    if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
+      if (res.status === "reserved") {
+        store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
+      }
+      const conflict = recordConflict(
+        "conflicting_receipt",
+        `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
+        verification.providerReceiptId,
+        receiptSha256,
+        incomingEvidence,
+      );
+      const updated = store.getReservation(res.reservationId)!;
+      return {
+        outcome: "conflict",
+        reservation: toMonetaryReservationReceipt(updated),
+        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
+        conflict,
+        schedule: false,
+      };
+    }
+
     const overrunAmount = Math.max(0, verification.actualAmount - res.reservedAmount);
     const lateAfterExpiry = nowMs >= Date.parse(res.expiresAt);
     const lateAfterRevocation = auth.status === "revoked" || latestAuth?.status === "revoked";
@@ -15293,6 +15461,17 @@ export class RouterService {
         schedule: false,
       };
     }
+    store.insertReceiptEvidence({
+      reservationId: res.reservationId,
+      rootTaskId,
+      providerReceiptId: verification.providerReceiptId,
+      isFinal: true,
+      receiptSha256,
+      actualAmount: verification.actualAmount,
+      costUnit: verification.costUnit,
+      meteredAt: verification.meteredAt,
+      recordedAt: now,
+    });
 
     let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
     if (overrunAmount > 0) {

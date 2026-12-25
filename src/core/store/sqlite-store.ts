@@ -1,4 +1,4 @@
-import type { CapabilityGrantStore, MonetaryAuthorizationRecord, MonetaryBudgetStore, MonetaryConflictRecord, MonetaryReservationRecord } from "./types.js";
+import type { CapabilityGrantStore, MonetaryAuthorizationRecord, MonetaryBudgetStore, MonetaryConflictRecord, MonetaryReceiptEvidenceRecord, MonetaryReservationRecord } from "./types.js";
 import type { DispatchRecoveryStore, DispatchNoStartProof } from "./types.js";
 import type { RecoverDispatchRejectionRequest, RecoverDispatchRejectionReceipt } from "../../protocol/index.js";
 import type { ScopedInputReceipt, ScopedInputStore } from "../router/conversation-input.js";
@@ -690,6 +690,22 @@ CREATE TABLE IF NOT EXISTS monetary_conflicts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_monetary_conflicts_root ON monetary_conflicts(root_task_id, resolved);
+
+CREATE TABLE IF NOT EXISTS monetary_receipt_evidence (
+  reservation_id TEXT NOT NULL,
+  root_task_id TEXT NOT NULL,
+  provider_receipt_id TEXT NOT NULL,
+  is_final INTEGER NOT NULL,
+  receipt_sha256 TEXT NOT NULL,
+  actual_amount INTEGER NOT NULL,
+  cost_unit TEXT NOT NULL,
+  metered_at TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (reservation_id, provider_receipt_id, is_final)
+);
+
+CREATE INDEX IF NOT EXISTS idx_monetary_receipt_evidence_root_receipt
+  ON monetary_receipt_evidence(root_task_id, provider_receipt_id);
 
 CREATE TABLE IF NOT EXISTS monetary_budget_clocks (
   root_task_id TEXT PRIMARY KEY,
@@ -2573,6 +2589,51 @@ export class SqliteStore implements Store {
         .get(rootTaskId, providerReceiptId) as Record<string, unknown> | undefined;
       return row ? mapMonetaryReservation(row) : undefined;
     },
+    getReceiptEvidence: (reservationId, providerReceiptId, isFinal): MonetaryReceiptEvidenceRecord | undefined => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM monetary_receipt_evidence
+           WHERE reservation_id = ? AND provider_receipt_id = ? AND is_final = ?`,
+        )
+        .get(reservationId, providerReceiptId, isFinal ? 1 : 0) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryReceiptEvidence(row) : undefined;
+    },
+    findReceiptEvidenceByProviderId: (rootTaskId, providerReceiptId): MonetaryReceiptEvidenceRecord | undefined => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM monetary_receipt_evidence
+           WHERE root_task_id = ? AND provider_receipt_id = ?
+           ORDER BY is_final DESC, rowid ASC LIMIT 1`,
+        )
+        .get(rootTaskId, providerReceiptId) as Record<string, unknown> | undefined;
+      return row ? mapMonetaryReceiptEvidence(row) : undefined;
+    },
+    countReceiptEvidence: (reservationId): number => {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM monetary_receipt_evidence WHERE reservation_id = ?")
+        .get(reservationId) as { cnt: number };
+      return row.cnt;
+    },
+    insertReceiptEvidence: (record: MonetaryReceiptEvidenceRecord): void => {
+      this.db
+        .prepare(
+          `INSERT INTO monetary_receipt_evidence (
+            reservation_id, root_task_id, provider_receipt_id, is_final,
+            receipt_sha256, actual_amount, cost_unit, metered_at, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.reservationId,
+          record.rootTaskId,
+          record.providerReceiptId,
+          record.isFinal ? 1 : 0,
+          record.receiptSha256,
+          record.actualAmount,
+          record.costUnit,
+          record.meteredAt,
+          record.recordedAt,
+        );
+    },
     listReservations: (rootTaskId: string): MonetaryReservationRecord[] => {
       const rows = this.db
         .prepare("SELECT * FROM monetary_reservations WHERE root_task_id = ? ORDER BY rowid ASC")
@@ -3083,6 +3144,20 @@ function mapMonetaryReservation(row: Record<string, unknown>): MonetaryReservati
     lateAfterRevocation: Number(row.late_after_revocation) !== 0,
     pendingReason: row.pending_reason == null ? null : String(row.pending_reason),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMonetaryReceiptEvidence(row: Record<string, unknown>): MonetaryReceiptEvidenceRecord {
+  return {
+    reservationId: String(row.reservation_id),
+    rootTaskId: String(row.root_task_id),
+    providerReceiptId: String(row.provider_receipt_id),
+    isFinal: Number(row.is_final) !== 0,
+    receiptSha256: String(row.receipt_sha256),
+    actualAmount: Number(row.actual_amount),
+    costUnit: String(row.cost_unit),
+    meteredAt: String(row.metered_at),
+    recordedAt: String(row.recorded_at),
   };
 }
 

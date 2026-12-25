@@ -698,6 +698,18 @@ export interface MonetaryReservationRecord {
   updatedAt: string;
 }
 
+export interface MonetaryReceiptEvidenceRecord {
+  reservationId: string;
+  rootTaskId: string;
+  providerReceiptId: string;
+  isFinal: boolean;
+  receiptSha256: string;
+  actualAmount: number;
+  costUnit: string;
+  meteredAt: string;
+  recordedAt: string;
+}
+
 export interface MonetaryConflictRecord {
   conflictId: string;
   rootTaskId: string;
@@ -744,6 +756,17 @@ export interface MonetaryBudgetStore {
     rootTaskId: string,
     providerReceiptId: string,
   ): MonetaryReservationRecord | undefined;
+  getReceiptEvidence(
+    reservationId: string,
+    providerReceiptId: string,
+    isFinal: boolean,
+  ): MonetaryReceiptEvidenceRecord | undefined;
+  findReceiptEvidenceByProviderId(
+    rootTaskId: string,
+    providerReceiptId: string,
+  ): MonetaryReceiptEvidenceRecord | undefined;
+  countReceiptEvidence(reservationId: string): number;
+  insertReceiptEvidence(record: MonetaryReceiptEvidenceRecord): void;
   listReservations(rootTaskId: string): MonetaryReservationRecord[];
   insertReservation(record: MonetaryReservationRecord): void;
   markReservationExposed(reservationId: string, updatedAt: string): boolean;

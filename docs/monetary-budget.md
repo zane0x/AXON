@@ -40,7 +40,14 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   lower/regressive provisional amounts, and `final: true` amounts lower than
   previously verified provisional usage are **rejected as immutable
   `conflicting_receipt` conflicts without overwriting high-water evidence or
-  releasing headroom**. Final settlement checks an explicit allowlist of
+  releasing headroom**. A bounded durable accepted-receipt evidence ledger
+  (`monetary_receipt_evidence`, capped at `MONETARY_MAX_RECEIPTS_PER_RESERVATION = 64`
+  per reservation) records each accepted `(reservation_id, provider_receipt_id, is_final)`
+  tuple and `receipt_sha256` alongside the nondecreasing high-water, so delayed
+  exact replays (`A → B → A`, `A → B → final → A`) remain idempotent across
+  restarts and even at capacity, while conflicting reuse of any previously
+  accepted receipt ID or new distinct evidence beyond capacity fails closed
+  without releasing headroom. Final settlement checks an explicit allowlist of
   settleable states (`worker_attempt`: `COMPLETED`, `FAILED`, `CANCELLED`,
   `UNKNOWN`, `NEEDS_RECONCILE`; `continuation_call`: `returned`,
   `reconcile_pending`, `rejected`) so live or future unknown statuses fail
@@ -64,19 +71,23 @@ fail closed with `monetary_callback_not_supported` before invoking the callback.
   `RouterService` requires the exact configured `monetaryBudgetOperator` ID
   (distinct from allowed Workers, `capabilityGrantOperator`, the verifier, both
   the latest and **pinned historical** metering adapter principals on
-  settlement/reconciliation, and Goal Owner principals) inside
-  `reviseMonetaryAuthorization`, `revokeMonetaryAuthorization`,
-  `settleMonetaryReservation`, and `reconcileMonetaryReservation`. Role
-  separation against the pinned meter principal and required trusted verifier
-  principal is also **rechecked at runtime** during admission
-  (`monetaryEnvelopeBlockers`) and before/after settlement and reconciliation
+  settlement/reconciliation, ordinary `continuation_call` executor principals,
+  and Goal Owner principals) inside `reviseMonetaryAuthorization`,
+  `revokeMonetaryAuthorization`, `settleMonetaryReservation`, and
+  `reconcileMonetaryReservation`. Role separation against the pinned meter
+  principal, required trusted verifier principal, and (when continuation is
+  enabled on a monetary-budgeted Goal) the ordinary continuation executor's
+  host `goalPrincipal` is also **rechecked at runtime** during admission
+  (`monetaryEnvelopeBlockers`), immediately before continuation callback entry
+  (`evaluateContinuation`), and before/after settlement and reconciliation
   adapter calls, so host restarts or configuration drift (e.g., a meter
-  principal becoming an allowed Worker or overlapping a verifier/owner, or a
-  missing trusted verifier principal) fail closed with
-  `monetary_role_separation_violated` while preserving full outstanding usage.
-  A missing pinned historical authorization fails closed
-  (`monetary_authorization_missing`) rather than falling back to the latest
-  version.
+  principal becoming an allowed Worker, overlapping a verifier/continuation
+  executor/owner, or a missing trusted verifier or continuation executor
+  principal) fail closed with `monetary_role_separation_violated` while
+  preserving full outstanding usage. Non-opt-in continuations without
+  `monetaryBudget` remain unchanged. A missing pinned historical authorization
+  fails closed (`monetary_authorization_missing`) rather than falling back to
+  the latest version.
 - **No provider pricing or automatic approvals**: AXON enforces integer minor
   unit arithmetic and exact `costUnit` equality. It does not price models,
   convert currencies, purchase external services, or bypass existing approvals,

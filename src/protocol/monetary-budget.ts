@@ -5,6 +5,7 @@ import { AuthScopeSchema, type AuthScope, type DeliverableSpec } from "./common.
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const MONETARY_MAX_RECEIPT_DATA_BYTES = 32 * 1024;
 export const MONETARY_MAX_STRATEGIES = 16;
+export const MONETARY_MAX_RECEIPTS_PER_RESERVATION = 64;
 
 export const MonetaryIdentifierSchema = z
   .string()
