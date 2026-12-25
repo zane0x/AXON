@@ -13,6 +13,9 @@ import {
   WorkerDynamicResourcesMessageSchema,
   type WorkerAttemptAdviceResponse,
   WorkerAttemptAdviceResponseSchema,
+  WorkerAttemptAuthorizationResponseSchema,
+  authScopeSha256,
+  type TaskPacket,
   WorkerSyncResponseSchema,
   type WorkerToRouterMessage,
   type WorkerTrackedAttemptRef,
@@ -32,6 +35,7 @@ import type {
   AppendInputResult,
   QueryAttemptResult,
   WorkerActiveAttemptState,
+  WorkerAttemptAuthorizationCheckResult,
   WorkerClientOptions,
   WorkerExecutionCallbacks,
   WorkerStateStore,
@@ -52,6 +56,7 @@ export class WorkerClient {
   private readonly hooks?: WorkerClientOptions["hooks"];
   private readonly tls?: WorkerClientOptions["tls"];
   private readonly stateStore?: WorkerStateStore;
+  private readonly requirePreStartAuthorization: boolean;
 
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -82,6 +87,7 @@ export class WorkerClient {
     this.reconnectDelayMs = opts.reconnectDelayMs ?? 300;
     this.hooks = opts.hooks;
     this.tls = opts.tls;
+    this.requirePreStartAuthorization = opts.requirePreStartAuthorization === true;
 
     const saved = this.stateStore?.load();
     if (saved) {
@@ -505,6 +511,20 @@ export class WorkerClient {
       return;
     }
     this.inFlightInbound.add(msg.messageId);
+    if (msg.type === "attempt.cancel") {
+      const activeEntry = this.activeAttempts.get(msg.attemptId);
+      if (activeEntry && activeEntry.taskId === msg.taskId) {
+        activeEntry.cancelRequested = true;
+      }
+    } else if (msg.type === "attempt.append_input" && msg.substantive) {
+      const activeEntry = this.activeAttempts.get(msg.attemptId);
+      if (activeEntry && activeEntry.taskId === msg.taskId && !activeEntry.nativeUnresolvedReceipt) {
+        activeEntry.latestKnownInputVersion = Math.max(
+          activeEntry.latestKnownInputVersion ?? activeEntry.inputVersion ?? 1,
+          msg.inputVersion,
+        );
+      }
+    }
     try {
       const attemptId = this.extractAttemptId(msg);
       if (attemptId) {
@@ -749,7 +769,8 @@ export class WorkerClient {
           accepted:false,reason:"protected native recovery capability unavailable"};
         this.seenInbound.set(msg.messageId,[reject]);this.persistState();await this.enqueueReliable(reject);return;
       }
-      const callbacks = this.createCallbacks(packet.taskId, packet.attemptId, packet.inputVersion, packet.inputVersion, packet.nativeResultRecovery);
+      const wsAtStart = this.ws;
+      const invocation = { active: true };
       const needs = packet.requiredDynamicResources;
       const snapshot = this.dynamicResources;
       const haveResources = !needs?.length || (snapshot && snapshot.ws === this.ws &&
@@ -763,9 +784,46 @@ export class WorkerClient {
           ...(packet.nativeResultRecovery ? {nativeResultRecoveryEnabled:true as const} : {}),
         });
       }
-      const outcome = haveResources ? await this.adapter.startAttempt(packet, callbacks) : {
-        accepted: false, rejectionCode: "dynamic_resources_unavailable" as const,
-      };
+      const preStartBinding = haveResources ? { packet, wsAtStart, invocation } : undefined;
+      const callbacks = this.createCallbacks(
+        packet.taskId,
+        packet.attemptId,
+        packet.inputVersion,
+        packet.inputVersion,
+        packet.nativeResultRecovery,
+        preStartBinding,
+      );
+      let outcome: Awaited<ReturnType<WorkerClientOptions["adapter"]["startAttempt"]>>;
+      try {
+        if (!haveResources || !preStartBinding) {
+          outcome = { accepted: false, rejectionCode: "dynamic_resources_unavailable" as const };
+        } else if (this.requirePreStartAuthorization) {
+          const authCheck = await this.recheckAttemptAuthorization(preStartBinding);
+          if (!authCheck.allowed) {
+            outcome = {
+              accepted: false,
+              preExecutionRejected: true as const,
+              reason: authCheck.reason
+                ? `pre-start authorization ${authCheck.status}:${authCheck.reason}`
+                : `pre-start authorization ${authCheck.status}`,
+            };
+          } else if (needs?.length && (
+            this.dynamicResources !== snapshot ||
+            !snapshot ||
+            snapshot.ws !== this.ws ||
+            performance.now() >= snapshot.expiresAt ||
+            !needs.every(label => snapshot.labels.has(label))
+          )) {
+            outcome = { accepted: false, rejectionCode: "dynamic_resources_unavailable" as const };
+          } else {
+            outcome = await this.adapter.startAttempt(packet, callbacks);
+          }
+        } else {
+          outcome = await this.adapter.startAttempt(packet, callbacks);
+        }
+      } finally {
+        invocation.active = false;
+      }
       const dynamicMiss = !outcome.accepted && outcome.rejectionCode === "dynamic_resources_unavailable";
       // A handle means an external action may already exist. Preserve it and
       // reconcile as accepted rather than advertising a safe-to-retry rejection.
@@ -1148,12 +1206,137 @@ export class WorkerClient {
     return null;
   }
 
+  private isPreStartLocallyCurrent(
+    binding: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
+  ): boolean {
+    const { packet, wsAtStart, invocation } = binding;
+    if (
+      !invocation.active ||
+      this.stopped ||
+      this.abortedAttempts.has(packet.attemptId) ||
+      wsAtStart === null ||
+      this.ws !== wsAtStart ||
+      !this.registered ||
+      wsAtStart.readyState !== WebSocket.OPEN
+    ) {
+      return false;
+    }
+    const entry = this.activeAttempts.get(packet.attemptId);
+    if (
+      !entry ||
+      entry.taskId !== packet.taskId ||
+      entry.executionHandle !== undefined ||
+      entry.terminal ||
+      entry.cancelRequested ||
+      entry.supersededByAttemptId ||
+      entry.failed ||
+      entry.nativeUnresolvedReceipt !== undefined ||
+      entry.nativeUnresolvedDelivery !== undefined ||
+      entry.inputVersion !== packet.inputVersion ||
+      entry.latestKnownInputVersion !== packet.inputVersion ||
+      this.findSubmittedResult(packet.attemptId, packet.inputVersion) !== undefined ||
+      this.pendingAppendInputVersions.has(packet.attemptId)
+    ) {
+      return false;
+    }
+    for (const m of this.outbox.values()) {
+      if (
+        (m.type === "attempt.result" && m.attemptId === packet.attemptId) ||
+        (m.type === "attempt.accept" && m.attemptId === packet.attemptId) ||
+        (m.type === "attempt.status" &&
+          m.attemptId === packet.attemptId &&
+          (m.kind === "started" || m.kind === "progress" || m.kind === "failed" || m.kind === "unresolved_result"))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async recheckAttemptAuthorization(
+    binding: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
+    callerSignal?: AbortSignal,
+  ): Promise<WorkerAttemptAuthorizationCheckResult> {
+    const { packet } = binding;
+    if (callerSignal?.aborted) {
+      return { allowed: false, status: "unavailable" };
+    }
+    if (!this.isPreStartLocallyCurrent(binding)) {
+      return { allowed: false, status: "conflict" };
+    }
+    const expectedScopeSha = authScopeSha256(packet.authScope);
+    const requestId = `preauth_${crypto.randomUUID().replace(/-/g, "")}`;
+    const w = encodeURIComponent(this.workerId);
+    const t = encodeURIComponent(packet.taskId);
+    const a = encodeURIComponent(packet.attemptId);
+    const startedAtMs = performance.now();
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, AbortSignal.timeout(2_500)])
+      : AbortSignal.timeout(2_500);
+    try {
+      const response = await fetch(
+        `${this.routerUrl}/api/v1/workers/${w}/tasks/${t}/attempts/${a}/authorization?inputVersion=${packet.inputVersion}&requestId=${encodeURIComponent(requestId)}`,
+        {
+          headers: { Authorization: `Bearer ${this.authToken}` },
+          redirect: "error",
+          cache: "no-store",
+          signal,
+        },
+      );
+      if (response.status === 409) {
+        return { allowed: false, status: "conflict" };
+      }
+      if (!response.ok) {
+        return { allowed: false, status: "unavailable" };
+      }
+      const parsed = WorkerAttemptAuthorizationResponseSchema.safeParse(await response.json());
+      if (signal.aborted || callerSignal?.aborted || performance.now() - startedAtMs >= 2_500) {
+        return { allowed: false, status: "unavailable" };
+      }
+      if (
+        !parsed.success ||
+        parsed.data.workerId !== this.workerId ||
+        parsed.data.taskId !== packet.taskId ||
+        parsed.data.attemptId !== packet.attemptId ||
+        parsed.data.inputVersion !== packet.inputVersion ||
+        parsed.data.dispatchedInputVersion !== packet.inputVersion ||
+        parsed.data.phase !== packet.phase ||
+        parsed.data.authScopeSha256 !== expectedScopeSha ||
+        parsed.data.requestId !== requestId
+      ) {
+        return { allowed: false, status: "rejected_response" };
+      }
+      if (!this.isPreStartLocallyCurrent(binding)) {
+        return { allowed: false, status: "conflict" };
+      }
+      if (parsed.data.status === "allowed") {
+        return { allowed: true, status: "allowed", response: parsed.data };
+      }
+      if (parsed.data.status === "denied") {
+        return {
+          allowed: false,
+          status: "denied",
+          ...(parsed.data.reason !== undefined ? { reason: parsed.data.reason } : {}),
+          response: parsed.data,
+        };
+      }
+      return {
+        allowed: false,
+        status: parsed.data.status,
+        response: parsed.data,
+      };
+    } catch {
+      return { allowed: false, status: "unavailable" };
+    }
+  }
+
   private createCallbacks(
     taskId: string,
     attemptId: string,
     dispatchedInputVersion?: number,
     submitterInputVersion = dispatchedInputVersion ?? 1,
     nativeEnabled?: true,
+    preStartBinding?: { packet: TaskPacket; wsAtStart: WebSocket | null; invocation: { active: boolean } },
   ): WorkerExecutionCallbacks {
     const resultSubmitter = this.createResultSubmitter(
       taskId,
@@ -1173,8 +1356,13 @@ export class WorkerClient {
       ...(dispatchedInputVersion === undefined ? {} : {
         readAttemptAdvice: () => this.readAttemptAdvice(taskId, attemptId, dispatchedInputVersion),
       }),
+      ...(preStartBinding === undefined ? {} : {
+        recheckAttemptAuthorization: (opts?: { signal?: AbortSignal }) =>
+          this.recheckAttemptAuthorization(preStartBinding, opts?.signal),
+      }),
       resultSubmitter,
       reportStarted: async (executionHandle?: string) => {
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const entry = this.activeAttempts.get(attemptId);
         if (entry && executionHandle) entry.executionHandle = executionHandle;
         await this.enqueueReliable({
@@ -1193,6 +1381,7 @@ export class WorkerClient {
         evidence?: EvidenceRef[];
         executionHandle?: string;
       }) => {
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const entry = this.activeAttempts.get(attemptId);
         if (entry && opts.executionHandle) {
           entry.executionHandle = opts.executionHandle;
@@ -1225,6 +1414,7 @@ export class WorkerClient {
       },
       deliverResult: async (result: AttemptResultPayload) => {
         if (this.activeAttempts.get(attemptId)?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
+        if (preStartBinding) preStartBinding.invocation.active = false;
         const messageId = this.getOrCreateResultMessageId(
           taskId,
           attemptId,
@@ -1285,6 +1475,7 @@ export class WorkerClient {
         entry.terminal = true;
         entry.nativeUnresolvedReceipt = receipt;
         entry.nativeUnresolvedDelivery = "queued";
+        if (preStartBinding) preStartBinding.invocation.active = false;
         await this.enqueueReliable({messageId: genMsgId("native"), timestamp: new Date().toISOString(),
           type: "attempt.status", taskId, attemptId, kind: "unresolved_result",
           executionHandle: receipt.externalJobId, decodeFailureReceipt: receipt});
@@ -1293,6 +1484,7 @@ export class WorkerClient {
       reportFailed: async (error, decodeFailureReceipt) => {
         const entry = this.activeAttempts.get(attemptId);
         if (entry?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
+        if (preStartBinding) preStartBinding.invocation.active = false;
         if (entry) {
           entry.terminal = true;
           entry.failed = true;

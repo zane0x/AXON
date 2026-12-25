@@ -291,6 +291,10 @@ plugins. Return only non-secret advice appropriate for the assigned Worker.
 Advice is never a permission grant, approval, verification evidence or a
 task input update. The lookup does not schedule or consume a start.
 
+For an opt-in read-only **host authorization recheck** before a Worker starts
+its first external operation (no execution handle yet), see
+[Pre-Start Host Authorization Recheck](pre-start-authorization.md).
+
 ### Results that arrive after failure
 
 A confirmed `FAILED` Attempt stays failed. If its first result arrives late,

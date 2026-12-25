@@ -82,7 +82,11 @@ import {
   type VerifyDeliveredResultRequest,
   WorkerAttemptAdviceNotesSchema,
   type WorkerAttemptAdviceResponse,
+  WorkPluginAttemptAuthorizationResultSchema,
+  WorkerAttemptAuthorizationRequestIdSchema,
+  type WorkerAttemptAuthorizationResponse,
   AuthScopeSchema,
+  authScopeSha256,
   DeliverableSpecSchema,
   DynamicResourceLabelsSchema,
   type EvidenceRef,
@@ -142,6 +146,7 @@ import type {
   GoalParentNativeHandoffSummary,
   WorkPlugin,
   WorkPluginAttemptAdviceContext,
+  WorkPluginAttemptAuthorizationContext,
   WorkPluginContext,
 } from "../../sdk/index.js";
 import { validateSemanticResultInput, buildAttemptResultPayload, canonicalResultJson } from "../../worker-sdk/semantic-result.js";
@@ -3598,6 +3603,195 @@ export class RouterService {
       throw new RouterConflictError("assignment changed while advice was loading");
     }
     return notes ? { ...binding, status: "available", notes } : { ...binding, status: "unavailable", notes: [] };
+  }
+
+  private currentPreStartAuthorizationContext(
+    workerId: string,
+    taskId: string,
+    attemptId: string,
+    inputVersion: number,
+  ) {
+    this.ensureWorkerAllowed(workerId);
+    const attempt = this.store.getAttempt(attemptId);
+    if (!attempt || attempt.workerId !== workerId || attempt.taskId !== taskId) {
+      throw new RouterNotFoundError("assignment not found");
+    }
+    const task = this.store.getTask(taskId);
+    const slot = this.store.getChildSlot(taskId);
+    const worker = this.store.getWorker(workerId);
+    const packet = safeParseJson<TaskPacket | null>(attempt.packetJson, null);
+    const exposedAssign = this.store.listPendingOutboundMessages(workerId).find(
+      (row) => row.attemptId === attemptId && row.taskId === taskId &&
+        row.msgType === "attempt.assign" && row.deliveryState === "sent",
+    );
+    const exposedPacket = exposedAssign
+      ? safeParseJson<AttemptAssignMessage | null>(exposedAssign.payloadJson, null)?.packet ?? null
+      : null;
+    const gate = safeParseJson<TaskApprovalGate | null>(task?.approvalGateJson, null);
+    const approvedKeys = safeParseJson<string[]>(task?.approvedKeysJson, []);
+    const revokedActions = safeParseJson<DecisionActionKind[]>(task?.revokedActionsJson, []);
+    const currentAuthScope = task ? AuthScopeSchema.parse(JSON.parse(task.authScopeJson)) : null;
+    const currentDeliverableSpec = task ? DeliverableSpecSchema.parse(safeParseJson(task.deliverableSpecJson, {})) : null;
+    const isReworkAttempt = Boolean(
+      task && (
+        packet?.priorAttempt ||
+        this.store.getTaskReworkBinding(taskId)?.inputVersion === inputVersion ||
+        this.queuedOwnerRework(task, inputVersion) ||
+        this.store.listAttemptsByTask(taskId).some(
+          (a) =>
+            a.attemptId !== attemptId &&
+            a.phase === task.phase &&
+            a.dispatchedInputVersion <= inputVersion &&
+            a.status === "COMPLETED",
+        )
+      ),
+    );
+    if (
+      !task ||
+      !worker?.online ||
+      task.activeAttemptId !== attemptId ||
+      task.status !== "DISPATCHING" ||
+      attempt.status !== "DISPATCHING" ||
+      attempt.executionHandle !== null ||
+      attempt.acceptedInputVersion !== 0 ||
+      attempt.resultJson !== null ||
+      task.inputVersion !== inputVersion ||
+      attempt.dispatchedInputVersion !== inputVersion ||
+      attempt.phase !== task.phase ||
+      this.store.getChildDispatchExposure(attemptId) === false ||
+      !exposedAssign ||
+      !packet ||
+      !exposedPacket ||
+      !currentAuthScope ||
+      !currentDeliverableSpec ||
+      packet.taskId !== taskId ||
+      packet.attemptId !== attemptId ||
+      packet.inputVersion !== inputVersion ||
+      packet.phase !== task.phase ||
+      packet.goal !== task.goal ||
+      !isDeepStrictEqual(exposedPacket, packet) ||
+      !isDeepStrictEqual(packet.authScope, currentAuthScope) ||
+      !isDeepStrictEqual(packet.deliverableSpec, currentDeliverableSpec) ||
+      revokedActions.includes("dispatch_phase") ||
+      (gate?.requiredForActions.includes("dispatch_phase") && !approvedKeys.includes(gate.key)) ||
+      (isReworkAttempt && (
+        revokedActions.includes("rework") ||
+        (gate?.requiredForActions.includes("rework") && !approvedKeys.includes(gate.key))
+      )) ||
+      !this.canDeliverChildAssignment(taskId, packet) ||
+      !this.canDeliverPinnedReworkAssignment(workerId, packet) ||
+      (slot && (this.childBlockers(task, slot).length > 0 || this.childStartWindowClosed(this.childPlanStartBefore(slot)))) ||
+      Boolean(packet.requiredDynamicResources?.length && !this.workerHasDynamicResources(workerId, packet.requiredDynamicResources))
+    ) {
+      throw new RouterConflictError("assignment is no longer current or pre-start executable");
+    }
+    const context: WorkPluginAttemptAuthorizationContext = {
+      workerId,
+      taskId,
+      attemptId,
+      inputVersion,
+      dispatchedInputVersion: attempt.dispatchedInputVersion,
+      title: task.title,
+      goal: packet.goal,
+      phase: packet.phase,
+      context: structuredClone(packet.context),
+      authScope: currentAuthScope,
+      deliverableSpec: currentDeliverableSpec,
+      ...(packet.priorAttempt ? { priorAttempt: { ...packet.priorAttempt } } : {}),
+      ...(slot ? { parent: { taskId: slot.parentTaskId, inputVersion: slot.parentInputVersion, childKey: slot.childKey } } : {}),
+    };
+    const snapshot = JSON.stringify({
+      context,
+      taskGoal: task.goal,
+      taskContextJson: task.contextJson,
+      approvedKeys,
+      revokedActions,
+      approvalGateJson: task.approvalGateJson,
+      packetJson: attempt.packetJson,
+      assignMessageId: exposedAssign.messageId,
+    });
+    return { context, snapshot, plugin: this.plugins.getWorkPlugin(task.pluginName) };
+  }
+
+  /** Read-only, point-in-time recheck of existing host authorization before a Worker starts its first external operation. */
+  async recheckWorkerAttemptAuthorization(
+    workerId: string,
+    taskId: string,
+    attemptId: string,
+    inputVersion: number,
+    requestId: string,
+  ): Promise<WorkerAttemptAuthorizationResponse> {
+    const validatedRequestId = WorkerAttemptAuthorizationRequestIdSchema.parse(requestId);
+    const before = this.currentPreStartAuthorizationContext(workerId, taskId, attemptId, inputVersion);
+    const binding = {
+      workerId,
+      taskId,
+      attemptId,
+      inputVersion,
+      dispatchedInputVersion: before.context.dispatchedInputVersion,
+      phase: before.context.phase,
+      authScopeSha256: authScopeSha256(before.context.authScope),
+      requestId: validatedRequestId,
+    };
+    const callback = before.plugin?.recheckAttemptAuthorization;
+    const beforePrincipal = before.plugin
+      ? this.plugins.getTrustedVerifierPrincipal(before.plugin)
+      : undefined;
+    if (!callback) {
+      return { ...binding, status: "not_configured", checkedAt: this.nowIso() };
+    }
+
+    const controller = new AbortController();
+    const startedAtMs = performance.now();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let parsedDecision: { decision: "allow" } | { decision: "deny"; reason?: "withdrawn" | "expired" | "revision_drift" | "scope_mismatch" | "unauthorized" } | { decision: "unavailable" } | undefined;
+    try {
+      const raw = await Promise.race([
+        Promise.resolve().then(() => callback.call(before.plugin, before.context, controller.signal)),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            reject(new Error("authorization recheck timed out"));
+            controller.abort();
+          }, 1_500);
+        }),
+      ]);
+      if (!controller.signal.aborted && performance.now() - startedAtMs < 1_500) {
+        const proto = raw !== null && typeof raw === "object" ? Object.getPrototypeOf(raw) : undefined;
+        if (proto === Object.prototype || proto === null) {
+          const parsed = WorkPluginAttemptAuthorizationResultSchema.safeParse(raw);
+          if (parsed.success) parsedDecision = parsed.data;
+        }
+      }
+    } catch {
+      // Plugin-specific errors or malformed outputs are not exposed to remote callers.
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+
+    const after = this.currentPreStartAuthorizationContext(workerId, taskId, attemptId, inputVersion);
+    const afterPrincipal = after.plugin
+      ? this.plugins.getTrustedVerifierPrincipal(after.plugin)
+      : undefined;
+    if (
+      after.plugin !== before.plugin ||
+      after.plugin?.recheckAttemptAuthorization !== callback ||
+      !isDeepStrictEqual(afterPrincipal, beforePrincipal) ||
+      after.snapshot !== before.snapshot
+    ) {
+      throw new RouterConflictError("assignment changed while authorization was being rechecked");
+    }
+    if (parsedDecision?.decision === "allow") {
+      return { ...binding, status: "allowed", checkedAt: this.nowIso() };
+    }
+    if (parsedDecision?.decision === "deny") {
+      return {
+        ...binding,
+        status: "denied",
+        ...(parsedDecision.reason !== undefined ? { reason: parsedDecision.reason } : {}),
+        checkedAt: this.nowIso(),
+      };
+    }
+    return { ...binding, status: "unavailable", checkedAt: this.nowIso() };
   }
 
   private toRouterTerminalAttempt(
@@ -10695,7 +10889,7 @@ export class RouterService {
   }
 
   private taskAuthScopeSha256(task: TaskRecord): string {
-    const scope = AuthScopeSchema.parse(
+    return authScopeSha256(
       safeParseJson(task.authScopeJson, {
         mode: "read_only",
         allowedResources: [],
@@ -10703,14 +10897,6 @@ export class RouterService {
         forbiddenActions: [],
       }),
     );
-    const canonical = {
-      mode: scope.mode,
-      allowedResources: [...new Set(scope.allowedResources)].sort(),
-      allowedActions: [...new Set(scope.allowedActions)].sort(),
-      forbiddenActions: [...new Set(scope.forbiddenActions)].sort(),
-      ...(scope.notes !== undefined ? { notes: scope.notes } : {}),
-    };
-    return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
   }
 
   private taskInputConstraintsSha256(task: TaskRecord): string {

@@ -5,7 +5,14 @@ import type {
   DeliveredResultReceipt,
   CapabilityGrant,
   EvidenceRef,
+  PriorAttemptBinding,
+  WorkPluginAttemptAuthorizationResult,
+  WorkerAttemptAuthorizationDenyReason,
 } from "../protocol/index.js";
+export type {
+  WorkPluginAttemptAuthorizationResult,
+  WorkerAttemptAuthorizationDenyReason,
+};
 
 /**
  * Normalized event produced by a SourceAdapter or submitted over HTTP.
@@ -394,6 +401,13 @@ export interface WorkPlugin {
   rankReadyChildren?(ctx: ChildDispatchOrderContext): ChildDispatchPreference;
   /** Optional read-only advice. Do not treat its return value as instructions, permissions or result evidence. */
   getAttemptAdvice?(ctx: WorkPluginAttemptAdviceContext, signal: AbortSignal): readonly string[] | Promise<readonly string[]>;
+  /** Optional read-only pre-start host authorization recheck for an already assigned DISPATCHING Attempt.
+   * Must validate the original decision, scope, and revision against authoritative host state.
+   * Must not mutate state, grant new permissions, or issue transferable capabilities. */
+  recheckAttemptAuthorization?(
+    ctx: WorkPluginAttemptAuthorizationContext,
+    signal: AbortSignal,
+  ): WorkPluginAttemptAuthorizationResult | Promise<WorkPluginAttemptAuthorizationResult>;
   /** Read and decode the original immutable delivery through a trusted provider only. Never execute or retry the job. */
   readDeliveredResult?(binding: DeliveredResultBinding, signal: AbortSignal): DeliveredResultProof | null | Promise<DeliveredResultProof | null>;
   /** Separate explicit opt-in for independent native output recovery. The
@@ -428,6 +442,23 @@ export interface WorkPluginAttemptAdviceContext {
   readonly phase: string;
   readonly context: Readonly<Record<string, unknown>>;
   readonly authScope: Readonly<AuthScope>;
+  readonly parent?: Readonly<{ taskId: string; inputVersion: number; childKey: string }>;
+}
+
+/** Built by Router from the current pre-start assignment. No selectors come from the caller. */
+export interface WorkPluginAttemptAuthorizationContext {
+  readonly workerId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly inputVersion: number;
+  readonly dispatchedInputVersion: number;
+  readonly title: string;
+  readonly goal: string;
+  readonly phase: string;
+  readonly context: Readonly<Record<string, unknown>>;
+  readonly authScope: Readonly<AuthScope>;
+  readonly deliverableSpec: Readonly<DeliverableSpec>;
+  readonly priorAttempt?: Readonly<PriorAttemptBinding>;
   readonly parent?: Readonly<{ taskId: string; inputVersion: number; childKey: string }>;
 }
 

@@ -7,6 +7,8 @@ import type {
   RouterToWorkerMessage,
   TaskPacket,
   WorkerAttemptAdviceResponse,
+  WorkerAttemptAuthorizationDenyReason,
+  WorkerAttemptAuthorizationResponse,
   WorkerCapabilities,
   WorkerMessageAckStage,
   WorkerToRouterMessage,
@@ -16,9 +18,24 @@ import type {
   SemanticHostProvenance,
 } from "./semantic-result.js";
 
+export type WorkerAttemptAuthorizationCheckResult =
+  | {
+      readonly allowed: true;
+      readonly status: "allowed";
+      readonly response: WorkerAttemptAuthorizationResponse;
+    }
+  | {
+      readonly allowed: false;
+      readonly status: "denied" | "not_configured" | "unavailable" | "conflict" | "rejected_response";
+      readonly reason?: WorkerAttemptAuthorizationDenyReason;
+      readonly response?: WorkerAttemptAuthorizationResponse;
+    };
+
 export interface WorkerExecutionCallbacks {
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
   readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
+  /** On demand, point-in-time read-only recheck before starting the first external operation for this assignment. */
+  recheckAttemptAuthorization?(opts?: { signal?: AbortSignal }): Promise<WorkerAttemptAuthorizationCheckResult>;
   /** Attempt-bound semantic result submission handle managed by Worker SDK. */
   readonly resultSubmitter: AttemptResultSubmitter;
   /** True only when Router opted this exact assignment into protected native recovery. */
@@ -183,6 +200,8 @@ export interface WorkerClientOptions {
   authToken: string;
   adapter: WorkerAdapter;
   stateStore?: WorkerStateStore;
+  /** Opt-in: require a live Router-mediated host authorization recheck to return allowed before calling startAttempt. Defaults to false. */
+  requirePreStartAuthorization?: boolean;
   /** Defaults to true. Pending reconnects keep Node alive until stopped. */
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
