@@ -577,32 +577,58 @@ preferences: {
   without affecting other authorized rooms or actors. Preferences never expand
   `allowedTools`, `reasoning`, approvals, or recipients, and never represent
   task facts.
-- **Absent context vs unusable evidence**: `{ status: "absent" }` omits
-  `turn.preferences` and delivers normally with legacy proofs.
-  `{ status: "denied" }` fails closed as `denied`; expired snapshots (checked
-  against `journal.readMonotonicNow()`) fail closed as `stale`; malformed,
-  duplicate, empty, over-limit, or unlisted entries fail closed as `tool_error`;
-  and authorization callback errors fail closed as `authorization_error`.
+- **Absent context vs unusable evidence**:
+  - When `preferences.enabled === true` evaluates preference access, the
+    delivered result includes `preferenceStatus`: `"applied"` (confirmed
+    snapshot exposed), `"absent"` (`readPreferences` returned
+    `{ status: "absent" }`), or `"unauthorized"` (initial
+    `authorizePreferences` returned `false`, invoking zero `readPreferences`
+    calls so optional cross-conversation preferences are omitted without
+    blocking the turn). `preferenceStatus` is omitted when `preferences` is
+    disabled or on deterministic assent refusals.
+  - A `readPreferences` result of `{ status: "denied" }` fails closed as
+    `denied`; expired snapshots (checked against `journal.readMonotonicNow()`)
+    fail closed as `stale`; malformed, duplicate, empty, over-limit, or
+    unlisted entries fail closed as `tool_error`; and authorization callback
+    errors fail closed as `authorization_error`.
 - **Freshness, monotonic expiry, and disclosure proofs**:
-  - When a turn exposes a preference snapshot, the host revalidates live
-    membership, `authorizePreferences`, exact `preferences` / `revision` /
-    `expiresAt` equality, and `journal.readMonotonicNow() < expiresAt` before
-    subsequent provider callbacks and again at egress readiness. Observed clock
-    progress persists in `conversation_clock`, so restarts and wall-clock
-    rollbacks cannot revive expired snapshots.
-  - Any proof influenced by a preference carries `preferenceSource`
-    (`{ preferences, revision, expiresAt }`). For `snapshot_synthesis`,
-    `ScopedSynthesisView.preferenceDependency` mirrors `preferenceSource` and
-    switches `synthesisHash` to `axon.scoped-conversation.synthesis.v3.preferences`
-    (or `axon.scoped-conversation.synthesis.v3.selected-goals-preferences` when
-    combined with `selectedGoalsDependency`), while preserving byte-exact `v1`
-    and `v2.selected-goals` domains whenever preferences are absent.
+  - Before provider exposure (after `authorize` and any `authorizeTopic`
+    check), before subsequent reasoning/direct rounds (after the final
+    `readScope`, `authorize`, and `authorizeTopic` checks), and again at egress
+    readiness (with no trailing awaited call after preference revalidation),
+    the host revalidates `authorizePreferences`, exact `preferences` /
+    `revision` / `expiresAt` equality, and `journal.readMonotonicNow() <
+    expiresAt`. Observed clock progress persists in `conversation_clock`, so
+    restarts and wall-clock rollbacks cannot revive expired snapshots.
+  - Every reply influenced by a preference carries deeply frozen
+    `reply.preferenceDependency`, and every corresponding proof kind
+    (`membership`, `membership_topic`, `snapshot`, `snapshot_facts`,
+    `snapshot_synthesis`) carries both `preferenceSource`
+    (`{ preferences, revision, expiresAt }`) and a domain-separated
+    `preferenceHash` (`axon.scoped-conversation.preference-proof.v1`) bound to
+    the proof kind, binding hash, preference snapshot, and proof anchors.
+    Dependent `reply.direct` / `reply.facts` / `reply.synthesis` commitments
+    also switch to `axon.scoped-conversation.direct.v2.preferences`,
+    `axon.scoped-conversation.facts.v2.preferences`, and
+    `axon.scoped-conversation.synthesis.v3.preferences` (or
+    `axon.scoped-conversation.synthesis.v3.selected-goals-preferences`), while
+    preserving byte-exact `v1` and `v2.selected-goals` domains whenever
+    preferences are absent or disabled.
   - Trusted egress adapters must pass `preferenceCheck`
-    (`{ authorized, nowMs, currentPreferences }`) as the **9th argument** to
+    (`{ authorized, nowMs, currentPreferences, expectedPreference }`, using
+    `expectedPreference: reply.preferenceDependency`) as the **9th argument** to
     `matchesScopedDisclosure(disclosure, binding, currentAuthorized,
     currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck,
-    preferenceCheck)`. Missing, unauthorized, expired, changed, stripped, or
-    cross-supplied preference metadata fails closed.
+    preferenceCheck)`. Missing, unauthorized, expired, changed, mismatched,
+    downgraded, stripped, or cross-supplied preference metadata fails closed.
+  - **Validation limits**: `matchesScopedDisclosure` is a pure in-process
+    integrity/freshness validator, not standalone authentication or cross-source
+    atomicity. Plain `membership`/`snapshot` prose without `exposeDirect` /
+    `exposeFacts` relies on keeping `reply` and `disclosure` paired inside the
+    trusted host. Because JavaScript async callbacks cannot preempt concurrent
+    policy changes across independent stores, trusted egress adapters must
+    still enforce atomic membership and preference checks at actual delivery or
+    decline.
   - Preferences are completely separate from `topicRetention` and goal
     selection: switching/expiring topics or changing goal selections leaves
     preferences unchanged, and replacing/withdrawing preferences leaves topics

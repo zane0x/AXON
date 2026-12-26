@@ -136,10 +136,12 @@ export interface ScopedPreferenceOptions {
     signal: AbortSignal,
   ) => ScopedPreferenceReadResult | Promise<ScopedPreferenceReadResult>;
 }
+export type ScopedPreferenceStatus = "applied" | "absent" | "unauthorized";
 export interface ScopedPreferenceDisclosureCheck {
   readonly authorized: boolean;
   readonly nowMs: number;
   readonly currentPreferences: ScopedPreferenceSourceProof | null;
+  readonly expectedPreference: ScopedPreferenceSourceProof;
 }
 export interface ScopedConversationTopicSnapshot {
   readonly topic: string;
@@ -299,6 +301,8 @@ export interface ScopedConversationReply {
   readonly direct?: ScopedDirectView;
   /** Present only when `reasoning.enabled === true` and `code === "synthesis"`. */
   readonly synthesis?: ScopedSynthesisView;
+  /** Present only when confirmed preferences were exposed during this turn. */
+  readonly preferenceDependency?: ScopedPreferenceSourceProof;
 }
 export interface ScopedTopicSourceProof {
   readonly topic: string;
@@ -327,6 +331,7 @@ export type ScopedDisclosure =
       readonly bindingHash: string;
       readonly directHash?: string;
       readonly preferenceSource?: ScopedPreferenceSourceProof;
+      readonly preferenceHash?: string;
     }
   | {
       readonly kind: "membership_topic";
@@ -336,12 +341,14 @@ export type ScopedDisclosure =
       readonly source?: ScopedTopicSourceProof;
       readonly directHash?: string;
       readonly preferenceSource?: ScopedPreferenceSourceProof;
+      readonly preferenceHash?: string;
     }
   | {
       readonly kind: "snapshot";
       readonly bindingHash: string;
       readonly snapshotHash: string;
       readonly preferenceSource?: ScopedPreferenceSourceProof;
+      readonly preferenceHash?: string;
     }
   | {
       readonly kind: "snapshot_facts";
@@ -349,6 +356,7 @@ export type ScopedDisclosure =
       readonly snapshotHash: string;
       readonly factsHash: string;
       readonly preferenceSource?: ScopedPreferenceSourceProof;
+      readonly preferenceHash?: string;
     }
   | {
       readonly kind: "snapshot_synthesis";
@@ -361,9 +369,10 @@ export type ScopedDisclosure =
       readonly topicSource?: ScopedTopicSourceProof;
       readonly selectedGoalsSource?: ScopedSelectedGoalsSourceProof;
       readonly preferenceSource?: ScopedPreferenceSourceProof;
+      readonly preferenceHash?: string;
     };
 export type ScopedConversationResult =
-  { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
+  { status: "delivered"; replyId: string; code: ScopedConversationReplyCode; preferenceStatus?: ScopedPreferenceStatus } |
   { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "denied" |
     "authorization_error" | "model_error" | "tool_error" | "stale" | "timeout" | "unavailable" | "uncertain" };
 
@@ -462,12 +471,19 @@ function validateFactView(value: unknown): value is ScopedFactView {
   }
   return true;
 }
-function factViewHash(bindingHash: string, view: ScopedFactView): string {
+function factViewHash(
+  bindingHash: string,
+  view: ScopedFactView,
+  preferenceSource?: ScopedPreferenceSourceProof,
+): string {
   return digest([
-    "axon.scoped-conversation.facts.v1",
+    preferenceSource ? "axon.scoped-conversation.facts.v2.preferences" : "axon.scoped-conversation.facts.v1",
     bindingHash,
     view.snapshotHash,
     String(view.complete),
+    ...(preferenceSource
+      ? [JSON.stringify([preferenceSource.preferences, preferenceSource.revision, preferenceSource.expiresAt])]
+      : []),
     ...view.observations.map((obs) =>
       obs.outcome === "found"
         ? JSON.stringify([obs.tool, obs.outcome, obs.complete, obs.goal.title, obs.goal.phase, obs.goal.blocker])
@@ -484,38 +500,83 @@ function validateDirectView(value: unknown): value is ScopedDirectView {
   if (Buffer.byteLength(value.body, "utf8") > 2048) return false;
   return !/[\p{C}]/u.test(value.body.replace(/\n/g, ""));
 }
-function directViewHash(bindingHash: string, view: ScopedDirectView): string {
-  return digest(["axon.scoped-conversation.direct.v1", bindingHash, view.notice, view.body]);
+function directViewHash(
+  bindingHash: string,
+  view: ScopedDirectView,
+  preferenceSource?: ScopedPreferenceSourceProof,
+): string {
+  return digest([
+    preferenceSource ? "axon.scoped-conversation.direct.v2.preferences" : "axon.scoped-conversation.direct.v1",
+    bindingHash,
+    view.notice,
+    view.body,
+    ...(preferenceSource
+      ? [JSON.stringify([preferenceSource.preferences, preferenceSource.revision, preferenceSource.expiresAt])]
+      : []),
+  ]);
+}
+function preferenceDisclosureHash(
+  proofKind: ScopedDisclosure["kind"],
+  bindingHash: string,
+  ps: ScopedPreferenceSourceProof,
+  anchors: readonly string[],
+): string {
+  return digest([
+    "axon.scoped-conversation.preference-proof.v1",
+    proofKind,
+    bindingHash,
+    JSON.stringify([ps.preferences, ps.revision, ps.expiresAt]),
+    ...anchors,
+  ]);
+}
+function matchesPreferenceProof(a: ScopedPreferenceSourceProof, b: ScopedPreferenceSourceProof): boolean {
+  return (
+    a.revision === b.revision &&
+    a.expiresAt === b.expiresAt &&
+    a.preferences.length === b.preferences.length &&
+    a.preferences.every((p, idx) => p === b.preferences[idx])
+  );
 }
 function validatePreferenceDisclosure(
   proof: Record<string, unknown>,
+  proofKind: ScopedDisclosure["kind"],
+  bindingHash: string,
+  anchors: readonly string[],
   hasPreferenceSource: boolean,
+  hasPreferenceHash: boolean,
   preferenceCheck?: ScopedPreferenceDisclosureCheck,
-): boolean {
-  if (!hasPreferenceSource) return preferenceCheck === undefined;
-  const ps = validatePreferenceSourceProof(proof.preferenceSource, true);
-  if (!ps) return false;
-  if (!isPlainObject(preferenceCheck) || !exact(preferenceCheck, ["authorized", "nowMs", "currentPreferences"])) {
-    return false;
+): { ok: true; pref: ScopedPreferenceSourceProof | undefined } | { ok: false } {
+  if (hasPreferenceSource !== hasPreferenceHash) return { ok: false };
+  if (!hasPreferenceSource) {
+    return preferenceCheck === undefined ? { ok: true, pref: undefined } : { ok: false };
   }
-  if (preferenceCheck.authorized !== true) return false;
+  if (typeof proof.preferenceHash !== "string" || !HEX64.test(proof.preferenceHash)) return { ok: false };
+  const ps = validatePreferenceSourceProof(proof.preferenceSource, true);
+  if (!ps) return { ok: false };
+  if (
+    !isPlainObject(preferenceCheck) ||
+    !exact(preferenceCheck, ["authorized", "nowMs", "currentPreferences", "expectedPreference"])
+  ) {
+    return { ok: false };
+  }
+  if (preferenceCheck.authorized !== true) return { ok: false };
   if (
     typeof preferenceCheck.nowMs !== "number" ||
     !Number.isFinite(preferenceCheck.nowMs) ||
     preferenceCheck.nowMs < 0 ||
     preferenceCheck.nowMs >= ps.expiresAt
   ) {
-    return false;
+    return { ok: false };
   }
-  if (preferenceCheck.currentPreferences === null) return false;
+  if (preferenceCheck.currentPreferences === null) return { ok: false };
   const cp = validatePreferenceSourceProof(preferenceCheck.currentPreferences, false);
-  if (!cp) return false;
-  return (
-    cp.revision === ps.revision &&
-    cp.expiresAt === ps.expiresAt &&
-    cp.preferences.length === ps.preferences.length &&
-    cp.preferences.every((p, idx) => p === ps.preferences[idx])
-  );
+  if (!cp || !matchesPreferenceProof(cp, ps)) return { ok: false };
+  const ep = validatePreferenceSourceProof(preferenceCheck.expectedPreference, true);
+  if (!ep || !matchesPreferenceProof(ep, ps)) return { ok: false };
+  if (preferenceDisclosureHash(proofKind, bindingHash, ps, anchors) !== proof.preferenceHash) {
+    return { ok: false };
+  }
+  return { ok: true, pref: ps };
 }
 /** Pure validator for the trusted adapter's atomic delivery check. For direct replies supply
  * live membership only; for `membership_topic` replies pass `topicCheck` as the 6th argument
@@ -526,11 +587,12 @@ function validatePreferenceDisclosure(
  * also pass the exact `reply.facts` view as the 5th argument; for `snapshot_synthesis` proofs
  * pass `synthesisCheck` (`{ synthesis, details?, selectionCheck? }`) as the 8th argument
  * (fail-closed if omitted, tampered, stale, or cross-supplied on another proof kind); when
- * `preferenceSource` is present on any proof kind, pass `preferenceCheck`
- * (`{ authorized, nowMs, currentPreferences }`) as the 9th argument (fail-closed if omitted,
- * unauthorized, expired, changed, or cross-supplied on a proof without `preferenceSource`).
- * Any new/removed/changed visible card, completeness change, tampered/reordered/stripped
- * observation, tampered/stripped direct notice/body, tampered/stale detail projection,
+ * `preferenceSource` / `preferenceHash` are present on any proof kind, pass `preferenceCheck`
+ * (`{ authorized, nowMs, currentPreferences, expectedPreference }`) as the 9th argument with
+ * `expectedPreference: reply.preferenceDependency` (fail-closed if omitted, unauthorized,
+ * expired, changed, mismatched, downgraded, or cross-supplied on a proof without preference
+ * metadata). Any new/removed/changed visible card, completeness change, tampered/reordered/
+ * stripped observation, tampered/stripped direct notice/body, tampered/stale detail projection,
  * revoked/expired/replaced topic, or revoked/expired/changed preference invalidates the proof. */
 export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: ConversationBinding,
   authorized: boolean, scope?: ConversationScope, facts?: ScopedFactView,
@@ -541,26 +603,46 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     if (authorized !== true || !isPlainObject(proof) || !id(binding.actorId) || !id(binding.conversationId) ||
         proof.bindingHash !== conversationScopeKey(binding)) return false;
     const hasPreferenceSource = Object.hasOwn(proof, "preferenceSource");
+    const hasPreferenceHash = Object.hasOwn(proof, "preferenceHash");
+    if (hasPreferenceSource !== hasPreferenceHash) return false;
     if (proof.kind === "membership") {
       if (facts !== undefined || synthesisCheck !== undefined) return false;
       const hasDirect = Object.hasOwn(proof, "directHash");
-      if (!validatePreferenceDisclosure(proof, hasPreferenceSource, preferenceCheck)) return false;
       const expectedKeys = [
         "kind",
         "bindingHash",
         ...(hasDirect ? ["directHash"] : []),
-        ...(hasPreferenceSource ? ["preferenceSource"] : []),
+        ...(hasPreferenceSource ? ["preferenceSource", "preferenceHash"] : []),
       ];
       if (!exact(proof, expectedKeys)) return false;
+      let directAnchor = "";
       if (hasDirect) {
         if (typeof proof.directHash !== "string" || !HEX64.test(proof.directHash)) return false;
-        return direct !== undefined && validateDirectView(direct) && directViewHash(proof.bindingHash, direct) === proof.directHash;
+        directAnchor = proof.directHash;
+      } else if (direct !== undefined) {
+        return false;
       }
-      return direct === undefined;
+      const prefCheck = validatePreferenceDisclosure(
+        proof,
+        "membership",
+        proof.bindingHash,
+        [directAnchor],
+        hasPreferenceSource,
+        hasPreferenceHash,
+        preferenceCheck,
+      );
+      if (!prefCheck.ok) return false;
+      if (hasDirect) {
+        return (
+          direct !== undefined &&
+          validateDirectView(direct) &&
+          directViewHash(proof.bindingHash, direct, prefCheck.pref) === proof.directHash
+        );
+      }
+      return true;
     }
     if (proof.kind === "membership_topic") {
       if (facts !== undefined || synthesisCheck !== undefined) return false;
-      if (!validatePreferenceDisclosure(proof, hasPreferenceSource, preferenceCheck)) return false;
       const hasSource = Object.hasOwn(proof, "source");
       const hasDirect = Object.hasOwn(proof, "directHash");
       const expectedKeys = [
@@ -570,14 +652,13 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         "policyGeneration",
         ...(hasSource ? ["source"] : []),
         ...(hasDirect ? ["directHash"] : []),
-        ...(hasPreferenceSource ? ["preferenceSource"] : []),
+        ...(hasPreferenceSource ? ["preferenceSource", "preferenceHash"] : []),
       ];
       if (!exact(proof, expectedKeys)) return false;
+      let directAnchor = "";
       if (hasDirect) {
         if (typeof proof.directHash !== "string" || !HEX64.test(proof.directHash)) return false;
-        if (direct === undefined || !validateDirectView(direct) || directViewHash(proof.bindingHash, direct) !== proof.directHash) {
-          return false;
-        }
+        directAnchor = proof.directHash;
       } else if (direct !== undefined) {
         return false;
       }
@@ -594,6 +675,30 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         if (typeof s.sequence !== "number" || !Number.isSafeInteger(s.sequence) || s.sequence < 1) return false;
         if (typeof s.expiresAt !== "number" || !Number.isSafeInteger(s.expiresAt) || s.expiresAt < 1) return false;
         source = s as unknown as ScopedTopicSourceProof;
+      }
+      const prefCheck = validatePreferenceDisclosure(
+        proof,
+        "membership_topic",
+        proof.bindingHash,
+        [
+          String(proof.policyGeneration),
+          JSON.stringify(proof.topics),
+          source ? JSON.stringify([source.topic, source.sequence, source.expiresAt]) : "",
+          directAnchor,
+        ],
+        hasPreferenceSource,
+        hasPreferenceHash,
+        preferenceCheck,
+      );
+      if (!prefCheck.ok) return false;
+      if (hasDirect) {
+        if (
+          direct === undefined ||
+          !validateDirectView(direct) ||
+          directViewHash(proof.bindingHash, direct, prefCheck.pref) !== proof.directHash
+        ) {
+          return false;
+        }
       }
       if (!isPlainObject(topicCheck)) return false;
       const auth = topicCheck.authorizedTopics;
@@ -629,32 +734,50 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       return true;
     }
     if (proof.kind === "snapshot") {
-      if (!validatePreferenceDisclosure(proof, hasPreferenceSource, preferenceCheck)) return false;
       const expectedKeys = [
         "kind",
         "bindingHash",
         "snapshotHash",
-        ...(hasPreferenceSource ? ["preferenceSource"] : []),
+        ...(hasPreferenceSource ? ["preferenceSource", "preferenceHash"] : []),
       ];
       if (!exact(proof, expectedKeys) || facts !== undefined || direct !== undefined ||
           synthesisCheck !== undefined || !scope) return false;
       if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash)) return false;
+      const prefCheck = validatePreferenceDisclosure(
+        proof,
+        "snapshot",
+        proof.bindingHash,
+        [proof.snapshotHash],
+        hasPreferenceSource,
+        hasPreferenceHash,
+        preferenceCheck,
+      );
+      if (!prefCheck.ok) return false;
       const current = snapshot(scope);
       return current !== null && proof.snapshotHash === snapshotHash(current);
     }
     if (proof.kind === "snapshot_facts") {
-      if (!validatePreferenceDisclosure(proof, hasPreferenceSource, preferenceCheck)) return false;
       const expectedKeys = [
         "kind",
         "bindingHash",
         "snapshotHash",
         "factsHash",
-        ...(hasPreferenceSource ? ["preferenceSource"] : []),
+        ...(hasPreferenceSource ? ["preferenceSource", "preferenceHash"] : []),
       ];
       if (!exact(proof, expectedKeys) || direct !== undefined ||
           synthesisCheck !== undefined) return false;
       if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
           typeof proof.factsHash !== "string" || !HEX64.test(proof.factsHash) || !scope || facts === undefined) return false;
+      const prefCheck = validatePreferenceDisclosure(
+        proof,
+        "snapshot_facts",
+        proof.bindingHash,
+        [proof.snapshotHash, proof.factsHash],
+        hasPreferenceSource,
+        hasPreferenceHash,
+        preferenceCheck,
+      );
+      if (!prefCheck.ok) return false;
       const current = snapshot(scope);
       if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
       if (!validateFactView(facts)) return false;
@@ -667,11 +790,10 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
           if (!exists) return false;
         }
       }
-      return factViewHash(proof.bindingHash, facts) === proof.factsHash;
+      return factViewHash(proof.bindingHash, facts, prefCheck.pref) === proof.factsHash;
     }
     if (proof.kind !== "snapshot_synthesis") return false;
     if (facts !== undefined || direct !== undefined || !scope || !isPlainObject(synthesisCheck)) return false;
-    if (!validatePreferenceDisclosure(proof, hasPreferenceSource, preferenceCheck)) return false;
     const hasDetailRefs = Object.hasOwn(proof, "detailGoalRefs");
     const hasDetailHash = Object.hasOwn(proof, "detailHash");
     if (hasDetailRefs !== hasDetailHash) return false;
@@ -687,11 +809,22 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       ...(hasDetailHash ? ["detailGoalRefs", "detailHash"] : []),
       ...(hasTopicSource ? ["topicPolicyGeneration", "topicSource"] : []),
       ...(hasSelectedGoalsSource ? ["selectedGoalsSource"] : []),
-      ...(hasPreferenceSource ? ["preferenceSource"] : []),
+      ...(hasPreferenceSource ? ["preferenceSource", "preferenceHash"] : []),
     ];
     if (!exact(proof, expectedProofKeys)) return false;
     if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
         typeof proof.synthesisHash !== "string" || !HEX64.test(proof.synthesisHash)) return false;
+    if (hasDetailHash && (typeof proof.detailHash !== "string" || !HEX64.test(proof.detailHash))) return false;
+    const prefCheck = validatePreferenceDisclosure(
+      proof,
+      "snapshot_synthesis",
+      proof.bindingHash,
+      [proof.snapshotHash, proof.synthesisHash, hasDetailHash ? (proof.detailHash as string) : ""],
+      hasPreferenceSource,
+      hasPreferenceHash,
+      preferenceCheck,
+    );
+    if (!prefCheck.ok) return false;
     const current = snapshot(scope);
     if (current === null || proof.snapshotHash !== snapshotHash(current)) return false;
     if (hasTopicSource) {
@@ -1454,9 +1587,9 @@ export class ScopedConversationHost {
       const readPreferencesFresh = async (): Promise<ScopedPreferenceReadResult> =>
         call("tool_error", async () => validatePreferenceRead(await this.options.preferences!.readPreferences!(binding, abort.signal)));
       let usedPreferences: ScopedPreferenceSourceProof | undefined;
-      const verifyPreferenceFreshness = async (): Promise<void> => {
+      let preferenceStatus: ScopedPreferenceStatus | undefined;
+      const verifyPreferenceExact = async (): Promise<void> => {
         if (usedPreferences === undefined) return;
-        await authorize();
         if (!(await checkPreferenceAuth())) throw new TurnFailure("denied");
         const fresh = await readPreferencesFresh();
         if (fresh.status === "denied") throw new TurnFailure("denied");
@@ -1469,9 +1602,6 @@ export class ScopedConversationHost {
         ) {
           throw new TurnFailure("stale");
         }
-        if (readJournalMonotonicNow() >= usedPreferences.expiresAt) throw new TurnFailure("stale");
-        await authorize();
-        if (!(await checkPreferenceAuth())) throw new TurnFailure("denied");
         if (readJournalMonotonicNow() >= usedPreferences.expiresAt) throw new TurnFailure("stale");
       };
       let usedTopicSnapshot: ScopedConversationTopicSnapshot | undefined;
@@ -1537,7 +1667,7 @@ export class ScopedConversationHost {
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
         if (usedPreferences!==undefined) {
-          await verifyPreferenceFreshness();
+          await verifyPreferenceExact();
         }
         if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
           throw new TurnFailure("stale");
@@ -1553,32 +1683,27 @@ export class ScopedConversationHost {
               throw new TurnFailure("stale");
             }
           }
+          const rechecked=await readFresh();
+          if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
         } else {
           const fresh=await readFresh();
           if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
         }
+        await authorize();
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
         if (usedPreferences!==undefined) {
-          await verifyPreferenceFreshness();
+          await verifyPreferenceExact();
+        }
+        if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) {
+          throw new TurnFailure("stale");
         }
         if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
           throw new TurnFailure("stale");
-        }
-        if (inspectedDetails.size>0 || usedTopicSnapshot!==undefined || usedPreferences!==undefined) {
-          const rechecked=await readFresh();
-          if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
-        }
-        await authorize();
-        if (usedTopicSnapshot!==undefined) {
-          if (!isCapturedTopicLive()) throw new TurnFailure("stale");
         }
         if (usedPreferences!==undefined && readJournalMonotonicNow()>=usedPreferences.expiresAt) {
-          throw new TurnFailure("stale");
-        }
-        if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
           throw new TurnFailure("stale");
         }
       };
@@ -1590,36 +1715,54 @@ export class ScopedConversationHost {
         if (reasoningObservations.length > 0) {
           await verifyReasoningFreshness();
         } else if (usedPreferences !== undefined) {
-          await verifyPreferenceFreshness();
+          await authorize();
+          await verifyPreferenceExact();
         }
         // Never carry retained topic context into subsequent task-tool rounds, and recheck
-        // live topic permission, live membership, and exact recorded liveness right before provider exposure.
+        // live topic permission, live membership, preference exactness, and recorded liveness
+        // right before provider exposure with no trailing awaited call after preference verification.
         let exposedTopic: string | undefined;
-        if (step === 0 && facts.length === 0 && reasoningObservations.length === 0 && capturedTopic !== undefined && isCapturedTopicLive()) {
-          const allowedNow = await checkTopic(capturedTopic.topic);
-          if (allowedNow) {
-            await authorize();
-            if (isCapturedTopicLive()) {
-              exposedTopic = capturedTopic.topic;
-              usedTopicSnapshot = capturedTopic;
+        if (step === 0 && facts.length === 0 && reasoningObservations.length === 0) {
+          let candidateTopic: ScopedConversationTopicSnapshot | undefined;
+          if (capturedTopic !== undefined && isCapturedTopicLive() && (await checkTopic(capturedTopic.topic))) {
+            candidateTopic = capturedTopic;
+          }
+          if (this.preferencesEnabled) {
+            const prefAllowed = await checkPreferenceAuth();
+            if (!prefAllowed) {
+              preferenceStatus = "unauthorized";
+            } else {
+              const prefRead = await readPreferencesFresh();
+              if (prefRead.status === "denied") throw new TurnFailure("denied");
+              if (prefRead.status === "absent") {
+                preferenceStatus = "absent";
+              } else {
+                if (readJournalMonotonicNow() >= prefRead.expiresAt) throw new TurnFailure("stale");
+                usedPreferences = Object.freeze({
+                  preferences: prefRead.preferences,
+                  revision: prefRead.revision,
+                  expiresAt: prefRead.expiresAt,
+                });
+                preferenceStatus = "applied";
+              }
             }
           }
-        }
-        if (step === 0 && facts.length === 0 && reasoningObservations.length === 0 && this.preferencesEnabled) {
-          const prefAllowed = await checkPreferenceAuth();
-          if (prefAllowed) {
-            const prefRead = await readPreferencesFresh();
-            if (prefRead.status === "denied") throw new TurnFailure("denied");
-            if (prefRead.status === "authorized") {
-              if (readJournalMonotonicNow() >= prefRead.expiresAt) throw new TurnFailure("stale");
-              await authorize();
-              if (!(await checkPreferenceAuth())) throw new TurnFailure("denied");
-              if (readJournalMonotonicNow() >= prefRead.expiresAt) throw new TurnFailure("stale");
-              usedPreferences = Object.freeze({
-                preferences: prefRead.preferences,
-                revision: prefRead.revision,
-                expiresAt: prefRead.expiresAt,
-              });
+          if (candidateTopic !== undefined || usedPreferences !== undefined) {
+            await authorize();
+            if (candidateTopic !== undefined) {
+              if (!isCapturedTopicLive() || !(await checkTopic(candidateTopic.topic))) {
+                candidateTopic = undefined;
+              }
+            }
+            if (usedPreferences !== undefined) {
+              await verifyPreferenceExact();
+            }
+            if (candidateTopic !== undefined && isCapturedTopicLive()) {
+              exposedTopic = candidateTopic.topic;
+              usedTopicSnapshot = candidateTopic;
+            }
+            if (usedPreferences !== undefined && readJournalMonotonicNow() >= usedPreferences.expiresAt) {
+              throw new TurnFailure("stale");
             }
           }
         }
@@ -2158,21 +2301,37 @@ export class ScopedConversationHost {
       let proof: ScopedDisclosure={kind:"membership",bindingHash};
       let factView: ScopedFactView | undefined;
       let directView: ScopedDirectView | undefined;
-      const preferenceFields = usedPreferences !== undefined ? { preferenceSource: usedPreferences } : {};
+      const preferenceFieldsFor = (
+        proofKind: ScopedDisclosure["kind"],
+        anchors: readonly string[],
+      ) =>
+        usedPreferences !== undefined
+          ? {
+              preferenceSource: usedPreferences,
+              preferenceHash: preferenceDisclosureHash(proofKind, bindingHash, usedPreferences, anchors),
+            }
+          : {};
       if (initial) {
         const hash=initialHash ?? snapshotHash(initial);
         if (reasoningObservations.length>0 || inspectedDetails.size>0) {
           await verifyReasoningFreshness();
         } else {
+          if (usedPreferences!==undefined) {
+            await verifyPreferenceExact();
+          }
           const fresh=await readFresh();
           if (snapshotHash(fresh)!==hash) return {status:"stale"};
+          await authorize();
           if (usedPreferences!==undefined) {
-            await verifyPreferenceFreshness();
-            const rechecked=await readFresh();
-            if (snapshotHash(rechecked)!==hash) return {status:"stale"};
+            await verifyPreferenceExact();
           }
         }
-        proof={kind:"snapshot",bindingHash,snapshotHash:hash,...preferenceFields};
+        proof=Object.freeze({
+          kind:"snapshot",
+          bindingHash,
+          snapshotHash:hash,
+          ...preferenceFieldsFor("snapshot", [hash]),
+        });
         if (this.exposeFacts && answer.code==="facts") {
           const observations: ScopedFactObservation[]=facts.map(f=>f.outcome==="found" && f.goal ?
             Object.freeze({
@@ -2191,7 +2350,14 @@ export class ScopedConversationHost {
             snapshotHash:hash,
             observations:Object.freeze(observations),
           });
-          proof={kind:"snapshot_facts",bindingHash,snapshotHash:hash,factsHash:factViewHash(bindingHash,factView),...preferenceFields};
+          const fHash=factViewHash(bindingHash,factView,usedPreferences);
+          proof=Object.freeze({
+            kind:"snapshot_facts",
+            bindingHash,
+            snapshotHash:hash,
+            factsHash:fHash,
+            ...preferenceFieldsFor("snapshot_facts", [hash, fHash]),
+          });
         } else if (answer.code==="synthesis" && synthesisView) {
           const synHash=synthesisViewHash(bindingHash,synthesisView);
           const topicFields=usedTopicSnapshot!==undefined
@@ -2221,7 +2387,7 @@ export class ScopedConversationHost {
               detailHash:dHash,
               ...topicFields,
               ...selectedGoalsFields,
-              ...preferenceFields,
+              ...preferenceFieldsFor("snapshot_synthesis", [hash, synHash, dHash]),
             });
           } else {
             proof=Object.freeze({
@@ -2231,7 +2397,7 @@ export class ScopedConversationHost {
               synthesisHash:synHash,
               ...topicFields,
               ...selectedGoalsFields,
-              ...preferenceFields,
+              ...preferenceFieldsFor("snapshot_synthesis", [hash, synHash, ""]),
             });
           }
         }
@@ -2240,10 +2406,7 @@ export class ScopedConversationHost {
         if (this.exposeDirect) {
           if (directBody===undefined) throw new TurnFailure("unavailable");
           directView=Object.freeze({notice:DIRECT_NOTICE_CODE,body:directBody});
-          directHash=directViewHash(bindingHash,directView);
-        }
-        if (usedPreferences!==undefined) {
-          await verifyPreferenceFreshness();
+          directHash=directViewHash(bindingHash,directView,usedPreferences);
         }
         if (this.topicEnabled) {
           if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
@@ -2258,42 +2421,53 @@ export class ScopedConversationHost {
             await authorize();
             if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
             if (usedPreferences!==undefined) {
-              await verifyPreferenceFreshness();
+              await verifyPreferenceExact();
               if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) return {status:"stale"};
             }
+            const topicSourceProof=usedTopicSnapshot!==undefined
+              ? Object.freeze({
+                  topic:usedTopicSnapshot.topic,
+                  sequence:usedTopicSnapshot.sequence,
+                  expiresAt:usedTopicSnapshot.expiresAt,
+                })
+              : undefined;
             proof=Object.freeze({
               kind:"membership_topic",
               bindingHash,
               topics:Object.freeze(requiredTopics),
               policyGeneration:this.topicPolicyGeneration,
-              ...(usedTopicSnapshot!==undefined
-                ? {
-                    source:Object.freeze({
-                      topic:usedTopicSnapshot.topic,
-                      sequence:usedTopicSnapshot.sequence,
-                      expiresAt:usedTopicSnapshot.expiresAt,
-                    }),
-                  }
-                : {}),
+              ...(topicSourceProof!==undefined ? {source:topicSourceProof} : {}),
               ...(directHash!==undefined ? {directHash} : {}),
-              ...preferenceFields,
+              ...preferenceFieldsFor("membership_topic", [
+                String(this.topicPolicyGeneration),
+                JSON.stringify(requiredTopics),
+                topicSourceProof ? JSON.stringify([topicSourceProof.topic, topicSourceProof.sequence, topicSourceProof.expiresAt]) : "",
+                directHash ?? "",
+              ]),
             });
           }
         }
-        if (proof.kind==="membership" && (directHash!==undefined || usedPreferences!==undefined)) {
-          proof=Object.freeze({
-            kind:"membership",
-            bindingHash,
-            ...(directHash!==undefined ? {directHash} : {}),
-            ...preferenceFields,
-          });
+        if (proof.kind==="membership") {
+          if (usedPreferences!==undefined) {
+            await verifyPreferenceExact();
+          }
+          if (directHash!==undefined || usedPreferences!==undefined) {
+            proof=Object.freeze({
+              kind:"membership",
+              bindingHash,
+              ...(directHash!==undefined ? {directHash} : {}),
+              ...preferenceFieldsFor("membership", [directHash ?? ""]),
+            });
+          }
         }
       } else if (usedPreferences!==undefined) {
-        await verifyPreferenceFreshness();
-        proof=Object.freeze({kind:"membership",bindingHash,...preferenceFields});
+        await verifyPreferenceExact();
+        proof=Object.freeze({
+          kind:"membership",
+          bindingHash,
+          ...preferenceFieldsFor("membership", [""]),
+        });
       }
-      // Membership must also be current after reading the second snapshot.
-      if (initial) await authorize();
       if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) return {status:"stale"};
       if (usedPreferences!==undefined && readJournalMonotonicNow()>=usedPreferences.expiresAt) return {status:"stale"};
       const reply=Object.freeze({
@@ -2302,6 +2476,7 @@ export class ScopedConversationHost {
         ...(factView ? {facts:factView} : {}),
         ...(directView ? {direct:directView} : {}),
         ...(synthesisView ? {synthesis:synthesisView} : {}),
+        ...(usedPreferences!==undefined ? {preferenceDependency:usedPreferences} : {}),
       });
       try {
         if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
@@ -2363,7 +2538,12 @@ export class ScopedConversationHost {
         // re-enabling or delayed older acks cannot silently revive old topics.
         try { this.options.journal.rememberTopic(scope,claim.sequence,null,this.topicTtlMs,this.topicPolicyGeneration); } catch {/* delivery already definitive */}
       }
-      return {status:"delivered",replyId:key,code:answer.code};
+      return {
+        status:"delivered",
+        replyId:key,
+        code:answer.code,
+        ...(preferenceStatus!==undefined ? {preferenceStatus} : {}),
+      };
     } catch(error) {
       return {status:error instanceof TurnFailure?error.status:"unavailable"};
     } finally {this.active--;abort.abort();}

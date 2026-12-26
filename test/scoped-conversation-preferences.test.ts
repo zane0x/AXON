@@ -90,11 +90,16 @@ function createMemoryPreferenceSource() {
         expiresAt: entry.expiresAt,
       };
     },
-    checkFor(binding: ConversationBinding, journal: SqliteConversationJournal): ScopedPreferenceDisclosureCheck {
+    checkFor(
+      binding: ConversationBinding,
+      journal: SqliteConversationJournal,
+      expectedPreference: ScopedPreferenceSourceProof,
+    ): ScopedPreferenceDisclosureCheck {
       return {
         authorized: roomGrants.has(bindingKey(binding)),
         nowMs: journal.readMonotonicNow(),
         currentPreferences: this.readRaw(binding),
+        expectedPreference,
       };
     },
   };
@@ -320,7 +325,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           const res = await host.handle(
             { binding, messageId, text },
             {
-              send: (b, _r, _s, d) => {
+              send: (b, r, _s, d) => {
                 seenProof = d;
                 return matchesScopedDisclosure(
                   d,
@@ -331,7 +336,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
                   undefined,
                   undefined,
                   undefined,
-                  d.preferenceSource ? src.checkFor(b, journal) : undefined,
+                  r.preferenceDependency ? src.checkFor(b, journal, r.preferenceDependency) : undefined,
                 );
               },
             },
@@ -540,7 +545,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       const raceRes = await raceHost.handle(
         { binding: ACTOR_A_ROOM_1, messageId: "egress-race", text: "Q" },
         {
-          send: (b, _r, _s, d) => {
+          send: (b, r, _s, d) => {
             raceSrc.set(ACTOR_A_ROOM_1.actorId, ["pref:detailed"], "rev-2", raceExp);
             return matchesScopedDisclosure(
               d,
@@ -551,7 +556,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
               undefined,
               undefined,
               undefined,
-              raceSrc.checkFor(b, journal),
+              r.preferenceDependency ? raceSrc.checkFor(b, journal, r.preferenceDependency) : undefined,
             );
           },
         },
@@ -573,10 +578,23 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
     // Advance journal past expiry
     const j1 = new SqliteConversationJournal(tmp.dbPath, { now: () => expiresAt + 5_000 });
     expect(j1.readMonotonicNow()).toBe(expiresAt + 5_000);
+    const oldPref: ScopedPreferenceSourceProof = {
+      preferences: ["pref:summary_first"],
+      revision: "rev-1",
+      expiresAt,
+    };
+    const oldBindingHash = conversationScopeKey(ACTOR_A_ROOM_1);
     const oldProof: ScopedDisclosure = {
       kind: "membership",
-      bindingHash: conversationScopeKey(ACTOR_A_ROOM_1),
-      preferenceSource: { preferences: ["pref:summary_first"], revision: "rev-1", expiresAt },
+      bindingHash: oldBindingHash,
+      preferenceSource: oldPref,
+      preferenceHash: conversationDigest([
+        "axon.scoped-conversation.preference-proof.v1",
+        "membership",
+        oldBindingHash,
+        JSON.stringify([oldPref.preferences, oldPref.revision, oldPref.expiresAt]),
+        "",
+      ]),
     };
     j1.close();
 
@@ -618,7 +636,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           undefined,
           undefined,
           undefined,
-          src.checkFor(ACTOR_A_ROOM_1, j2),
+          src.checkFor(ACTOR_A_ROOM_1, j2, oldPref),
         ),
       ).toBe(false);
     } finally {
@@ -927,7 +945,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
                   : {}),
               }
             : undefined;
-        const prefCheck = d.preferenceSource ? src.checkFor(b, journal) : undefined;
+        const prefCheck = r.preferenceDependency ? src.checkFor(b, journal, r.preferenceDependency) : undefined;
         return matchesScopedDisclosure(
           d,
           b,
@@ -1009,10 +1027,19 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       revision: "rev-9",
       expiresAt: BASE_TIME + 60_000,
     };
+    const prefProofHash = (kind: ScopedDisclosure["kind"], anchors: readonly string[], ps = prefProof) =>
+      conversationDigest([
+        "axon.scoped-conversation.preference-proof.v1",
+        kind,
+        bindingHash,
+        JSON.stringify([ps.preferences, ps.revision, ps.expiresAt]),
+        ...anchors,
+      ]);
     const goodCheck: ScopedPreferenceDisclosureCheck = {
       authorized: true,
       nowMs: BASE_TIME + 1_000,
       currentPreferences: prefProof,
+      expectedPreference: prefProof,
     };
 
     // Byte-exact v1 synthesis hash check (without selectedGoalsDependency or preferenceDependency)
@@ -1068,10 +1095,20 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
 
     // Membership proof matrix
     const memLegacy: ScopedDisclosure = { kind: "membership", bindingHash };
-    const memPref: ScopedDisclosure = { kind: "membership", bindingHash, preferenceSource: prefProof };
+    const memPref: ScopedDisclosure = {
+      kind: "membership",
+      bindingHash,
+      preferenceSource: prefProof,
+      preferenceHash: prefProofHash("membership", [""]),
+    };
     expect(matchesScopedDisclosure(memLegacy, ACTOR_A_ROOM_1, true)).toBe(true);
-    // Cross-supplying preferenceCheck on legacy proof fails closed
+    // Cross-supplying preferenceCheck on legacy/downgraded proof fails closed
     expect(matchesScopedDisclosure(memLegacy, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, goodCheck)).toBe(false);
+    // Missing preferenceHash or missing preferenceSource fails closed
+    expect(matchesScopedDisclosure({ kind: "membership", bindingHash, preferenceSource: prefProof }, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, goodCheck)).toBe(false);
+    expect(matchesScopedDisclosure({ kind: "membership", bindingHash, preferenceHash: prefProofHash("membership", [""]) }, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, goodCheck)).toBe(false);
+    // Wrong preferenceHash fails closed
+    expect(matchesScopedDisclosure({ ...memPref, preferenceHash: "0".repeat(64) }, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, goodCheck)).toBe(false);
     // Valid 9-arg check passes (even if currentPreferences is unsorted)
     expect(
       matchesScopedDisclosure(memPref, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, {
@@ -1079,7 +1116,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
         currentPreferences: { ...prefProof, preferences: ["pref:summary_first", "pref:compact_table"] },
       }),
     ).toBe(true);
-    // Missing, unauthorized, expired, null, changed revision/expiry/prefs fail closed
+    // Missing, unauthorized, expired, null, changed revision/expiry/prefs, mismatched expectedPreference fail closed
     expect(matchesScopedDisclosure(memPref, ACTOR_A_ROOM_1, true)).toBe(false);
     expect(matchesScopedDisclosure(memPref, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, { ...goodCheck, authorized: false })).toBe(false);
     expect(matchesScopedDisclosure(memPref, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, { ...goodCheck, nowMs: prefProof.expiresAt })).toBe(false);
@@ -1102,10 +1139,21 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
         currentPreferences: { ...prefProof, preferences: ["pref:detailed"] },
       }),
     ).toBe(false);
+    expect(
+      matchesScopedDisclosure(memPref, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, undefined, undefined, {
+        ...goodCheck,
+        expectedPreference: { ...prefProof, revision: "rev-10" },
+      }),
+    ).toBe(false);
     // Unsorted proof.preferenceSource rejected
     expect(
       matchesScopedDisclosure(
-        { kind: "membership", bindingHash, preferenceSource: { ...prefProof, preferences: ["pref:summary_first", "pref:compact_table"] } },
+        {
+          kind: "membership",
+          bindingHash,
+          preferenceSource: { ...prefProof, preferences: ["pref:summary_first", "pref:compact_table"] },
+          preferenceHash: prefProofHash("membership", [""]),
+        },
         ACTOR_A_ROOM_1,
         true,
         undefined,
@@ -1117,18 +1165,114 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       ),
     ).toBe(false);
 
-    // snapshot proof with preferenceSource
-    const snapPref: ScopedDisclosure = { kind: "snapshot", bindingHash, snapshotHash: snapHash, preferenceSource: prefProof };
+    // membership + directHash (v1 legacy vs v2.preferences)
+    const directView = { notice: "general_explanation_no_lookup" as const, body: "General explanation." };
+    const directV1Hash = conversationDigest(["axon.scoped-conversation.direct.v1", bindingHash, directView.notice, directView.body]);
+    const directV2Hash = conversationDigest([
+      "axon.scoped-conversation.direct.v2.preferences",
+      bindingHash,
+      directView.notice,
+      directView.body,
+      JSON.stringify([prefProof.preferences, prefProof.revision, prefProof.expiresAt]),
+    ]);
+    expect(directV2Hash).not.toBe(directV1Hash);
+    expect(matchesScopedDisclosure({ kind: "membership", bindingHash, directHash: directV1Hash }, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, directView)).toBe(true);
+    const memDirectPref: ScopedDisclosure = {
+      kind: "membership",
+      bindingHash,
+      directHash: directV2Hash,
+      preferenceSource: prefProof,
+      preferenceHash: prefProofHash("membership", [directV2Hash]),
+    };
+    expect(matchesScopedDisclosure(memDirectPref, ACTOR_A_ROOM_1, true, undefined, undefined, undefined, directView, undefined, goodCheck)).toBe(true);
+    expect(
+      matchesScopedDisclosure(
+        { ...memDirectPref, directHash: directV1Hash, preferenceHash: prefProofHash("membership", [directV1Hash]) },
+        ACTOR_A_ROOM_1,
+        true,
+        undefined,
+        undefined,
+        undefined,
+        directView,
+        undefined,
+        goodCheck,
+      ),
+    ).toBe(false);
+
+    // snapshot proof with preferenceSource + preferenceHash (rejects spliced hash from membership)
+    const snapPref: ScopedDisclosure = {
+      kind: "snapshot",
+      bindingHash,
+      snapshotHash: snapHash,
+      preferenceSource: prefProof,
+      preferenceHash: prefProofHash("snapshot", [snapHash]),
+    };
     expect(matchesScopedDisclosure(snapPref, ACTOR_A_ROOM_1, true, FULL_SCOPE, undefined, undefined, undefined, undefined, goodCheck)).toBe(true);
     expect(matchesScopedDisclosure(snapPref, ACTOR_A_ROOM_1, true, FULL_SCOPE)).toBe(false);
+    expect(matchesScopedDisclosure({ ...snapPref, preferenceHash: prefProofHash("membership", [""]) }, ACTOR_A_ROOM_1, true, FULL_SCOPE, undefined, undefined, undefined, undefined, goodCheck)).toBe(false);
+
+    // snapshot_facts proof (v1 legacy vs v2.preferences)
+    const factView = {
+      complete: true,
+      snapshotHash: snapHash,
+      observations: [
+        {
+          tool: "status" as const,
+          outcome: "found" as const,
+          complete: true,
+          goal: { title: GOALS[0].title, phase: GOALS[0].phase, blocker: GOALS[0].blocker },
+        },
+      ],
+    };
+    const factsV1Hash = conversationDigest([
+      "axon.scoped-conversation.facts.v1",
+      bindingHash,
+      snapHash,
+      "true",
+      JSON.stringify(["status", "found", true, GOALS[0].title, GOALS[0].phase, GOALS[0].blocker]),
+    ]);
+    const factsV2Hash = conversationDigest([
+      "axon.scoped-conversation.facts.v2.preferences",
+      bindingHash,
+      snapHash,
+      "true",
+      JSON.stringify([prefProof.preferences, prefProof.revision, prefProof.expiresAt]),
+      JSON.stringify(["status", "found", true, GOALS[0].title, GOALS[0].phase, GOALS[0].blocker]),
+    ]);
+    expect(factsV2Hash).not.toBe(factsV1Hash);
+    expect(matchesScopedDisclosure({ kind: "snapshot_facts", bindingHash, snapshotHash: snapHash, factsHash: factsV1Hash }, ACTOR_A_ROOM_1, true, FULL_SCOPE, factView)).toBe(true);
+    const snapFactsPref: ScopedDisclosure = {
+      kind: "snapshot_facts",
+      bindingHash,
+      snapshotHash: snapHash,
+      factsHash: factsV2Hash,
+      preferenceSource: prefProof,
+      preferenceHash: prefProofHash("snapshot_facts", [snapHash, factsV2Hash]),
+    };
+    expect(matchesScopedDisclosure(snapFactsPref, ACTOR_A_ROOM_1, true, FULL_SCOPE, factView, undefined, undefined, undefined, goodCheck)).toBe(true);
+    expect(
+      matchesScopedDisclosure(
+        { ...snapFactsPref, factsHash: factsV1Hash, preferenceHash: prefProofHash("snapshot_facts", [snapHash, factsV1Hash]) },
+        ACTOR_A_ROOM_1,
+        true,
+        FULL_SCOPE,
+        factView,
+        undefined,
+        undefined,
+        undefined,
+        goodCheck,
+      ),
+    ).toBe(false);
 
     // snapshot_synthesis proof parity enforcement (stripped proof vs stripped view)
+    const v3SynHash = synthesisViewHash(bindingHash, v3PrefView);
     const synPrefProof: ScopedDisclosure = {
       kind: "snapshot_synthesis",
       bindingHash,
       snapshotHash: snapHash,
-      synthesisHash: synthesisViewHash(bindingHash, v3PrefView),
+      synthesisHash: v3SynHash,
       preferenceSource: prefProof,
+      preferenceHash: prefProofHash("snapshot_synthesis", [snapHash, v3SynHash, ""]),
     };
     expect(matchesScopedDisclosure(synPrefProof, ACTOR_A_ROOM_1, true, FULL_SCOPE, undefined, undefined, undefined, { synthesis: v3PrefView }, goodCheck)).toBe(true);
     expect(matchesScopedDisclosure(synPrefProof, ACTOR_A_ROOM_1, true, FULL_SCOPE, undefined, undefined, undefined, { synthesis: v1View }, goodCheck)).toBe(false);
@@ -1138,7 +1282,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           kind: "snapshot_synthesis",
           bindingHash,
           snapshotHash: snapHash,
-          synthesisHash: synthesisViewHash(bindingHash, v3PrefView),
+          synthesisHash: v3SynHash,
         },
         ACTOR_A_ROOM_1,
         true,
@@ -1200,6 +1344,242 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       expect(formatDiags(ts.getPreEmitDiagnostics(consumerProgram))).toEqual([]);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks Dot's exact callback-order drift repros before provider callbacks and legacy facts egress, including topic coexistence", async () => {
+    const tmp = createTempJournalDir();
+    let clock = BASE_TIME;
+    const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => clock });
+    try {
+      // Repro 1: withdraw / replace during 2nd membership authorize() (after 1st readPreferences) -> callback 1 NEVER fires
+      for (const action of ["withdraw", "replace"] as const) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        const src = createMemoryPreferenceSource();
+        src.grant(ACTOR_A_ROOM_1);
+        src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", exp);
+        let authCalls = 0;
+        let readCalls = 0;
+        let proposeCalls = 0;
+        let sendCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => {
+            authCalls++;
+            if (authCalls === 2 && readCalls >= 1) {
+              if (action === "withdraw") src.remove(ACTOR_A_ROOM_1.actorId);
+              else src.set(ACTOR_A_ROOM_1.actorId, ["pref:detailed"], "rev-2", exp);
+            }
+            return true;
+          },
+          readScope: () => FULL_SCOPE,
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: (b) => src.authorizePreferences(b),
+            readPreferences: (b) => {
+              readCalls++;
+              return src.readPreferences(b);
+            },
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "direct", text: "Should not run" };
+          },
+        });
+        const res = await host.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `repro1-${action}`, text: "Q" },
+          { send: () => { sendCalls++; return true; } },
+        );
+        expect(res.status).toBe("stale");
+        expect(proposeCalls).toBe(0);
+        expect(sendCalls).toBe(0);
+      }
+
+      // Repro 2: withdraw / replace / revoke during final readScope() after list_goals -> callback 2 NEVER fires
+      for (const action of ["withdraw", "replace", "revoke"] as const) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        const src = createMemoryPreferenceSource();
+        src.grant(ACTOR_A_ROOM_1);
+        src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", exp);
+        let scopeCalls = 0;
+        let proposeCalls = 0;
+        let sendCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          authorize: () => true,
+          readScope: () => {
+            scopeCalls++;
+            if (scopeCalls === 2) {
+              if (action === "withdraw") src.remove(ACTOR_A_ROOM_1.actorId);
+              else if (action === "replace") src.set(ACTOR_A_ROOM_1.actorId, ["pref:detailed"], "rev-2", exp);
+              else src.revoke(ACTOR_A_ROOM_1);
+            }
+            return FULL_SCOPE;
+          },
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: (b) => src.authorizePreferences(b),
+            readPreferences: (b) => src.readPreferences(b),
+          },
+          reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "read", capability: "list_goals" };
+          },
+        });
+        const res = await host.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `repro2-${action}`, text: "List" },
+          { send: () => { sendCalls++; return true; } },
+        );
+        expect(res.status).toBe(action === "revoke" ? "denied" : "stale");
+        expect(proposeCalls).toBe(1);
+        expect(sendCalls).toBe(0);
+      }
+
+      // Legacy facts egress: change / revoke during final readScope() before send -> fails closed, 0 sends
+      for (const action of ["replace", "revoke"] as const) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        const src = createMemoryPreferenceSource();
+        src.grant(ACTOR_A_ROOM_1);
+        src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", exp);
+        let scopeCalls = 0;
+        let sendCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          exposeFacts: true,
+          authorize: () => true,
+          readScope: () => {
+            scopeCalls++;
+            if (scopeCalls === 2) {
+              if (action === "replace") src.set(ACTOR_A_ROOM_1.actorId, ["pref:detailed"], "rev-2", exp);
+              else src.revoke(ACTOR_A_ROOM_1);
+            }
+            return FULL_SCOPE;
+          },
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: (b) => src.authorizePreferences(b),
+            readPreferences: (b) => src.readPreferences(b),
+          },
+          propose: (turn) =>
+            turn.outcomes.length
+              ? { kind: "finish" }
+              : { kind: "tool", name: "status", target: { title: "Compile" } },
+        });
+        const res = await host.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `legacy-egress-${action}`, text: "Status" },
+          { send: () => { sendCalls++; return true; } },
+        );
+        expect(res.status).toBe(action === "revoke" ? "denied" : "stale");
+        expect(sendCalls).toBe(0);
+      }
+
+      // Coexistence with retained topic: preference drifting during authorizeTopic() fails closed before callback 1
+      clock += 1_000;
+      const tExp = clock + 60_000;
+      const tSrc = createMemoryPreferenceSource();
+      tSrc.grant(ACTOR_A_ROOM_1);
+      tSrc.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", tExp);
+      let topicAuthCalls = 0;
+      let mutateOnSecondTopicAuth = false;
+      let tProposeCalls = 0;
+      const topicHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        authorize: () => true,
+        readScope: () => FULL_SCOPE,
+        topicRetention: {
+          enabled: true,
+          allowedTopics: ["topic:alpha"],
+          authorizeTopic: () => {
+            topicAuthCalls++;
+            if (mutateOnSecondTopicAuth && topicAuthCalls === 2) {
+              tSrc.set(ACTOR_A_ROOM_1.actorId, ["pref:detailed"], "rev-2", tExp);
+            }
+            return true;
+          },
+          ttlMs: 30_000,
+        },
+        preferences: {
+          enabled: true,
+          allowedPreferences: [...CATALOG],
+          authorizePreferences: (b) => tSrc.authorizePreferences(b),
+          readPreferences: (b) => tSrc.readPreferences(b),
+        },
+        propose: (turn) => {
+          tProposeCalls++;
+          return { kind: "direct", text: turn.text, topic: "topic:alpha" };
+        },
+      });
+      expect((await topicHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "t-seed-co", text: "seed" }, { send: () => true })).status).toBe("delivered");
+      topicAuthCalls = 0;
+      mutateOnSecondTopicAuth = true;
+      tProposeCalls = 0;
+      const driftRes = await topicHost.handle(
+        { binding: ACTOR_A_ROOM_1, messageId: "t-drift-co", text: "follow" },
+        { send: () => true },
+      );
+      expect(driftRes.status).toBe("stale");
+      expect(tProposeCalls).toBe(0);
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("exposes explicit preferenceStatus distinguishing applied, absent, unauthorized, and disabled", async () => {
+    const tmp = createTempJournalDir();
+    const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => BASE_TIME });
+    try {
+      const src = createMemoryPreferenceSource();
+      const makeHost = (enabled: boolean) =>
+        new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => true,
+          readScope: () => FULL_SCOPE,
+          ...(enabled
+            ? {
+                preferences: {
+                  enabled: true,
+                  allowedPreferences: [...CATALOG],
+                  authorizePreferences: (b: ConversationBinding) => src.authorizePreferences(b),
+                  readPreferences: (b: ConversationBinding) => src.readPreferences(b),
+                },
+              }
+            : {}),
+          propose: () => ({ kind: "direct", text: "ok" }),
+        });
+
+      const disabledRes = await makeHost(false).handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-off", text: "Q" }, { send: () => true });
+      expect(disabledRes.status).toBe("delivered");
+      if (disabledRes.status === "delivered") expect(Object.hasOwn(disabledRes, "preferenceStatus")).toBe(false);
+
+      const enabledHost = makeHost(true);
+      const readsBeforeUnauth = src.calls.read;
+      const unauthRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-unauth", text: "Q" }, { send: () => true });
+      expect(unauthRes).toMatchObject({ status: "delivered", preferenceStatus: "unauthorized" });
+      expect(src.calls.read).toBe(readsBeforeUnauth);
+
+      src.grant(ACTOR_A_ROOM_1);
+      const absentRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-absent", text: "Q" }, { send: () => true });
+      expect(absentRes).toMatchObject({ status: "delivered", preferenceStatus: "absent" });
+
+      src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", BASE_TIME + 60_000);
+      const appliedRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-applied", text: "Q" }, { send: () => true });
+      expect(appliedRes).toMatchObject({ status: "delivered", preferenceStatus: "applied" });
+    } finally {
+      journal.close();
+      tmp.cleanup();
     }
   });
 });
