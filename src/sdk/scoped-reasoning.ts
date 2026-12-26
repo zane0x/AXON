@@ -58,6 +58,8 @@ export interface ScopedReasoningOptions {
   /** Maximum ordered goals retained from a confirmed multi-goal synthesis for opt-in `"selected_goals"`
    * follow-ups (default 10, range 2..20). */
   readonly maxSelectedGoals?: number;
+  /** Opt in to confirmed display positions on selected_goals reads. Defaults to false. */
+  readonly suggestionBindings?: boolean;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
   /** Opt-in: attach immutable per-turn `ScopedModelTurn.reasoningBudget` metadata describing remaining
@@ -130,6 +132,8 @@ export type ScopedReasoningObservation =
       readonly complete: boolean;
       readonly outcome: "found";
       readonly items: readonly ScopedReasoningGoalSummary[];
+      /** Current refs in confirmed display order. A null position has no usable target. */
+      readonly suggestionGoalRefs?: readonly (string | null)[];
     }
   | {
       readonly ref: string;
@@ -253,6 +257,8 @@ export interface ScopedSelectedGoalsSourceProof {
   readonly sequence: number;
   readonly expiresAt: number;
   readonly groupHash: string;
+  /** Present only when the read exposed a confirmed display mapping. */
+  readonly suggestionHash?: string;
 }
 
 /** Immutable snapshot proof for opt-in, host-supplied read-only confirmed user preferences. */
@@ -312,7 +318,7 @@ export interface ScopedSynthesisDisclosureCheck {
   readonly synthesis: ScopedSynthesisView;
   /** Required when `proof.detailHash` / `proof.detailGoalRefs` is present: fresh authorized detail projections (including `not_found`) for each inspected goal. */
   readonly details?: readonly ScopedGoalDetailDisclosure[];
-  /** Required when `proof.selectedGoalsSource` is present: live selection state and persisted monotonic clock from `journal.readLiveSelectionState(binding)`. */
+  /** Required for selected_goals proofs. Read fresh state with journal.readLiveSelectionState(binding, proof.selectedGoalsSource). */
   readonly selectionCheck?: ScopedSelectedGoalsDisclosureCheck;
 }
 
@@ -491,8 +497,49 @@ export function scopedSnapshotRef(scopeKey: string, snapHash: string): string {
   return `snap_${digest(["axon.scoped-reasoning.snapshot-ref.v1", scopeKey, snapHash]).slice(0, 16)}`;
 }
 
+export function validSuggestionSlots(value: unknown, size: number): value is readonly (number | null)[] {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_SUGGESTIONS) return false;
+  for (let i = 0; i < value.length; i++) {
+    const slot = value[i];
+    if (slot !== null && (!Number.isSafeInteger(slot) || slot < 0 || slot >= size)) return false;
+  }
+  return true;
+}
+
+/** Accept only unchanged suggestion objects from this reply, never copies, IDs or matching text. */
+export function presentedSlots(view: ScopedSynthesisView, shown: readonly (ScopedSynthesisSuggestion | null)[]) {
+  if (!Array.isArray(shown) || !shown.length || shown.length > MAX_SUGGESTIONS) return undefined;
+  const seen = new Set<ScopedSynthesisSuggestion>();
+  const slots: (number | null)[] = [];
+  for (let i = 0, n = shown.length; i < n; i++) {
+    const suggestion = shown[i];
+    if (suggestion === null) { slots.push(null); continue; }
+    if (!view.suggestions.includes(suggestion) || seen.has(suggestion)) return undefined;
+    seen.add(suggestion);
+    if (suggestion.goalRef === undefined) { slots.push(null); continue; }
+    const index = view.evidence.findIndex(e => e.goalRef === suggestion.goalRef);
+    if (index < 0) return undefined;
+    slots.push(index);
+  }
+  return Object.freeze(slots);
+}
+
 export function selectedGoalsGroupHash(scopeKey: string, ids: readonly string[]): string {
   return digest(["axon.scoped-conversation.selected-goals-group.v1", scopeKey, ...ids]);
+}
+
+export function selectedSuggestionHash(groupHash: string, slots: readonly (number | null)[]): string {
+  return digest(["axon.scoped-conversation.selected-suggestions.v1", groupHash, JSON.stringify(slots)]);
+}
+
+export function validSelectedGoalsSource(value: unknown): value is ScopedSelectedGoalsSourceProof {
+  if (!isPlainObject(value)) return false;
+  const hasMapping = Object.hasOwn(value, "suggestionHash");
+  return exactKeys(value, ["sequence", "expiresAt", "groupHash", ...(hasMapping ? ["suggestionHash"] : [])]) &&
+    typeof value.sequence === "number" && Number.isSafeInteger(value.sequence) && value.sequence > 0 &&
+    typeof value.expiresAt === "number" && Number.isSafeInteger(value.expiresAt) && value.expiresAt > 0 &&
+    typeof value.groupHash === "string" && HEX64_RE.test(value.groupHash) &&
+    (!hasMapping || (typeof value.suggestionHash === "string" && HEX64_RE.test(value.suggestionHash)));
 }
 
 export function validatePreferenceSourceProof(
@@ -982,22 +1029,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
       return false;
     }
   }
-  if (hasSelectedGoalsDependency) {
-    const sg = value.selectedGoalsDependency;
-    if (!isPlainObject(sg) || !exactKeys(sg, ["sequence", "expiresAt", "groupHash"])) return false;
-    if (
-      typeof sg.sequence !== "number" ||
-      !Number.isSafeInteger(sg.sequence) ||
-      sg.sequence < 1 ||
-      typeof sg.expiresAt !== "number" ||
-      !Number.isSafeInteger(sg.expiresAt) ||
-      sg.expiresAt < 1 ||
-      typeof sg.groupHash !== "string" ||
-      !HEX64_RE.test(sg.groupHash)
-    ) {
-      return false;
-    }
-  }
+  if (hasSelectedGoalsDependency && !validSelectedGoalsSource(value.selectedGoalsDependency)) return false;
   if (hasPreferenceDependency && validatePreferenceSourceProof(value.preferenceDependency, true) === null) {
     return false;
   }
@@ -1099,6 +1131,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
 
 export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView): string {
   const hasSelectedGoals = view.selectedGoalsDependency !== undefined;
+  const suggestionHash = view.selectedGoalsDependency?.suggestionHash;
   const hasPreferences = view.preferenceDependency !== undefined;
   const domain = hasPreferences
     ? hasSelectedGoals
@@ -1108,7 +1141,7 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
       ? "axon.scoped-conversation.synthesis.v2.selected-goals"
       : "axon.scoped-conversation.synthesis.v1";
   return digest([
-    domain,
+    suggestionHash === undefined ? domain : "axon.scoped-conversation.synthesis.v4.selected-suggestions",
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
@@ -1139,6 +1172,7 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
             view.selectedGoalsDependency!.sequence,
             view.selectedGoalsDependency!.expiresAt,
             view.selectedGoalsDependency!.groupHash,
+            ...(suggestionHash === undefined ? [] : [suggestionHash]),
           ]),
         ]
       : []),
