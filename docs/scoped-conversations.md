@@ -631,8 +631,14 @@ preferences: {
     `ScopedPreferenceProviderHandoff` (`binding`, `preferences`, `nowMs`, plus
     any active `topic`, `snapshotHash`, `detailHash`, and `selectedGoalsSource`;
     never exposed to the model). It must return literal `"allow"`, `"denied"`,
-    or `"stale"`; async/thenable returns, invalid values, or thrown errors fail
-    closed with `authorization_error`. Hosts that cannot jointly validate live
+    or `"stale"`; async callbacks are unsupported (a native `Promise` return
+    has any rejection contained without awaiting, arbitrary thenables are never
+    executed, and all non-literal values or thrown errors fail closed with
+    `authorization_error`). When `preferences.enabled === true` yields
+    `absent` or `unauthorized`, `authorizeProviderHandoff` is not invoked, and
+    ordinary live membership (`authorize`) is still rechecked after those async
+    preference callbacks. When `preferences` is omitted or disabled, the exact
+    prior `alpha.56` callback ordering and counts are preserved. Hosts that cannot jointly validate live
     membership, preference, topic, and snapshot dependencies synchronously at
     handoff must decline or leave `preferences` disabled. AXON makes no
     freshness claim stronger than what the embedding host's synchronous handoff

@@ -1706,27 +1706,49 @@ export class ScopedConversationHost {
               throw new TurnFailure("stale");
             }
           }
-          const rechecked=await readFresh();
-          if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
+          if (usedPreferences!==undefined) {
+            const rechecked=await readFresh();
+            if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
+          }
         } else {
           const fresh=await readFresh();
           if (snapshotHash(fresh)!==initialHash) throw new TurnFailure("stale");
+        }
+        if (usedPreferences===undefined) {
+          // Preserve exact alpha.56 callback order when no preference snapshot is active.
+          if (usedTopicSnapshot!==undefined) {
+            if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+            if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+          }
+          if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
+            throw new TurnFailure("stale");
+          }
+          if (inspectedDetails.size>0 || usedTopicSnapshot!==undefined) {
+            const rechecked=await readFresh();
+            if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
+          }
+          await authorize();
+          if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) {
+            throw new TurnFailure("stale");
+          }
+          if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
+            throw new TurnFailure("stale");
+          }
+          return;
         }
         await authorize();
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
-        if (usedPreferences!==undefined) {
-          await verifyPreferenceExact();
-        }
+        await verifyPreferenceExact();
         if (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) {
           throw new TurnFailure("stale");
         }
         if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
           throw new TurnFailure("stale");
         }
-        if (usedPreferences!==undefined && readJournalMonotonicNow()>=usedPreferences.expiresAt) {
+        if (readJournalMonotonicNow()>=usedPreferences.expiresAt) {
           throw new TurnFailure("stale");
         }
       };
@@ -1746,11 +1768,23 @@ export class ScopedConversationHost {
         // right before provider exposure with no trailing awaited call after preference verification.
         let exposedTopic: string | undefined;
         if (step === 0 && facts.length === 0 && reasoningObservations.length === 0) {
-          let candidateTopic: ScopedConversationTopicSnapshot | undefined;
-          if (capturedTopic !== undefined && isCapturedTopicLive() && (await checkTopic(capturedTopic.topic))) {
-            candidateTopic = capturedTopic;
-          }
-          if (this.preferencesEnabled) {
+          if (!this.preferencesEnabled) {
+            // Preserve exact alpha.56 single-checkTopic retained-topic path when preferences are off.
+            if (capturedTopic !== undefined && isCapturedTopicLive()) {
+              const allowedNow = await checkTopic(capturedTopic.topic);
+              if (allowedNow) {
+                await authorize();
+                if (isCapturedTopicLive()) {
+                  exposedTopic = capturedTopic.topic;
+                  usedTopicSnapshot = capturedTopic;
+                }
+              }
+            }
+          } else {
+            let candidateTopic: ScopedConversationTopicSnapshot | undefined;
+            if (capturedTopic !== undefined && isCapturedTopicLive() && (await checkTopic(capturedTopic.topic))) {
+              candidateTopic = capturedTopic;
+            }
             const prefAllowed = await checkPreferenceAuth();
             if (!prefAllowed) {
               preferenceStatus = "unauthorized";
@@ -1769,8 +1803,8 @@ export class ScopedConversationHost {
                 preferenceStatus = "applied";
               }
             }
-          }
-          if (candidateTopic !== undefined || usedPreferences !== undefined) {
+            // Always recheck ordinary live membership after enabled initial preference callbacks
+            // (including absent/unauthorized, where authorizeProviderHandoff is not called).
             await authorize();
             if (candidateTopic !== undefined) {
               if (!isCapturedTopicLive() || !(await checkTopic(candidateTopic.topic))) {
@@ -1882,6 +1916,11 @@ export class ScopedConversationHost {
               return undefined;
             }
             if (decision!=="allow") {
+              if (decision instanceof Promise) {
+                // Contain rejections from accidentally async callbacks without awaiting
+                // or invoking arbitrary non-Promise thenables.
+                void decision.catch(() => undefined);
+              }
               handoffFailure=decision==="denied"
                 ? "denied"
                 : decision==="stale"
@@ -2401,8 +2440,8 @@ export class ScopedConversationHost {
           }
           const fresh=await readFresh();
           if (snapshotHash(fresh)!==hash) return {status:"stale"};
-          await authorize();
           if (usedPreferences!==undefined) {
+            await authorize();
             await verifyPreferenceExact();
           }
         }
@@ -2548,6 +2587,8 @@ export class ScopedConversationHost {
           ...preferenceFieldsFor("membership", [""]),
         });
       }
+      // Preserve exact alpha.56 trailing membership check when no preference snapshot is active.
+      if (initial && usedPreferences===undefined) await authorize();
       if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) return {status:"stale"};
       if (usedPreferences!==undefined && readJournalMonotonicNow()>=usedPreferences.expiresAt) return {status:"stale"};
       const reply=Object.freeze({

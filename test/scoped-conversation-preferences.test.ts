@@ -1798,4 +1798,197 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       tmp.cleanup();
     }
   });
+
+  it("rechecks ordinary membership after enabled absent/unauthorized preference callbacks, contains rejected native Promises without running thenables, and preserves alpha.56 default-off callback order", async () => {
+    const tmp = createTempJournalDir();
+    let clock = BASE_TIME;
+    const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => clock });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // 1. Enabled initial turn with unauthorized or absent preference status rechecks ordinary membership
+      for (const mode of ["unauthorized", "absent"] as const) {
+        clock += 1_000;
+        let isMember = true;
+        let readCalls = 0;
+        let handoffCalls = 0;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => isMember,
+          readScope: () => FULL_SCOPE,
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: async () => {
+              if (mode === "unauthorized") {
+                isMember = false;
+                return false;
+              }
+              return true;
+            },
+            readPreferences: async () => {
+              readCalls++;
+              isMember = false;
+              return { status: "absent" };
+            },
+            authorizeProviderHandoff: () => {
+              handoffCalls++;
+              return "allow";
+            },
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "direct", text: "Should not run" };
+          },
+        });
+        const res = await host.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `post-cb-${mode}`, text: "Q" },
+          { send: () => true },
+        );
+        expect(res.status).toBe("denied");
+        expect(proposeCalls).toBe(0);
+        expect(handoffCalls).toBe(0);
+        expect(readCalls).toBe(mode === "unauthorized" ? 0 : 1);
+      }
+
+      // 2. Rejected native Promise from accidentally async authorizeProviderHandoff is contained;
+      //    custom thenable is never invoked.
+      let thenCalled = false;
+      const asyncCases: Array<{ id: string; guard: () => unknown }> = [
+        { id: "rej-promise", guard: () => Promise.reject(new Error("async boom")) },
+        {
+          id: "async-throw",
+          guard: async () => {
+            throw new Error("async throw boom");
+          },
+        },
+        {
+          id: "custom-thenable",
+          guard: () => ({
+            then() {
+              thenCalled = true;
+            },
+          }),
+        },
+      ];
+      for (const ac of asyncCases) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => true,
+          readScope: () => FULL_SCOPE,
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: () => true,
+            readPreferences: () => ({
+              status: "authorized",
+              preferences: ["pref:summary_first"],
+              revision: "rev-rej",
+              expiresAt: exp,
+            }),
+            authorizeProviderHandoff: ac.guard as never,
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "direct", text: "Should not run" };
+          },
+        });
+        const res = await host.handle({ binding: ACTOR_A_ROOM_1, messageId: ac.id, text: "Q" }, { send: () => true });
+        expect(res.status).toBe("authorization_error");
+        expect(proposeCalls).toBe(0);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+      expect(thenCalled).toBe(false);
+
+      // 3. Default-off (omitted and enabled: false) preserve exact alpha.56 callback order & counts
+      const captureLog = async (label: string, explicitOff: boolean): Promise<string[]> => {
+        const subTmp = createTempJournalDir();
+        const subJournal = new SqliteConversationJournal(subTmp.dbPath, { now: () => clock });
+        try {
+          const log: string[] = [];
+          const details = new Map<string, ScopedGoalDetail>([
+            ["goal-1", { status: "visible", goalId: "goal-1", complete: true, facts: [{ key: "stage", value: "ok" }] }],
+          ]);
+          const host = new ScopedConversationHost({
+            journal: subJournal,
+            allowedTools: [],
+            authorize: () => {
+              log.push("authorize");
+              return true;
+            },
+            readScope: () => {
+              log.push("readScope");
+              return FULL_SCOPE;
+            },
+            topicRetention: {
+              enabled: true,
+              allowedTopics: ["topic:alpha"],
+              authorizeTopic: () => {
+                log.push("authorizeTopic");
+                return true;
+              },
+              ttlMs: 30_000,
+            },
+            ...(explicitOff ? { preferences: { enabled: false, allowedPreferences: [...CATALOG] } } : {}),
+            reasoning: {
+              enabled: true,
+              capabilities: ["list_goals", "goal_detail"],
+              readDetail: (_b, gid) => {
+                log.push("readDetail");
+                return details.get(gid) ?? { status: "not_found" };
+              },
+            },
+            propose: (turn) => {
+              log.push(`propose:${turn.observations?.length ?? 0}`);
+              if (turn.text === "seed") return { kind: "direct", text: "Seed.", topic: "topic:alpha" };
+              if (!turn.observations?.length) return { kind: "read", capability: "list_goals" };
+              if (turn.observations.length === 1 && turn.observations[0].capability === "list_goals") {
+                return { kind: "read", capability: "goal_detail", target: { ref: turn.observations[0].items[0].goalRef } };
+              }
+              const listObs = turn.observations[0];
+              const detObs = turn.observations[1];
+              if (listObs.capability === "list_goals" && detObs.capability === "goal_detail") {
+                return {
+                  kind: "synthesize",
+                  evidence: [{ goalRef: listObs.items[0].goalRef, observationRefs: [listObs.ref, detObs.ref] }],
+                };
+              }
+              return { kind: "clarify" };
+            },
+          });
+          expect((await host.handle({ binding: ACTOR_A_ROOM_1, messageId: `${label}-seed`, text: "seed" }, { send: () => true })).status).toBe("delivered");
+          log.length = 0;
+          expect((await host.handle({ binding: ACTOR_A_ROOM_1, messageId: `${label}-reason`, text: "reason" }, { send: () => true })).status).toBe("delivered");
+          return log;
+        } finally {
+          subJournal.close();
+          subTmp.cleanup();
+        }
+      };
+
+      const omittedLog = await captureLog("omit", false);
+      const explicitOffLog = await captureLog("off", true);
+      expect(explicitOffLog).toEqual(omittedLog);
+      // Step 0 retained topic invokes authorizeTopic exactly once, then authorize -> propose:0
+      expect(omittedLog.slice(0, 4)).toEqual(["authorize", "authorizeTopic", "authorize", "propose:0"]);
+      // In verifyReasoningFreshness (before propose:2), the 2nd authorizeTopic precedes final readScope & authorize
+      const propose2Idx = omittedLog.indexOf("propose:2");
+      expect(propose2Idx).toBeGreaterThan(0);
+      expect(omittedLog.slice(propose2Idx - 3, propose2Idx)).toEqual(["authorizeTopic", "readScope", "authorize"]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      journal.close();
+      tmp.cleanup();
+    }
+  });
 });
