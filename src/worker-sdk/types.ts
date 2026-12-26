@@ -62,19 +62,28 @@ export interface WorkerExecutionCallbacks {
 }
 
 export interface AppendInputPayload {
+  taskId: string;
+  attemptId: string;
+  inputVersion: number;
+  content: string;
+  substantive: boolean;
+  inReplyToRequestId?: string;
+  /** Optional on constructed literals for backward compatibility; always present as a
+   * non-writable, non-configurable own property on `DeliveredAppendInputPayload`. */
+  readonly deliveryId?: string;
+  /** Updated semantic result submitter bound to this appended inputVersion. */
+  readonly resultSubmitter?: AttemptResultSubmitter;
+}
+
+/** Delivered callback payload passed by `WorkerClient` to `WorkerAdapter.appendInput`.
+ * Preserves mutable legacy `AppendInputPayload` fields while guaranteeing a non-writable,
+ * non-configurable, opaque `deliveryId` bound to the Router `attempt.append_input` envelope. */
+export interface DeliveredAppendInputPayload extends AppendInputPayload {
   /** Stable, SDK-owned read-only outbound delivery identifier from the Router
    * `attempt.append_input` envelope (`messageId`). Distinct deliveries with identical
    * content receive distinct IDs; redeliveries of an unacknowledged envelope preserve
    * the same ID. Opaque and never derived from plaintext, actor IDs, or ingress secrets. */
   readonly deliveryId: string;
-  readonly taskId: string;
-  readonly attemptId: string;
-  readonly inputVersion: number;
-  readonly content: string;
-  readonly substantive: boolean;
-  readonly inReplyToRequestId?: string;
-  /** Updated semantic result submitter bound to this appended inputVersion. */
-  readonly resultSubmitter?: AttemptResultSubmitter;
 }
 
 export interface AppendInputResult {
@@ -177,7 +186,7 @@ export interface WorkerAdapter {
     ref: WorkerAttemptRef,
     callbacks: WorkerExecutionCallbacks,
   ): void | Promise<void>;
-  appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
+  appendInput?(payload: DeliveredAppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,
     executionHandle?: string,

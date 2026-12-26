@@ -12,6 +12,7 @@ import type { AttemptAppendInputMessage } from "../src/protocol/index.js";
 import {
   WorkerClient,
   type AppendInputPayload,
+  type DeliveredAppendInputPayload,
   type WorkerAdapter,
   type WorkerPersistedState,
   type WorkerStateStore,
@@ -92,9 +93,14 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
         },
         async appendInput(payload) {
           seenPayloads.push(payload);
-          expect(Object.isFrozen(payload)).toBe(true);
+          const desc = Object.getOwnPropertyDescriptor(payload, "deliveryId");
+          expect(desc).toMatchObject({ enumerable: true, writable: false, configurable: false });
+          expect(Object.isFrozen(payload)).toBe(false);
           expect(() => {
             (payload as { deliveryId: string }).deliveryId = "forged";
+          }).toThrow(TypeError);
+          expect(() => {
+            delete (payload as { deliveryId?: string }).deliveryId;
           }).toThrow(TypeError);
           return { stage: "processed", detail: "ok" };
         },
@@ -468,6 +474,103 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
     } finally {
       await worker?.stop();
       await restarted?.stop();
+      await env.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("preserves backward-compatible mutable AppendInputPayload literals and adapters while protecting deliveryId", async () => {
+    // Old typed literal without deliveryId with mutable content must still construct and mutate cleanly.
+    const literal: AppendInputPayload = {
+      taskId: "task-old",
+      attemptId: "att-old",
+      inputVersion: 1,
+      content: "  note  ",
+      substantive: false,
+    };
+    literal.content = literal.content.trim();
+    expect(literal.content).toBe("note");
+    expect(literal.deliveryId).toBeUndefined();
+
+    const tmp = createTempDbPath();
+    const env = await createRouterEnv(tmp.dbPath);
+    const sinkContents: string[] = [];
+    const seenIds: string[] = [];
+    const wireIds: string[] = [];
+    const ackTargetIds: string[] = [];
+    let worker!: WorkerClient;
+    try {
+      // Legacy-typed adapter taking base AppendInputPayload and mutating payload.content in place
+      const legacyAppend = async (payload: AppendInputPayload) => {
+        payload.content = payload.content.trim();
+        sinkContents.push(payload.content);
+        if (payload.deliveryId !== undefined) seenIds.push(payload.deliveryId);
+        expect(() => {
+          (payload as { deliveryId: string }).deliveryId = "tampered";
+        }).toThrow(TypeError);
+        return { stage: "processed" as const, detail: "normalized" };
+      };
+      const adapter: WorkerAdapter = {
+        capabilities: {
+          runtime: "fixture",
+          resources: [],
+          supportsAppendInput: true,
+          supportsQuery: false,
+          supportsCancel: true,
+          supportsResume: false,
+          inputAckGranularity: "processed",
+          maxConcurrency: 4,
+        },
+        async startAttempt(packet, callbacks) {
+          await callbacks.reportStarted(`h-${packet.attemptId}`);
+          return { accepted: true, executionHandle: `h-${packet.attemptId}` };
+        },
+        appendInput: legacyAppend,
+      };
+      // Type-level check: DeliveredAppendInputPayload guarantees non-optional string deliveryId
+      const _typedCheck: (p: DeliveredAppendInputPayload) => string = (p) => p.deliveryId;
+      expect(typeof _typedCheck).toBe("function");
+
+      worker = new WorkerClient({
+        workerId: "worker-1",
+        routerUrl: env.addr.url,
+        authToken: "test-token",
+        adapter,
+        autoReconnect: false,
+        hooks: {
+          onBeforeReceive(msg) {
+            if (msg.type === "attempt.append_input") wireIds.push(msg.messageId);
+          },
+          onBeforeSend(msg) {
+            if (msg.type === "message.ack") ackTargetIds.push(msg.targetMessageId);
+          },
+        },
+      });
+      await worker.connect();
+
+      const ingested = await env.router.ingestEvent({
+        source: "alertmanager",
+        kind: "panic_alert",
+        payload: { service: "compat", panicType: "fixture", topFrame: "compat.go:1" },
+      });
+      await waitUntil(() => env.store.getTask(ingested.taskId!)?.status === "RUNNING", 5000);
+
+      const res = await env.router.appendUserInput(ingested.taskId!, {
+        content: "  note  ",
+        substantive: false,
+      });
+      expect(res.delivered).toBe(true);
+      await waitUntil(
+        () =>
+          ackTargetIds.length === 1 &&
+          env.store.getMessage(res.messageId!)?.deliveryState === "processed",
+        5000,
+      );
+      expect(sinkContents).toEqual(["note"]);
+      expect(seenIds).toEqual(wireIds);
+      expect(ackTargetIds).toEqual(wireIds);
+    } finally {
+      await worker?.stop();
       await env.close();
       tmp.cleanup();
     }
