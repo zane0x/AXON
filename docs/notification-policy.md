@@ -62,6 +62,44 @@ commit. Notifiers that support idempotency should use `payload.idempotencyKey` a
 their destination. Do not derive a key from a title or replace every retry with a
 new message ID.
 
+## Worker requests for input
+
+A Worker can specify an optional `requestId` in `requestInput`. It identifies one
+question **within the originating task and attempt**, not globally or across
+attempts. A new task or a retry with a new attempt can reuse the same request
+ID. If omitted, the Worker SDK generates an ID. The original request ID remains
+in the pending request, the notification's `details.requestId`, and the input
+reply correlation. The root notification key is an opaque, deterministic hash of
+the exact task/attempt/request-ID tuple in the `needs_input_v2:` namespace.
+Child questions retain their existing attempt-scoped `child_input:` keys.
+
+Repeating the exact question (kind, prompt, ordered options, including whether
+options were supplied) under the same request ID and attempt adds no notification
+and does not overwrite the original pending message/timestamp or reopen an
+already answered question. Use a new request ID for a different question;
+conflicting reuse is rejected with a recorded inbound disposition. Replaying the
+same wire envelope returns its duplicate/rejected disposition, not a new input
+request. No change to child clarification authority or actionable notification
+policy is implied.
+
+An upgraded Router keeps existing `needs_input:<requestId>` rows and their
+payload keys/statuses intact. A legacy row deduplicates only the exact persisted
+task and attempt that owns it. This preserves pending retries and avoids sending
+an already handled legacy question again. A legacy row for another task/attempt
+does not mask a new question. If an old collision already masked a notice for a
+still-pending question, a fresh identical logical retry can create that missing
+scoped notice without replacing the original pending binding. An answered or
+superseded historical question is not resurrected. There is no automatic history
+backfill or claim that downgrading to a legacy writer fixes its collision behavior.
+
+Worker questions bypass the actionable policy and use the existing outbox retry
+semantics. Concurrent flushes in one Router do not send the same in-flight
+question twice; after committed delivery, replay/restart sees the existing sent
+row. Destination-side deduplication should use the exact notification
+`idempotencyKey`, including legacy keys. As above, a crash between external
+delivery and the durable sent state, or a partial failure across multiple sinks,
+can lead to a retry; this is not an external exactly-once guarantee.
+
 ## Machine result consumers
 
 Human notifiers still receive existing result deliveries. In particular, a verified
