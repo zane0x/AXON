@@ -9,7 +9,7 @@ import type {
   ScopedSelectedGoalsSourceProof,
   ScopedTopicLiveState,
 } from "./scoped-conversation.js";
-import { selectedGoalsGroupHash } from "./scoped-reasoning.js";
+import { selectedGoalsGroupHash, validSuggestionSlots } from "./scoped-reasoning.js";
 
 const token = (value: string) => typeof value === "string" && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const bindingId = (value: unknown): value is string =>
@@ -110,6 +110,9 @@ export class SqliteConversationJournal implements ConversationJournal {
       if (!names.has("selection_fenced")) {
         this.db.exec("ALTER TABLE conversation_claims ADD COLUMN selection_fenced INTEGER NOT NULL DEFAULT 0");
       }
+      if (!names.has("suggestion_slots")) {
+        this.db.exec("ALTER TABLE conversation_claims ADD COLUMN suggestion_slots TEXT");
+      }
       const topicCols = this.db.prepare("PRAGMA table_info(conversation_topic_state)").all() as Array<{ name: string }>;
       const topicNames = new Set(topicCols.map((c) => c.name));
       if (!topicNames.has("claim_count")) {
@@ -122,6 +125,18 @@ export class SqliteConversationJournal implements ConversationJournal {
       // `conversation_claims.resolved` migrate cleanly first. These run inside SQLite even
       // when an older released binary (alpha.45-alpha.53) writes replies or purges claims.
       this.db.exec(`
+        -- '[]' reserves one pending presentation receipt. A newer claim, even from an
+        -- older binary or with a shorter TTL, permanently cancels that reservation.
+        CREATE TRIGGER IF NOT EXISTS conversation_supersede_presentation AFTER INSERT ON conversation_claims
+        BEGIN
+          UPDATE conversation_claims SET suggestion_slots = NULL
+          WHERE scope = NEW.scope AND sequence < NEW.sequence AND suggestion_slots = '[]';
+        END;
+        CREATE TRIGGER IF NOT EXISTS conversation_drop_presentation AFTER DELETE ON conversation_selected_groups
+        BEGIN
+          UPDATE conversation_claims SET suggestion_slots = NULL
+          WHERE scope = OLD.scope AND sequence = OLD.sequence;
+        END;
         CREATE TRIGGER IF NOT EXISTS conversation_selected_groups_supersede_on_reply
         AFTER INSERT ON conversation_replies
         BEGIN
@@ -410,6 +425,16 @@ export class SqliteConversationJournal implements ConversationJournal {
     return row ? JSON.parse(row.ids) as string[] : [];
   }
 
+  private suggestionSlots(scope: string, sequence: number, size: number) {
+    const row = this.db.prepare(
+      "SELECT suggestion_slots FROM conversation_claims WHERE scope = ? AND sequence = ? AND resolved = 1",
+    ).get(scope, sequence) as { suggestion_slots: string | null } | undefined;
+    if (row?.suggestion_slots == null || row.suggestion_slots === "[]") return undefined;
+    const slots: unknown = JSON.parse(row.suggestion_slots);
+    if (!validSuggestionSlots(slots, size)) throw new Error("Invalid suggestion binding");
+    return Object.freeze(slots);
+  }
+
   /** Claim and snapshot prior confirmed selection (and fenced opaque topic only when opted in)
    * under one SQLite write transaction and a single persisted monotonic timestamp.
    * The legacy quote-only path still uses claim() independently. */
@@ -421,6 +446,7 @@ export class SqliteConversationJournal implements ConversationJournal {
       readonly trackTopic?: boolean;
       readonly requireResolvedSelection?: boolean;
       readonly allowMultiGoalSelection?: boolean;
+      readonly suggestionBindings?: boolean;
     },
   ): ScopedConversationClaim {
     const tx = this.db.transaction((): ScopedConversationClaim => {
@@ -428,6 +454,10 @@ export class SqliteConversationJournal implements ConversationJournal {
       const claim = this.claimInternal(scope, key, fingerprint, now);
       if (claim.status !== "claimed") return claim;
       const allowMulti = options?.allowMultiGoalSelection === true;
+      if (allowMulti && options?.suggestionBindings === true) {
+        this.db.prepare("UPDATE conversation_claims SET suggestion_slots = '[]' WHERE scope = ? AND sequence = ?")
+          .run(scope, claim.sequence);
+      }
       const enforceFence = options?.requireResolvedSelection === true || allowMulti;
       if (enforceFence) {
         // Mark this opted-in claim AND any earlier live unresolved claims in this scope
@@ -545,14 +575,16 @@ export class SqliteConversationJournal implements ConversationJournal {
         }
       }
       const clarificationField = selectionClarificationRequired ? { selectionClarificationRequired: true } : {};
+      const slots = selectedGoals && latest ? this.suggestionSlots(scope, latest.sequence, selectedGoals.length) : undefined;
       const selectionSourceField =
         allowMulti && latest && selectedGoals !== undefined && groupExpiresAt !== undefined && !selectionClarificationRequired
           ? {
               selectedGoals,
+              ...(slots ? { suggestionSlots: slots } : {}),
               selectionSource: Object.freeze({
                 sequence: latest.sequence,
                 expiresAt: groupExpiresAt,
-                groupHash: selectedGoalsGroupHash(scope, selectedGoals),
+                groupHash: selectedGoalsGroupHash(scope, selectedGoals, slots),
               }),
             }
           : {};
@@ -796,7 +828,8 @@ export class SqliteConversationJournal implements ConversationJournal {
       ) {
         return false;
       }
-      return selectedGoalsGroupHash(scope, parsed) === captured.groupHash;
+      const slots = this.suggestionSlots(scope, captured.sequence, parsed.length);
+      return selectedGoalsGroupHash(scope, parsed, slots) === captured.groupHash;
     });
     return tx.immediate();
   }
@@ -859,7 +892,7 @@ export class SqliteConversationJournal implements ConversationJournal {
         retained: Object.freeze({
           sequence: row.sequence,
           expiresAt: groupRow.expires_at,
-          groupHash: selectedGoalsGroupHash(scope, parsed),
+          groupHash: selectedGoalsGroupHash(scope, parsed, this.suggestionSlots(scope, row.sequence, parsed.length)),
         }),
       });
     });
@@ -971,7 +1004,8 @@ export class SqliteConversationJournal implements ConversationJournal {
    * in the separate `conversation_selected_groups` table while writing `'[]'` to
    * `conversation_replies` so older binaries never see `selection.length > 1` or fall back to an
    * earlier single selection. */
-  rememberSelectedGoals(scope: string, sequence: number, ids: readonly string[]): void {
+  rememberSelectedGoals(scope: string, sequence: number, ids: readonly string[],
+    presentation?: { readonly slots: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void {
     if (
       !token(scope) ||
       !Number.isSafeInteger(sequence) ||
@@ -980,17 +1014,24 @@ export class SqliteConversationJournal implements ConversationJournal {
       ids.length < 2 ||
       ids.length > conversationMaxGoals ||
       !ids.every(token) ||
-      new Set(ids).size !== ids.length
+      new Set(ids).size !== ids.length ||
+      (presentation !== undefined && !validSuggestionSlots(presentation.slots, ids.length))
     ) {
       throw new Error("Invalid conversation selection");
     }
     const tx = this.db.transaction(() => {
+      // Check any source inside the same write transaction, before sampling the
+      // final clock and claimant. The source check can itself advance the clock.
+      const source = presentation?.source;
+      if (source && !this.isSelectionSnapshotLive(scope, source, sequence)) return;
       const now = this.observedNow(true);
       this.purgeExpired(now);
       const claimRow = this.db
-        .prepare("SELECT message_key, expires_at FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
-        .get(scope, sequence, now) as { message_key: string; expires_at: number } | undefined;
+        .prepare(`SELECT message_key, expires_at, suggestion_slots FROM conversation_claims
+          WHERE scope = ? AND sequence = ? AND expires_at > ? AND resolved = 0`)
+        .get(scope, sequence, now) as { message_key: string; expires_at: number; suggestion_slots: string | null } | undefined;
       if (!claimRow) return;
+      if (presentation && (claimRow.suggestion_slots !== "[]" || (source && source.expiresAt <= now))) return;
       const fence = this.db
         .prepare(
           "SELECT superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at FROM conversation_selection_fence WHERE scope = ?",
@@ -1059,8 +1100,8 @@ export class SqliteConversationJournal implements ConversationJournal {
         "INSERT OR IGNORE INTO conversation_selected_groups(scope,sequence,expires_at,ids) VALUES(?,?,?,?)",
       ).run(scope, sequence, groupExpiresAt, JSON.stringify(ids));
       this.db.prepare(
-        "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
-      ).run(scope, sequence, now);
+        "UPDATE conversation_claims SET resolved = 1, suggestion_slots = ? WHERE scope = ? AND sequence = ? AND expires_at > ?",
+      ).run(presentation ? JSON.stringify(presentation.slots) : null, scope, sequence, now);
       if (maxOlderExp > groupExpiresAt) {
         this.db
           .prepare(

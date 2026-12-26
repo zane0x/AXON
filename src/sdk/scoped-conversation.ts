@@ -12,6 +12,8 @@ import {
   detailSetHash,
   matchesSynthesisClassification,
   parseReasoningProposal,
+  presentedSlots,
+  validSuggestionSlots,
   reasoningCapabilitiesSet,
   renderSynthesisText,
   resolveScopedGoalRef,
@@ -176,6 +178,8 @@ export type ScopedConversationClaim = {
   readonly sequence: number;
   readonly selection: readonly string[];
   readonly selectedGoals?: readonly string[];
+  /** Evidence indices in confirmed display order. Never pass these directly to the provider. */
+  readonly suggestionSlots?: readonly (number | null)[];
   readonly selectionClarificationRequired?: boolean;
   readonly selectionSource?: ScopedSelectedGoalsSourceProof;
   readonly topic?: ScopedConversationTopicSnapshot;
@@ -195,6 +199,7 @@ export interface ScopedConversationJournal extends Pick<ConversationJournal, "re
       readonly trackTopic?: boolean;
       readonly requireResolvedSelection?: boolean;
       readonly allowMultiGoalSelection?: boolean;
+      readonly suggestionBindings?: boolean;
     },
   ): ScopedConversationClaim;
   /** Optional (required when `requireResolvedSelection: true`): mark a claimed turn definitively
@@ -209,7 +214,8 @@ export interface ScopedConversationJournal extends Pick<ConversationJournal, "re
   ): boolean;
   /** Required when `"selected_goals"` reasoning capability is enabled: record an ordered
    * multi-goal comparison set separately while keeping legacy `conversation_replies.ids` at `'[]'`. */
-  rememberSelectedGoals?(scope: string, sequence: number, ids: readonly string[]): void;
+  rememberSelectedGoals?(scope: string, sequence: number, ids: readonly string[],
+    presentation?: { readonly slots: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void;
   /** Required when `"selected_goals"` reasoning capability is enabled: validate that a previously
    * captured multi-goal selection source still matches the exact latest live confirmed reply under
    * the persisted monotonic clock. */
@@ -396,13 +402,25 @@ export type ScopedConversationResult =
   { status: "unauthenticated" | "invalid" | "duplicate" | "conflict" | "budget" | "denied" |
     "authorization_error" | "model_error" | "tool_error" | "stale" | "timeout" | "unavailable" | "uncertain" };
 
+const suggestionReceipt = Symbol("scoped suggestion delivery");
+/** Opaque acknowledgment valid only as the result of the send that created it. */
+export interface ScopedSuggestionReceipt {
+  readonly [suggestionReceipt]: true;
+}
+type DeliveryResult = boolean | ScopedSuggestionReceipt;
+
 export interface ScopedConversationTransport {
   ready?(binding: ConversationBinding, signal: AbortSignal): boolean | Promise<boolean>;
   /** Return true only after definitive delivery. For delayed/asynchronous egress, atomically
    * recheck membership and disclosure against the current scope using matchesScopedDisclosure,
-   * or decline. Do not retain/retry a stale or uncertain payload. */
+   * or decline. Do not retain/retry a stale or uncertain payload.
+   * When offered, return deliveredWithSuggestions(shown) to confirm both delivery and
+   * actual presentation in one decision. Use the exact suggestions from this reply in
+   * display order, with null for an unverified position. A plain true confirms delivery only. */
   send(binding: ConversationBinding, reply: ScopedConversationReply, signal: AbortSignal,
-    disclosure: ScopedDisclosure): boolean | Promise<boolean>;
+    disclosure: ScopedDisclosure,
+    deliveredWithSuggestions?: (shown: readonly (ScopedSynthesisSuggestion | null)[]) => ScopedSuggestionReceipt,
+  ): DeliveryResult | Promise<DeliveryResult>;
 }
 export interface ScopedConversationOptions {
   readonly journal: ScopedConversationJournal;
@@ -1174,6 +1192,7 @@ export class ScopedConversationHost {
   private readonly reasoningMaxReads: number;
   private readonly reasoningExposeBudget: boolean;
   private readonly reasoningSelectedGoalsEnabled: boolean;
+  private readonly suggestionBindings: boolean;
   private readonly reasoningMaxSelectedGoals: number;
   private readonly requireResolvedSelection: boolean;
   private readonly topicEnabled: boolean;
@@ -1279,6 +1298,13 @@ export class ScopedConversationHost {
     this.exposeDirect = options.exposeDirect === true;
     if (options.requireResolvedSelection !== undefined && typeof options.requireResolvedSelection !== "boolean") {
       throw new RangeError("Invalid requireResolvedSelection option");
+    }
+    if (ro?.suggestionBindings !== undefined && typeof ro.suggestionBindings !== "boolean") {
+      throw new RangeError("Invalid reasoning suggestionBindings option");
+    }
+    this.suggestionBindings = ro?.suggestionBindings === true;
+    if (this.suggestionBindings && !this.reasoningSelectedGoalsEnabled) {
+      throw new RangeError("suggestionBindings requires enabled selected_goals reasoning");
     }
     if (this.reasoningSelectedGoalsEnabled && options.requireResolvedSelection === false) {
       throw new RangeError("requireResolvedSelection cannot be false when selected_goals capability is enabled");
@@ -1441,6 +1467,7 @@ export class ScopedConversationHost {
               ...(this.topicEnabled ? { trackTopic: true } : {}),
               ...(this.requireResolvedSelection ? { requireResolvedSelection: true } : {}),
               ...(this.reasoningSelectedGoalsEnabled ? { allowMultiGoalSelection: true } : {}),
+              ...(this.suggestionBindings ? { suggestionBindings: true } : {}),
             }
           : undefined;
       const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),claimOptions);
@@ -1468,6 +1495,11 @@ export class ScopedConversationHost {
       const previous=selected.length===1 ? selected[0] : undefined;
       const rawSelectedGoals=claim.selectedGoals;
       const rawSelectionSource=claim.selectionSource;
+      const rawSlots = claim.suggestionSlots;
+      if (rawSlots !== undefined && (!Array.isArray(rawSelectedGoals) || !validSuggestionSlots(rawSlots, rawSelectedGoals.length))) {
+        throw new TurnFailure("unavailable");
+      }
+      const slots = rawSlots === undefined ? undefined : Object.freeze(rawSlots.slice());
       let previousGroup: readonly string[] | undefined;
       let capturedSelectionSource: ScopedSelectedGoalsSourceProof | undefined;
       if (this.reasoningSelectedGoalsEnabled) {
@@ -1493,7 +1525,7 @@ export class ScopedConversationHost {
             !Number.isSafeInteger(rawSelectionSource.expiresAt) ||
             rawSelectionSource.expiresAt<1 ||
             typeof rawSelectionSource.groupHash!=="string" ||
-            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,copiedSelectedGoals)
+            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,copiedSelectedGoals,slots)
           ) {
             throw new TurnFailure("unavailable");
           }
@@ -2066,6 +2098,9 @@ export class ScopedConversationHost {
               complete:current.complete,
               outcome:"found",
               items:Object.freeze(items),
+              ...(this.suggestionBindings && slots ? {
+                suggestionGoalRefs: Object.freeze(slots.map(i => i === null ? null : items[i].goalRef)),
+              } : {}),
             }));
             continue;
           }
@@ -2609,19 +2644,35 @@ export class ScopedConversationHost {
         ...(synthesisView ? {synthesis:synthesisView} : {}),
         ...(usedPreferences!==undefined ? {preferenceDependency:usedPreferences} : {}),
       });
+      const isMultiGroup = answer.code === "synthesis" && this.reasoningSelectedGoalsEnabled &&
+        synthesisView?.needsClarification === false && synthesisGoalIds.length >= 2 &&
+        synthesisGoalIds.length <= this.reasoningMaxSelectedGoals;
+      let confirmedSlots: readonly (number | null)[] | undefined;
       try {
-        if (await call("uncertain",()=>transport.send(binding,reply,abort.signal,Object.freeze(proof)))!==true) return {status:"uncertain"};
+        const view = synthesisView;
+        const disclosure = Object.freeze(proof);
+        if (this.suggestionBindings && isMultiGroup && view && view.suggestions.length > 0) {
+          // Only a returned receipt can commit slots. A factory call before or after
+          // resolving a boolean ACK has no effect, even in an earlier promise reaction.
+          const receipts = new WeakMap<ScopedSuggestionReceipt, typeof confirmedSlots>();
+          const deliveredWithSuggestions = (shown: readonly (ScopedSynthesisSuggestion | null)[]) => {
+            const receipt = Object.freeze({ [suggestionReceipt]: true as const });
+            receipts.set(receipt, presentedSlots(view, shown));
+            return receipt;
+          };
+          const result = await call("uncertain", () =>
+            transport.send(binding, reply, abort.signal, disclosure, deliveredWithSuggestions));
+          if (result !== true) {
+            if (!result || !receipts.has(result)) return {status:"uncertain"};
+            confirmedSlots = receipts.get(result);
+          }
+        } else if (await call("uncertain", () => transport.send(binding, reply, abort.signal, disclosure)) !== true) {
+          return {status:"uncertain"};
+        }
       } catch {return {status:"uncertain"};}
       if (answer.code==="facts" || answer.code==="synthesis" || answer.code==="clarify") {
         const goals=answer.code==="synthesis" ? synthesisGoalIds : [...new Set(facts.map(f=>f.goal?.id))];
         const canSelect=answer.code==="facts" || (answer.code==="synthesis" && synthesisView?.needsClarification!==true);
-        const isMultiGroup=
-          answer.code==="synthesis" &&
-          canSelect &&
-          this.reasoningSelectedGoalsEnabled &&
-          goals.length>=2 &&
-          goals.length<=this.reasoningMaxSelectedGoals &&
-          goals.every((gid): gid is string => gid!==undefined);
         // Only a confirmed, unambiguous single-goal reply selects for { selected: true }.
         // When "selected_goals" is enabled, a confirmed multi-goal synthesis (2..maxSelectedGoals,
         // needsClarification !== true) stores its ordered hashes separately in
@@ -2630,7 +2681,11 @@ export class ScopedConversationHost {
         // General explanations and plain refusals preserve the previous selection/group.
         if (isMultiGroup) {
           try {
-            this.options.journal.rememberSelectedGoals!(scope,claim.sequence,goals.map(gid=>digest([scope,gid])));
+            const hashes = synthesisGoalIds.map(gid => digest([scope, gid]));
+            if (confirmedSlots) {
+              this.options.journal.rememberSelectedGoals!(scope, claim.sequence, hashes,
+                { slots: confirmedSlots, source: usedSelectedGoalsSource });
+            } else this.options.journal.rememberSelectedGoals!(scope, claim.sequence, hashes);
           } catch {/* delivery already definitive */}
         } else {
           const confirmed=canSelect && goals.length===1 && goals[0]!==undefined

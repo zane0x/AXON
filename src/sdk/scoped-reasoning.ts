@@ -58,6 +58,8 @@ export interface ScopedReasoningOptions {
   /** Maximum ordered goals retained from a confirmed multi-goal synthesis for opt-in `"selected_goals"`
    * follow-ups (default 10, range 2..20). */
   readonly maxSelectedGoals?: number;
+  /** Opt in to confirmed display positions on selected_goals reads. Defaults to false. */
+  readonly suggestionBindings?: boolean;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
   /** Opt-in: attach immutable per-turn `ScopedModelTurn.reasoningBudget` metadata describing remaining
@@ -130,6 +132,8 @@ export type ScopedReasoningObservation =
       readonly complete: boolean;
       readonly outcome: "found";
       readonly items: readonly ScopedReasoningGoalSummary[];
+      /** Current refs in confirmed display order. A null position has no usable target. */
+      readonly suggestionGoalRefs?: readonly (string | null)[];
     }
   | {
       readonly ref: string;
@@ -491,7 +495,37 @@ export function scopedSnapshotRef(scopeKey: string, snapHash: string): string {
   return `snap_${digest(["axon.scoped-reasoning.snapshot-ref.v1", scopeKey, snapHash]).slice(0, 16)}`;
 }
 
-export function selectedGoalsGroupHash(scopeKey: string, ids: readonly string[]): string {
+export function validSuggestionSlots(value: unknown, size: number): value is readonly (number | null)[] {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_SUGGESTIONS) return false;
+  for (let i = 0; i < value.length; i++) {
+    const slot = value[i];
+    if (slot !== null && (!Number.isSafeInteger(slot) || slot < 0 || slot >= size)) return false;
+  }
+  return true;
+}
+
+/** Accept only unchanged suggestion objects from this reply, never copies, IDs or matching text. */
+export function presentedSlots(view: ScopedSynthesisView, shown: readonly (ScopedSynthesisSuggestion | null)[]) {
+  if (!Array.isArray(shown) || !shown.length || shown.length > MAX_SUGGESTIONS) return undefined;
+  const seen = new Set<ScopedSynthesisSuggestion>();
+  const slots: (number | null)[] = [];
+  for (let i = 0, n = shown.length; i < n; i++) {
+    const suggestion = shown[i];
+    if (suggestion === null) { slots.push(null); continue; }
+    if (!view.suggestions.includes(suggestion) || seen.has(suggestion)) return undefined;
+    seen.add(suggestion);
+    if (suggestion.goalRef === undefined) { slots.push(null); continue; }
+    const index = view.evidence.findIndex(e => e.goalRef === suggestion.goalRef);
+    if (index < 0) return undefined;
+    slots.push(index);
+  }
+  return Object.freeze(slots);
+}
+
+export function selectedGoalsGroupHash(scopeKey: string, ids: readonly string[], slots?: readonly (number | null)[]): string {
+  if (slots !== undefined) {
+    return digest(["axon.scoped-conversation.selected-goals-presented.v1", scopeKey, ...ids, JSON.stringify(slots)]);
+  }
   return digest(["axon.scoped-conversation.selected-goals-group.v1", scopeKey, ...ids]);
 }
 

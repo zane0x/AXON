@@ -493,6 +493,69 @@ reasoning: {
     `synthesis` clears it (matching `clarify`/`facts` semantics), and
     uncertain deliveries never promote selection.
 
+### Remembering which goals the displayed suggestions concerned
+
+The order of a comparison's evidence and the order of recommendations on
+screen can differ. Set `reasoning.suggestionBindings: true` alongside enabled
+`"selected_goals"` to keep the second order. The option defaults to off and
+the constructor rejects enabling it without that capability.
+
+```ts
+reasoning: {
+  enabled: true,
+  capabilities: ["list_goals", "selected_goals"],
+  suggestionBindings: true,
+}
+```
+
+For a qualifying multi-goal synthesis with suggestions, `send` receives an
+optional fifth argument, `deliveredWithSuggestions`. Return its result only
+after definitive delivery. The following transport assumes that the channel
+atomically checks membership and disclosure at egress and returns the exact
+suggestion objects it actually presented with their targets, in display order.
+
+```ts
+const transport: ScopedConversationTransport = {
+  async send(binding, reply, signal, proof, deliveredWithSuggestions) {
+    const result = await channel.verifyAndDeliver(binding, reply, signal, proof)
+    if (!result.delivered) return false
+    if (!deliveredWithSuggestions || !result.confirmedDisplay) return true
+    return deliveredWithSuggestions(result.confirmedDisplay)
+  },
+}
+```
+
+- Use original objects from this `reply.synthesis.suggestions` only. If the
+  channel hides the first suggestion and renumbers the second as first, pass
+  `[suggestions[1]]`. For a gap, an edited suggestion or an unverified target,
+  preserve the position with `null`. A general suggestion has a null target.
+  Different suggestions can share a target. Copies, repeated objects, empty
+  reports and reports over five positions yield evidence-only delivery.
+- The factory snapshots the mapping in an immutable receipt for this send.
+  Calling it without returning that receipt has no effect, even in a promise
+  continuation. A plain `true` confirms delivery with no association. A
+  foreign or copied receipt, `false`, a timeout or an exception leaves delivery
+  uncertain. Never infer the display from the proposal, default text or facts.
+- The provider may answer directly, clarify, or request the ordinary
+  `{ kind: "read", capability: "selected_goals" }`. Only a successful, freshly
+  authorized read can include `suggestionGoalRefs`. For evidence A, B and
+  displayed suggestions concerning B, no specific goal, then B again,
+  `items` stays in A, B order and the refs are
+  `[items[1].goalRef, null, items[1].goalRef]`. A missing field, missing
+  position or null has no target. Clarify instead of falling back to an
+  evidence position or older suggestion. Normal read budgets, evidence checks,
+  preference checks and action restrictions still apply.
+
+`SqliteConversationJournal` stores only bounded evidence indices and nulls
+with the original claim. No suggestion text, raw goal ID or historical fact
+is required. The existing selection source hash commits to these positions
+when present. The actor, destination, expiry and live selection checks remain
+mandatory, including `readLiveSelectionState` at actual egress. A newer claim
+blocks a late presentation receipt. Custom journals supporting the option
+must atomically capture and validate the same ordered indices, fence late
+writes and commit them with the selected group. An evidence-only journal
+can omit the association.
+
 ### Opt-in clarification after unresolved turns (`requireResolvedSelection`)
 
 Set `requireResolvedSelection: true` on `ScopedConversationOptions` when a host
