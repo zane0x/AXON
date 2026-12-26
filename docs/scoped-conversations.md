@@ -298,21 +298,37 @@ reasoning: {
       `isSelectionSnapshotLive`, and rejects explicit
       `requireResolvedSelection: false` with `RangeError`. Legacy behavior when
       `"selected_goals"` is omitted remains unchanged.
-    - Confirmed multi-goal syntheses (`2..maxSelectedGoals`) and fenced turns
-      maintain mixed-TTL superseding entries in `conversation_selection_fence`,
-      and `latestSelectionEntry` always honors any live superseding fence on a
-      shared journal so opting out or letting a shorter-TTL replacement/clarify
-      expire never resurrects an older single-goal or multi-goal selection.
-    - On claim, the host binds any retained group to its exact
-      `selectionSource` (`{ sequence, expiresAt, groupHash }`, where
-      `groupHash` is a scope-bound domain-separated digest of the exact ordered
-      goal hashes). It revalidates liveness against the persisted monotonic
-      journal clock via `isSelectionSnapshotLive` before provider exposure,
-      before and after `selected_goals` reads (zero `readScope` calls if
-      expired), before `goal_detail` reads, before every observation-bearing
-      `propose` callback, and again at egress readiness. Observed expiry
-      persists the clock high-water and purges expired rows so wall-clock
-      rollbacks cannot resurrect a group.
+    - Mixed-TTL superseding entries stay active across both candidate and
+      older binaries (`alpha.45`–`alpha.53`):
+      - Two additive SQLite triggers
+        (`conversation_selected_groups_supersede_on_reply` on
+        `AFTER INSERT ON conversation_replies`, and
+        `conversation_selected_groups_fence_on_unresolved_delete` on
+        `AFTER DELETE ON conversation_claims WHEN OLD.resolved = 0`) execute
+        atomically inside SQLite even when an older binary writes replies or
+        runs duplicate-triggered garbage collection without any candidate
+        process observing the transition.
+      - When `rememberSelectedGoals` supersedes an older live reply or pending
+        claim with a shorter claim TTL, the usable group row in
+        `conversation_selected_groups` keeps its unextended `claim.expires_at`
+        while only the legacy `'[]'` tombstone in `conversation_replies`
+        (using a distinct synthetic `reply_key` when extended to prevent
+        replay-key collisions) lives up to that older live reply's expiry so
+        older default binaries never resurrect superseded single selections.
+    - On claim, the host defensively copies and freezes `claim.selection` and
+      `claim.selectedGoals` before validation so mutable custom journal
+      wrappers cannot alias or reorder validated group hashes, and binds any
+      retained group to its exact `selectionSource`
+      (`{ sequence, expiresAt, groupHash }`, where `groupHash` is a
+      scope-bound domain-separated digest of the exact ordered goal hashes and
+      `expiresAt` is the unextended group expiry). It revalidates liveness
+      against the persisted monotonic journal clock via
+      `isSelectionSnapshotLive` before provider exposure, before and after
+      `selected_goals` reads (zero `readScope` calls if expired), before
+      `goal_detail` reads, before every observation-bearing `propose` callback,
+      and again at egress readiness. Observed expiry persists the clock
+      high-water and purges expired rows so wall-clock rollbacks cannot
+      resurrect a group.
     - Overlapping turns follow strict ingress claim order without silent
       substitution: a pending earlier claim suppresses later turns at claim
       time even if it ACKs late; a delayed ACK for an older sequence never
@@ -323,7 +339,11 @@ reasoning: {
     - When a synthesis used `"selected_goals"`, `ScopedDisclosure`
       (`kind: "snapshot_synthesis"`) carries `selectedGoalsSource` and
       `ScopedSynthesisView` carries matching `selectedGoalsDependency`, which
-      is committed inside `synthesisHash`. Trusted egress adapters must call
+      is committed under the distinct `axon.scoped-conversation.synthesis.v2.selected-goals`
+      `synthesisHash` domain so older validators fail closed. Ordinary
+      syntheses without `selectedGoalsDependency` preserve the exact
+      `axon.scoped-conversation.synthesis.v1` hash domain for reciprocal
+      compatibility with `alpha.53`. Trusted egress adapters must call
       `journal.readLiveSelectionState(binding)` and pass
       `selectionCheck: { nowMs, currentSelection }` inside the 8th argument
       (`synthesisCheck`) of `matchesScopedDisclosure`. Missing, expired

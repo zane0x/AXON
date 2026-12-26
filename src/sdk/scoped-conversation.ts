@@ -1104,9 +1104,11 @@ export class ScopedConversationHost {
           : undefined;
       const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),claimOptions);
       if (claim.status!=="claimed") return {status:claim.status};
-      const selected=claim.selection;
+      if (!Array.isArray(claim.selection)) {
+        throw new TurnFailure("unavailable");
+      }
+      const selected=Object.freeze([...claim.selection]);
       if (
-        !Array.isArray(selected) ||
         !selected.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
         new Set(selected).size !== selected.length
       ) {
@@ -1129,12 +1131,15 @@ export class ScopedConversationHost {
       let capturedSelectionSource: ScopedSelectedGoalsSourceProof | undefined;
       if (this.reasoningSelectedGoalsEnabled) {
         if (rawSelectedGoals!==undefined) {
+          if (!Array.isArray(rawSelectedGoals)) {
+            throw new TurnFailure("unavailable");
+          }
+          const copiedSelectedGoals=Object.freeze([...rawSelectedGoals]);
           if (
-            !Array.isArray(rawSelectedGoals) ||
-            rawSelectedGoals.length<2 ||
-            rawSelectedGoals.length>conversationMaxGoals ||
-            !rawSelectedGoals.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
-            new Set(rawSelectedGoals).size!==rawSelectedGoals.length ||
+            copiedSelectedGoals.length<2 ||
+            copiedSelectedGoals.length>conversationMaxGoals ||
+            !copiedSelectedGoals.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
+            new Set(copiedSelectedGoals).size!==copiedSelectedGoals.length ||
             selected.length!==0 ||
             selectionClarificationRequired ||
             !isPlainObject(rawSelectionSource) ||
@@ -1147,12 +1152,12 @@ export class ScopedConversationHost {
             !Number.isSafeInteger(rawSelectionSource.expiresAt) ||
             rawSelectionSource.expiresAt<1 ||
             typeof rawSelectionSource.groupHash!=="string" ||
-            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,rawSelectedGoals)
+            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,copiedSelectedGoals)
           ) {
             throw new TurnFailure("unavailable");
           }
-          if (rawSelectedGoals.length<=this.reasoningMaxSelectedGoals) {
-            previousGroup=rawSelectedGoals;
+          if (copiedSelectedGoals.length<=this.reasoningMaxSelectedGoals) {
+            previousGroup=copiedSelectedGoals;
             capturedSelectionSource=Object.freeze({
               sequence:rawSelectionSource.sequence,
               expiresAt:rawSelectionSource.expiresAt,

@@ -1049,8 +1049,9 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
 }
 
 export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView): string {
+  const hasSelectedGoals = view.selectedGoalsDependency !== undefined;
   return digest([
-    "axon.scoped-conversation.synthesis.v1",
+    hasSelectedGoals ? "axon.scoped-conversation.synthesis.v2.selected-goals" : "axon.scoped-conversation.synthesis.v1",
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
@@ -1074,14 +1075,16 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
           view.topicDependency.expiresAt,
         ])
       : "no_topic",
-    view.selectedGoalsDependency
-      ? JSON.stringify([
-          "selected_goals",
-          view.selectedGoalsDependency.sequence,
-          view.selectedGoalsDependency.expiresAt,
-          view.selectedGoalsDependency.groupHash,
-        ])
-      : "no_selected_goals",
+    ...(hasSelectedGoals
+      ? [
+          JSON.stringify([
+            "selected_goals",
+            view.selectedGoalsDependency!.sequence,
+            view.selectedGoalsDependency!.expiresAt,
+            view.selectedGoalsDependency!.groupHash,
+          ]),
+        ]
+      : []),
     String(view.complete),
     String(view.scopeComplete),
     view.coverage,

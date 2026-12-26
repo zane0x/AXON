@@ -6,6 +6,7 @@ import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversation
   type ScopedDisclosure, type ScopedDirectView, type ScopedGoalDetail, type ScopedReasoningBudget,
   type ScopedReasoningObservation, type ScopedModelTurn,
   type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
+import { conversationDigest, conversationScopeKey } from "../src/sdk/conversation-reference.js";
 import { createTempDbPath } from "./helpers.js";
 const binding={actorId:"actor:a",conversationId:"room:a"};
 const alpha: ConversationGoal={id:"a",title:"Compile",phase:"running",blocker:"none"};
@@ -8041,6 +8042,420 @@ describe("optional scoped conversation runtime",()=>{
         expect((await candAfter.handle({ binding: b, messageId: "rt-3", text: "follow" }, { send: () => true })).status).toBe("delivered");
         expect(seenTurn).toMatchObject({ hasSelection: false, hasSelectedGoals: true, selectedGoalCount: 2 });
         expect(seenTitles).toEqual(["Pine", "Cedar"]);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+  });
+
+  it("handles all 6 actual old-writer/old-GC scenarios, reverse-direction default tombstone, reciprocal v1/v2 proofs, and mutable claim wrappers (#162)", async () => {
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const pine: ConversationGoal = { id: "pine", title: "Pine", phase: "running", blocker: "none" };
+    const cedar: ConversationGoal = { id: "cedar", title: "Cedar", phase: "waiting_input", blocker: "input" };
+    const elm: ConversationGoal = { id: "elm", title: "Elm", phase: "running", blocker: "none" };
+    const scope = visible(pine, cedar, elm);
+
+    const makeCandidateHost = (j: SqliteConversationJournal) =>
+      new ScopedConversationHost({
+        journal: j,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (turn.text === "seed-pc") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+            return {
+              kind: "synthesize",
+              evidence: ["Pine", "Cedar"].map((t) => ({ goalRef: l.items.find((i) => i.title === t)!.goalRef, observationRefs: [l.ref] })),
+            };
+          }
+          if (turn.text === "seed-elm") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+            return { kind: "synthesize", evidence: [{ goalRef: l.items.find((i) => i.title === "Elm")!.goalRef, observationRefs: [l.ref] }] };
+          }
+          if (turn.text === "follow") {
+            if (obs.length === 0) return { kind: "read", capability: "selected_goals" };
+            const sg = obs[0];
+            if (sg.capability === "selected_goals" && sg.outcome === "found") {
+              return { kind: "synthesize", evidence: sg.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [sg.ref] })) };
+            }
+            return { kind: "clarify" };
+          }
+          return { kind: "clarify" };
+        },
+      });
+
+    // Helper executing exact verbatim legacy SQL (no candidate journal wrapper in the middle)
+    const runOldWriterClaim = (db: Database.Database, scopeKey: string, key: string, fp: string, nowMs: number, ttlMs: number, version: "alpha45" | "alpha48" | "alpha53") => {
+      return db.transaction(() => {
+        db.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(nowMs);
+        db.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(nowMs);
+        const existing = db.prepare("SELECT fingerprint FROM conversation_claims WHERE message_key = ?").get(key) as { fingerprint: string } | undefined;
+        if (existing) return { status: existing.fingerprint === fp ? "duplicate" : "conflict" as const };
+        const info = version === "alpha45"
+          ? db.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at) VALUES(?,?,?,?)").run(scopeKey, key, fp, nowMs + ttlMs)
+          : db.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved) VALUES(?,?,?,?,?,0,0)").run(scopeKey, key, fp, nowMs + ttlMs, nowMs);
+        return { status: "claimed" as const, sequence: Number(info.lastInsertRowid) };
+      }).immediate();
+    };
+    const runOldWriterRemember = (db: Database.Database, scopeKey: string, seq: number, ids: string[], nowMs: number, version: "alpha45" | "alpha48" | "alpha53") => {
+      db.prepare(`
+        INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
+          SELECT message_key,scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
+      `).run(JSON.stringify(ids), scopeKey, seq, nowMs);
+      if (version === "alpha53") {
+        db.prepare("UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?").run(scopeKey, seq, nowMs);
+      }
+    };
+
+    // 1. All 6 actual old-writer / old-GC scenarios ({alpha45, alpha48, alpha53} x {confirmed_clarify, uncertain_clarify})
+    for (const version of ["alpha45", "alpha48", "alpha53"] as const) {
+      for (const outcome of ["confirmed_clarify", "uncertain_clarify"] as const) {
+        const tmp = createTempDbPath();
+        let nowMs = 7_000_000;
+        let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+        try {
+          const b = { actorId: "a:162-oldgc", conversationId: `r:${version}-${outcome}` };
+          const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+          const seedKey = conversationDigest(["axon.scoped-conversation.reply.v1", scopeKey, "seed-pc"]);
+          const seedFp = conversationDigest(["seed-pc"]);
+          expect((await makeCandidateHost(journal).handle({ binding: b, messageId: "seed-pc", text: "seed-pc" }, { send: () => true })).status).toBe("delivered");
+          journal.close();
+
+          // Open raw DB directly (simulating actual old binary alpha.45 / .48 / .53)
+          const oldDb = new Sqlite(tmp.dbPath);
+          try {
+            nowMs += 1_000;
+            const c = runOldWriterClaim(oldDb, scopeKey, "b".repeat(64), "f".repeat(64), nowMs, 60_000, version);
+            expect(c.status).toBe("claimed");
+            if (c.status === "claimed" && outcome === "confirmed_clarify") {
+              runOldWriterRemember(oldDb, scopeKey, c.sequence, [], nowMs, version);
+            }
+            // Advance 61s and repeat the exact still-live seed ID/text via old binary -> triggers old GC (duplicate, no new claim!)
+            nowMs += 61_000;
+            const dup = runOldWriterClaim(oldDb, scopeKey, seedKey, seedFp, nowMs, 60_000, version);
+            expect(dup.status).toBe("duplicate");
+            expect((oldDb.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check).toBe("ok");
+          } finally {
+            oldDb.close();
+          }
+
+          // Reopen candidate -> MUST NOT resurrect Pine/Cedar in ANY of the 6 cases!
+          journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+          expect(journal.readLiveSelectionState(b).retained).toBeNull();
+          let seenTurn: ScopedModelTurn | undefined;
+          let seenObs: readonly ScopedReasoningObservation[] = [];
+          const candCheck = new ScopedConversationHost({
+            journal,
+            allowedTools: [],
+            reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (!seenTurn) seenTurn = turn;
+              seenObs = turn.observations ?? [];
+              return seenObs.length === 0 ? { kind: "read", capability: "selected_goals" } : { kind: "clarify" };
+            },
+          });
+          expect((await candCheck.handle({ binding: b, messageId: "after-gc", text: "follow" }, { send: () => true })).status).toBe("delivered");
+          expect(seenTurn?.hasSelectedGoals).toBe(false);
+          expect(seenObs[0]).toMatchObject({ capability: "selected_goals", outcome: "not_found" });
+          if (outcome === "uncertain_clarify") {
+            expect(seenTurn?.selectionClarificationRequired).toBe(true);
+          }
+        } finally {
+          journal.close();
+          tmp.cleanup();
+        }
+      }
+    }
+
+    // 1b. alpha.53 clean direct (resolved = 1) expiring under old GC still preserves Pine/Cedar,
+    // and opening an alpha.45-created DB (no `resolved` column) migrates triggers cleanly.
+    {
+      const tmp = createTempDbPath();
+      const raw45 = new Sqlite(tmp.dbPath);
+      raw45.exec(`
+        CREATE TABLE conversation_claims (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+          message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE conversation_replies (
+          reply_key TEXT PRIMARY KEY, scope TEXT NOT NULL, sequence INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL, ids TEXT NOT NULL
+        );
+      `);
+      raw45.close();
+
+      let nowMs = 7_500_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "a:162-dir53", conversationId: "r:162-dir53" };
+        const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+        const seedKey = conversationDigest(["axon.scoped-conversation.reply.v1", scopeKey, "seed-pc"]);
+        const seedFp = conversationDigest(["seed-pc"]);
+        expect((await makeCandidateHost(journal).handle({ binding: b, messageId: "seed-pc", text: "seed-pc" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+
+        const old53 = new Sqlite(tmp.dbPath);
+        try {
+          nowMs += 1_000;
+          const c = runOldWriterClaim(old53, scopeKey, "d".repeat(64), "e".repeat(64), nowMs, 60_000, "alpha53");
+          expect(c.status).toBe("claimed");
+          if (c.status === "claimed") {
+            old53.prepare("UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?").run(scopeKey, c.sequence, nowMs);
+          }
+          nowMs += 61_000;
+          expect(runOldWriterClaim(old53, scopeKey, seedKey, seedFp, nowMs, 60_000, "alpha53").status).toBe("duplicate");
+        } finally {
+          old53.close();
+        }
+
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+        expect(journal.readLiveSelectionState(b).retained).not.toBeNull();
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 2. Reverse direction: actual old default binary long-TTL single Elm -> candidate short-TTL Pine/Cedar -> +61s
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 8_000_000;
+      const b = { actorId: "a:162-rev", conversationId: "r:162-rev" };
+      const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+      const initDb = new Sqlite(tmp.dbPath);
+      initDb.exec(`
+        CREATE TABLE conversation_claims (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+          message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE conversation_replies (
+          reply_key TEXT PRIMARY KEY, scope TEXT NOT NULL, sequence INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL, ids TEXT NOT NULL
+        );
+      `);
+      const elmClaim = runOldWriterClaim(initDb, scopeKey, "1".repeat(64), "2".repeat(64), nowMs, 180_000, "alpha45");
+      expect(elmClaim.status).toBe("claimed");
+      if (elmClaim.status === "claimed") {
+        runOldWriterRemember(initDb, scopeKey, elmClaim.sequence, [conversationDigest([scopeKey, "elm"])], nowMs, "alpha45");
+      }
+      initDb.close();
+
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 60_000, now: () => nowMs });
+      try {
+        nowMs += 1_000;
+        expect((await makeCandidateHost(journal).handle({ binding: b, messageId: "short-pc", text: "seed-pc" }, { send: () => true })).status).toBe("delivered");
+        const liveGroup = journal.readLiveSelectionState(b);
+        // Usable group TTL MUST stay 60s (NOT extended to Elm's 180s expiry)
+        expect(liveGroup.retained?.expiresAt).toBe(nowMs + 60_000);
+        journal.close();
+
+        // Advance +61s: old DEFAULT binary (ignoring conversation_selection_fence) MUST NOT resurrect Elm
+        nowMs += 61_000;
+        const oldCheck = new Sqlite(tmp.dbPath);
+        try {
+          oldCheck.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(nowMs);
+          oldCheck.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(nowMs);
+          const latestLegacy = oldCheck.prepare(
+            "SELECT sequence, ids FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1",
+          ).get(scopeKey, 999, nowMs) as { sequence: number; ids: string } | undefined;
+          expect(latestLegacy?.ids).toBe("[]");
+        } finally {
+          oldCheck.close();
+        }
+
+        // Reusing expired seq=2 messageId at t=70s has zero reply_key collision, and candidate sees retained === null
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 60_000, now: () => nowMs });
+        expect(journal.readLiveSelectionState(b).retained).toBeNull();
+        expect((await makeCandidateHost(journal).handle({ binding: b, messageId: "short-pc", text: "seed-pc" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+
+        // After all rows expire (> 180s), old-binary GC cleans everything down to 0 rows
+        nowMs += 180_000;
+        const gcDb = new Sqlite(tmp.dbPath);
+        try {
+          gcDb.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(nowMs);
+          gcDb.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(nowMs);
+          gcDb.prepare("DELETE FROM conversation_selected_groups WHERE expires_at <= ?").run(nowMs);
+          expect((gcDb.prepare("SELECT count(*) as n FROM conversation_replies").get() as { n: number }).n).toBe(0);
+          expect((gcDb.prepare("SELECT count(*) as n FROM conversation_selected_groups").get() as { n: number }).n).toBe(0);
+        } finally {
+          gcDb.close();
+        }
+      } finally {
+        tmp.cleanup();
+      }
+    }
+
+    // 3. Reciprocal mixed-version synthesis proof check (alpha.53 v1 hash <-> candidate v1 / v2.selected-goals)
+    {
+      const alpha53SynthesisHash = (bindingHash: string, view: NonNullable<ScopedConversationReply["synthesis"]>): string =>
+        conversationDigest([
+          "axon.scoped-conversation.synthesis.v1",
+          bindingHash,
+          view.snapshotHash,
+          view.detailHash ?? "",
+          view.factCoverage
+            ? JSON.stringify([
+                "fact_coverage",
+                view.factCoverage.keys,
+                view.factCoverage.inspectedGoals,
+                view.factCoverage.completeGoals,
+                view.factCoverage.totalVisible,
+                view.factCoverage.complete,
+                view.factCoverage.goals.map((g) => [g.goalRef, g.outcome, g.outcome === "missing_keys" ? g.missingKeys : null]),
+              ])
+            : "no_fact_coverage",
+          view.topicDependency
+            ? JSON.stringify([
+                "topic",
+                view.topicDependency.policyGeneration,
+                view.topicDependency.topic,
+                view.topicDependency.sequence,
+                view.topicDependency.expiresAt,
+              ])
+            : "no_topic",
+          String(view.complete),
+          String(view.scopeComplete),
+          view.coverage,
+          String(view.needsClarification),
+          view.suggestionsNotice ?? "",
+          ...view.evidence.map((e) =>
+            JSON.stringify([
+              e.goalRef,
+              e.title,
+              e.phase ?? null,
+              e.blocker ?? null,
+              e.observationRefs,
+              e.classification ?? null,
+              e.detailComplete ?? null,
+              e.detailFacts ? e.detailFacts.map((f) => [f.key, f.value]) : null,
+            ]),
+          ),
+          ...view.suggestions.map((s) => JSON.stringify([s.goalRef ?? null, s.text])),
+        ]);
+
+      const tmp = createTempDbPath();
+      const journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000 });
+      try {
+        const b = { actorId: "a:162-v1v2", conversationId: "r:162-v1v2" };
+        const host = makeCandidateHost(journal);
+        let ordReply!: ScopedConversationReply;
+        let ordProof!: Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+        expect(
+          (await host.handle({ binding: b, messageId: "v1-1", text: "seed-pc" }, {
+            send: (_a, r, _s, p) => {
+              ordReply = r;
+              ordProof = p as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+              return true;
+            },
+          })).status,
+        ).toBe("delivered");
+        // Ordinary synthesis matches alpha.53 v1 hash byte-for-byte and validates reciprocally
+        expect(alpha53SynthesisHash(ordProof.bindingHash, ordReply.synthesis!)).toBe(ordProof.synthesisHash);
+        expect(matchesScopedDisclosure(ordProof, b, true, scope, undefined, undefined, undefined, { synthesis: ordReply.synthesis! })).toBe(true);
+        const oldBuiltProof: ScopedDisclosure = {
+          kind: "snapshot_synthesis",
+          bindingHash: ordProof.bindingHash,
+          snapshotHash: ordProof.snapshotHash,
+          synthesisHash: alpha53SynthesisHash(ordProof.bindingHash, ordReply.synthesis!),
+        };
+        expect(matchesScopedDisclosure(oldBuiltProof, b, true, scope, undefined, undefined, undefined, { synthesis: ordReply.synthesis! })).toBe(true);
+
+        // selected_goals synthesis uses v2.selected-goals domain -> alpha.53 validator fails closed (even if dependency stripped!)
+        let grpReply!: ScopedConversationReply;
+        let grpProof!: Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+        expect(
+          (await host.handle({ binding: b, messageId: "v2-1", text: "follow" }, {
+            send: (_a, r, _s, p) => {
+              grpReply = r;
+              grpProof = p as Extract<ScopedDisclosure, { kind: "snapshot_synthesis" }>;
+              return true;
+            },
+          })).status,
+        ).toBe("delivered");
+        expect(grpProof.selectedGoalsSource).toBeDefined();
+        expect(alpha53SynthesisHash(grpProof.bindingHash, grpReply.synthesis!)).not.toBe(grpProof.synthesisHash);
+        const { selectedGoalsDependency: _dropDep, ...strippedSyn } = grpReply.synthesis!;
+        expect(alpha53SynthesisHash(grpProof.bindingHash, strippedSyn)).not.toBe(grpProof.synthesisHash);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 4. Mutable custom journal claim wrapper reversing claim.selectedGoals after validation
+    {
+      const tmp = createTempDbPath();
+      const journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000 });
+      try {
+        const b = { actorId: "a:162-mut", conversationId: "r:162-mut" };
+        let mutableGroupRef: string[] | undefined;
+        const mutatingJournal: ScopedConversationJournal = {
+          claimWithSelection(s, k, f, o) {
+            const c = journal.claimWithSelection(s, k, f, o);
+            if (c.status !== "claimed" || !c.selectedGoals) return c;
+            mutableGroupRef = [...c.selectedGoals];
+            return {
+              ...c,
+              selectedGoals: mutableGroupRef,
+            };
+          },
+          remember: (s, seq, ids) => journal.remember(s, seq, ids),
+          rememberSelectedGoals: (s, seq, ids) => journal.rememberSelectedGoals(s, seq, ids),
+          resolveClaim: (s, seq) => journal.resolveClaim(s, seq),
+          isSelectionSnapshotLive: (s, cap, before) => journal.isSelectionSnapshotLive(s, cap, before),
+        };
+        let resolvedTitles: string[] = [];
+        const mutHost = new ScopedConversationHost({
+          journal: mutatingJournal,
+          allowedTools: [],
+          reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (turn.text === "seed-pc") {
+              if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+              const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+              return {
+                kind: "synthesize",
+                evidence: ["Pine", "Cedar"].map((t) => ({ goalRef: l.items.find((i) => i.title === t)!.goalRef, observationRefs: [l.ref] })),
+              };
+            }
+            if (obs.length === 0) {
+              // Attempt to reverse the adapter-owned array between validation and selected_goals read
+              mutableGroupRef?.reverse();
+              return { kind: "read", capability: "selected_goals" };
+            }
+            const sg = obs[0];
+            if (sg.capability === "selected_goals" && sg.outcome === "found") {
+              resolvedTitles = sg.items.map((i) => i.title);
+              return { kind: "synthesize", evidence: sg.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [sg.ref] })) };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        expect((await mutHost.handle({ binding: b, messageId: "mu1", text: "seed-pc" }, { send: () => true })).status).toBe("delivered");
+        expect(
+          (await mutHost.handle({ binding: b, messageId: "mu2", text: "follow" }, {
+            send: (actual, r, _s, p) => {
+              const live = journal.readLiveSelectionState(actual);
+              return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+                synthesis: r.synthesis!,
+                selectionCheck: { nowMs: live.nowMs, currentSelection: live.retained },
+              });
+            },
+          })).status,
+        ).toBe("delivered");
+        expect(resolvedTitles).toEqual(["Pine", "Cedar"]);
       } finally {
         journal.close();
         tmp.cleanup();

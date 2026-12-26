@@ -118,6 +118,25 @@ export class SqliteConversationJournal implements ConversationJournal {
       if (!topicNames.has("topic_turn")) {
         this.db.exec("ALTER TABLE conversation_topic_state ADD COLUMN topic_turn INTEGER NOT NULL DEFAULT 0");
       }
+      // Install additive supersession/scrub triggers AFTER migrations so older DBs without
+      // `conversation_claims.resolved` migrate cleanly first. These run inside SQLite even
+      // when an older released binary (alpha.45-alpha.53) writes replies or purges claims.
+      this.db.exec(`
+        CREATE TRIGGER IF NOT EXISTS conversation_selected_groups_supersede_on_reply
+        AFTER INSERT ON conversation_replies
+        BEGIN
+          DELETE FROM conversation_selected_groups
+          WHERE scope = NEW.scope AND sequence < NEW.sequence;
+        END;
+        CREATE TRIGGER IF NOT EXISTS conversation_selected_groups_fence_on_unresolved_delete
+        AFTER DELETE ON conversation_claims
+        WHEN OLD.resolved = 0
+        BEGIN
+          UPDATE conversation_selected_groups
+          SET ids = '[]'
+          WHERE scope = OLD.scope AND sequence < OLD.sequence;
+        END;
+      `);
     } catch (error) { this.db.close(); throw error; }
   }
 
@@ -169,6 +188,7 @@ export class SqliteConversationJournal implements ConversationJournal {
                     WHERE g.scope = c.scope
                       AND g.sequence < c.sequence
                       AND g.expires_at > @now
+                      AND g.ids != '[]'
                       AND g.sequence >= COALESCE(
                         (SELECT f.superseded_before_sequence
                          FROM conversation_selection_fence f
@@ -335,22 +355,29 @@ export class SqliteConversationJournal implements ConversationJournal {
       }
       const latest = this.latestSelectionEntry(scope, claim.sequence, now);
       let groupIds: readonly string[] | undefined;
+      let groupExpiresAt: number | undefined;
+      let groupFencedUnresolved = false;
       if (latest && latest.ids.length === 0) {
         const groupRow = this.db
           .prepare(
             "SELECT ids, expires_at FROM conversation_selected_groups WHERE scope = ? AND sequence = ? AND expires_at > ?",
           )
           .get(scope, latest.sequence, now) as { ids: string; expires_at: number } | undefined;
-        if (groupRow && groupRow.expires_at === latest.expiresAt) {
-          const parsed = JSON.parse(groupRow.ids) as unknown;
-          if (
-            Array.isArray(parsed) &&
-            parsed.length >= 2 &&
-            parsed.length <= conversationMaxGoals &&
-            parsed.every(token) &&
-            new Set(parsed).size === parsed.length
-          ) {
-            groupIds = parsed;
+        if (groupRow && groupRow.expires_at <= latest.expiresAt) {
+          if (groupRow.ids === "[]") {
+            groupFencedUnresolved = true;
+          } else {
+            const parsed = JSON.parse(groupRow.ids) as unknown;
+            if (
+              Array.isArray(parsed) &&
+              parsed.length >= 2 &&
+              parsed.length <= conversationMaxGoals &&
+              parsed.every(token) &&
+              new Set(parsed).size === parsed.length
+            ) {
+              groupIds = parsed;
+              groupExpiresAt = groupRow.expires_at;
+            }
           }
         }
       }
@@ -369,7 +396,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           .get(scope, latest.sequence, now) as { max_exp: number | null } | undefined;
         const maxOlderGroup = this.db
           .prepare(
-            "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ?",
+            "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
           )
           .get(scope, latest.sequence, now) as { max_exp: number | null } | undefined;
         const maxOlderPending = this.db
@@ -394,6 +421,11 @@ export class SqliteConversationJournal implements ConversationJournal {
             )
             .run({ scope, seq: latest.sequence, exp: maxOlderExp, now });
         }
+      }
+      if (enforceFence && allowMulti && groupFencedUnresolved) {
+        selection = Object.freeze([]);
+        selectedGoals = undefined;
+        selectionClarificationRequired = true;
       }
       if (enforceFence && latest && (selection.length > 0 || selectedGoals !== undefined)) {
         const unresolved = this.db
@@ -424,12 +456,12 @@ export class SqliteConversationJournal implements ConversationJournal {
       }
       const clarificationField = selectionClarificationRequired ? { selectionClarificationRequired: true } : {};
       const selectionSourceField =
-        allowMulti && latest && selectedGoals !== undefined && !selectionClarificationRequired
+        allowMulti && latest && selectedGoals !== undefined && groupExpiresAt !== undefined && !selectionClarificationRequired
           ? {
               selectedGoals,
               selectionSource: Object.freeze({
                 sequence: latest.sequence,
-                expiresAt: latest.expiresAt,
+                expiresAt: groupExpiresAt,
                 groupHash: selectedGoalsGroupHash(scope, selectedGoals),
               }),
             }
@@ -653,7 +685,7 @@ export class SqliteConversationJournal implements ConversationJournal {
       if (
         !latest ||
         latest.sequence !== captured.sequence ||
-        latest.expires_at !== captured.expiresAt ||
+        latest.expires_at < captured.expiresAt ||
         latest.ids !== "[]"
       ) {
         return false;
@@ -663,7 +695,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           "SELECT ids, expires_at FROM conversation_selected_groups WHERE scope = ? AND sequence = ? AND expires_at > ?",
         )
         .get(scope, captured.sequence, now) as { ids: string; expires_at: number } | undefined;
-      if (!groupRow || groupRow.expires_at !== captured.expiresAt) return false;
+      if (!groupRow || groupRow.expires_at !== captured.expiresAt || groupRow.expires_at <= now) return false;
       const parsed = JSON.parse(groupRow.ids) as unknown;
       if (
         !Array.isArray(parsed) ||
@@ -719,7 +751,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           "SELECT ids, expires_at FROM conversation_selected_groups WHERE scope = ? AND sequence = ? AND expires_at > ?",
         )
         .get(scope, row.sequence, now) as { ids: string; expires_at: number } | undefined;
-      if (!groupRow || groupRow.expires_at !== row.expires_at) {
+      if (!groupRow || groupRow.expires_at > row.expires_at || groupRow.expires_at <= now) {
         return Object.freeze({ nowMs: now, retained: null });
       }
       const parsed = JSON.parse(groupRow.ids) as unknown;
@@ -736,7 +768,7 @@ export class SqliteConversationJournal implements ConversationJournal {
         nowMs: now,
         retained: Object.freeze({
           sequence: row.sequence,
-          expiresAt: row.expires_at,
+          expiresAt: groupRow.expires_at,
           groupHash: selectedGoalsGroupHash(scope, parsed),
         }),
       });
@@ -807,7 +839,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           .get(scope, sequence, now) as { max_exp: number | null } | undefined;
         const maxOlderGroup = this.db
           .prepare(
-            "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ?",
+            "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
           )
           .get(scope, sequence, now) as { max_exp: number | null } | undefined;
         const maxOlderPending = this.db
@@ -860,20 +892,9 @@ export class SqliteConversationJournal implements ConversationJournal {
       const now = this.observedNow(true);
       this.purgeExpired(now);
       const claimRow = this.db
-        .prepare("SELECT expires_at FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
-        .get(scope, sequence, now) as { expires_at: number } | undefined;
+        .prepare("SELECT message_key, expires_at FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
+        .get(scope, sequence, now) as { message_key: string; expires_at: number } | undefined;
       if (!claimRow) return;
-      this.db.prepare(`
-        INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
-          SELECT message_key,scope,sequence,expires_at,'[]' FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
-      `).run(scope, sequence, now);
-      this.db.prepare(`
-        INSERT OR IGNORE INTO conversation_selected_groups(scope,sequence,expires_at,ids)
-          SELECT scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
-      `).run(JSON.stringify(ids), scope, sequence, now);
-      this.db.prepare(
-        "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
-      ).run(scope, sequence, now);
       const maxOlderReply = this.db
         .prepare(
           "SELECT max(expires_at) as max_exp FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
@@ -881,7 +902,7 @@ export class SqliteConversationJournal implements ConversationJournal {
         .get(scope, sequence, now) as { max_exp: number | null } | undefined;
       const maxOlderGroup = this.db
         .prepare(
-          "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ?",
+          "SELECT max(expires_at) as max_exp FROM conversation_selected_groups WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
         )
         .get(scope, sequence, now) as { max_exp: number | null } | undefined;
       const maxOlderPending = this.db
@@ -889,12 +910,34 @@ export class SqliteConversationJournal implements ConversationJournal {
           "SELECT max(expires_at) as max_exp FROM conversation_claims WHERE scope = ? AND sequence < ? AND expires_at > ? AND resolved = 0",
         )
         .get(scope, sequence, now) as { max_exp: number | null } | undefined;
+      const groupExpiresAt = claimRow.expires_at;
+      // Keep usable group TTL unextended, while extending only the legacy `'[]'` tombstone in
+      // `conversation_replies` up to already-live older replies/pending claims so older default
+      // binaries (which ignore `conversation_selection_fence`) never resurrect stale single goals.
+      const replyTombstoneExpiresAt = Math.max(
+        groupExpiresAt,
+        maxOlderReply?.max_exp ?? 0,
+        maxOlderPending?.max_exp ?? 0,
+      );
+      const replyKey =
+        replyTombstoneExpiresAt > groupExpiresAt
+          ? conversationDigest(["axon.scoped-conversation.group-tombstone.v1", scope, String(sequence)])
+          : claimRow.message_key;
       const maxOlderExp = Math.max(
         maxOlderReply?.max_exp ?? 0,
         maxOlderGroup?.max_exp ?? 0,
         maxOlderPending?.max_exp ?? 0,
       );
-      if (maxOlderExp > claimRow.expires_at) {
+      this.db.prepare(
+        "INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids) VALUES(?,?,?,?,'[]')",
+      ).run(replyKey, scope, sequence, replyTombstoneExpiresAt);
+      this.db.prepare(
+        "INSERT OR IGNORE INTO conversation_selected_groups(scope,sequence,expires_at,ids) VALUES(?,?,?,?)",
+      ).run(scope, sequence, groupExpiresAt, JSON.stringify(ids));
+      this.db.prepare(
+        "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
+      ).run(scope, sequence, now);
+      if (maxOlderExp > groupExpiresAt) {
         this.db
           .prepare(
             `INSERT INTO conversation_selection_fence(
