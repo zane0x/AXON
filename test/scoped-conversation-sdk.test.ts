@@ -8462,4 +8462,322 @@ describe("optional scoped conversation runtime",()=>{
       }
     }
   });
+
+  it("fences delayed ACKs across old-writer GC, compacts bounded synthetic tombstones, and preserves pre-feature opt-out compatibility (#162)", async () => {
+    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+    const pine: ConversationGoal = { id: "pine", title: "Pine", phase: "running", blocker: "none" };
+    const cedar: ConversationGoal = { id: "cedar", title: "Cedar", phase: "waiting_input", blocker: "input" };
+    const elm: ConversationGoal = { id: "elm", title: "Elm", phase: "running", blocker: "none" };
+    const scope = visible(pine, cedar, elm);
+
+    const makeCandidateHost = (j: SqliteConversationJournal) =>
+      new ScopedConversationHost({
+        journal: j,
+        allowedTools: ["status"],
+        reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          const obs = turn.observations ?? [];
+          if (turn.text === "seed-pc") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+            return {
+              kind: "synthesize",
+              evidence: ["Pine", "Cedar"].map((t) => ({ goalRef: l.items.find((i) => i.title === t)!.goalRef, observationRefs: [l.ref] })),
+            };
+          }
+          if (turn.text === "seed-ce") {
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+            return {
+              kind: "synthesize",
+              evidence: ["Cedar", "Elm"].map((t) => ({ goalRef: l.items.find((i) => i.title === t)!.goalRef, observationRefs: [l.ref] })),
+            };
+          }
+          return obs.length === 0 ? { kind: "read", capability: "selected_goals" } : { kind: "clarify" };
+        },
+      });
+
+    const runOldClaim = (db: Database.Database, scopeKey: string, key: string, fp: string, nowMs: number, ttlMs: number, version: "alpha45" | "alpha48" | "alpha53") =>
+      db.transaction(() => {
+        db.prepare("DELETE FROM conversation_claims WHERE expires_at <= ?").run(nowMs);
+        db.prepare("DELETE FROM conversation_replies WHERE expires_at <= ?").run(nowMs);
+        const existing = db.prepare("SELECT fingerprint FROM conversation_claims WHERE message_key = ?").get(key) as { fingerprint: string } | undefined;
+        if (existing) return { status: existing.fingerprint === fp ? "duplicate" : "conflict" as const };
+        const info = version === "alpha45"
+          ? db.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at) VALUES(?,?,?,?)").run(scopeKey, key, fp, nowMs + ttlMs)
+          : db.prepare("INSERT INTO conversation_claims(scope,message_key,fingerprint,expires_at,claimed_at,claim_turn,resolved) VALUES(?,?,?,?,?,0,0)").run(scopeKey, key, fp, nowMs + ttlMs, nowMs);
+        return { status: "claimed" as const, sequence: Number(info.lastInsertRowid) };
+      }).immediate();
+
+    const runOldRemember = (db: Database.Database, scopeKey: string, seq: number, ids: string[], nowMs: number, version: "alpha45" | "alpha48" | "alpha53") => {
+      db.prepare(`
+        INSERT OR IGNORE INTO conversation_replies(reply_key,scope,sequence,expires_at,ids)
+          SELECT message_key,scope,sequence,expires_at,? FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?
+      `).run(JSON.stringify(ids), scopeKey, seq, nowMs);
+      if (version === "alpha53") {
+        db.prepare("UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?").run(scopeKey, seq, nowMs);
+      }
+    };
+
+    // 1. Delayed ACK after actual .45/.48/.53 old writer + duplicate-triggered old GC (all 6 variants + clean .53 direct control)
+    for (const version of ["alpha45", "alpha48", "alpha53"] as const) {
+      for (const outcome of ["confirmed_clarify", "uncertain_clarify"] as const) {
+        const tmp = createTempDbPath();
+        let nowMs = 9_000_000;
+        const journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+        try {
+          const b = { actorId: "a:162-dack", conversationId: `r:${version}-${outcome}` };
+          const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+          const seedKey = conversationDigest(["axon.scoped-conversation.reply.v1", scopeKey, "hold-pc"]);
+          const seedFp = conversationDigest(["seed-pc"]);
+          let entered!: () => void;
+          let release!: () => void;
+          const started = new Promise<void>((r) => { entered = r; });
+          const gate = new Promise<void>((r) => { release = r; });
+
+          const pending = makeCandidateHost(journal).handle(
+            { binding: b, messageId: "hold-pc", text: "seed-pc" },
+            {
+              send: async () => {
+                entered();
+                await gate;
+                return true;
+              },
+            },
+          );
+          await started;
+
+          // Actual old binary runs short-TTL (30s) clarify (confirmed or uncertain), advances +31s,
+          // then repeats exact still-live candidate message key (duplicate -> old GC) BEFORE ACK releases.
+          const oldDb = new Sqlite(tmp.dbPath);
+          try {
+            nowMs += 1_000;
+            const c = runOldClaim(oldDb, scopeKey, "a".repeat(64), "b".repeat(64), nowMs, 30_000, version);
+            expect(c.status).toBe("claimed");
+            if (c.status === "claimed" && outcome === "confirmed_clarify") {
+              runOldRemember(oldDb, scopeKey, c.sequence, [], nowMs, version);
+            }
+            nowMs += 31_000;
+            expect(runOldClaim(oldDb, scopeKey, seedKey, seedFp, nowMs, 30_000, version).status).toBe("duplicate");
+          } finally {
+            oldDb.close();
+          }
+
+          // Release candidate ACK while candidate claim is still live (32s < 180s) -> MUST drop superseded group
+          release();
+          expect((await pending).status).toBe("delivered");
+          expect(journal.readLiveSelectionState(b).retained).toBeNull();
+
+          let seenTurn: ScopedModelTurn | undefined;
+          let seenObs: readonly ScopedReasoningObservation[] = [];
+          const checkHost = new ScopedConversationHost({
+            journal,
+            allowedTools: [],
+            reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (!seenTurn) seenTurn = turn;
+              seenObs = turn.observations ?? [];
+              return seenObs.length === 0 ? { kind: "read", capability: "selected_goals" } : { kind: "clarify" };
+            },
+          });
+          expect((await checkHost.handle({ binding: b, messageId: "after-dack", text: "follow" }, { send: () => true })).status).toBe("delivered");
+          expect(seenTurn?.hasSelectedGoals).toBe(false);
+          expect(seenObs[0]).toMatchObject({ capability: "selected_goals", outcome: "not_found" });
+
+          // Fence GCs cleanly after candidate's 180s TTL expires
+          nowMs += 160_000;
+          expect(journal.readLiveSelectionState(b).retained).toBeNull();
+          const gcCheck = new Sqlite(tmp.dbPath, { readonly: true });
+          try {
+            expect((gcCheck.prepare("SELECT count(*) as n FROM conversation_selection_fence").get() as { n: number }).n).toBe(0);
+          } finally {
+            gcCheck.close();
+          }
+        } finally {
+          journal.close();
+          tmp.cleanup();
+        }
+      }
+    }
+
+    // 1b. Control: delayed ACK with alpha.53 clean direct (resolved = 1) expiring in between still retains Pine/Cedar
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 9_500_000;
+      const journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "a:162-dack-ok", conversationId: "r:162-dack-ok" };
+        const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+        const seedKey = conversationDigest(["axon.scoped-conversation.reply.v1", scopeKey, "hold-ok"]);
+        const seedFp = conversationDigest(["seed-pc"]);
+        let entered!: () => void;
+        let release!: () => void;
+        const started = new Promise<void>((r) => { entered = r; });
+        const gate = new Promise<void>((r) => { release = r; });
+
+        const pending = makeCandidateHost(journal).handle(
+          { binding: b, messageId: "hold-ok", text: "seed-pc" },
+          { send: async () => { entered(); await gate; return true; } },
+        );
+        await started;
+
+        const old53 = new Sqlite(tmp.dbPath);
+        try {
+          nowMs += 1_000;
+          const c = runOldClaim(old53, scopeKey, "c".repeat(64), "d".repeat(64), nowMs, 30_000, "alpha53");
+          if (c.status === "claimed") {
+            old53.prepare("UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?").run(scopeKey, c.sequence, nowMs);
+          }
+          nowMs += 31_000;
+          expect(runOldClaim(old53, scopeKey, seedKey, seedFp, nowMs, 30_000, "alpha53").status).toBe("duplicate");
+        } finally {
+          old53.close();
+        }
+        release();
+        expect((await pending).status).toBe("delivered");
+        expect(journal.readLiveSelectionState(b).retained).not.toBeNull();
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 2. Repeated turnover with capacity: 2, perScope: 2 MUST compact synthetic tombstones (<= 2 replies total, never growing!)
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 10_000_000;
+      const b = { actorId: "a:162-compact", conversationId: "r:162-compact" };
+      const scopeKey = conversationDigest(["axon.scoped-conversation.scope.v1", conversationScopeKey(b)]);
+      const elmKey = conversationDigest(["axon.scoped-conversation.reply.v1", scopeKey, "elm-seed"]);
+      const init53 = new Sqlite(tmp.dbPath);
+      init53.exec(`
+        CREATE TABLE conversation_claims (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+          message_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          claimed_at INTEGER NOT NULL DEFAULT 0, claim_turn INTEGER NOT NULL DEFAULT 0,
+          resolved INTEGER NOT NULL DEFAULT 0, selection_fenced INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE conversation_replies (
+          reply_key TEXT PRIMARY KEY, scope TEXT NOT NULL, sequence INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL, ids TEXT NOT NULL
+        );
+      `);
+      const elmClaim = runOldClaim(init53, scopeKey, elmKey, "1".repeat(64), nowMs, 600_000, "alpha53");
+      expect(elmClaim.status).toBe("claimed");
+      if (elmClaim.status === "claimed") {
+        runOldRemember(init53, scopeKey, elmClaim.sequence, [conversationDigest([scopeKey, "elm"])], nowMs, "alpha53");
+      }
+      init53.close();
+
+      const journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 60_000, capacity: 2, perScope: 2, now: () => nowMs });
+      try {
+        const host = makeCandidateHost(journal);
+        for (let i = 0; i < 6; i++) {
+          nowMs += 61_000;
+          const text = i % 2 === 0 ? "seed-pc" : "seed-ce";
+          expect((await host.handle({ binding: b, messageId: `turn-${i}`, text }, { send: () => true })).status).toBe("delivered");
+          const db = new Sqlite(tmp.dbPath, { readonly: true });
+          try {
+            const claims = (db.prepare("SELECT count(*) as n FROM conversation_claims").get() as { n: number }).n;
+            const groups = (db.prepare("SELECT count(*) as n FROM conversation_selected_groups").get() as { n: number }).n;
+            const replies = (db.prepare("SELECT count(*) as n FROM conversation_replies").get() as { n: number }).n;
+            const genuineElm = db.prepare("SELECT ids FROM conversation_replies WHERE reply_key = ?").get(elmKey) as { ids: string } | undefined;
+            const latestLegacy = db.prepare("SELECT ids FROM conversation_replies WHERE scope = ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1").get(scopeKey, nowMs) as { ids: string } | undefined;
+            expect(claims).toBeLessThanOrEqual(2);
+            expect(groups).toBeLessThanOrEqual(1);
+            // Bounded: strictly 1 genuine Elm row + 1 compacted synthetic tombstone (NEVER 3, 4, 5, 6, 7!)
+            expect(replies).toBeLessThanOrEqual(2);
+            expect(genuineElm).toBeDefined();
+            expect(latestLegacy?.ids).toBe("[]");
+          } finally {
+            db.close();
+          }
+        }
+        // Advance past 600s original singleton expiry -> full GC leaves 0 rows
+        nowMs += 600_000;
+        expect(journal.readLiveSelectionState(b).retained).toBeNull();
+        const dbEnd = new Sqlite(tmp.dbPath, { readonly: true });
+        try {
+          expect((dbEnd.prepare("SELECT count(*) as n FROM conversation_replies").get() as { n: number }).n).toBe(0);
+          expect((dbEnd.prepare("SELECT count(*) as n FROM conversation_selected_groups").get() as { n: number }).n).toBe(0);
+          expect((dbEnd.prepare("SELECT count(*) as n FROM conversation_claims").get() as { n: number }).n).toBe(0);
+        } finally {
+          dbEnd.close();
+        }
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+
+    // 3. Opt-out compatibility on pure pre-feature alpha.53 DB (no group ever stored)
+    {
+      const tmp = createTempDbPath();
+      let nowMs = 11_000_000;
+      let journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+      try {
+        const b = { actorId: "a:162-opt53", conversationId: "r:162-opt53" };
+        const makeFencedSingle = (j: SqliteConversationJournal) =>
+          new ScopedConversationHost({
+            journal: j,
+            allowedTools: ["status"],
+            requireResolvedSelection: true,
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              if (turn.outcomes.length) return { kind: "finish" };
+              if (turn.text === "elm") return tool("status", { title: "Elm" });
+              return { kind: "clarify" };
+            },
+          });
+        expect((await makeFencedSingle(journal).handle({ binding: b, messageId: "p1", text: "elm" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+
+        nowMs += 1_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 60_000, now: () => nowMs });
+        expect((await makeFencedSingle(journal).handle({ binding: b, messageId: "p2", text: "clarify" }, { send: () => true })).status).toBe("delivered");
+        journal.close();
+
+        // Advance past short clarify TTL (61s < 180s): pure default opt-out matches alpha.53 (hasSelection: true),
+        // while requireResolvedSelection: true still suppresses Elm (hasSelection: false).
+        nowMs += 61_000;
+        journal = new SqliteConversationJournal(tmp.dbPath, { ttlMs: 180_000, now: () => nowMs });
+        let optOutHasSel: boolean | undefined;
+        const defaultOptOut = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            optOutHasSel = turn.hasSelection;
+            return { kind: "direct", text: "Default opt-out check." };
+          },
+        });
+        expect((await defaultOptOut.handle({ binding: b, messageId: "p3", text: "check" }, { send: () => true })).status).toBe("delivered");
+        expect(optOutHasSel).toBe(true);
+
+        let fencedHasSel: boolean | undefined;
+        const fencedReader = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          requireResolvedSelection: true,
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            fencedHasSel = turn.hasSelection;
+            return { kind: "direct", text: "Fenced check." };
+          },
+        });
+        expect((await fencedReader.handle({ binding: b, messageId: "p4", text: "check" }, { send: () => true })).status).toBe("delivered");
+        expect(fencedHasSel).toBe(false);
+      } finally {
+        journal.close();
+        tmp.cleanup();
+      }
+    }
+  });
 });

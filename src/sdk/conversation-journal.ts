@@ -127,14 +127,104 @@ export class SqliteConversationJournal implements ConversationJournal {
         BEGIN
           DELETE FROM conversation_selected_groups
           WHERE scope = NEW.scope AND sequence < NEW.sequence;
+          INSERT OR IGNORE INTO conversation_selection_fence(
+            scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
+          )
+          SELECT NEW.scope, 0, 0, 0, 0
+          WHERE EXISTS (
+            SELECT 1 FROM conversation_claims c
+            WHERE c.scope = NEW.scope
+              AND c.sequence < NEW.sequence
+              AND c.resolved = 0
+              AND c.selection_fenced = 1
+              AND c.expires_at > NEW.expires_at
+          );
+          UPDATE conversation_selection_fence
+          SET superseded_before_sequence = CASE
+                WHEN superseded_expires_at > NEW.expires_at THEN max(superseded_before_sequence, NEW.sequence)
+                ELSE NEW.sequence
+              END,
+              superseded_expires_at = CASE
+                WHEN superseded_expires_at > NEW.expires_at THEN max(
+                  superseded_expires_at,
+                  (SELECT max(c.expires_at) FROM conversation_claims c
+                   WHERE c.scope = NEW.scope
+                     AND c.sequence < NEW.sequence
+                     AND c.resolved = 0
+                     AND c.selection_fenced = 1
+                     AND c.expires_at > NEW.expires_at)
+                )
+                ELSE (SELECT max(c.expires_at) FROM conversation_claims c
+                      WHERE c.scope = NEW.scope
+                        AND c.sequence < NEW.sequence
+                        AND c.resolved = 0
+                        AND c.selection_fenced = 1
+                        AND c.expires_at > NEW.expires_at)
+              END
+          WHERE scope = NEW.scope
+            AND EXISTS (
+              SELECT 1 FROM conversation_claims c
+              WHERE c.scope = NEW.scope
+                AND c.sequence < NEW.sequence
+                AND c.resolved = 0
+                AND c.selection_fenced = 1
+                AND c.expires_at > NEW.expires_at
+            );
         END;
         CREATE TRIGGER IF NOT EXISTS conversation_selected_groups_fence_on_unresolved_delete
         AFTER DELETE ON conversation_claims
         WHEN OLD.resolved = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM conversation_replies r
+            WHERE r.scope = OLD.scope AND r.sequence = OLD.sequence
+          )
         BEGIN
           UPDATE conversation_selected_groups
           SET ids = '[]'
           WHERE scope = OLD.scope AND sequence < OLD.sequence;
+          INSERT OR IGNORE INTO conversation_selection_fence(
+            scope, superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at
+          )
+          SELECT OLD.scope, 0, 0, 0, 0
+          WHERE EXISTS (
+            SELECT 1 FROM conversation_claims c
+            WHERE c.scope = OLD.scope
+              AND c.sequence < OLD.sequence
+              AND c.resolved = 0
+              AND c.selection_fenced = 1
+              AND c.expires_at > OLD.expires_at
+          );
+          UPDATE conversation_selection_fence
+          SET unresolved_sequence = CASE
+                WHEN unresolved_expires_at > OLD.expires_at THEN max(unresolved_sequence, OLD.sequence)
+                ELSE OLD.sequence
+              END,
+              unresolved_expires_at = CASE
+                WHEN unresolved_expires_at > OLD.expires_at THEN max(
+                  unresolved_expires_at,
+                  (SELECT max(c.expires_at) FROM conversation_claims c
+                   WHERE c.scope = OLD.scope
+                     AND c.sequence < OLD.sequence
+                     AND c.resolved = 0
+                     AND c.selection_fenced = 1
+                     AND c.expires_at > OLD.expires_at)
+                )
+                ELSE (SELECT max(c.expires_at) FROM conversation_claims c
+                      WHERE c.scope = OLD.scope
+                        AND c.sequence < OLD.sequence
+                        AND c.resolved = 0
+                        AND c.selection_fenced = 1
+                        AND c.expires_at > OLD.expires_at)
+              END
+          WHERE scope = OLD.scope
+            AND EXISTS (
+              SELECT 1 FROM conversation_claims c
+              WHERE c.scope = OLD.scope
+                AND c.sequence < OLD.sequence
+                AND c.resolved = 0
+                AND c.selection_fenced = 1
+                AND c.expires_at > OLD.expires_at
+            );
         END;
       `);
     } catch (error) { this.db.close(); throw error; }
@@ -353,7 +443,7 @@ export class SqliteConversationJournal implements ConversationJournal {
           )
           .run(scope, claim.sequence, now);
       }
-      const latest = this.latestSelectionEntry(scope, claim.sequence, now);
+      const latest = this.latestSelectionEntry(scope, claim.sequence, now, enforceFence);
       let groupIds: readonly string[] | undefined;
       let groupExpiresAt: number | undefined;
       let groupFencedUnresolved = false;
@@ -781,16 +871,18 @@ export class SqliteConversationJournal implements ConversationJournal {
     scope: string,
     before: number,
     now: number,
+    enforceFence: boolean,
   ): { sequence: number; ids: readonly string[]; expiresAt: number } | undefined {
     if (!token(scope) || !Number.isSafeInteger(before) || before < 1) throw new Error("Invalid conversation selection");
-    const minSeq =
-      (
-        this.db
-          .prepare(
-            "SELECT superseded_before_sequence FROM conversation_selection_fence WHERE scope = ? AND superseded_expires_at > ?",
-          )
-          .get(scope, now) as { superseded_before_sequence: number } | undefined
-      )?.superseded_before_sequence ?? 0;
+    const minSeq = enforceFence
+      ? ((
+          this.db
+            .prepare(
+              "SELECT superseded_before_sequence FROM conversation_selection_fence WHERE scope = ? AND superseded_expires_at > ?",
+            )
+            .get(scope, now) as { superseded_before_sequence: number } | undefined
+        )?.superseded_before_sequence ?? 0)
+      : 0;
     const row = this.db
       .prepare(
         "SELECT sequence, ids, expires_at FROM conversation_replies WHERE scope = ? AND sequence < ? AND sequence >= ? AND expires_at > ? ORDER BY sequence DESC LIMIT 1",
@@ -824,6 +916,10 @@ export class SqliteConversationJournal implements ConversationJournal {
       this.db.prepare(
         "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
       ).run(scope, sequence, now);
+      const syntheticReplyKey = conversationDigest(["axon.scoped-conversation.group-tombstone.v1", scope]);
+      this.db
+        .prepare("DELETE FROM conversation_replies WHERE reply_key = ? AND scope = ? AND sequence < ? AND expires_at <= ?")
+        .run(syntheticReplyKey, scope, sequence, claimRow.expires_at);
       const shouldFence =
         claimRow.selection_fenced === 1 ||
         this.db
@@ -895,6 +991,33 @@ export class SqliteConversationJournal implements ConversationJournal {
         .prepare("SELECT message_key, expires_at FROM conversation_claims WHERE scope = ? AND sequence = ? AND expires_at > ?")
         .get(scope, sequence, now) as { message_key: string; expires_at: number } | undefined;
       if (!claimRow) return;
+      const fence = this.db
+        .prepare(
+          "SELECT superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at FROM conversation_selection_fence WHERE scope = ?",
+        )
+        .get(scope) as
+        | {
+            superseded_before_sequence: number;
+            superseded_expires_at: number;
+            unresolved_sequence: number;
+            unresolved_expires_at: number;
+          }
+        | undefined;
+      const newerReply = this.db
+        .prepare("SELECT 1 FROM conversation_replies WHERE scope = ? AND sequence > ? AND expires_at > ? LIMIT 1")
+        .get(scope, sequence, now);
+      if (
+        newerReply !== undefined ||
+        (fence &&
+          ((fence.superseded_expires_at > now && fence.superseded_before_sequence > sequence) ||
+            (fence.unresolved_expires_at > now && fence.unresolved_sequence > sequence)))
+      ) {
+        // Delayed ACK for an already-superseded or unresolved-fenced turn: mark resolved and drop group.
+        this.db.prepare(
+          "UPDATE conversation_claims SET resolved = 1 WHERE scope = ? AND sequence = ? AND expires_at > ?",
+        ).run(scope, sequence, now);
+        return;
+      }
       const maxOlderReply = this.db
         .prepare(
           "SELECT max(expires_at) as max_exp FROM conversation_replies WHERE scope = ? AND sequence < ? AND expires_at > ? AND ids != '[]'",
@@ -911,18 +1034,19 @@ export class SqliteConversationJournal implements ConversationJournal {
         )
         .get(scope, sequence, now) as { max_exp: number | null } | undefined;
       const groupExpiresAt = claimRow.expires_at;
-      // Keep usable group TTL unextended, while extending only the legacy `'[]'` tombstone in
-      // `conversation_replies` up to already-live older replies/pending claims so older default
-      // binaries (which ignore `conversation_selection_fence`) never resurrect stale single goals.
+      // Keep usable group TTL unextended, while extending only the single per-scope legacy `'[]'`
+      // tombstone in `conversation_replies` up to already-live older replies/pending claims so older
+      // default binaries (which ignore `conversation_selection_fence`) never resurrect stale single goals.
       const replyTombstoneExpiresAt = Math.max(
         groupExpiresAt,
         maxOlderReply?.max_exp ?? 0,
         maxOlderPending?.max_exp ?? 0,
       );
-      const replyKey =
-        replyTombstoneExpiresAt > groupExpiresAt
-          ? conversationDigest(["axon.scoped-conversation.group-tombstone.v1", scope, String(sequence)])
-          : claimRow.message_key;
+      const syntheticReplyKey = conversationDigest(["axon.scoped-conversation.group-tombstone.v1", scope]);
+      this.db
+        .prepare("DELETE FROM conversation_replies WHERE reply_key = ? AND scope = ? AND sequence < ?")
+        .run(syntheticReplyKey, scope, sequence);
+      const replyKey = replyTombstoneExpiresAt > groupExpiresAt ? syntheticReplyKey : claimRow.message_key;
       const maxOlderExp = Math.max(
         maxOlderReply?.max_exp ?? 0,
         maxOlderGroup?.max_exp ?? 0,

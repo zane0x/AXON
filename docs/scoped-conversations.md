@@ -304,17 +304,40 @@ reasoning: {
         (`conversation_selected_groups_supersede_on_reply` on
         `AFTER INSERT ON conversation_replies`, and
         `conversation_selected_groups_fence_on_unresolved_delete` on
-        `AFTER DELETE ON conversation_claims WHEN OLD.resolved = 0`) execute
-        atomically inside SQLite even when an older binary writes replies or
-        runs duplicate-triggered garbage collection without any candidate
-        process observing the transition.
+        `AFTER DELETE ON conversation_claims WHEN OLD.resolved = 0` guarded
+        against claims that already have a confirmed `conversation_replies` row)
+        execute atomically inside SQLite even when an older binary writes
+        replies or runs duplicate-triggered garbage collection without any
+        candidate process observing the transition. In addition to deleting or
+        scrubbing existing `conversation_selected_groups` rows, both triggers
+        record a bounded `conversation_selection_fence` for live earlier pending
+        (`selection_fenced = 1, resolved = 0`) claims so delayed ACKs arriving
+        after old-binary writes/GC drop the superseded group in
+        `rememberSelectedGoals`.
       - When `rememberSelectedGoals` supersedes an older live reply or pending
         claim with a shorter claim TTL, the usable group row in
         `conversation_selected_groups` keeps its unextended `claim.expires_at`
-        while only the legacy `'[]'` tombstone in `conversation_replies`
-        (using a distinct synthetic `reply_key` when extended to prevent
-        replay-key collisions) lives up to that older live reply's expiry so
-        older default binaries never resurrect superseded single selections.
+        while only a single compacted per-scope legacy `'[]'` tombstone in
+        `conversation_replies` (keyed by a deterministic per-scope synthetic
+        `reply_key`, keeping at most `1` synthetic tombstone per scope without
+        touching genuine message keys or accumulating unbounded rows under
+        repeated turnover) lives up to that older live reply's expiry so older
+        default binaries never resurrect superseded single selections.
+      - Default opt-out compatibility on pure pre-feature `alpha.53` journals is
+        preserved: `latestSelectionEntry` consults
+        `conversation_selection_fence` only when resolved-selection fencing is
+        enabled (`requireResolvedSelection` or `"selected_goals"`), while the
+        compacted `'[]'` tombstone prevents multi-goal transitions from
+        resurrecting older single goals on default readers.
+      - **Known pre-existing rollback limitation**: unmodified `alpha.45` /
+        `alpha.48` raw legacy readers ignore `conversation_selection_fence`
+        altogether. If a longer-TTL single goal is followed by a shorter-TTL
+        uncertain turn or explicit `clarify` (whether written by the candidate
+        or stock `alpha.53`) and you roll back to a pre-fence `.45`/`.48`
+        reader, that raw legacy reader can still select the older authorized
+        single goal (`alpha.53` with `requireResolvedSelection: true` suppresses
+        it). Keep implicit selection disabled when rolling back to pre-fence
+        binaries after uncertain turns.
     - On claim, the host defensively copies and freezes `claim.selection` and
       `claim.selectedGoals` before validation so mutable custom journal
       wrappers cannot alias or reorder validated group hashes, and binds any
