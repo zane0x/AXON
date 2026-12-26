@@ -71,9 +71,11 @@ the Router fences future replay but cannot undo delivery. The Worker/adapter
 must handle crashes and replay with its own stable-message idempotency.
 `WorkerClient` exposes the Router `attempt.append_input` envelope's
 `messageId` as the SDK-owned, non-writable, non-configurable
-`DeliveredAppendInputPayload.deliveryId` own property (leaving legacy
-`AppendInputPayload` fields constructible and mutable for backward
-compatibility). Each outbound delivery gets a distinct `deliveryId`
+`AppendInputPayload.deliveryId` own property (optional on manual/test literals
+and narrowed to required via `DeliveredAppendInputPayload`, while leaving
+legacy `AppendInputPayload` fields constructible, mutable, and directly
+callable on `WorkerAdapter.appendInput` for backward compatibility). Each
+outbound delivery gets a distinct `deliveryId`
 (even when content is identical), unacknowledged redeliveries and Worker
 restarts before `seenInbound` is persisted preserve that same `deliveryId`, and
 the token is opaque (never derived from plaintext, actor ID, conversation ID, or

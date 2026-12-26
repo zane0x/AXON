@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
   HttpWsServer,
@@ -180,9 +184,11 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
           return { accepted: true, executionHandle: `h-${packet.attemptId}` };
         },
         async appendInput(payload) {
-          observedDeliveryIds.push(payload.deliveryId);
-          if (!appliedDeliveryIds.has(payload.deliveryId)) {
-            appliedDeliveryIds.add(payload.deliveryId);
+          expect(typeof payload.deliveryId).toBe("string");
+          const deliveryId = payload.deliveryId!;
+          observedDeliveryIds.push(deliveryId);
+          if (!appliedDeliveryIds.has(deliveryId)) {
+            appliedDeliveryIds.add(deliveryId);
             applyCount++;
           }
           if (capturePreAck) {
@@ -328,8 +334,10 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
         },
         async appendInput(payload) {
           seenPayloads.push(payload);
-          if (!appliedIds.has(payload.deliveryId)) {
-            appliedIds.add(payload.deliveryId);
+          expect(typeof payload.deliveryId).toBe("string");
+          const deliveryId = payload.deliveryId!;
+          if (!appliedIds.has(deliveryId)) {
+            appliedIds.add(deliveryId);
             applyCount++;
           }
           if (dropFirstRevisionAck && payload.substantive) {
@@ -404,7 +412,8 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
       expect(env.store.getTask(task.taskId)?.inputVersion).toBe(1);
       await worker.stop();
 
-      const revDeliveryId = seenPayloads[0].deliveryId;
+      expect(typeof seenPayloads[0].deliveryId).toBe("string");
+      const revDeliveryId = seenPayloads[0].deliveryId!;
       expect(revDeliveryId).toMatch(/^msg_/);
       for (const secret of ["Keep secret-payload rows", "actor:secret-owner", "conv:secret-room", "ingress-secret-42"]) {
         expect(revDeliveryId).not.toContain(secret);
@@ -465,7 +474,8 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
       });
       expect(clarReceipt).toMatchObject({ status: "recorded", inputVersion: 2 });
       await waitUntil(() => env.store.getTask(task.taskId)?.pendingInputRequestJson === null, 5000);
-      const clarDeliveryId = seenPayloads[2].deliveryId;
+      expect(typeof seenPayloads[2].deliveryId).toBe("string");
+      const clarDeliveryId = seenPayloads[2].deliveryId!;
       expect(clarDeliveryId).toMatch(/^msg_/);
       expect(clarDeliveryId).not.toBe(revDeliveryId);
       for (const secret of ["us-west secret", "actor:secret-owner", "conv:secret-room", "ingress-clar-99"]) {
@@ -491,6 +501,16 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
     literal.content = literal.content.trim();
     expect(literal.content).toBe("note");
     expect(literal.deliveryId).toBeUndefined();
+
+    // Direct call-site compatibility: external harness calling WorkerAdapter.appendInput with old literal
+    const oldAdapter: Pick<WorkerAdapter, "appendInput"> = {
+      appendInput: async (p: AppendInputPayload) => {
+        p.content = p.content.trim();
+        return { stage: "processed" };
+      },
+    };
+    const directRes = await oldAdapter.appendInput!(literal);
+    expect(directRes.stage).toBe("processed");
 
     const tmp = createTempDbPath();
     const env = await createRouterEnv(tmp.dbPath);
@@ -645,6 +665,110 @@ describe("AppendInputPayload.deliveryId (#165)", () => {
       await worker?.stop();
       await env.close();
       tmp.cleanup();
+    }
+  });
+
+  it("compiles legacy direct WorkerAdapter.appendInput callers and enforces readonly deliveryId against emitted declarations", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "axon-decl-165-"));
+    try {
+      const declDir = path.join(tmpDir, "decl");
+      const srcEntry = path.resolve("src/worker-sdk/index.ts");
+      const srcRoot = path.resolve("src");
+
+      const emitProgram = ts.createProgram([srcEntry], {
+        target: ts.ScriptTarget.ES2023,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        strict: true,
+        esModuleInterop: true,
+        skipLibCheck: true,
+        declaration: true,
+        emitDeclarationOnly: true,
+        outDir: declDir,
+        rootDir: srcRoot,
+      });
+      const emitPreDiagnostics = ts.getPreEmitDiagnostics(emitProgram);
+      const emitResult = emitProgram.emit();
+      const formatDiags = (diags: readonly ts.Diagnostic[]) =>
+        diags.map((d) => `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
+      expect(formatDiags([...emitPreDiagnostics, ...emitResult.diagnostics])).toEqual([]);
+      expect(fs.existsSync(path.join(declDir, "worker-sdk", "index.d.ts"))).toBe(true);
+
+      const okFile = path.join(tmpDir, "consumer-ok.ts");
+      fs.writeFileSync(
+        okFile,
+        [
+          `import type { AppendInputPayload, DeliveredAppendInputPayload, WorkerAdapter } from "./decl/worker-sdk/index.js";`,
+          ``,
+          `const oldLiteral: AppendInputPayload = {`,
+          `  taskId: "task-1",`,
+          `  attemptId: "att-1",`,
+          `  inputVersion: 1,`,
+          `  content: "  hello  ",`,
+          `  substantive: false,`,
+          `};`,
+          `oldLiteral.content = oldLiteral.content.trim();`,
+          ``,
+          `const oldAdapter: Pick<WorkerAdapter, "appendInput"> = {`,
+          `  appendInput: async (p: AppendInputPayload) => {`,
+          `    p.content = p.content.trim();`,
+          `    return { stage: "processed" };`,
+          `  },`,
+          `};`,
+          ``,
+          `export async function invokeDirect() {`,
+          `  return oldAdapter.appendInput!(oldLiteral);`,
+          `}`,
+          ``,
+          `export function consumeDelivered(p: DeliveredAppendInputPayload): string {`,
+          `  const widened: AppendInputPayload = p;`,
+          `  widened.content = widened.content.trim();`,
+          `  return p.deliveryId;`,
+          `}`,
+        ].join("\n"),
+        "utf8",
+      );
+
+      const okProgram = ts.createProgram([okFile], {
+        target: ts.ScriptTarget.ES2023,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+      });
+      expect(formatDiags(ts.getPreEmitDiagnostics(okProgram))).toEqual([]);
+
+      const errFile = path.join(tmpDir, "consumer-readonly-err.ts");
+      fs.writeFileSync(
+        errFile,
+        [
+          `import type { AppendInputPayload, DeliveredAppendInputPayload } from "./decl/worker-sdk/index.js";`,
+          ``,
+          `export function tamperLegacy(p: AppendInputPayload): void {`,
+          `  p.deliveryId = "forged";`,
+          `}`,
+          ``,
+          `export function tamperDelivered(p: DeliveredAppendInputPayload): void {`,
+          `  p.deliveryId = "forged";`,
+          `}`,
+        ].join("\n"),
+        "utf8",
+      );
+
+      const errProgram = ts.createProgram([errFile], {
+        target: ts.ScriptTarget.ES2023,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+      });
+      const errDiags = ts.getPreEmitDiagnostics(errProgram);
+      const ts2540Diags = errDiags.filter((d) => d.code === 2540);
+      expect(ts2540Diags).toHaveLength(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

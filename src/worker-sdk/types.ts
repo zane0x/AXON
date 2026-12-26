@@ -68,16 +68,16 @@ export interface AppendInputPayload {
   content: string;
   substantive: boolean;
   inReplyToRequestId?: string;
-  /** Optional on constructed literals for backward compatibility; always present as a
-   * non-writable, non-configurable own property on `DeliveredAppendInputPayload`. */
+  /** Optional on manual/test literals for backward compatibility; always present as a
+   * non-writable, non-configurable own property when delivered by `WorkerClient`. */
   readonly deliveryId?: string;
   /** Updated semantic result submitter bound to this appended inputVersion. */
   readonly resultSubmitter?: AttemptResultSubmitter;
 }
 
-/** Delivered callback payload passed by `WorkerClient` to `WorkerAdapter.appendInput`.
- * Preserves mutable legacy `AppendInputPayload` fields while guaranteeing a non-writable,
- * non-configurable, opaque `deliveryId` bound to the Router `attempt.append_input` envelope. */
+/** Narrowed delivered payload type for `WorkerClient` and explicit SDK consumers that
+ * require non-optional `deliveryId`. `WorkerAdapter.appendInput` continues to accept
+ * `AppendInputPayload` so existing direct callback callers compile unchanged. */
 export interface DeliveredAppendInputPayload extends AppendInputPayload {
   /** Stable, SDK-owned read-only outbound delivery identifier from the Router
    * `attempt.append_input` envelope (`messageId`). Distinct deliveries with identical
@@ -186,7 +186,7 @@ export interface WorkerAdapter {
     ref: WorkerAttemptRef,
     callbacks: WorkerExecutionCallbacks,
   ): void | Promise<void>;
-  appendInput?(payload: DeliveredAppendInputPayload): Promise<AppendInputResult>;
+  appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,
     executionHandle?: string,
