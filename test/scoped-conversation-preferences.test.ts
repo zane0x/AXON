@@ -1985,6 +1985,107 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       const propose2Idx = omittedLog.indexOf("propose:2");
       expect(propose2Idx).toBeGreaterThan(0);
       expect(omittedLog.slice(propose2Idx - 3, propose2Idx)).toEqual(["authorizeTopic", "readScope", "authorize"]);
+
+      // 4. Enabled-but-absent/unauthorized preference + retained topic runs final authorize() after 2nd checkTopic
+      //    (whether 2nd checkTopic stays valid or denies) before proposing.
+      for (const topicSecondAllowed of [true, false]) {
+        clock += 1_000;
+        const tLog: string[] = [];
+        let topicCalls = 0;
+        let isMember = true;
+        let proposeCalls = 0;
+        const tHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => {
+            tLog.push("authorize");
+            return isMember;
+          },
+          readScope: () => FULL_SCOPE,
+          topicRetention: {
+            enabled: true,
+            allowedTopics: ["topic:alpha"],
+            authorizeTopic: () => {
+              topicCalls++;
+              tLog.push(`authorizeTopic:${topicCalls}`);
+              if (topicCalls === 2) {
+                return topicSecondAllowed;
+              }
+              return true;
+            },
+            ttlMs: 30_000,
+          },
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: () => {
+              tLog.push("authorizePreferences");
+              return true;
+            },
+            readPreferences: () => {
+              tLog.push("readPreferences");
+              return { status: "absent" };
+            },
+            authorizeProviderHandoff: () => "allow",
+          },
+          propose: (turn) => {
+            proposeCalls++;
+            tLog.push(`propose:${turn.topic ?? "none"}`);
+            return { kind: "direct", text: "ok", topic: "topic:alpha" };
+          },
+        });
+        expect((await tHost.handle({ binding: ACTOR_A_ROOM_1, messageId: `at-seed-${topicSecondAllowed}`, text: "seed" }, { send: () => true })).status).toBe("delivered");
+        topicCalls = 0;
+        tLog.length = 0;
+        proposeCalls = 0;
+        expect((await tHost.handle({ binding: ACTOR_A_ROOM_1, messageId: `at-follow-${topicSecondAllowed}`, text: "follow" }, { send: () => true })).status).toBe("delivered");
+        expect(proposeCalls).toBe(1);
+        const expectedPropose = topicSecondAllowed ? "propose:topic:alpha" : "propose:none";
+        const pIdx = tLog.indexOf(expectedPropose);
+        expect(pIdx).toBeGreaterThan(0);
+        expect(tLog.slice(pIdx - 2, pIdx + 1)).toEqual(["authorizeTopic:2", "authorize", expectedPropose]);
+
+        // Revoking membership inside 2nd checkTopic blocks propose with denied
+        clock += 1_000;
+        topicCalls = 0;
+        proposeCalls = 0;
+        const revHost = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => isMember,
+          readScope: () => FULL_SCOPE,
+          topicRetention: {
+            enabled: true,
+            allowedTopics: ["topic:alpha"],
+            authorizeTopic: () => {
+              topicCalls++;
+              if (topicCalls === 2) {
+                isMember = false;
+                return topicSecondAllowed;
+              }
+              return true;
+            },
+            ttlMs: 30_000,
+          },
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: () => true,
+            readPreferences: () => ({ status: "absent" }),
+            authorizeProviderHandoff: () => "allow",
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "direct", text: "Should not run" };
+          },
+        });
+        const revRes = await revHost.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `at-rev-${topicSecondAllowed}`, text: "follow" },
+          { send: () => true },
+        );
+        expect(revRes.status).toBe("denied");
+        expect(proposeCalls).toBe(0);
+      }
     } finally {
       process.off("unhandledRejection", onUnhandled);
       journal.close();

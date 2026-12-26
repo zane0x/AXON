@@ -1806,13 +1806,23 @@ export class ScopedConversationHost {
             // Always recheck ordinary live membership after enabled initial preference callbacks
             // (including absent/unauthorized, where authorizeProviderHandoff is not called).
             await authorize();
+            let ranSecondTopicCheck = false;
             if (candidateTopic !== undefined) {
-              if (!isCapturedTopicLive() || !(await checkTopic(candidateTopic.topic))) {
+              if (!isCapturedTopicLive()) {
                 candidateTopic = undefined;
+              } else {
+                ranSecondTopicCheck = true;
+                if (!(await checkTopic(candidateTopic.topic))) {
+                  candidateTopic = undefined;
+                }
               }
             }
             if (usedPreferences !== undefined) {
               await verifyPreferenceExact();
+            } else if (ranSecondTopicCheck) {
+              // When no preference snapshot was applied, retain base-style final membership check
+              // after the awaited topic callback (whether the topic stayed valid or not).
+              await authorize();
             }
             if (candidateTopic !== undefined && isCapturedTopicLive()) {
               exposedTopic = candidateTopic.topic;
