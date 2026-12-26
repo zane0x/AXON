@@ -3,7 +3,8 @@ import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { ScopedConversationHost, SqliteConversationJournal, ReadOnlyConversationHost, matchesScopedDisclosure, resolveScopedGoalRef,
   type ScopedConversationOptions, type ScopedConversationTransport, type ScopedConversationReply,
-  type ScopedDisclosure, type ScopedDirectView, type ScopedGoalDetail, type ScopedReasoningObservation,
+  type ScopedDisclosure, type ScopedDirectView, type ScopedGoalDetail, type ScopedReasoningBudget,
+  type ScopedReasoningObservation, type ScopedModelTurn,
   type ConversationBinding, type ConversationScope, type ConversationGoal } from "../src/sdk/index.js";
 import { createTempDbPath } from "./helpers.js";
 const binding={actorId:"actor:a",conversationId:"room:a"};
@@ -5867,6 +5868,565 @@ describe("optional scoped conversation runtime",()=>{
         expect((await refSecondRevokeHost.handle({ binding: bAdv, messageId: "rev-refresh-second", text: "x" }, { send: () => true })).status).toBe("denied");
         expect(refDetailReadsSecond).toBe(6);
       }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("exposes opt-in immutable reasoningBudget with validation and unchanged default shapes (#159)", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      // Invalid exposeBudget values fail closed for both enabled: true and enabled: false
+      for (const enabled of [true, false]) {
+        for (const bad of ["true", 1, null, {}]) {
+          expect(
+            () =>
+              new ScopedConversationHost({
+                journal,
+                allowedTools: [],
+                reasoning: {
+                  enabled,
+                  ...(enabled ? { capabilities: ["list_goals"] as const } : {}),
+                  exposeBudget: bad as unknown as boolean,
+                },
+                authorize: () => true,
+                readScope: () => visible(alpha),
+                propose: () => ({ kind: "clarify" }),
+              }),
+          ).toThrow(RangeError);
+        }
+      }
+
+      // Disabled reasoning ignores exposeBudget: true and omits reasoningBudget
+      let disabledTurnKeys: string[] = [];
+      const disabledHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        reasoning: { enabled: false, exposeBudget: true },
+        authorize: () => true,
+        readScope: () => visible(alpha),
+        propose: (turn) => {
+          disabledTurnKeys = Object.keys(turn).sort();
+          return { kind: "clarify" };
+        },
+      });
+      expect(
+        (await disabledHost.handle({ binding: { actorId: "a:159-dis", conversationId: "r:159-dis" }, messageId: "d1", text: "hi" }, { send: () => true })).status,
+      ).toBe("delivered");
+      expect(disabledTurnKeys).not.toContain("reasoningBudget");
+
+      // Default (omitted) and explicit exposeBudget: false omit reasoningBudget and keep exact prior turn keys
+      for (const mode of ["omitted", "false"] as const) {
+        const seenKeys: string[][] = [];
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals"],
+            ...(mode === "false" ? { exposeBudget: false } : {}),
+          },
+          authorize: () => true,
+          readScope: () => visible(alpha),
+          propose: (turn) => {
+            seenKeys.push(Object.keys(turn).sort());
+            return turn.observations?.length ? { kind: "clarify" } : { kind: "read", capability: "list_goals" };
+          },
+        });
+        expect(
+          (await host.handle({ binding: { actorId: `a:159-${mode}`, conversationId: `r:159-${mode}` }, messageId: "m1", text: "hi" }, { send: () => true })).status,
+        ).toBe("delivered");
+        expect(seenKeys).toEqual([
+          ["allowedTools", "capabilities", "hasSelection", "observations", "outcomes", "text"],
+          ["allowedTools", "capabilities", "hasSelection", "observations", "outcomes", "text"],
+        ]);
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("distinguishes the three minimal reproduction second callbacks and honors canRead: false (#159)", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const scope = visible(alpha);
+      const cases = [
+        { name: "reads-exhausted", maxReads: 1, maxModelTurns: 4, expectedOutcome: "budget" as const },
+        { name: "both-available", maxReads: 3, maxModelTurns: 4, expectedOutcome: "delivered" as const },
+        { name: "last-model-round", maxReads: 3, maxModelTurns: 2, expectedOutcome: "budget" as const },
+      ];
+
+      // Without exposeBudget: three independent fixtures with identical binding/input produce identical second callbacks
+      const hiddenSecondTurns: ScopedModelTurn[] = [];
+      for (const c of cases) {
+        const caseTmp = createTempDbPath();
+        const caseJournal = new SqliteConversationJournal(caseTmp.dbPath);
+        try {
+          let calls = 0;
+          const host = new ScopedConversationHost({
+            journal: caseJournal,
+            allowedTools: [],
+            maxModelTurns: c.maxModelTurns,
+            reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: c.maxReads },
+            authorize: () => true,
+            readScope: () => scope,
+            propose: (turn) => {
+              calls++;
+              if (calls === 2) hiddenSecondTurns.push(turn);
+              return calls <= 2 ? { kind: "read", capability: "list_goals" } : { kind: "clarify" };
+            },
+          });
+          const res = await host.handle(
+            { binding: { actorId: "a:159-hidden", conversationId: "r:159-hidden" }, messageId: "m1", text: "status" },
+            { send: () => true },
+          );
+          expect(res.status).toBe(c.expectedOutcome);
+        } finally {
+          caseJournal.close();
+          caseTmp.cleanup();
+        }
+      }
+      expect(hiddenSecondTurns[0]).toEqual(hiddenSecondTurns[1]);
+      expect(hiddenSecondTurns[1]).toEqual(hiddenSecondTurns[2]);
+
+      // With exposeBudget: true: all three second callbacks are distinct and exact
+      const exposedBudgets: ScopedReasoningBudget[] = [];
+      for (const c of cases) {
+        let calls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          maxModelTurns: c.maxModelTurns,
+          reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: c.maxReads, exposeBudget: true },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            calls++;
+            if (calls === 2) {
+              expect(turn.reasoningBudget).toBeDefined();
+              expect(Object.isFrozen(turn.reasoningBudget)).toBe(true);
+              exposedBudgets.push(turn.reasoningBudget!);
+            }
+            // Ignore the signal to confirm host enforcement stays unchanged
+            return calls <= 2 ? { kind: "read", capability: "list_goals" } : { kind: "clarify" };
+          },
+        });
+        const res = await host.handle(
+          { binding: { actorId: `a:159-e-${c.name}`, conversationId: `r:159-e-${c.name}` }, messageId: "m1", text: "status" },
+          { send: () => true },
+        );
+        expect(res.status).toBe(c.expectedOutcome);
+      }
+      expect(exposedBudgets).toEqual([
+        {
+          maxReads: 1,
+          readsUsed: 1,
+          remainingReads: 0,
+          maxModelTurns: 4,
+          modelTurnsUsed: 1,
+          remainingModelTurns: 3,
+          remainingModelTurnsAfterCurrent: 2,
+          canRead: false,
+        },
+        {
+          maxReads: 3,
+          readsUsed: 1,
+          remainingReads: 2,
+          maxModelTurns: 4,
+          modelTurnsUsed: 1,
+          remainingModelTurns: 3,
+          remainingModelTurnsAfterCurrent: 2,
+          canRead: true,
+        },
+        {
+          maxReads: 3,
+          readsUsed: 1,
+          remainingReads: 2,
+          maxModelTurns: 2,
+          modelTurnsUsed: 1,
+          remainingModelTurns: 1,
+          remainingModelTurnsAfterCurrent: 0,
+          canRead: false,
+        },
+      ]);
+
+      // Exact primitive keys with no sensitive task/user/credential fields
+      for (const b of exposedBudgets) {
+        expect(Object.keys(b).sort()).toEqual([
+          "canRead",
+          "maxModelTurns",
+          "maxReads",
+          "modelTurnsUsed",
+          "readsUsed",
+          "remainingModelTurns",
+          "remainingModelTurnsAfterCurrent",
+          "remainingReads",
+        ]);
+      }
+
+      // Honoring canRead: false lets provider return a grounded answer without an extra read call
+      for (const c of [cases[0], cases[2]]) {
+        let scopeReads = 0;
+        let reply: ScopedConversationReply | undefined;
+        let proof: ScopedDisclosure | undefined;
+        const b = { actorId: `a:159-g-${c.name}`, conversationId: `r:159-g-${c.name}` };
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          maxModelTurns: c.maxModelTurns,
+          reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: c.maxReads, exposeBudget: true },
+          authorize: () => true,
+          readScope: () => {
+            scopeReads++;
+            return scope;
+          },
+          propose: (turn) => {
+            if (turn.reasoningBudget!.canRead) {
+              return { kind: "read", capability: "list_goals" };
+            }
+            const obs = turn.observations?.[0];
+            if (obs?.capability === "list_goals" && obs.items.length === 1) {
+              return {
+                kind: "synthesize",
+                evidence: [{ goalRef: obs.items[0].goalRef, observationRefs: [obs.ref], classification: "in_progress" }],
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+        const res = await host.handle(
+          { binding: b, messageId: "m1", text: "status" },
+          {
+            send: (actual, r, _s, p) => {
+              reply = r;
+              proof = p;
+              return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, { synthesis: r.synthesis! });
+            },
+          },
+        );
+        expect(res).toMatchObject({ status: "delivered", code: "synthesis" });
+        expect(reply?.synthesis?.complete).toBe(true);
+        expect(proof?.kind).toBe("snapshot_synthesis");
+        expect(scopeReads).toBe(3); // initial + pre-callback freshness + egress freshness; zero extra reads
+      }
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("tracks first/last rounds, non-default limits, batch reads, isolation, immutability, hybrid tools, and enforcement (#159)", async () => {
+    const tmp = createTempDbPath();
+    const journal = new SqliteConversationJournal(tmp.dbPath);
+    try {
+      const gamma: ConversationGoal = { id: "c", title: "Deploy", phase: "queued", blocker: "none" };
+      const scope = visible(alpha, beta, gamma);
+
+      // 1. Default limits (3/4), single-round (maxModelTurns: 1), and non-default (5/6, 2/5)
+      const configs = [
+        { maxReads: undefined, maxModelTurns: undefined, effReads: 3, effTurns: 4 },
+        { maxReads: 3, maxModelTurns: 1, effReads: 3, effTurns: 1 },
+        { maxReads: 5, maxModelTurns: 6, effReads: 5, effTurns: 6 },
+        { maxReads: 2, maxModelTurns: 5, effReads: 2, effTurns: 5 },
+      ];
+      for (const cfg of configs) {
+        const snapshots: ScopedReasoningBudget[] = [];
+        let scopeReads = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          ...(cfg.maxModelTurns !== undefined ? { maxModelTurns: cfg.maxModelTurns } : {}),
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals"],
+            ...(cfg.maxReads !== undefined ? { maxReads: cfg.maxReads } : {}),
+            exposeBudget: true,
+          },
+          authorize: () => true,
+          readScope: () => {
+            scopeReads++;
+            return scope;
+          },
+          propose: (turn) => {
+            snapshots.push(turn.reasoningBudget!);
+            return turn.reasoningBudget!.canRead ? { kind: "read", capability: "list_goals" } : { kind: "clarify" };
+          },
+        });
+        const res = await host.handle(
+          { binding: { actorId: `a:159-l-${cfg.effReads}-${cfg.effTurns}`, conversationId: "r:159-l" }, messageId: "m1", text: "go" },
+          { send: () => true },
+        );
+        expect(res).toMatchObject({ status: "delivered", code: "clarify" });
+        const expectedRounds = Math.min(cfg.effReads + 1, cfg.effTurns);
+        expect(snapshots).toHaveLength(expectedRounds);
+        for (let i = 0; i < expectedRounds; i++) {
+          expect(snapshots[i]).toEqual({
+            maxReads: cfg.effReads,
+            readsUsed: i,
+            remainingReads: cfg.effReads - i,
+            maxModelTurns: cfg.effTurns,
+            modelTurnsUsed: i,
+            remainingModelTurns: cfg.effTurns - i,
+            remainingModelTurnsAfterCurrent: cfg.effTurns - i - 1,
+            canRead: cfg.effReads - i > 0 && cfg.effTurns - i - 1 > 0,
+          });
+        }
+        expect(snapshots[expectedRounds - 1].canRead).toBe(false);
+        if (cfg.effTurns === 1) expect(scopeReads).toBe(0);
+      }
+
+      // 2. Ignoring canRead: false on maxModelTurns: 1 stops before calling readScope
+      let singleScopeReads = 0;
+      const singleTurnHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        maxModelTurns: 1,
+        reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: 3, exposeBudget: true },
+        authorize: () => true,
+        readScope: () => {
+          singleScopeReads++;
+          return scope;
+        },
+        propose: () => ({ kind: "read", capability: "list_goals" }),
+      });
+      expect(
+        (await singleTurnHost.handle({ binding: { actorId: "a:159-single", conversationId: "r:159-single" }, messageId: "m1", text: "go" }, { send: () => true })).status,
+      ).toBe("budget");
+      expect(singleScopeReads).toBe(0);
+
+      // 3. Multi-goal goal_facts_batch counts once; ignoring canRead: false stops before readDetail
+      const batchBudgets: ScopedReasoningBudget[] = [];
+      let batchDetailCalls = 0;
+      let batchReply: ScopedConversationReply | undefined;
+      const batchDetails = scope.goals.map((g) => ({
+        status: "visible" as const,
+        goalId: g.id,
+        complete: true,
+        facts: [{ key: "viewer_role", value: "member" }],
+      }));
+      const batchHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        maxModelTurns: 4,
+        reasoning: {
+          enabled: true,
+          capabilities: ["list_goals", "goal_facts_batch"],
+          allowedFactKeys: ["viewer_role"],
+          maxReads: 2,
+          exposeBudget: true,
+          readDetail: (_b, gid) => {
+            batchDetailCalls++;
+            return { status: "visible", goalId: gid, complete: true, facts: [{ key: "viewer_role", value: "member" }] };
+          },
+        },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          batchBudgets.push(turn.reasoningBudget!);
+          const obs = turn.observations ?? [];
+          if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+          if (obs.length === 1 && obs[0].capability === "list_goals") {
+            return {
+              kind: "read",
+              capability: "goal_facts_batch",
+              goalRefs: obs[0].items.map((i) => i.goalRef),
+              keys: ["viewer_role"],
+            };
+          }
+          expect(turn.reasoningBudget!.canRead).toBe(false);
+          const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+          return {
+            kind: "synthesize",
+            evidence: l.items.map((i) => ({ goalRef: i.goalRef, observationRefs: [l.ref, obs[1].ref] })),
+          };
+        },
+      });
+      const batchRes = await batchHost.handle(
+        { binding: { actorId: "a:159-batch", conversationId: "r:159-batch" }, messageId: "b1", text: "facts" },
+        {
+          send: (actual, r, _s, p) => {
+            batchReply = r;
+            return matchesScopedDisclosure(p, actual, true, scope, undefined, undefined, undefined, {
+              synthesis: r.synthesis!,
+              details: batchDetails,
+            });
+          },
+        },
+      );
+      expect(batchRes).toMatchObject({ status: "delivered", code: "synthesis" });
+      expect(batchReply?.synthesis?.factCoverage?.complete).toBe(true);
+      expect(batchBudgets[2]).toEqual({
+        maxReads: 2,
+        readsUsed: 2,
+        remainingReads: 0,
+        maxModelTurns: 4,
+        modelTurnsUsed: 2,
+        remainingModelTurns: 2,
+        remainingModelTurnsAfterCurrent: 1,
+        canRead: false,
+      });
+      expect(batchDetailCalls).toBe(9); // 3 goals on batch read + 3 pre-callback freshness + 3 egress freshness
+
+      // Ignoring canRead: false stops BEFORE calling readDetail on both maxReads=1/4 and maxReads=3/2
+      for (const pair of [
+        { maxReads: 1, maxModelTurns: 4 },
+        { maxReads: 3, maxModelTurns: 2 },
+      ]) {
+        let detailCalls = 0;
+        const guardHost = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          maxModelTurns: pair.maxModelTurns,
+          reasoning: {
+            enabled: true,
+            capabilities: ["list_goals", "goal_detail"],
+            maxReads: pair.maxReads,
+            exposeBudget: true,
+            readDetail: (_b, gid) => {
+              detailCalls++;
+              return { status: "visible", goalId: gid, complete: true, facts: [] };
+            },
+          },
+          authorize: () => true,
+          readScope: () => scope,
+          propose: (turn) => {
+            const obs = turn.observations ?? [];
+            if (obs.length === 0) return { kind: "read", capability: "list_goals" };
+            const l = obs[0] as Extract<ScopedReasoningObservation, { capability: "list_goals" }>;
+            return { kind: "read", capability: "goal_detail", target: { ref: l.items[0].goalRef } };
+          },
+        });
+        expect(
+          (
+            await guardHost.handle(
+              { binding: { actorId: `a:159-gd-${pair.maxReads}-${pair.maxModelTurns}`, conversationId: "r:159-gd" }, messageId: "m1", text: "go" },
+              { send: () => true },
+            )
+          ).status,
+        ).toBe("budget");
+        expect(detailCalls).toBe(0);
+      }
+
+      // 4. Mutation attempt throws TypeError and cannot affect host enforcement
+      let mutationThrew = false;
+      const mutateHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        maxModelTurns: 4,
+        reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: 1, exposeBudget: true },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          if (turn.observations?.length === 1) {
+            try {
+              (turn.reasoningBudget as { canRead: boolean; remainingReads: number }).canRead = true;
+            } catch (err) {
+              mutationThrew = err instanceof TypeError;
+            }
+          }
+          return { kind: "read", capability: "list_goals" };
+        },
+      });
+      expect(
+        (await mutateHost.handle({ binding: { actorId: "a:159-mut", conversationId: "r:159-mut" }, messageId: "m1", text: "go" }, { send: () => true })).status,
+      ).toBe("budget");
+      expect(mutationThrew).toBe(true);
+
+      // 5. Independent concurrent conversations on one host maintain isolated budgets
+      const convReads = new Map<string, ScopedReasoningBudget[]>();
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstEntered = false;
+      const sharedHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        maxModelTurns: 4,
+        reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: 2, exposeBudget: true },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: async (turn) => {
+          const list = convReads.get(turn.text) ?? [];
+          list.push(turn.reasoningBudget!);
+          convReads.set(turn.text, list);
+          if (turn.text === "conv-1" && list.length === 1) {
+            firstEntered = true;
+            await gate;
+            return { kind: "read", capability: "list_goals" };
+          }
+          return turn.reasoningBudget!.canRead ? { kind: "read", capability: "list_goals" } : { kind: "clarify" };
+        },
+      });
+      const p1 = sharedHost.handle({ binding: { actorId: "a:159-c1", conversationId: "r:159-c1" }, messageId: "m1", text: "conv-1" }, { send: () => true });
+      while (!firstEntered) await new Promise((r) => setTimeout(r, 1));
+      const p2 = sharedHost.handle({ binding: { actorId: "a:159-c2", conversationId: "r:159-c2" }, messageId: "m1", text: "conv-2" }, { send: () => true });
+      const r2 = await p2;
+      releaseFirst();
+      const r1 = await p1;
+      expect(r1).toMatchObject({ status: "delivered", code: "clarify" });
+      expect(r2).toMatchObject({ status: "delivered", code: "clarify" });
+      expect(convReads.get("conv-1")!.map((b) => b.readsUsed)).toEqual([0, 1, 2]);
+      expect(convReads.get("conv-2")!.map((b) => b.readsUsed)).toEqual([0, 1, 2]);
+      expect(convReads.get("conv-1")!.map((b) => b.remainingReads)).toEqual([2, 1, 0]);
+      expect(convReads.get("conv-2")!.map((b) => b.remainingReads)).toEqual([2, 1, 0]);
+
+      // 6. Hybrid host: after a legacy tool call, reasoningBudget.canRead becomes false
+      let hybridRound2Budget: ScopedReasoningBudget | undefined;
+      const hybridHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        maxModelTurns: 4,
+        reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: 3, exposeBudget: true },
+        authorize: () => true,
+        readScope: () => scope,
+        propose: (turn) => {
+          if (turn.outcomes.length === 0) return tool("status", { title: "Compile" });
+          hybridRound2Budget = turn.reasoningBudget;
+          return { kind: "finish" };
+        },
+      });
+      expect(
+        (await hybridHost.handle({ binding: { actorId: "a:159-hyb", conversationId: "r:159-hyb" }, messageId: "m1", text: "status" }, { send: () => true })).status,
+      ).toBe("delivered");
+      expect(hybridRound2Budget?.remainingReads).toBe(3);
+      expect(hybridRound2Budget?.remainingModelTurnsAfterCurrent).toBe(2);
+      expect(hybridRound2Budget?.canRead).toBe(false);
+
+      // 7. Authorization revocation still fails closed with 0 sends when exposeBudget is true
+      let revAuth = true;
+      let revSends = 0;
+      const revHost = new ScopedConversationHost({
+        journal,
+        allowedTools: [],
+        maxModelTurns: 4,
+        reasoning: { enabled: true, capabilities: ["list_goals"], maxReads: 3, exposeBudget: true },
+        authorize: () => revAuth,
+        readScope: () => scope,
+        propose: (turn) => {
+          if (turn.observations?.length === 0) return { kind: "read", capability: "list_goals" };
+          revAuth = false;
+          return { kind: "clarify" };
+        },
+      });
+      expect(
+        (
+          await revHost.handle(
+            { binding: { actorId: "a:159-rev", conversationId: "r:159-rev" }, messageId: "m1", text: "status" },
+            {
+              send: () => {
+                revSends++;
+                return true;
+              },
+            },
+          )
+        ).status,
+      ).toBe("denied");
+      expect(revSends).toBe(0);
     } finally {
       journal.close();
       tmp.cleanup();

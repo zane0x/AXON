@@ -25,6 +25,7 @@ import {
   type ScopedGoalListFilter,
   type ScopedReadProposal,
   type ScopedReasoningBatchFactItem,
+  type ScopedReasoningBudget,
   type ScopedReasoningCapability,
   type ScopedReasoningGoalSummary,
   type ScopedReasoningObservation,
@@ -53,6 +54,7 @@ export {
   type ScopedGoalListFilter,
   type ScopedReadProposal,
   type ScopedReasoningBatchFactItem,
+  type ScopedReasoningBudget,
   type ScopedReasoningCapability,
   type ScopedReasoningGoalSummary,
   type ScopedReasoningObservation,
@@ -158,6 +160,10 @@ export interface ScopedModelTurn {
   readonly allowedFactKeys?: readonly string[];
   /** Present only when `reasoning.enabled === true` and `"goal_facts_batch"` is enabled. */
   readonly maxBatchGoals?: number;
+  /** Present only when `reasoning.enabled === true` and `reasoning.exposeBudget === true`:
+   * immutable per-turn technical read and proposal-round budget projection. Advisory only;
+   * enforcement remains exclusively in the host. */
+  readonly reasoningBudget?: ScopedReasoningBudget;
   /** Present and `true` only when `requireResolvedSelection: true` and an unresolved intervening
    * turn suppressed an older confirmed goal selection. */
   readonly selectionClarificationRequired?: boolean;
@@ -784,6 +790,7 @@ export class ScopedConversationHost {
   private readonly reasoningAllowedFactKeySet: ReadonlySet<string>;
   private readonly reasoningMaxBatchGoals: number;
   private readonly reasoningMaxReads: number;
+  private readonly reasoningExposeBudget: boolean;
   private readonly requireResolvedSelection: boolean;
   private readonly topicEnabled: boolean;
   private readonly explicitTopicOptOut: boolean;
@@ -804,6 +811,10 @@ export class ScopedConversationHost {
       this.reasoningEnabled = ro.enabled;
       this.reasoningMaxReads = bounded(ro.maxReads ?? 3, 5);
       this.reasoningMaxBatchGoals = bounded(ro.maxBatchGoals ?? 10, conversationMaxGoals);
+      if (ro.exposeBudget !== undefined && typeof ro.exposeBudget !== "boolean") {
+        throw new RangeError("Invalid reasoning exposeBudget option");
+      }
+      this.reasoningExposeBudget = this.reasoningEnabled && ro.exposeBudget === true;
       if (ro.allowedFactKeys !== undefined) {
         if (
           !Array.isArray(ro.allowedFactKeys) ||
@@ -854,6 +865,7 @@ export class ScopedConversationHost {
       this.reasoningAllowedFactKeySet = new Set();
       this.reasoningMaxBatchGoals = 10;
       this.reasoningMaxReads = 3;
+      this.reasoningExposeBudget = false;
     }
     this.rounds = bounded(options.maxModelTurns ?? 4, this.reasoningEnabled ? 6 : 4);
     if (options.exposeFacts !== undefined && typeof options.exposeFacts !== "boolean") {
@@ -1134,6 +1146,23 @@ export class ScopedConversationHost {
             }
           }
         }
+        let reasoningBudget: ScopedReasoningBudget | undefined;
+        if (this.reasoningExposeBudget) {
+          const readsUsed = reasoningObservations.length;
+          const remainingReads = Math.max(0, this.reasoningMaxReads - readsUsed);
+          const remainingModelTurns = this.rounds - step;
+          const remainingModelTurnsAfterCurrent = remainingModelTurns - 1;
+          reasoningBudget = Object.freeze({
+            maxReads: this.reasoningMaxReads,
+            readsUsed,
+            remainingReads,
+            maxModelTurns: this.rounds,
+            modelTurnsUsed: step,
+            remainingModelTurns,
+            remainingModelTurnsAfterCurrent,
+            canRead: facts.length === 0 && remainingReads > 0 && remainingModelTurnsAfterCurrent > 0,
+          });
+        }
         const turn=Object.freeze({
           text,
           hasSelection:previous!==undefined,
@@ -1147,6 +1176,7 @@ export class ScopedConversationHost {
               allowedFactKeys:this.reasoningAllowedFactKeys,
               maxBatchGoals:this.reasoningMaxBatchGoals,
             } : {}),
+            ...(reasoningBudget !== undefined ? { reasoningBudget } : {}),
           } : {}),
           ...(selectionClarificationRequired ? {selectionClarificationRequired:true} : {}),
         });

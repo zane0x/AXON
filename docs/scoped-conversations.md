@@ -215,14 +215,46 @@ reasoning: {
   allowedFactKeys: ["viewer_role"], // 1..8 predeclared safe keys (required for goal_facts_batch)
   maxBatchGoals: 10,              // default 10, range 1..20 observed goals per batch read
   maxReads: 3, // default 3, range 1..5 (enables maxModelTurns up to 6)
+  exposeBudget: true, // opt-in (default false): attach immutable turn.reasoningBudget
 }
 ```
 
-- When omitted or `enabled: false` (default), `ScopedModelTurn.capabilities`
-  and `ScopedModelTurn.observations` are omitted, `read` and `synthesize`
-  proposals are rejected as `model_error`, and `maxModelTurns` remains capped
-  at 4. `ReadOnlyConversationHost` and `SqliteConversationJournal` are
-  unchanged.
+- When omitted or `enabled: false` (default), `ScopedModelTurn.capabilities`,
+  `ScopedModelTurn.observations`, and `ScopedModelTurn.reasoningBudget` are
+  omitted, `read` and `synthesize` proposals are rejected as `model_error`, and
+  `maxModelTurns` remains capped at 4. `ReadOnlyConversationHost` and
+  `SqliteConversationJournal` are unchanged.
+- **Opt-in technical budget hint (`reasoning.exposeBudget`)**:
+  - Defaults to `false`. When omitted or `false`,
+    `ScopedModelTurn.reasoningBudget` is omitted so existing consumers retain
+    their exact prior turn shape and behavior. Invalid non-boolean values fail
+    closed with `RangeError` at construction (even when `enabled: false`).
+  - When `reasoning.enabled === true` and `reasoning.exposeBudget === true`,
+    each callback receives a deeply frozen `ScopedReasoningBudget` built from
+    the host's actual validated limits:
+    - `maxReads`: validated limit on reasoning read calls per turn (`1..5`,
+      default `3`).
+    - `readsUsed`: logical reasoning read calls completed so far
+      (`0..maxReads`); a multi-goal `goal_facts_batch` counts as `1`.
+    - `remainingReads`: `maxReads - readsUsed` (read allowance only,
+      independent of model turns).
+    - `maxModelTurns`: validated limit on total provider proposal callbacks in
+      the turn (`1..6`, default `4`).
+    - `modelTurnsUsed`: proposal callbacks completed before the current
+      callback (`0..maxModelTurns - 1`, **exclusive** of the current callback).
+    - `remainingModelTurns`: proposal callbacks remaining **inclusive** of the
+      current callback (`maxModelTurns - modelTurnsUsed`, always `>= 1`).
+    - `remainingModelTurnsAfterCurrent`: proposal callbacks remaining **after**
+      the current callback completes (**exclusive** of the current callback:
+      `remainingModelTurns - 1`, `0` on the final usable model round).
+    - `canRead`: `true` only when no legacy `tool` call has occurred in this
+      turn, `remainingReads > 0`, and `remainingModelTurnsAfterCurrent > 0`
+      (leaving at least one later callback to synthesize or clarify).
+  - The hint is immutable and contains only those 8 primitive fields — no task
+    facts, goal IDs, user/conversation identifiers, credentials, or mutable
+    internal state. It is strictly advisory: enforcement remains exclusively in
+    the host (illegal extra reads still stop with `budget` before a new tool
+    call), and it confers no authority, credits, or access to data.
 - **Typed read capabilities**:
   - `list_goals` reads the authorized bounded snapshot with optional filters
     (`phase`, `blocker`, `onlyBlocked`, `onlyPending`) and returns opaque
