@@ -255,6 +255,13 @@ export interface ScopedSelectedGoalsSourceProof {
   readonly groupHash: string;
 }
 
+/** Immutable snapshot proof for opt-in, host-supplied read-only confirmed user preferences. */
+export interface ScopedPreferenceSourceProof {
+  readonly preferences: readonly string[];
+  readonly revision: string;
+  readonly expiresAt: number;
+}
+
 export interface ScopedSelectedGoalsLiveState {
   readonly nowMs: number;
   readonly retained: ScopedSelectedGoalsSourceProof | null;
@@ -294,6 +301,7 @@ export interface ScopedSynthesisView {
   readonly factCoverage?: ScopedSynthesisFactCoverage;
   readonly topicDependency?: ScopedSynthesisTopicDependency;
   readonly selectedGoalsDependency?: ScopedSelectedGoalsSourceProof;
+  readonly preferenceDependency?: ScopedPreferenceSourceProof;
   readonly evidence: readonly ScopedSynthesisEvidence[];
   readonly suggestions: readonly ScopedSynthesisSuggestion[];
   readonly suggestionsNotice?: ScopedSynthesisSuggestionNoticeCode;
@@ -426,6 +434,9 @@ export const GOAL_REF_RE = /^g_[a-f0-9]{16}(?![\s\S])/;
 export const OBS_REF_RE = /^obs:[1-9][0-9]{0,2}(?![\s\S])/;
 const HEX64_RE = /^[a-f0-9]{64}(?![\s\S])/;
 const OPAQUE_TOPIC_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/;
+export const OPAQUE_PREFERENCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}(?![\s\S])/;
+export const OPAQUE_PREFERENCE_REVISION_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}(?![\s\S])/;
+export const MAX_SCOPED_PREFERENCES = 10;
 export const DETAIL_FACT_KEY_RE = /^[a-z][a-z0-9_]{0,31}(?![\s\S])/;
 const MAX_DETAIL_FACTS = 8;
 const MAX_DETAIL_VALUE_CHARS = 120;
@@ -482,6 +493,39 @@ export function scopedSnapshotRef(scopeKey: string, snapHash: string): string {
 
 export function selectedGoalsGroupHash(scopeKey: string, ids: readonly string[]): string {
   return digest(["axon.scoped-conversation.selected-goals-group.v1", scopeKey, ...ids]);
+}
+
+export function validatePreferenceSourceProof(
+  value: unknown,
+  requireSorted: boolean,
+): ScopedPreferenceSourceProof | null {
+  if (!isPlainObject(value) || !exactKeys(value, ["preferences", "revision", "expiresAt"])) return null;
+  if (
+    !Array.isArray(value.preferences) ||
+    value.preferences.length < 1 ||
+    value.preferences.length > MAX_SCOPED_PREFERENCES
+  ) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const copied: string[] = [];
+  for (let i = 0; i < value.preferences.length; i++) {
+    const entry = value.preferences[i];
+    if (typeof entry !== "string" || !OPAQUE_PREFERENCE_ID_RE.test(entry) || seen.has(entry)) return null;
+    if (requireSorted && i > 0 && !(value.preferences[i - 1] < entry)) return null;
+    seen.add(entry);
+    copied.push(entry);
+  }
+  if (typeof value.revision !== "string" || !OPAQUE_PREFERENCE_REVISION_RE.test(value.revision)) return null;
+  if (typeof value.expiresAt !== "number" || !Number.isSafeInteger(value.expiresAt) || value.expiresAt < 1) {
+    return null;
+  }
+  copied.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return Object.freeze({
+    preferences: Object.freeze(copied),
+    revision: value.revision,
+    expiresAt: value.expiresAt,
+  });
 }
 
 /** Pure helper for trusted egress adapters to resolve an opaque `goalRef` back to the exact
@@ -833,6 +877,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   const hasFactCoverage = Object.hasOwn(value, "factCoverage");
   const hasTopicDependency = Object.hasOwn(value, "topicDependency");
   const hasSelectedGoalsDependency = Object.hasOwn(value, "selectedGoalsDependency");
+  const hasPreferenceDependency = Object.hasOwn(value, "preferenceDependency");
   const hasNotice = Object.hasOwn(value, "suggestionsNotice");
   const expectedKeys = [
     "complete",
@@ -846,6 +891,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     ...(hasFactCoverage ? ["factCoverage"] : []),
     ...(hasTopicDependency ? ["topicDependency"] : []),
     ...(hasSelectedGoalsDependency ? ["selectedGoalsDependency"] : []),
+    ...(hasPreferenceDependency ? ["preferenceDependency"] : []),
     ...(hasNotice ? ["suggestionsNotice"] : []),
   ];
   if (!exactKeys(value, expectedKeys)) return false;
@@ -952,6 +998,9 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
       return false;
     }
   }
+  if (hasPreferenceDependency && validatePreferenceSourceProof(value.preferenceDependency, true) === null) {
+    return false;
+  }
   if (!Array.isArray(value.evidence) || value.evidence.length > conversationMaxGoals) return false;
   if (!Array.isArray(value.suggestions) || value.suggestions.length > MAX_SUGGESTIONS) return false;
 
@@ -1050,8 +1099,16 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
 
 export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView): string {
   const hasSelectedGoals = view.selectedGoalsDependency !== undefined;
+  const hasPreferences = view.preferenceDependency !== undefined;
+  const domain = hasPreferences
+    ? hasSelectedGoals
+      ? "axon.scoped-conversation.synthesis.v3.selected-goals-preferences"
+      : "axon.scoped-conversation.synthesis.v3.preferences"
+    : hasSelectedGoals
+      ? "axon.scoped-conversation.synthesis.v2.selected-goals"
+      : "axon.scoped-conversation.synthesis.v1";
   return digest([
-    hasSelectedGoals ? "axon.scoped-conversation.synthesis.v2.selected-goals" : "axon.scoped-conversation.synthesis.v1",
+    domain,
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
@@ -1082,6 +1139,16 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
             view.selectedGoalsDependency!.sequence,
             view.selectedGoalsDependency!.expiresAt,
             view.selectedGoalsDependency!.groupHash,
+          ]),
+        ]
+      : []),
+    ...(hasPreferences
+      ? [
+          JSON.stringify([
+            "preferences",
+            view.preferenceDependency!.preferences,
+            view.preferenceDependency!.revision,
+            view.preferenceDependency!.expiresAt,
           ]),
         ]
       : []),

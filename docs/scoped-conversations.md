@@ -542,6 +542,120 @@ silently reusing an older confirmed goal selection:
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 
+### Opt-in confirmed user preferences (`preferences`)
+
+By default, `ScopedConversationHost` exposes no cross-conversation user
+preferences (`preferences` is omitted or `enabled: false`, zero preference
+auth/source/clock calls occur, `ScopedModelTurn.preferences` is omitted, and all
+existing disclosure proof shapes and `synthesisHash` domains are byte-exact
+unchanged).
+
+Embedding hosts that maintain an independently authorized, user-confirmed
+preference store may opt in:
+
+```ts
+preferences: {
+  enabled: true,
+  allowedPreferences: ["pref:summary_first", "pref:detailed"], // 1..100 opaque catalog IDs
+  maxPreferences: 5, // default 5, range 1..10
+  authorizePreferences: (binding, signal) => hostAuth.canReadPreferences(binding, signal),
+  readPreferences: (binding, signal) => hostPrefs.readConfirmed(binding, signal),
+  authorizeProviderHandoff: (handoff) => hostAuth.checkJointHandoffSync(handoff),
+}
+```
+
+- **Read-only catalog identifiers only**: `readPreferences` returns
+  `{ status: "absent" }`, `{ status: "denied" }`, or
+  `{ status: "authorized", preferences, revision, expiresAt }`. Values are
+  host-approved opaque IDs (`/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/`), sorted
+  and frozen defensively. No raw transcripts, user IDs, arbitrary instructions,
+  or provider writes are permitted; extra `preferences` fields on provider
+  proposals remain rejected as `model_error`. No SQLite tables or columns are
+  added.
+- **Independent actor + destination authorization**: `authorizePreferences` and
+  `readPreferences` run per exact `(actorId, conversationId)` binding. Revoking
+  access in one room prevents exposure there (zero `readPreferences` calls)
+  without affecting other authorized rooms or actors. Preferences never expand
+  `allowedTools`, `reasoning`, approvals, or recipients, and never represent
+  task facts.
+- **Absent context vs unusable evidence**:
+  - When `preferences.enabled === true` evaluates preference access, the
+    delivered result includes `preferenceStatus`: `"applied"` (confirmed
+    snapshot exposed), `"absent"` (`readPreferences` returned
+    `{ status: "absent" }`), or `"unauthorized"` (initial
+    `authorizePreferences` returned `false`, invoking zero `readPreferences`
+    calls so optional cross-conversation preferences are omitted without
+    blocking the turn). `preferenceStatus` is omitted when `preferences` is
+    disabled or on deterministic assent refusals.
+  - A `readPreferences` result of `{ status: "denied" }` fails closed as
+    `denied`; expired snapshots (checked against `journal.readMonotonicNow()`)
+    fail closed as `stale`; malformed, duplicate, empty, over-limit, or
+    unlisted entries fail closed as `tool_error`; and authorization callback
+    errors fail closed as `authorization_error`.
+- **Freshness, monotonic expiry, and disclosure proofs**:
+  - Before provider exposure (after `authorize` and any `authorizeTopic`
+    check), before subsequent reasoning/direct rounds (after the final
+    `readScope`, `authorize`, and `authorizeTopic` checks), and again at egress
+    readiness (with no trailing awaited call after preference revalidation),
+    the host revalidates `authorizePreferences`, exact `preferences` /
+    `revision` / `expiresAt` equality, and `journal.readMonotonicNow() <
+    expiresAt`. Observed clock progress persists in `conversation_clock`, so
+    restarts and wall-clock rollbacks cannot revive expired snapshots.
+  - Every reply influenced by a preference carries deeply frozen
+    `reply.preferenceDependency`, and every corresponding proof kind
+    (`membership`, `membership_topic`, `snapshot`, `snapshot_facts`,
+    `snapshot_synthesis`) carries both `preferenceSource`
+    (`{ preferences, revision, expiresAt }`) and a domain-separated
+    `preferenceHash` (`axon.scoped-conversation.preference-proof.v1`) bound to
+    the proof kind, binding hash, preference snapshot, and proof anchors.
+    Dependent `reply.direct` / `reply.facts` / `reply.synthesis` commitments
+    also switch to `axon.scoped-conversation.direct.v2.preferences`,
+    `axon.scoped-conversation.facts.v2.preferences`, and
+    `axon.scoped-conversation.synthesis.v3.preferences` (or
+    `axon.scoped-conversation.synthesis.v3.selected-goals-preferences`), while
+    preserving byte-exact `v1` and `v2.selected-goals` domains whenever
+    preferences are absent or disabled.
+  - Trusted egress adapters must pass `preferenceCheck`
+    (`{ authorized, nowMs, currentPreferences, expectedPreference }`, using
+    `expectedPreference: reply.preferenceDependency`) as the **9th argument** to
+    `matchesScopedDisclosure(disclosure, binding, currentAuthorized,
+    currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck,
+    preferenceCheck)`. Missing, unauthorized, expired, changed, mismatched,
+    downgraded, stripped, or cross-supplied preference metadata fails closed.
+  - **Synchronous trusted provider-handoff guard (`authorizeProviderHandoff`)**:
+    Required when `preferences.enabled === true` (omitted and never called when
+    disabled or when no preference is applied). Immediately before every
+    preference-bearing `propose` call — on the exact same synchronous tick, with
+    zero intervening `await` — the host invokes
+    `authorizeProviderHandoff(handoff)` with the deeply frozen
+    `ScopedPreferenceProviderHandoff` (`binding`, `preferences`, `nowMs`, plus
+    any active `topic`, `snapshotHash`, `detailHash`, and `selectedGoalsSource`;
+    never exposed to the model). It must return literal `"allow"`, `"denied"`,
+    or `"stale"`; async callbacks are unsupported (a native `Promise` return
+    has any rejection contained without awaiting, arbitrary thenables are never
+    executed, and all non-literal values or thrown errors fail closed with
+    `authorization_error`). When `preferences.enabled === true` yields
+    `absent` or `unauthorized`, `authorizeProviderHandoff` is not invoked, and
+    ordinary live membership (`authorize`) is still rechecked after those async
+    preference callbacks. When `preferences` is omitted or disabled, the exact
+    prior `alpha.56` callback ordering and counts are preserved. Hosts that cannot jointly validate live
+    membership, preference, topic, and snapshot dependencies synchronously at
+    handoff must decline or leave `preferences` disabled. AXON makes no
+    freshness claim stronger than what the embedding host's synchronous handoff
+    guard and atomic egress validation enforce.
+  - **Validation limits**: `matchesScopedDisclosure` is a pure in-process
+    integrity/freshness validator, not standalone authentication or cross-source
+    atomicity. Plain `membership`/`snapshot` prose without `exposeDirect` /
+    `exposeFacts` relies on keeping `reply` and `disclosure` paired inside the
+    trusted host. Because JavaScript async callbacks cannot preempt concurrent
+    policy changes across independent stores, trusted egress adapters must
+    still enforce atomic membership and preference checks at actual delivery or
+    decline.
+  - Preferences are completely separate from `topicRetention` and goal
+    selection: switching/expiring topics or changing goal selections leaves
+    preferences unchanged, and replacing/withdrawing preferences leaves topics
+    and goal selections unchanged.
+
 ### Opt-in non-goal topic continuity (`topicRetention`)
 
 By default, non-goal explanations retain no topic state (`topicRetention` is
