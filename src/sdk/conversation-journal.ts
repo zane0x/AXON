@@ -1188,5 +1188,12 @@ export class SqliteConversationJournal implements ConversationJournal {
     tx.immediate();
   }
 
+  /** Read and persist the monotonic journal clock high-water mark so wall-clock rollbacks
+   * cannot make time-bounded external snapshots (such as opt-in preferences) appear younger. */
+  readMonotonicNow(): number {
+    const tx = this.db.transaction(() => this.observedNow(true));
+    return tx.immediate();
+  }
+
   close(): void { this.db.close(); }
 }

@@ -542,6 +542,72 @@ silently reusing an older confirmed goal selection:
 The existing SQLite journal stores bounded opaque claim/fingerprint and
 selection hashes under a separate namespace from the quote-only host.
 
+### Opt-in confirmed user preferences (`preferences`)
+
+By default, `ScopedConversationHost` exposes no cross-conversation user
+preferences (`preferences` is omitted or `enabled: false`, zero preference
+auth/source/clock calls occur, `ScopedModelTurn.preferences` is omitted, and all
+existing disclosure proof shapes and `synthesisHash` domains are byte-exact
+unchanged).
+
+Embedding hosts that maintain an independently authorized, user-confirmed
+preference store may opt in:
+
+```ts
+preferences: {
+  enabled: true,
+  allowedPreferences: ["pref:summary_first", "pref:detailed"], // 1..100 opaque catalog IDs
+  maxPreferences: 5, // default 5, range 1..10
+  authorizePreferences: (binding, signal) => hostAuth.canReadPreferences(binding, signal),
+  readPreferences: (binding, signal) => hostPrefs.readConfirmed(binding, signal),
+}
+```
+
+- **Read-only catalog identifiers only**: `readPreferences` returns
+  `{ status: "absent" }`, `{ status: "denied" }`, or
+  `{ status: "authorized", preferences, revision, expiresAt }`. Values are
+  host-approved opaque IDs (`/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/`), sorted
+  and frozen defensively. No raw transcripts, user IDs, arbitrary instructions,
+  or provider writes are permitted; extra `preferences` fields on provider
+  proposals remain rejected as `model_error`. No SQLite tables or columns are
+  added.
+- **Independent actor + destination authorization**: `authorizePreferences` and
+  `readPreferences` run per exact `(actorId, conversationId)` binding. Revoking
+  access in one room prevents exposure there (zero `readPreferences` calls)
+  without affecting other authorized rooms or actors. Preferences never expand
+  `allowedTools`, `reasoning`, approvals, or recipients, and never represent
+  task facts.
+- **Absent context vs unusable evidence**: `{ status: "absent" }` omits
+  `turn.preferences` and delivers normally with legacy proofs.
+  `{ status: "denied" }` fails closed as `denied`; expired snapshots (checked
+  against `journal.readMonotonicNow()`) fail closed as `stale`; malformed,
+  duplicate, empty, over-limit, or unlisted entries fail closed as `tool_error`;
+  and authorization callback errors fail closed as `authorization_error`.
+- **Freshness, monotonic expiry, and disclosure proofs**:
+  - When a turn exposes a preference snapshot, the host revalidates live
+    membership, `authorizePreferences`, exact `preferences` / `revision` /
+    `expiresAt` equality, and `journal.readMonotonicNow() < expiresAt` before
+    subsequent provider callbacks and again at egress readiness. Observed clock
+    progress persists in `conversation_clock`, so restarts and wall-clock
+    rollbacks cannot revive expired snapshots.
+  - Any proof influenced by a preference carries `preferenceSource`
+    (`{ preferences, revision, expiresAt }`). For `snapshot_synthesis`,
+    `ScopedSynthesisView.preferenceDependency` mirrors `preferenceSource` and
+    switches `synthesisHash` to `axon.scoped-conversation.synthesis.v3.preferences`
+    (or `axon.scoped-conversation.synthesis.v3.selected-goals-preferences` when
+    combined with `selectedGoalsDependency`), while preserving byte-exact `v1`
+    and `v2.selected-goals` domains whenever preferences are absent.
+  - Trusted egress adapters must pass `preferenceCheck`
+    (`{ authorized, nowMs, currentPreferences }`) as the **9th argument** to
+    `matchesScopedDisclosure(disclosure, binding, currentAuthorized,
+    currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck,
+    preferenceCheck)`. Missing, unauthorized, expired, changed, stripped, or
+    cross-supplied preference metadata fails closed.
+  - Preferences are completely separate from `topicRetention` and goal
+    selection: switching/expiring topics or changing goal selections leaves
+    preferences unchanged, and replacing/withdrawing preferences leaves topics
+    and goal selections unchanged.
+
 ### Opt-in non-goal topic continuity (`topicRetention`)
 
 By default, non-goal explanations retain no topic state (`topicRetention` is
