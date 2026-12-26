@@ -265,8 +265,12 @@ reasoning: {
     opt-in and enables reauthorized follow-ups to the ordered set of goals
     (`2..maxSelectedGoals`, default `10`, range `2..20`) from the most recent
     confirmed `synthesis` reply (`needsClarification !== true`) in the same
-    actor/conversation scope — reusing `conversation_replies.ids` with no
-    SQLite schema migration:
+    actor/conversation scope — stored separately in the opt-in
+    `conversation_selected_groups` table while keeping legacy
+    `conversation_replies.ids` strictly 0 or 1 hash (`'[]'` for multi-goal
+    syntheses, never falling back to a prior single) so older binaries
+    (`alpha.45`–`alpha.53`) never fail with `selection.length > 1` /
+    `unavailable`:
     - When omitted from `capabilities`, `hasSelectedGoals`,
       `selectedGoalCount`, and `maxSelectedGoals` are omitted from
       `ScopedModelTurn`, multi-goal syntheses clear selection to `[]`, and
@@ -288,11 +292,47 @@ reasoning: {
       preserved order (never by title, never admitting newly visible unrelated
       goals), and returns `outcome: "not_found"` if **any** member is missing,
       deleted, revoked, or absent from the current snapshot.
-    - It honors `requireResolvedSelection` / `conversation_selection_fence`,
-      TTL expiry, out-of-order claim sequence, duplicate/conflict replay, and
-      actor/conversation isolation; counts as `1` read against `maxReads` and
-      `reasoningBudget`; composes with `goal_detail`, `goal_facts_batch`, and
-      existing `snapshot_synthesis` disclosure checks; and grants no new action
+    - Enabling `"selected_goals"` is **safe by construction**: it automatically
+      enforces resolved-selection fencing (`requireResolvedSelection`), requires
+      the journal to implement `resolveClaim`, `rememberSelectedGoals`, and
+      `isSelectionSnapshotLive`, and rejects explicit
+      `requireResolvedSelection: false` with `RangeError`. Legacy behavior when
+      `"selected_goals"` is omitted remains unchanged.
+    - Confirmed multi-goal syntheses (`2..maxSelectedGoals`) and fenced turns
+      maintain mixed-TTL superseding entries in `conversation_selection_fence`,
+      and `latestSelectionEntry` always honors any live superseding fence on a
+      shared journal so opting out or letting a shorter-TTL replacement/clarify
+      expire never resurrects an older single-goal or multi-goal selection.
+    - On claim, the host binds any retained group to its exact
+      `selectionSource` (`{ sequence, expiresAt, groupHash }`, where
+      `groupHash` is a scope-bound domain-separated digest of the exact ordered
+      goal hashes). It revalidates liveness against the persisted monotonic
+      journal clock via `isSelectionSnapshotLive` before provider exposure,
+      before and after `selected_goals` reads (zero `readScope` calls if
+      expired), before `goal_detail` reads, before every observation-bearing
+      `propose` callback, and again at egress readiness. Observed expiry
+      persists the clock high-water and purges expired rows so wall-clock
+      rollbacks cannot resurrect a group.
+    - Overlapping turns follow strict ingress claim order without silent
+      substitution: a pending earlier claim suppresses later turns at claim
+      time even if it ACKs late; a delayed ACK for an older sequence never
+      disrupts a newer retained group; and if a newer reply or fence supersedes
+      or clarifies a captured source while a turn is in flight, liveness
+      revalidation fails closed with `stale` (or `false` from
+      `matchesScopedDisclosure`).
+    - When a synthesis used `"selected_goals"`, `ScopedDisclosure`
+      (`kind: "snapshot_synthesis"`) carries `selectedGoalsSource` and
+      `ScopedSynthesisView` carries matching `selectedGoalsDependency`, which
+      is committed inside `synthesisHash`. Trusted egress adapters must call
+      `journal.readLiveSelectionState(binding)` and pass
+      `selectionCheck: { nowMs, currentSelection }` inside the 8th argument
+      (`synthesisCheck`) of `matchesScopedDisclosure`. Missing, expired
+      (`nowMs >= expiresAt`), mismatched, stripped, or cross-supplied
+      selection metadata fails closed.
+    - It counts as `1` read against `maxReads` and `reasoningBudget`, honors
+      TTL expiry, duplicate/conflict replay, and actor/conversation isolation,
+      composes with `goal_detail`, `goal_facts_batch`, and existing
+      `snapshot_synthesis` disclosure checks, and grants no new action
       authority.
   - `goal_status`, `goal_blocker`, and `goal_risk` inspect one target resolved
     by `{ ref }`, `{ title }`, or `{ selected: true }` and return minimal

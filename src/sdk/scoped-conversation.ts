@@ -15,6 +15,7 @@ import {
   scopedGoalRef,
   scopedScopeKey,
   scopedSnapshotRef,
+  selectedGoalsGroupHash,
   synthesisViewHash,
   validateGoalDetail,
   validateGoalDetailDisclosure,
@@ -31,6 +32,9 @@ import {
   type ScopedReasoningObservation,
   type ScopedReasoningOptions,
   type ScopedReasoningTarget,
+  type ScopedSelectedGoalsDisclosureCheck,
+  type ScopedSelectedGoalsLiveState,
+  type ScopedSelectedGoalsSourceProof,
   type ScopedSynthesisClaimKind,
   type ScopedSynthesisCoverage,
   type ScopedSynthesisDisclosureCheck,
@@ -48,6 +52,7 @@ import {
 
 export {
   resolveScopedGoalRef,
+  selectedGoalsGroupHash,
   type ScopedGoalDetail,
   type ScopedGoalDetailDisclosure,
   type ScopedGoalDetailFact,
@@ -60,6 +65,9 @@ export {
   type ScopedReasoningObservation,
   type ScopedReasoningOptions,
   type ScopedReasoningTarget,
+  type ScopedSelectedGoalsDisclosureCheck,
+  type ScopedSelectedGoalsLiveState,
+  type ScopedSelectedGoalsSourceProof,
   type ScopedSynthesisClaimKind,
   type ScopedSynthesisCoverage,
   type ScopedSynthesisDisclosureCheck,
@@ -106,7 +114,9 @@ export type ScopedConversationClaim = {
   readonly status: "claimed";
   readonly sequence: number;
   readonly selection: readonly string[];
+  readonly selectedGoals?: readonly string[];
   readonly selectionClarificationRequired?: boolean;
+  readonly selectionSource?: ScopedSelectedGoalsSourceProof;
   readonly topic?: ScopedConversationTopicSnapshot;
 } | Exclude<ReturnType<ConversationJournal["claim"]>, {status:"claimed"}>;
 
@@ -134,6 +144,17 @@ export interface ScopedConversationJournal extends Pick<ConversationJournal, "re
   isTopicSnapshotLive?(
     scope: string,
     captured: ScopedConversationTopicSnapshot,
+    beforeSequence: number,
+  ): boolean;
+  /** Required when `"selected_goals"` reasoning capability is enabled: record an ordered
+   * multi-goal comparison set separately while keeping legacy `conversation_replies.ids` at `'[]'`. */
+  rememberSelectedGoals?(scope: string, sequence: number, ids: readonly string[]): void;
+  /** Required when `"selected_goals"` reasoning capability is enabled: validate that a previously
+   * captured multi-goal selection source still matches the exact latest live confirmed reply under
+   * the persisted monotonic clock. */
+  isSelectionSnapshotLive?(
+    scope: string,
+    captured: ScopedSelectedGoalsSourceProof,
     beforeSequence: number,
   ): boolean;
   /** Optional: CAS-advance or explicitly clear (`null`) the single per-scope topic fence/tombstone. */
@@ -275,6 +296,7 @@ export type ScopedDisclosure =
       readonly detailHash?: string;
       readonly topicPolicyGeneration?: number;
       readonly topicSource?: ScopedTopicSourceProof;
+      readonly selectedGoalsSource?: ScopedSelectedGoalsSourceProof;
     };
 export type ScopedConversationResult =
   { status: "delivered"; replyId: string; code: ScopedConversationReplyCode } |
@@ -530,6 +552,7 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     const hasTopicGen = Object.hasOwn(proof, "topicPolicyGeneration");
     const hasTopicSource = Object.hasOwn(proof, "topicSource");
     if (hasTopicGen !== hasTopicSource) return false;
+    const hasSelectedGoalsSource = Object.hasOwn(proof, "selectedGoalsSource");
     const expectedProofKeys = [
       "kind",
       "bindingHash",
@@ -537,6 +560,7 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       "synthesisHash",
       ...(hasDetailHash ? ["detailGoalRefs", "detailHash"] : []),
       ...(hasTopicSource ? ["topicPolicyGeneration", "topicSource"] : []),
+      ...(hasSelectedGoalsSource ? ["selectedGoalsSource"] : []),
     ];
     if (!exact(proof, expectedProofKeys)) return false;
     if (typeof proof.snapshotHash !== "string" || !HEX64.test(proof.snapshotHash) ||
@@ -571,9 +595,57 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
       }
     }
     const hasDetails = Object.hasOwn(synthesisCheck, "details");
-    if (!exact(synthesisCheck, hasDetails ? ["synthesis", "details"] : ["synthesis"])) return false;
+    const hasSelectionCheck = Object.hasOwn(synthesisCheck, "selectionCheck");
+    const expectedCheckKeys = [
+      "synthesis",
+      ...(hasDetails ? ["details"] : []),
+      ...(hasSelectionCheck ? ["selectionCheck"] : []),
+    ];
+    if (!exact(synthesisCheck, expectedCheckKeys)) return false;
+    if (hasSelectedGoalsSource) {
+      const s = proof.selectedGoalsSource;
+      if (!isPlainObject(s) || !exact(s, ["sequence", "expiresAt", "groupHash"])) return false;
+      if (
+        typeof s.sequence !== "number" ||
+        !Number.isSafeInteger(s.sequence) ||
+        s.sequence < 1 ||
+        typeof s.expiresAt !== "number" ||
+        !Number.isSafeInteger(s.expiresAt) ||
+        s.expiresAt < 1 ||
+        typeof s.groupHash !== "string" ||
+        !HEX64.test(s.groupHash)
+      ) {
+        return false;
+      }
+      if (!hasSelectionCheck || !isPlainObject(synthesisCheck.selectionCheck)) return false;
+      if (!exact(synthesisCheck.selectionCheck, ["nowMs", "currentSelection"])) return false;
+      const sc = synthesisCheck.selectionCheck;
+      if (typeof sc.nowMs !== "number" || !Number.isFinite(sc.nowMs) || sc.nowMs < 0 || sc.nowMs >= s.expiresAt) {
+        return false;
+      }
+      const cs = sc.currentSelection;
+      if (!isPlainObject(cs) || !exact(cs, ["sequence", "expiresAt", "groupHash"])) return false;
+      if (cs.sequence !== s.sequence || cs.expiresAt !== s.expiresAt || cs.groupHash !== s.groupHash) {
+        return false;
+      }
+    } else if (hasSelectionCheck) {
+      return false;
+    }
     const synthesis = synthesisCheck.synthesis;
     if (!validateSynthesisView(synthesis)) return false;
+    if (hasSelectedGoalsSource) {
+      const s = proof.selectedGoalsSource as ScopedSelectedGoalsSourceProof;
+      if (
+        !synthesis.selectedGoalsDependency ||
+        synthesis.selectedGoalsDependency.sequence !== s.sequence ||
+        synthesis.selectedGoalsDependency.expiresAt !== s.expiresAt ||
+        synthesis.selectedGoalsDependency.groupHash !== s.groupHash
+      ) {
+        return false;
+      }
+    } else if (synthesis.selectedGoalsDependency !== undefined) {
+      return false;
+    }
     if (hasTopicSource) {
       const s = proof.topicSource as ScopedTopicSourceProof;
       if (
@@ -910,9 +982,18 @@ export class ScopedConversationHost {
     if (options.requireResolvedSelection !== undefined && typeof options.requireResolvedSelection !== "boolean") {
       throw new RangeError("Invalid requireResolvedSelection option");
     }
-    this.requireResolvedSelection = options.requireResolvedSelection === true;
+    if (this.reasoningSelectedGoalsEnabled && options.requireResolvedSelection === false) {
+      throw new RangeError("requireResolvedSelection cannot be false when selected_goals capability is enabled");
+    }
+    this.requireResolvedSelection = options.requireResolvedSelection === true || this.reasoningSelectedGoalsEnabled;
     if (this.requireResolvedSelection && typeof options.journal.resolveClaim !== "function") {
-      throw new RangeError("Journal must implement resolveClaim when requireResolvedSelection is enabled");
+      throw new RangeError("Journal must implement resolveClaim when requireResolvedSelection or selected_goals is enabled");
+    }
+    if (this.reasoningSelectedGoalsEnabled && typeof options.journal.rememberSelectedGoals !== "function") {
+      throw new RangeError("Journal must implement rememberSelectedGoals when selected_goals capability is enabled");
+    }
+    if (this.reasoningSelectedGoalsEnabled && typeof options.journal.isSelectionSnapshotLive !== "function") {
+      throw new RangeError("Journal must implement isSelectionSnapshotLive when selected_goals capability is enabled");
     }
     if (!Array.isArray(options.allowedTools) || options.allowedTools.length>tools.size ||
         new Set(options.allowedTools).size!==options.allowedTools.length || !options.allowedTools.every(t=>tools.has(t))) {
@@ -1031,10 +1112,7 @@ export class ScopedConversationHost {
       ) {
         throw new TurnFailure("unavailable");
       }
-      if (!this.reasoningSelectedGoalsEnabled && selected.length>1) {
-        throw new TurnFailure("unavailable");
-      }
-      if (this.reasoningSelectedGoalsEnabled && selected.length>conversationMaxGoals) {
+      if (selected.length>1) {
         throw new TurnFailure("unavailable");
       }
       if (claim.selectionClarificationRequired!==undefined && typeof claim.selectionClarificationRequired!=="boolean") {
@@ -1045,9 +1123,52 @@ export class ScopedConversationHost {
       }
       const selectionClarificationRequired=this.requireResolvedSelection && claim.selectionClarificationRequired===true;
       const previous=selected.length===1 ? selected[0] : undefined;
-      const previousGroup=this.reasoningSelectedGoalsEnabled && selected.length>=2 && selected.length<=this.reasoningMaxSelectedGoals
-        ? selected
-        : undefined;
+      const rawSelectedGoals=claim.selectedGoals;
+      const rawSelectionSource=claim.selectionSource;
+      let previousGroup: readonly string[] | undefined;
+      let capturedSelectionSource: ScopedSelectedGoalsSourceProof | undefined;
+      if (this.reasoningSelectedGoalsEnabled) {
+        if (rawSelectedGoals!==undefined) {
+          if (
+            !Array.isArray(rawSelectedGoals) ||
+            rawSelectedGoals.length<2 ||
+            rawSelectedGoals.length>conversationMaxGoals ||
+            !rawSelectedGoals.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
+            new Set(rawSelectedGoals).size!==rawSelectedGoals.length ||
+            selected.length!==0 ||
+            selectionClarificationRequired ||
+            !isPlainObject(rawSelectionSource) ||
+            !exact(rawSelectionSource,["sequence","expiresAt","groupHash"]) ||
+            typeof rawSelectionSource.sequence!=="number" ||
+            !Number.isSafeInteger(rawSelectionSource.sequence) ||
+            rawSelectionSource.sequence<1 ||
+            rawSelectionSource.sequence>=claim.sequence ||
+            typeof rawSelectionSource.expiresAt!=="number" ||
+            !Number.isSafeInteger(rawSelectionSource.expiresAt) ||
+            rawSelectionSource.expiresAt<1 ||
+            typeof rawSelectionSource.groupHash!=="string" ||
+            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,rawSelectedGoals)
+          ) {
+            throw new TurnFailure("unavailable");
+          }
+          if (rawSelectedGoals.length<=this.reasoningMaxSelectedGoals) {
+            previousGroup=rawSelectedGoals;
+            capturedSelectionSource=Object.freeze({
+              sequence:rawSelectionSource.sequence,
+              expiresAt:rawSelectionSource.expiresAt,
+              groupHash:rawSelectionSource.groupHash,
+            });
+          }
+        } else if (rawSelectionSource!==undefined) {
+          throw new TurnFailure("unavailable");
+        }
+      } else if (rawSelectedGoals!==undefined || rawSelectionSource!==undefined) {
+        throw new TurnFailure("unavailable");
+      }
+      const isCapturedSelectionLive=(): boolean =>
+        capturedSelectionSource!==undefined &&
+        this.options.journal.isSelectionSnapshotLive!(scope,capturedSelectionSource,claim.sequence)===true;
+      let usedSelectedGoalsSource: ScopedSelectedGoalsSourceProof | undefined;
       const rawTopic = claim.topic;
       const staleGenerationTopicPresent = Boolean(
         this.topicEnabled &&
@@ -1128,19 +1249,23 @@ export class ScopedConversationHost {
         await authorize();
         const freshScope=await readFresh();
         if (snapshotHash(freshScope)!==initialHash) throw new TurnFailure("stale");
+        if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) throw new TurnFailure("stale");
         await authorize();
         const detail=await readDetailFresh(goalId);
         if (detail===null) throw new TurnFailure("denied");
         return detail;
       };
-      // Recheck live membership, live retained topic (if exposed), exact snapshot, and all inspected
-      // detail states (including negative not_found entries) before every observation-bearing proposal
-      // and again at egress readiness.
+      // Recheck live membership, live retained topic (if exposed), live selected-goals source (if read),
+      // exact snapshot, and all inspected detail states (including negative not_found entries) before
+      // every observation-bearing proposal and again at egress readiness.
       const verifyReasoningFreshness=async()=>{
         await authorize();
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
+        }
+        if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
+          throw new TurnFailure("stale");
         }
         if (inspectedDetails.size>0) {
           const sortedIds=[...inspectedDetails.keys()].sort((a,b)=>a<b?-1:a>b?1:0);
@@ -1161,6 +1286,9 @@ export class ScopedConversationHost {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
           if (!(await checkTopic(usedTopicSnapshot.topic))) throw new TurnFailure("denied");
         }
+        if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
+          throw new TurnFailure("stale");
+        }
         if (inspectedDetails.size>0 || usedTopicSnapshot!==undefined) {
           const rechecked=await readFresh();
           if (snapshotHash(rechecked)!==initialHash) throw new TurnFailure("stale");
@@ -1168,6 +1296,9 @@ export class ScopedConversationHost {
         await authorize();
         if (usedTopicSnapshot!==undefined) {
           if (!isCapturedTopicLive()) throw new TurnFailure("stale");
+        }
+        if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) {
+          throw new TurnFailure("stale");
         }
       };
       // Narrow deterministic refusal for common assent. The provider must classify other action requests.
@@ -1191,6 +1322,12 @@ export class ScopedConversationHost {
             }
           }
         }
+        if (step === 0 && facts.length === 0 && reasoningObservations.length === 0 && capturedSelectionSource !== undefined && !isCapturedSelectionLive()) {
+          capturedSelectionSource = undefined;
+          previousGroup = undefined;
+        }
+        const selectedGroupLiveNow =
+          previousGroup !== undefined && (usedSelectedGoalsSource !== undefined || isCapturedSelectionLive());
         let reasoningBudget: ScopedReasoningBudget | undefined;
         if (this.reasoningExposeBudget) {
           const readsUsed = reasoningObservations.length;
@@ -1222,8 +1359,8 @@ export class ScopedConversationHost {
               maxBatchGoals:this.reasoningMaxBatchGoals,
             } : {}),
             ...(this.reasoningSelectedGoalsEnabled ? {
-              hasSelectedGoals:previousGroup!==undefined,
-              selectedGoalCount:previousGroup?.length ?? 0,
+              hasSelectedGoals:selectedGroupLiveNow,
+              selectedGoalCount:selectedGroupLiveNow ? previousGroup!.length : 0,
               maxSelectedGoals:this.reasoningMaxSelectedGoals,
             } : {}),
             ...(reasoningBudget !== undefined ? { reasoningBudget } : {}),
@@ -1258,6 +1395,9 @@ export class ScopedConversationHost {
             throw new TurnFailure("budget");
           }
           await authorize();
+          if (plan.capability==="selected_goals" && capturedSelectionSource!==undefined && !isCapturedSelectionLive()) {
+            throw new TurnFailure("stale");
+          }
           const current=await ensureInitial();
           const obsRef=`obs:${reasoningObservations.length+1}`;
           if (plan.capability==="list_goals") {
@@ -1315,6 +1455,10 @@ export class ScopedConversationHost {
               }));
               continue;
             }
+            if (!isCapturedSelectionLive()) {
+              throw new TurnFailure("stale");
+            }
+            usedSelectedGoalsSource=capturedSelectionSource;
             const byHash=new Map(current.goals.map(g=>[digest([scope,g.id]),g]));
             const matched=previousGroup.map(h=>byHash.get(h));
             if (matched.some(g=>g===undefined)) {
@@ -1456,6 +1600,7 @@ export class ScopedConversationHost {
           const g=matches[0];
           const goalRef=refByGoalId.get(g.id)!;
           if (plan.capability==="goal_detail") {
+            if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) throw new TurnFailure("stale");
             const detail=await readDetailFresh(g.id);
             if (detail===null) throw new TurnFailure("denied");
             if (detail==="not_found" || detail.status==="not_found") {
@@ -1672,6 +1817,11 @@ export class ScopedConversationHost {
                   }),
                 }
               : {}),
+            ...(usedSelectedGoalsSource!==undefined
+              ? {
+                  selectedGoalsDependency:usedSelectedGoalsSource,
+                }
+              : {}),
             evidence:Object.freeze(evidenceItems),
             suggestions:Object.freeze(suggestions),
             ...(suggestions.length>0 ? {suggestionsNotice:SUGGESTION_NOTICE_CODE} : {}),
@@ -1741,6 +1891,9 @@ export class ScopedConversationHost {
                 }),
               }
             : {};
+          const selectedGoalsFields=usedSelectedGoalsSource!==undefined
+            ? { selectedGoalsSource:usedSelectedGoalsSource }
+            : {};
           if (inspectedDetails.size>0) {
             const detailGoalRefs=Object.freeze(
               [...inspectedDetails.keys()].map(gid=>refByGoalId.get(gid)!).sort((a,b)=>a<b?-1:a>b?1:0),
@@ -1754,6 +1907,7 @@ export class ScopedConversationHost {
               detailGoalRefs,
               detailHash:dHash,
               ...topicFields,
+              ...selectedGoalsFields,
             });
           } else {
             proof=Object.freeze({
@@ -1762,6 +1916,7 @@ export class ScopedConversationHost {
               snapshotHash:hash,
               synthesisHash:synHash,
               ...topicFields,
+              ...selectedGoalsFields,
             });
           }
         }
@@ -1808,6 +1963,7 @@ export class ScopedConversationHost {
       }
       // Membership must also be current after reading the second snapshot.
       if (initial) await authorize();
+      if (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive()) return {status:"stale"};
       const reply=Object.freeze({
         id:key,
         ...answer,
@@ -1821,22 +1977,29 @@ export class ScopedConversationHost {
       if (answer.code==="facts" || answer.code==="synthesis" || answer.code==="clarify") {
         const goals=answer.code==="synthesis" ? synthesisGoalIds : [...new Set(facts.map(f=>f.goal?.id))];
         const canSelect=answer.code==="facts" || (answer.code==="synthesis" && synthesisView?.needsClarification!==true);
-        const confirmed=canSelect && goals.length===1 && goals[0]!==undefined
-          ? [digest([scope,goals[0]])]
-          : answer.code==="synthesis" &&
-              canSelect &&
-              this.reasoningSelectedGoalsEnabled &&
-              goals.length>=2 &&
-              goals.length<=this.reasoningMaxSelectedGoals &&
-              goals.every((gid): gid is string => gid!==undefined)
-            ? goals.map(gid=>digest([scope,gid]))
-            : [];
+        const isMultiGroup=
+          answer.code==="synthesis" &&
+          canSelect &&
+          this.reasoningSelectedGoalsEnabled &&
+          goals.length>=2 &&
+          goals.length<=this.reasoningMaxSelectedGoals &&
+          goals.every((gid): gid is string => gid!==undefined);
         // Only a confirmed, unambiguous single-goal reply selects for { selected: true }.
         // When "selected_goals" is enabled, a confirmed multi-goal synthesis (2..maxSelectedGoals,
-        // needsClarification !== true) retains its exact ordered goal hashes without setting hasSelection.
+        // needsClarification !== true) stores its ordered hashes separately in
+        // `conversation_selected_groups` while keeping legacy `conversation_replies.ids` at `'[]'`.
         // Oversized sets, needsClarification, empty replies, and any confirmed clarification clear.
         // General explanations and plain refusals preserve the previous selection/group.
-        try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
+        if (isMultiGroup) {
+          try {
+            this.options.journal.rememberSelectedGoals!(scope,claim.sequence,goals.map(gid=>digest([scope,gid])));
+          } catch {/* delivery already definitive */}
+        } else {
+          const confirmed=canSelect && goals.length===1 && goals[0]!==undefined
+            ? [digest([scope,goals[0]])]
+            : [];
+          try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
+        }
       } else if (typeof this.options.journal.resolveClaim==="function") {
         // Mark confirmed direct/read_only replies resolved without touching confirmed selections.
         try { this.options.journal.resolveClaim(scope,claim.sequence); } catch {/* delivery already definitive */}
