@@ -210,10 +210,11 @@ arbitrary tool execution:
 ```ts
 reasoning: {
   enabled: true,
-  capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail", "goal_facts_batch"],
+  capabilities: ["list_goals", "selected_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail", "goal_facts_batch"],
   readDetail: (binding, goalId, signal) => readAuthorizedDetailFacts(binding, goalId, signal),
   allowedFactKeys: ["viewer_role"], // 1..8 predeclared safe keys (required for goal_facts_batch)
   maxBatchGoals: 10,              // default 10, range 1..20 observed goals per batch read
+  maxSelectedGoals: 10,           // default 10, range 2..20 ordered goals retained for selected_goals
   maxReads: 3, // default 3, range 1..5 (enables maxModelTurns up to 6)
   exposeBudget: true, // opt-in (default false): attach immutable turn.reasoningBudget
 }
@@ -260,6 +261,39 @@ reasoning: {
     (`phase`, `blocker`, `onlyBlocked`, `onlyPending`) and returns opaque
     `goalRef` / `snapshotRef` values, `complete`, `totalVisible`, and safe
     `{ goalRef, title, phase, blocker }` summaries.
+  - `selected_goals` (`{ kind: "read", capability: "selected_goals" }`) is
+    opt-in and enables reauthorized follow-ups to the ordered set of goals
+    (`2..maxSelectedGoals`, default `10`, range `2..20`) from the most recent
+    confirmed `synthesis` reply (`needsClarification !== true`) in the same
+    actor/conversation scope — reusing `conversation_replies.ids` with no
+    SQLite schema migration:
+    - When omitted from `capabilities`, `hasSelectedGoals`,
+      `selectedGoalCount`, and `maxSelectedGoals` are omitted from
+      `ScopedModelTurn`, multi-goal syntheses clear selection to `[]`, and
+      `claimWithSelection` suppresses any multi-goal row left in a shared
+      journal without crashing or resurrecting an older single selection.
+    - When enabled, `ScopedModelTurn` adds `hasSelectedGoals`,
+      `selectedGoalCount` (`0` when none, `2..maxSelectedGoals` when retained),
+      and `maxSelectedGoals`. It exposes no goal IDs, titles, or task facts
+      before an authorized read, keeps `hasSelection: false` for multi-goal
+      sets (never inferring a single choice on `{ selected: true }`), and
+      preserves the retained set across `direct` explanations and `read_only`
+      refusals with zero `readScope` calls.
+    - Oversized syntheses (`> maxSelectedGoals`), `needsClarification: true`,
+      empty syntheses, and confirmed `clarify` replies clear the retained set
+      to `[]`. Reopening with a smaller `maxSelectedGoals` suppresses an
+      oversized retained set without silently truncating it.
+    - On read, the host checks budget, live `authorize`, and fresh `readScope`,
+      resolves every retained entry strictly by hashed goal ID in exact
+      preserved order (never by title, never admitting newly visible unrelated
+      goals), and returns `outcome: "not_found"` if **any** member is missing,
+      deleted, revoked, or absent from the current snapshot.
+    - It honors `requireResolvedSelection` / `conversation_selection_fence`,
+      TTL expiry, out-of-order claim sequence, duplicate/conflict replay, and
+      actor/conversation isolation; counts as `1` read against `maxReads` and
+      `reasoningBudget`; composes with `goal_detail`, `goal_facts_batch`, and
+      existing `snapshot_synthesis` disclosure checks; and grants no new action
+      authority.
   - `goal_status`, `goal_blocker`, and `goal_risk` inspect one target resolved
     by `{ ref }`, `{ title }`, or `{ selected: true }` and return minimal
     capability-specific fields (never raw `goal.id`).

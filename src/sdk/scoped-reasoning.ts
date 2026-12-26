@@ -11,6 +11,7 @@ import {
 /** Explicitly permitted typed read capabilities for opt-in scoped reasoning. */
 export type ScopedReasoningCapability =
   | "list_goals"
+  | "selected_goals"
   | "goal_status"
   | "goal_blocker"
   | "goal_risk"
@@ -41,7 +42,7 @@ export type ScopedGoalDetail =
 
 export interface ScopedReasoningOptions {
   readonly enabled: boolean;
-  /** Explicitly permitted typed read capabilities (1..6 unique entries). Required when `enabled` is true. */
+  /** Explicitly permitted typed read capabilities (1..7 unique entries). Required when `enabled` is true. */
   readonly capabilities?: readonly ScopedReasoningCapability[];
   /** Optional scoped detail data source. Required when `"goal_detail"` or `"goal_facts_batch"` is in `capabilities`. */
   readonly readDetail?: (
@@ -54,6 +55,9 @@ export interface ScopedReasoningOptions {
   readonly allowedFactKeys?: readonly string[];
   /** Maximum number of observed goals inspected per `"goal_facts_batch"` read (default 10, range 1..20). */
   readonly maxBatchGoals?: number;
+  /** Maximum ordered goals retained from a confirmed multi-goal synthesis for opt-in `"selected_goals"`
+   * follow-ups (default 10, range 2..20). */
+  readonly maxSelectedGoals?: number;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
   /** Opt-in: attach immutable per-turn `ScopedModelTurn.reasoningBudget` metadata describing remaining
@@ -118,6 +122,21 @@ export type ScopedReasoningObservation =
       readonly totalVisible: number;
       readonly filter?: ScopedGoalListFilter;
       readonly items: readonly ScopedReasoningGoalSummary[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "selected_goals";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "found";
+      readonly items: readonly ScopedReasoningGoalSummary[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "selected_goals";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "not_found";
     }
   | {
       readonly ref: string;
@@ -283,13 +302,17 @@ export type ScopedReadProposal =
     }
   | {
       readonly kind: "read";
+      readonly capability: "selected_goals";
+    }
+  | {
+      readonly kind: "read";
       readonly capability: "goal_facts_batch";
       readonly goalRefs: readonly string[];
       readonly keys: readonly string[];
     }
   | {
       readonly kind: "read";
-      readonly capability: Exclude<ScopedReasoningCapability, "list_goals" | "goal_facts_batch">;
+      readonly capability: Exclude<ScopedReasoningCapability, "list_goals" | "selected_goals" | "goal_facts_batch">;
       readonly target: ScopedReasoningTarget;
     };
 
@@ -314,6 +337,7 @@ export type ValidatedGoalDetailState =
 
 export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
   "list_goals",
+  "selected_goals",
   "goal_status",
   "goal_blocker",
   "goal_risk",
@@ -650,6 +674,10 @@ export function parseReasoningProposal(
         filter.onlyPending = f.onlyPending;
       }
       return { kind: "read", capability: "list_goals", filter: Object.freeze(filter) };
+    }
+    if (capability === "selected_goals") {
+      if (!exactKeys(p, ["kind", "capability"])) return undefined;
+      return Object.freeze({ kind: "read", capability: "selected_goals" });
     }
     if (capability === "goal_facts_batch") {
       if (!exactKeys(p, ["kind", "capability", "goalRefs", "keys"])) return undefined;

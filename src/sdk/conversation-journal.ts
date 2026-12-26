@@ -282,13 +282,18 @@ export class SqliteConversationJournal implements ConversationJournal {
     scope: string,
     key: string,
     fingerprint: string,
-    options?: { readonly trackTopic?: boolean; readonly requireResolvedSelection?: boolean },
+    options?: {
+      readonly trackTopic?: boolean;
+      readonly requireResolvedSelection?: boolean;
+      readonly allowMultiGoalSelection?: boolean;
+    },
   ): ScopedConversationClaim {
     const tx = this.db.transaction((): ScopedConversationClaim => {
       const now = this.observedNow(true);
       const claim = this.claimInternal(scope, key, fingerprint, now);
       if (claim.status !== "claimed") return claim;
       const enforceFence = options?.requireResolvedSelection === true;
+      const allowMulti = options?.allowMultiGoalSelection === true;
       if (enforceFence) {
         // Mark this opted-in claim AND any earlier live unresolved claims in this scope
         // as selection_fenced = 1, even when no confirmed reply exists yet. If an intervening
@@ -304,7 +309,8 @@ export class SqliteConversationJournal implements ConversationJournal {
           .run(scope, claim.sequence, now);
       }
       const latest = this.latestSelectionEntry(scope, claim.sequence, now, enforceFence);
-      let selection: readonly string[] = latest ? Object.freeze([...latest.ids]) : Object.freeze([]);
+      const usableLatest = latest && (latest.ids.length <= 1 || allowMulti) ? latest : undefined;
+      let selection: readonly string[] = usableLatest ? Object.freeze([...usableLatest.ids]) : Object.freeze([]);
       let selectionClarificationRequired = false;
       if (enforceFence && latest) {
         // Cover mixed-mode adoption (default long-TTL A -> default short-TTL confirmed B/clarify -> opt-in C).
@@ -332,14 +338,14 @@ export class SqliteConversationJournal implements ConversationJournal {
             .run({ scope, seq: latest.sequence, exp: maxOlderExp, now });
         }
       }
-      if (enforceFence && latest && latest.ids.length > 0) {
+      if (enforceFence && usableLatest && usableLatest.ids.length > 0) {
         const unresolved = this.db
           .prepare(
             `SELECT 1 FROM conversation_claims
              WHERE scope = ? AND sequence > ? AND sequence < ? AND resolved = 0 AND expires_at > ?
              LIMIT 1`,
           )
-          .get(scope, latest.sequence, claim.sequence, now);
+          .get(scope, usableLatest.sequence, claim.sequence, now);
         if (unresolved) {
           selection = Object.freeze([]);
           selectionClarificationRequired = true;
@@ -350,7 +356,7 @@ export class SqliteConversationJournal implements ConversationJournal {
                WHERE scope = ? AND unresolved_sequence > ? AND unresolved_sequence < ? AND unresolved_expires_at > ?
                LIMIT 1`,
             )
-            .get(scope, latest.sequence, claim.sequence, now);
+            .get(scope, usableLatest.sequence, claim.sequence, now);
           if (fencedUnresolved) {
             selection = Object.freeze([]);
             selectionClarificationRequired = true;
@@ -540,7 +546,14 @@ export class SqliteConversationJournal implements ConversationJournal {
   }
 
   remember(scope: string, sequence: number, ids: readonly string[]): void {
-    if (!token(scope) || !Number.isSafeInteger(sequence) || sequence < 1 || ids.length > conversationMaxGoals || !ids.every(token)) {
+    if (
+      !token(scope) ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 1 ||
+      ids.length > conversationMaxGoals ||
+      !ids.every(token) ||
+      new Set(ids).size !== ids.length
+    ) {
       throw new Error("Invalid conversation selection");
     }
     const tx = this.db.transaction(() => {

@@ -120,7 +120,11 @@ export interface ScopedConversationJournal extends Pick<ConversationJournal, "re
     scope: string,
     key: string,
     fingerprint: string,
-    options?: { readonly trackTopic?: boolean; readonly requireResolvedSelection?: boolean },
+    options?: {
+      readonly trackTopic?: boolean;
+      readonly requireResolvedSelection?: boolean;
+      readonly allowMultiGoalSelection?: boolean;
+    },
   ): ScopedConversationClaim;
   /** Optional (required when `requireResolvedSelection: true`): mark a claimed turn definitively
    * resolved without altering the confirmed goal selection. */
@@ -164,6 +168,17 @@ export interface ScopedModelTurn {
    * immutable per-turn technical read and proposal-round budget projection. Advisory only;
    * enforcement remains exclusively in the host. */
   readonly reasoningBudget?: ScopedReasoningBudget;
+  /** Present only when `reasoning.enabled === true` and `"selected_goals"` is enabled:
+   * true iff a confirmed multi-goal comparison set (`2..maxSelectedGoals`) is available for
+   * a reauthorized `"selected_goals"` read in this turn. Never sets `hasSelection: true` and
+   * exposes no goal IDs, titles, or facts before an authorized read. */
+  readonly hasSelectedGoals?: boolean;
+  /** Present only when `reasoning.enabled === true` and `"selected_goals"` is enabled:
+   * number of goals in the retained comparison set (`0` when none, `2..maxSelectedGoals` when retained). */
+  readonly selectedGoalCount?: number;
+  /** Present only when `reasoning.enabled === true` and `"selected_goals"` is enabled:
+   * validated host limit on retained comparison set size (`2..20`). */
+  readonly maxSelectedGoals?: number;
   /** Present and `true` only when `requireResolvedSelection: true` and an unresolved intervening
    * turn suppressed an older confirmed goal selection. */
   readonly selectionClarificationRequired?: boolean;
@@ -791,6 +806,8 @@ export class ScopedConversationHost {
   private readonly reasoningMaxBatchGoals: number;
   private readonly reasoningMaxReads: number;
   private readonly reasoningExposeBudget: boolean;
+  private readonly reasoningSelectedGoalsEnabled: boolean;
+  private readonly reasoningMaxSelectedGoals: number;
   private readonly requireResolvedSelection: boolean;
   private readonly topicEnabled: boolean;
   private readonly explicitTopicOptOut: boolean;
@@ -811,6 +828,16 @@ export class ScopedConversationHost {
       this.reasoningEnabled = ro.enabled;
       this.reasoningMaxReads = bounded(ro.maxReads ?? 3, 5);
       this.reasoningMaxBatchGoals = bounded(ro.maxBatchGoals ?? 10, conversationMaxGoals);
+      if (ro.maxSelectedGoals !== undefined) {
+        if (
+          !Number.isSafeInteger(ro.maxSelectedGoals) ||
+          ro.maxSelectedGoals < 2 ||
+          ro.maxSelectedGoals > conversationMaxGoals
+        ) {
+          throw new RangeError("Invalid scoped conversation limit");
+        }
+      }
+      this.reasoningMaxSelectedGoals = ro.maxSelectedGoals ?? 10;
       if (ro.exposeBudget !== undefined && typeof ro.exposeBudget !== "boolean") {
         throw new RangeError("Invalid reasoning exposeBudget option");
       }
@@ -851,11 +878,13 @@ export class ScopedConversationHost {
           ? Object.freeze([...ro.allowedFactKeys!].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)))
           : Object.freeze([]);
         this.reasoningAllowedFactKeySet = new Set(this.reasoningAllowedFactKeys);
+        this.reasoningSelectedGoalsEnabled = this.reasoningCapabilitySet.has("selected_goals");
       } else {
         this.reasoningCapabilities = Object.freeze([]);
         this.reasoningCapabilitySet = new Set();
         this.reasoningAllowedFactKeys = Object.freeze([]);
         this.reasoningAllowedFactKeySet = new Set();
+        this.reasoningSelectedGoalsEnabled = false;
       }
     } else {
       this.reasoningEnabled = false;
@@ -866,6 +895,8 @@ export class ScopedConversationHost {
       this.reasoningMaxBatchGoals = 10;
       this.reasoningMaxReads = 3;
       this.reasoningExposeBudget = false;
+      this.reasoningSelectedGoalsEnabled = false;
+      this.reasoningMaxSelectedGoals = 10;
     }
     this.rounds = bounded(options.maxModelTurns ?? 4, this.reasoningEnabled ? 6 : 4);
     if (options.exposeFacts !== undefined && typeof options.exposeFacts !== "boolean") {
@@ -983,16 +1014,27 @@ export class ScopedConversationHost {
     try {
       await authorize();
       const claimOptions =
-        this.topicEnabled || this.requireResolvedSelection
+        this.topicEnabled || this.requireResolvedSelection || this.reasoningSelectedGoalsEnabled
           ? {
               ...(this.topicEnabled ? { trackTopic: true } : {}),
               ...(this.requireResolvedSelection ? { requireResolvedSelection: true } : {}),
+              ...(this.reasoningSelectedGoalsEnabled ? { allowMultiGoalSelection: true } : {}),
             }
           : undefined;
       const claim=this.options.journal.claimWithSelection(scope,key,digest([text]),claimOptions);
       if (claim.status!=="claimed") return {status:claim.status};
       const selected=claim.selection;
-      if (!Array.isArray(selected) || selected.length>1 || !selected.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v))) {
+      if (
+        !Array.isArray(selected) ||
+        !selected.every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
+        new Set(selected).size !== selected.length
+      ) {
+        throw new TurnFailure("unavailable");
+      }
+      if (!this.reasoningSelectedGoalsEnabled && selected.length>1) {
+        throw new TurnFailure("unavailable");
+      }
+      if (this.reasoningSelectedGoalsEnabled && selected.length>conversationMaxGoals) {
         throw new TurnFailure("unavailable");
       }
       if (claim.selectionClarificationRequired!==undefined && typeof claim.selectionClarificationRequired!=="boolean") {
@@ -1002,7 +1044,10 @@ export class ScopedConversationHost {
         throw new TurnFailure("unavailable");
       }
       const selectionClarificationRequired=this.requireResolvedSelection && claim.selectionClarificationRequired===true;
-      const previous=selected[0];
+      const previous=selected.length===1 ? selected[0] : undefined;
+      const previousGroup=this.reasoningSelectedGoalsEnabled && selected.length>=2 && selected.length<=this.reasoningMaxSelectedGoals
+        ? selected
+        : undefined;
       const rawTopic = claim.topic;
       const staleGenerationTopicPresent = Boolean(
         this.topicEnabled &&
@@ -1176,6 +1221,11 @@ export class ScopedConversationHost {
               allowedFactKeys:this.reasoningAllowedFactKeys,
               maxBatchGoals:this.reasoningMaxBatchGoals,
             } : {}),
+            ...(this.reasoningSelectedGoalsEnabled ? {
+              hasSelectedGoals:previousGroup!==undefined,
+              selectedGoalCount:previousGroup?.length ?? 0,
+              maxSelectedGoals:this.reasoningMaxSelectedGoals,
+            } : {}),
             ...(reasoningBudget !== undefined ? { reasoningBudget } : {}),
           } : {}),
           ...(selectionClarificationRequired ? {selectionClarificationRequired:true} : {}),
@@ -1248,6 +1298,55 @@ export class ScopedConversationHost {
               complete:current.complete,
               totalVisible:current.goals.length,
               ...(filter ? {filter} : {}),
+              items:Object.freeze(items),
+            }));
+            continue;
+          }
+          if (plan.capability==="selected_goals") {
+            if (previousGroup===undefined) {
+              sawMissingOrAmbiguous=true;
+              obsGoalRefs.set(obsRef,new Set());
+              reasoningObservations.push(Object.freeze({
+                ref:obsRef,
+                capability:"selected_goals",
+                snapshotRef:initialSnapRef!,
+                complete:current.complete,
+                outcome:"not_found",
+              }));
+              continue;
+            }
+            const byHash=new Map(current.goals.map(g=>[digest([scope,g.id]),g]));
+            const matched=previousGroup.map(h=>byHash.get(h));
+            if (matched.some(g=>g===undefined)) {
+              sawMissingOrAmbiguous=true;
+              obsGoalRefs.set(obsRef,new Set());
+              reasoningObservations.push(Object.freeze({
+                ref:obsRef,
+                capability:"selected_goals",
+                snapshotRef:initialSnapRef!,
+                complete:current.complete,
+                outcome:"not_found",
+              }));
+              continue;
+            }
+            sawFilteredList=true;
+            const refs=new Set<string>();
+            const items: ScopedReasoningGoalSummary[]=matched.map(g=>{
+              const goal=g!;
+              const goalRef=refByGoalId.get(goal.id)!;
+              observedGoalRefs.add(goalRef);
+              refs.add(goalRef);
+              return Object.freeze({goalRef,title:goal.title,phase:goal.phase,blocker:goal.blocker});
+            });
+            obsGoalRefs.set(obsRef,refs);
+            obsPhaseGoals.set(obsRef,new Set(refs));
+            obsBlockerGoals.set(obsRef,new Set(refs));
+            reasoningObservations.push(Object.freeze({
+              ref:obsRef,
+              capability:"selected_goals",
+              snapshotRef:initialSnapRef!,
+              complete:current.complete,
+              outcome:"found",
               items:Object.freeze(items),
             }));
             continue;
@@ -1722,10 +1821,21 @@ export class ScopedConversationHost {
       if (answer.code==="facts" || answer.code==="synthesis" || answer.code==="clarify") {
         const goals=answer.code==="synthesis" ? synthesisGoalIds : [...new Set(facts.map(f=>f.goal?.id))];
         const canSelect=answer.code==="facts" || (answer.code==="synthesis" && synthesisView?.needsClarification!==true);
-        const confirmed=canSelect && goals.length===1 && goals[0]!==undefined ?
-          [digest([scope,goals[0]])] : [];
-        // Only a confirmed, unambiguous single-goal reply selects; needsClarification, multi-goal/empty replies, and any confirmed clarification clear.
-        // General explanations and plain refusals preserve the previous selection.
+        const confirmed=canSelect && goals.length===1 && goals[0]!==undefined
+          ? [digest([scope,goals[0]])]
+          : answer.code==="synthesis" &&
+              canSelect &&
+              this.reasoningSelectedGoalsEnabled &&
+              goals.length>=2 &&
+              goals.length<=this.reasoningMaxSelectedGoals &&
+              goals.every((gid): gid is string => gid!==undefined)
+            ? goals.map(gid=>digest([scope,gid]))
+            : [];
+        // Only a confirmed, unambiguous single-goal reply selects for { selected: true }.
+        // When "selected_goals" is enabled, a confirmed multi-goal synthesis (2..maxSelectedGoals,
+        // needsClarification !== true) retains its exact ordered goal hashes without setting hasSelection.
+        // Oversized sets, needsClarification, empty replies, and any confirmed clarification clear.
+        // General explanations and plain refusals preserve the previous selection/group.
         try { this.options.journal.remember(scope,claim.sequence,confirmed); } catch {/* delivery already definitive */}
       } else if (typeof this.options.journal.resolveClaim==="function") {
         // Mark confirmed direct/read_only replies resolved without touching confirmed selections.
