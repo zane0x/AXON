@@ -4206,9 +4206,26 @@ export class RouterService {
 
     // Dedup inbound messageId
     const existingInbound = this.store.getMessage(msg.messageId);
+    // A request ID is meaningful only inside the authenticated attempt. The wire
+    // message identity remains distinct: exact replays must retain their original
+    // disposition, and a conflicting reuse must not be acknowledged as a duplicate.
+    const requestInputReplayAck = (row: MessageRecord): RouterMessageAck => {
+      const exact = row.direction === "inbound" && row.workerId === workerId &&
+        row.msgType === "attempt.request_input" &&
+        isDeepStrictEqual(safeParseJson(row.payloadJson, null), msg);
+      const processed = exact && row.deliveryState === "processed";
+      return {
+        messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
+        stage: processed ? "duplicate" : "rejected",
+        ...(processed ? {} : { detail: exact
+          ? row.detail === "conflicting request ID reuse within task attempt" ? row.detail : "request input rejected"
+          : "conflicting request input replay" }),
+      };
+    };
     const nativeMessage=(msg.type==="attempt.status"||msg.type==="attempt.query_response") && !!msg.decodeFailureReceipt?.nativeReason;
     const nativeDuplicate=()=> nativeMessage && this.nativeReceiptMatches(workerId,msg as AttemptStatusMessage|AttemptQueryResponseMessage);
     if (existingInbound) {
+      if (msg.type === "attempt.request_input") return requestInputReplayAck(existingInbound);
       if(this.attemptGrantPacket(grantAttempt) && (existingInbound.direction!=="inbound" ||
           existingInbound.workerId!==workerId || existingInbound.deliveryState==="rejected" ||
           !isDeepStrictEqual(safeParseJson(existingInbound.payloadJson,null),msg)))
@@ -4227,6 +4244,7 @@ export class RouterService {
       // Re-check inside tx
       const collision=this.store.getMessage(msg.messageId);
       if (collision) {
+        if (msg.type === "attempt.request_input") return requestInputReplayAck(collision);
         return {
           messageId: newId("msg"),
           timestamp: now,
@@ -4483,9 +4501,15 @@ export class RouterService {
         case "attempt.status":
           this.applyAttemptStatusTx(workerId, msg, now);
           break;
-        case "attempt.request_input":
-          this.applyRequestInputTx(msg, now);
+        case "attempt.request_input": {
+          const detail = this.applyRequestInputTx(msg, now);
+          if (detail) {
+            this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
+            return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+              targetMessageId: msg.messageId, stage: "rejected", detail };
+          }
           break;
+        }
         case "attempt.cancel_ack":
           this.applyCancelAckTx(msg, now);
           break;
@@ -5203,41 +5227,97 @@ export class RouterService {
   private applyRequestInputTx(
     msg: AttemptRequestInputMessage,
     now: string,
-  ): void {
+  ): string | undefined {
     const att = this.store.getAttempt(msg.attemptId)!;
     const slot = this.store.getChildSlot(att.taskId);
+    if (msg.taskId !== att.taskId) return "attempt task mismatch";
     if (slot) {
       const task = this.store.getTask(att.taskId)!;
-      const previous = this.store.getNotificationByIdempotencyKey(`child_input:${att.attemptId}:${msg.requestId}`);
       if (!this.childParentIsCurrent(slot) || task.activeAttemptId !== att.attemptId ||
-          !["DISPATCHING", "RUNNING", "WAITING_INPUT"].includes(att.status) || previous) return;
+          !["DISPATCHING", "RUNNING", "WAITING_INPUT"].includes(att.status)) return;
     }
-    const req: PendingInputRequest = {
-      requestId: msg.requestId,
-      requestMessageId: msg.messageId,
-      attemptId: msg.attemptId,
-      kind: msg.kind,
-      prompt: msg.prompt,
-      options: msg.options,
-      requestedAt: now,
-    };
-    this.store.updateAttempt(att.attemptId, {
-      status: "WAITING_INPUT",
-      lastHeartbeatAt: now,
-      updatedAt: now,
-    });
-    this.store.updateTask(att.taskId, {
-      status: "WAITING_INPUT",
-      pendingInputRequestJson: JSON.stringify(req),
-      updatedAt: now,
-    });
+
+    // Hash the exact tuple rather than concatenating caller-controlled request IDs.
+    // A new namespace cannot collide with old needs_input:<requestId> rows, even
+    // if an older caller's requestId happens to resemble the new key.
+    const idempotencyKey = slot
+      ? `child_input:${att.attemptId}:${msg.requestId}`
+      : `needs_input_v2:${crypto.createHash("sha256").update(JSON.stringify([att.taskId, att.attemptId, msg.requestId])).digest("hex")}`;
+    const legacy = slot ? undefined : this.store.getNotificationByIdempotencyKey(`needs_input:${msg.requestId}`);
+    const legacyCollision = !!legacy && (legacy.taskId !== att.taskId || legacy.attemptId !== att.attemptId);
+    // A legacy row is a claim on this question only if its persisted owner is
+    // exactly the same task and attempt. Never rename it: pending retries and
+    // already-delivered destination deduplication still use its original key.
+    const previous = this.store.getNotificationByIdempotencyKey(idempotencyKey) ??
+      (legacy?.taskId === att.taskId && legacy.attemptId === att.attemptId ? legacy : undefined);
+    const summary = `Worker requested ${msg.kind}: ${msg.prompt}`;
+    if (previous) {
+      const payload = safeParseJson<NotificationPayload | null>(previous.payloadJson, null);
+      if (previous.taskId !== att.taskId || previous.attemptId !== att.attemptId ||
+          previous.kind !== "needs_input" || previous.summary !== summary ||
+          payload?.taskId !== att.taskId || payload.attemptId !== att.attemptId ||
+          payload.kind !== "needs_input" || payload.summary !== summary ||
+          payload.idempotencyKey !== previous.idempotencyKey || payload.details?.requestId !== msg.requestId ||
+          !isDeepStrictEqual(payload.details?.options, msg.options)) {
+        return "conflicting request ID reuse within task attempt";
+      }
+      // A logical replay with a distinct wire ID must not recreate a cleared
+      // request, overwrite its original correlation ID, or refresh its timestamp.
+      return;
+    }
+    // An older binary could have persisted this exact pending question while
+    // another task's legacy row masked its notification. A fresh logical retry
+    // can repair that missing notice, without changing the pending binding.
+    const pending = legacyCollision ? safeParseJson<PendingInputRequest | null>(
+      this.store.getTask(att.taskId)?.pendingInputRequestJson, null) : null;
+    if (pending?.attemptId === att.attemptId && pending.requestId === msg.requestId) {
+      if (pending.kind !== msg.kind || pending.prompt !== msg.prompt ||
+          !isDeepStrictEqual(pending.options, msg.options)) return "conflicting request ID reuse within task attempt";
+    } else {
+      if (legacyCollision) {
+        // A historical collision may have already been answered or superseded.
+        // Only scan the old message history on this exceptional upgrade path,
+        // not for ordinary new questions. Never resurrect a handled old request.
+        const historical = this.store.listMessagesByTask(att.taskId)
+          .filter(row => row.direction === "inbound" && row.workerId === att.workerId &&
+            row.attemptId === att.attemptId && row.msgType === "attempt.request_input" &&
+            row.deliveryState === "processed" && row.messageId !== msg.messageId)
+          .map(row => safeParseJson<AttemptRequestInputMessage | null>(row.payloadJson, null))
+          .find(question => question?.taskId === att.taskId && question.attemptId === att.attemptId &&
+            question.requestId === msg.requestId);
+        if (historical) {
+          if (historical.kind !== msg.kind || historical.prompt !== msg.prompt ||
+              !isDeepStrictEqual(historical.options, msg.options)) return "conflicting request ID reuse within task attempt";
+          return;
+        }
+      }
+      const req: PendingInputRequest = {
+        requestId: msg.requestId,
+        requestMessageId: msg.messageId,
+        attemptId: msg.attemptId,
+        kind: msg.kind,
+        prompt: msg.prompt,
+        options: msg.options,
+        requestedAt: now,
+      };
+      this.store.updateAttempt(att.attemptId, {
+        status: "WAITING_INPUT",
+        lastHeartbeatAt: now,
+        updatedAt: now,
+      });
+      this.store.updateTask(att.taskId, {
+        status: "WAITING_INPUT",
+        pendingInputRequestJson: JSON.stringify(req),
+        updatedAt: now,
+      });
+    }
     this.insertNotificationTx(
       {
-        idempotencyKey: slot ? `child_input:${att.attemptId}:${msg.requestId}` : `needs_input:${msg.requestId}`,
+        idempotencyKey,
         taskId: att.taskId,
         attemptId: att.attemptId,
         kind: "needs_input",
-        summary: `Worker requested ${msg.kind}: ${msg.prompt}`,
+        summary,
         details: {
           requestId: msg.requestId,
           options: msg.options,
@@ -10121,7 +10201,14 @@ export class RouterService {
       if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
-      const guarded = childReview || !!payload.attention;
+      // A concurrently arriving request or replay can flush this same row
+      // while a notifier awaits. Guard worker questions without changing their
+      // retry policy (or the existing semantics for other generic notices).
+      const workerInput = row.kind === "needs_input" && (
+        row.idempotencyKey.startsWith("needs_input_v2:") ||
+        row.idempotencyKey.startsWith("needs_input:") ||
+        row.idempotencyKey.startsWith("child_input:"));
+      const guarded = childReview || !!payload.attention || workerInput;
       if (guarded && (this.sendingGuardedNotices.has(row.notificationId) ||
           this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
       if (guarded) this.sendingGuardedNotices.add(row.notificationId);

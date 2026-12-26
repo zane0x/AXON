@@ -477,7 +477,16 @@ describe("one-level child plans through the Router HTTP API", () => {
         requestId: id, kind: "clarification", prompt: "Which fixture?",
       });
       await request("ask-b");
+      const originalRequest = env.store.getTask(b.taskId)?.pendingInputRequestJson;
       await request("ask-b"); // distinct messageId, same logical request
+      const conflict = await env.api("workers/w/messages", {
+        ...envelope(), type: "attempt.request_input", taskId: b.taskId, attemptId: assignB.packet.attemptId,
+        requestId: "ask-b", kind: "clarification", prompt: "A conflicting fixture?",
+      });
+      expect(conflict.body).toMatchObject({ stage: "rejected", detail: "conflicting request ID reuse within task attempt" });
+      expect(env.store.getTask(b.taskId)?.pendingInputRequestJson).toBe(originalRequest);
+      expect(env.store.listNotificationsByTask(b.taskId).filter(row => row.kind === "needs_input"))
+        .toEqual([expect.objectContaining({ idempotencyKey: `child_input:${assignB.packet.attemptId}:ask-b` })]);
       for (let n = 0; n < 3; n++) await env.api("workers/w/messages", {
         ...envelope(), type: "attempt.status", taskId: b.taskId, attemptId: assignB.packet.attemptId, kind: "heartbeat",
       });
