@@ -11,6 +11,7 @@ import {
 /** Explicitly permitted typed read capabilities for opt-in scoped reasoning. */
 export type ScopedReasoningCapability =
   | "list_goals"
+  | "selected_goals"
   | "goal_status"
   | "goal_blocker"
   | "goal_risk"
@@ -41,7 +42,7 @@ export type ScopedGoalDetail =
 
 export interface ScopedReasoningOptions {
   readonly enabled: boolean;
-  /** Explicitly permitted typed read capabilities (1..6 unique entries). Required when `enabled` is true. */
+  /** Explicitly permitted typed read capabilities (1..7 unique entries). Required when `enabled` is true. */
   readonly capabilities?: readonly ScopedReasoningCapability[];
   /** Optional scoped detail data source. Required when `"goal_detail"` or `"goal_facts_batch"` is in `capabilities`. */
   readonly readDetail?: (
@@ -54,6 +55,9 @@ export interface ScopedReasoningOptions {
   readonly allowedFactKeys?: readonly string[];
   /** Maximum number of observed goals inspected per `"goal_facts_batch"` read (default 10, range 1..20). */
   readonly maxBatchGoals?: number;
+  /** Maximum ordered goals retained from a confirmed multi-goal synthesis for opt-in `"selected_goals"`
+   * follow-ups (default 10, range 2..20). */
+  readonly maxSelectedGoals?: number;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
   /** Opt-in: attach immutable per-turn `ScopedModelTurn.reasoningBudget` metadata describing remaining
@@ -118,6 +122,21 @@ export type ScopedReasoningObservation =
       readonly totalVisible: number;
       readonly filter?: ScopedGoalListFilter;
       readonly items: readonly ScopedReasoningGoalSummary[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "selected_goals";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "found";
+      readonly items: readonly ScopedReasoningGoalSummary[];
+    }
+  | {
+      readonly ref: string;
+      readonly capability: "selected_goals";
+      readonly snapshotRef: string;
+      readonly complete: boolean;
+      readonly outcome: "not_found";
     }
   | {
       readonly ref: string;
@@ -230,6 +249,22 @@ export interface ScopedSynthesisTopicDependency {
   readonly expiresAt: number;
 }
 
+export interface ScopedSelectedGoalsSourceProof {
+  readonly sequence: number;
+  readonly expiresAt: number;
+  readonly groupHash: string;
+}
+
+export interface ScopedSelectedGoalsLiveState {
+  readonly nowMs: number;
+  readonly retained: ScopedSelectedGoalsSourceProof | null;
+}
+
+export interface ScopedSelectedGoalsDisclosureCheck {
+  readonly nowMs: number;
+  readonly currentSelection: ScopedSelectedGoalsSourceProof | null;
+}
+
 export type ScopedSynthesisFactCoverageGoal =
   | {
       readonly goalRef: string;
@@ -258,6 +293,7 @@ export interface ScopedSynthesisView {
   readonly detailHash?: string;
   readonly factCoverage?: ScopedSynthesisFactCoverage;
   readonly topicDependency?: ScopedSynthesisTopicDependency;
+  readonly selectedGoalsDependency?: ScopedSelectedGoalsSourceProof;
   readonly evidence: readonly ScopedSynthesisEvidence[];
   readonly suggestions: readonly ScopedSynthesisSuggestion[];
   readonly suggestionsNotice?: ScopedSynthesisSuggestionNoticeCode;
@@ -268,6 +304,8 @@ export interface ScopedSynthesisDisclosureCheck {
   readonly synthesis: ScopedSynthesisView;
   /** Required when `proof.detailHash` / `proof.detailGoalRefs` is present: fresh authorized detail projections (including `not_found`) for each inspected goal. */
   readonly details?: readonly ScopedGoalDetailDisclosure[];
+  /** Required when `proof.selectedGoalsSource` is present: live selection state and persisted monotonic clock from `journal.readLiveSelectionState(binding)`. */
+  readonly selectionCheck?: ScopedSelectedGoalsDisclosureCheck;
 }
 
 export type ScopedReasoningTarget =
@@ -283,13 +321,17 @@ export type ScopedReadProposal =
     }
   | {
       readonly kind: "read";
+      readonly capability: "selected_goals";
+    }
+  | {
+      readonly kind: "read";
       readonly capability: "goal_facts_batch";
       readonly goalRefs: readonly string[];
       readonly keys: readonly string[];
     }
   | {
       readonly kind: "read";
-      readonly capability: Exclude<ScopedReasoningCapability, "list_goals" | "goal_facts_batch">;
+      readonly capability: Exclude<ScopedReasoningCapability, "list_goals" | "selected_goals" | "goal_facts_batch">;
       readonly target: ScopedReasoningTarget;
     };
 
@@ -314,6 +356,7 @@ export type ValidatedGoalDetailState =
 
 export const reasoningCapabilitiesSet = new Set<ScopedReasoningCapability>([
   "list_goals",
+  "selected_goals",
   "goal_status",
   "goal_blocker",
   "goal_risk",
@@ -435,6 +478,10 @@ export function scopedGoalRef(scopeKey: string, snapHash: string, goalId: string
 
 export function scopedSnapshotRef(scopeKey: string, snapHash: string): string {
   return `snap_${digest(["axon.scoped-reasoning.snapshot-ref.v1", scopeKey, snapHash]).slice(0, 16)}`;
+}
+
+export function selectedGoalsGroupHash(scopeKey: string, ids: readonly string[]): string {
+  return digest(["axon.scoped-conversation.selected-goals-group.v1", scopeKey, ...ids]);
 }
 
 /** Pure helper for trusted egress adapters to resolve an opaque `goalRef` back to the exact
@@ -651,6 +698,10 @@ export function parseReasoningProposal(
       }
       return { kind: "read", capability: "list_goals", filter: Object.freeze(filter) };
     }
+    if (capability === "selected_goals") {
+      if (!exactKeys(p, ["kind", "capability"])) return undefined;
+      return Object.freeze({ kind: "read", capability: "selected_goals" });
+    }
     if (capability === "goal_facts_batch") {
       if (!exactKeys(p, ["kind", "capability", "goalRefs", "keys"])) return undefined;
       if (!Array.isArray(p.goalRefs) || p.goalRefs.length < 1 || p.goalRefs.length > conversationMaxGoals) {
@@ -781,6 +832,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
   const hasDetailHash = Object.hasOwn(value, "detailHash");
   const hasFactCoverage = Object.hasOwn(value, "factCoverage");
   const hasTopicDependency = Object.hasOwn(value, "topicDependency");
+  const hasSelectedGoalsDependency = Object.hasOwn(value, "selectedGoalsDependency");
   const hasNotice = Object.hasOwn(value, "suggestionsNotice");
   const expectedKeys = [
     "complete",
@@ -793,6 +845,7 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
     ...(hasDetailHash ? ["detailHash"] : []),
     ...(hasFactCoverage ? ["factCoverage"] : []),
     ...(hasTopicDependency ? ["topicDependency"] : []),
+    ...(hasSelectedGoalsDependency ? ["selectedGoalsDependency"] : []),
     ...(hasNotice ? ["suggestionsNotice"] : []),
   ];
   if (!exactKeys(value, expectedKeys)) return false;
@@ -879,6 +932,22 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
       typeof td.expiresAt !== "number" ||
       !Number.isSafeInteger(td.expiresAt) ||
       td.expiresAt < 1
+    ) {
+      return false;
+    }
+  }
+  if (hasSelectedGoalsDependency) {
+    const sg = value.selectedGoalsDependency;
+    if (!isPlainObject(sg) || !exactKeys(sg, ["sequence", "expiresAt", "groupHash"])) return false;
+    if (
+      typeof sg.sequence !== "number" ||
+      !Number.isSafeInteger(sg.sequence) ||
+      sg.sequence < 1 ||
+      typeof sg.expiresAt !== "number" ||
+      !Number.isSafeInteger(sg.expiresAt) ||
+      sg.expiresAt < 1 ||
+      typeof sg.groupHash !== "string" ||
+      !HEX64_RE.test(sg.groupHash)
     ) {
       return false;
     }
@@ -980,8 +1049,9 @@ export function validateSynthesisView(value: unknown): value is ScopedSynthesisV
 }
 
 export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView): string {
+  const hasSelectedGoals = view.selectedGoalsDependency !== undefined;
   return digest([
-    "axon.scoped-conversation.synthesis.v1",
+    hasSelectedGoals ? "axon.scoped-conversation.synthesis.v2.selected-goals" : "axon.scoped-conversation.synthesis.v1",
     bindingHash,
     view.snapshotHash,
     view.detailHash ?? "",
@@ -1005,6 +1075,16 @@ export function synthesisViewHash(bindingHash: string, view: ScopedSynthesisView
           view.topicDependency.expiresAt,
         ])
       : "no_topic",
+    ...(hasSelectedGoals
+      ? [
+          JSON.stringify([
+            "selected_goals",
+            view.selectedGoalsDependency!.sequence,
+            view.selectedGoalsDependency!.expiresAt,
+            view.selectedGoalsDependency!.groupHash,
+          ]),
+        ]
+      : []),
     String(view.complete),
     String(view.scopeComplete),
     view.coverage,

@@ -210,10 +210,11 @@ arbitrary tool execution:
 ```ts
 reasoning: {
   enabled: true,
-  capabilities: ["list_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail", "goal_facts_batch"],
+  capabilities: ["list_goals", "selected_goals", "goal_status", "goal_blocker", "goal_risk", "goal_detail", "goal_facts_batch"],
   readDetail: (binding, goalId, signal) => readAuthorizedDetailFacts(binding, goalId, signal),
   allowedFactKeys: ["viewer_role"], // 1..8 predeclared safe keys (required for goal_facts_batch)
   maxBatchGoals: 10,              // default 10, range 1..20 observed goals per batch read
+  maxSelectedGoals: 10,           // default 10, range 2..20 ordered goals retained for selected_goals
   maxReads: 3, // default 3, range 1..5 (enables maxModelTurns up to 6)
   exposeBudget: true, // opt-in (default false): attach immutable turn.reasoningBudget
 }
@@ -260,6 +261,122 @@ reasoning: {
     (`phase`, `blocker`, `onlyBlocked`, `onlyPending`) and returns opaque
     `goalRef` / `snapshotRef` values, `complete`, `totalVisible`, and safe
     `{ goalRef, title, phase, blocker }` summaries.
+  - `selected_goals` (`{ kind: "read", capability: "selected_goals" }`) is
+    opt-in and enables reauthorized follow-ups to the ordered set of goals
+    (`2..maxSelectedGoals`, default `10`, range `2..20`) from the most recent
+    confirmed `synthesis` reply (`needsClarification !== true`) in the same
+    actor/conversation scope — stored separately in the opt-in
+    `conversation_selected_groups` table while keeping legacy
+    `conversation_replies.ids` strictly 0 or 1 hash (`'[]'` for multi-goal
+    syntheses, never falling back to a prior single) so older binaries
+    (`alpha.45`–`alpha.53`) never fail with `selection.length > 1` /
+    `unavailable`:
+    - When omitted from `capabilities`, `hasSelectedGoals`,
+      `selectedGoalCount`, and `maxSelectedGoals` are omitted from
+      `ScopedModelTurn`, multi-goal syntheses clear selection to `[]`, and
+      `claimWithSelection` suppresses any multi-goal row left in a shared
+      journal without crashing or resurrecting an older single selection.
+    - When enabled, `ScopedModelTurn` adds `hasSelectedGoals`,
+      `selectedGoalCount` (`0` when none, `2..maxSelectedGoals` when retained),
+      and `maxSelectedGoals`. It exposes no goal IDs, titles, or task facts
+      before an authorized read, keeps `hasSelection: false` for multi-goal
+      sets (never inferring a single choice on `{ selected: true }`), and
+      preserves the retained set across `direct` explanations and `read_only`
+      refusals with zero `readScope` calls.
+    - Oversized syntheses (`> maxSelectedGoals`), `needsClarification: true`,
+      empty syntheses, and confirmed `clarify` replies clear the retained set
+      to `[]`. Reopening with a smaller `maxSelectedGoals` suppresses an
+      oversized retained set without silently truncating it.
+    - On read, the host checks budget, live `authorize`, and fresh `readScope`,
+      resolves every retained entry strictly by hashed goal ID in exact
+      preserved order (never by title, never admitting newly visible unrelated
+      goals), and returns `outcome: "not_found"` if **any** member is missing,
+      deleted, revoked, or absent from the current snapshot.
+    - Enabling `"selected_goals"` is **safe by construction**: it automatically
+      enforces resolved-selection fencing (`requireResolvedSelection`), requires
+      the journal to implement `resolveClaim`, `rememberSelectedGoals`, and
+      `isSelectionSnapshotLive`, and rejects explicit
+      `requireResolvedSelection: false` with `RangeError`. Legacy behavior when
+      `"selected_goals"` is omitted remains unchanged.
+    - Mixed-TTL superseding entries stay active across both candidate and
+      older binaries (`alpha.45`–`alpha.53`):
+      - Two additive SQLite triggers
+        (`conversation_selected_groups_supersede_on_reply` on
+        `AFTER INSERT ON conversation_replies`, and
+        `conversation_selected_groups_fence_on_unresolved_delete` on
+        `AFTER DELETE ON conversation_claims WHEN OLD.resolved = 0` guarded
+        against claims that already have a confirmed `conversation_replies` row)
+        execute atomically inside SQLite even when an older binary writes
+        replies or runs duplicate-triggered garbage collection without any
+        candidate process observing the transition. In addition to deleting or
+        scrubbing existing `conversation_selected_groups` rows, both triggers
+        record a bounded `conversation_selection_fence` for live earlier pending
+        (`selection_fenced = 1, resolved = 0`) claims so delayed ACKs arriving
+        after old-binary writes/GC drop the superseded group in
+        `rememberSelectedGoals`.
+      - When `rememberSelectedGoals` supersedes an older live reply or pending
+        claim with a shorter claim TTL, the usable group row in
+        `conversation_selected_groups` keeps its unextended `claim.expires_at`
+        while only a single compacted per-scope legacy `'[]'` tombstone in
+        `conversation_replies` (keyed by a deterministic per-scope synthetic
+        `reply_key`, keeping at most `1` synthetic tombstone per scope without
+        touching genuine message keys or accumulating unbounded rows under
+        repeated turnover) lives up to that older live reply's expiry so older
+        default binaries never resurrect superseded single selections.
+      - Default opt-out compatibility on pure pre-feature `alpha.53` journals is
+        preserved: `latestSelectionEntry` consults
+        `conversation_selection_fence` only when resolved-selection fencing is
+        enabled (`requireResolvedSelection` or `"selected_goals"`), while the
+        compacted `'[]'` tombstone prevents multi-goal transitions from
+        resurrecting older single goals on default readers.
+      - **Known pre-existing rollback limitation**: unmodified `alpha.45` /
+        `alpha.48` raw legacy readers ignore `conversation_selection_fence`
+        altogether. If a longer-TTL single goal is followed by a shorter-TTL
+        uncertain turn or explicit `clarify` (whether written by the candidate
+        or stock `alpha.53`) and you roll back to a pre-fence `.45`/`.48`
+        reader, that raw legacy reader can still select the older authorized
+        single goal (`alpha.53` with `requireResolvedSelection: true` suppresses
+        it). Keep implicit selection disabled when rolling back to pre-fence
+        binaries after uncertain turns.
+    - On claim, the host defensively copies and freezes `claim.selection` and
+      `claim.selectedGoals` before validation so mutable custom journal
+      wrappers cannot alias or reorder validated group hashes, and binds any
+      retained group to its exact `selectionSource`
+      (`{ sequence, expiresAt, groupHash }`, where `groupHash` is a
+      scope-bound domain-separated digest of the exact ordered goal hashes and
+      `expiresAt` is the unextended group expiry). It revalidates liveness
+      against the persisted monotonic journal clock via
+      `isSelectionSnapshotLive` before provider exposure, before and after
+      `selected_goals` reads (zero `readScope` calls if expired), before
+      `goal_detail` reads, before every observation-bearing `propose` callback,
+      and again at egress readiness. Observed expiry persists the clock
+      high-water and purges expired rows so wall-clock rollbacks cannot
+      resurrect a group.
+    - Overlapping turns follow strict ingress claim order without silent
+      substitution: a pending earlier claim suppresses later turns at claim
+      time even if it ACKs late; a delayed ACK for an older sequence never
+      disrupts a newer retained group; and if a newer reply or fence supersedes
+      or clarifies a captured source while a turn is in flight, liveness
+      revalidation fails closed with `stale` (or `false` from
+      `matchesScopedDisclosure`).
+    - When a synthesis used `"selected_goals"`, `ScopedDisclosure`
+      (`kind: "snapshot_synthesis"`) carries `selectedGoalsSource` and
+      `ScopedSynthesisView` carries matching `selectedGoalsDependency`, which
+      is committed under the distinct `axon.scoped-conversation.synthesis.v2.selected-goals`
+      `synthesisHash` domain so older validators fail closed. Ordinary
+      syntheses without `selectedGoalsDependency` preserve the exact
+      `axon.scoped-conversation.synthesis.v1` hash domain for reciprocal
+      compatibility with `alpha.53`. Trusted egress adapters must call
+      `journal.readLiveSelectionState(binding)` and pass
+      `selectionCheck: { nowMs, currentSelection }` inside the 8th argument
+      (`synthesisCheck`) of `matchesScopedDisclosure`. Missing, expired
+      (`nowMs >= expiresAt`), mismatched, stripped, or cross-supplied
+      selection metadata fails closed.
+    - It counts as `1` read against `maxReads` and `reasoningBudget`, honors
+      TTL expiry, duplicate/conflict replay, and actor/conversation isolation,
+      composes with `goal_detail`, `goal_facts_batch`, and existing
+      `snapshot_synthesis` disclosure checks, and grants no new action
+      authority.
   - `goal_status`, `goal_blocker`, and `goal_risk` inspect one target resolved
     by `{ ref }`, `{ title }`, or `{ selected: true }` and return minimal
     capability-specific fields (never raw `goal.id`).
