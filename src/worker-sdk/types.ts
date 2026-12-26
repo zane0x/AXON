@@ -62,12 +62,17 @@ export interface WorkerExecutionCallbacks {
 }
 
 export interface AppendInputPayload {
-  taskId: string;
-  attemptId: string;
-  inputVersion: number;
-  content: string;
-  substantive: boolean;
-  inReplyToRequestId?: string;
+  /** Stable, SDK-owned read-only outbound delivery identifier from the Router
+   * `attempt.append_input` envelope (`messageId`). Distinct deliveries with identical
+   * content receive distinct IDs; redeliveries of an unacknowledged envelope preserve
+   * the same ID. Opaque and never derived from plaintext, actor IDs, or ingress secrets. */
+  readonly deliveryId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly inputVersion: number;
+  readonly content: string;
+  readonly substantive: boolean;
+  readonly inReplyToRequestId?: string;
   /** Updated semantic result submitter bound to this appended inputVersion. */
   readonly resultSubmitter?: AttemptResultSubmitter;
 }

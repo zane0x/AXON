@@ -69,6 +69,16 @@ and processed are the matching durable Worker acknowledgment stages. A
 retired input may already have been exposed before revocation/completion;
 the Router fences future replay but cannot undo delivery. The Worker/adapter
 must handle crashes and replay with its own stable-message idempotency.
+`WorkerClient` exposes the Router `attempt.append_input` envelope's
+`messageId` as the SDK-owned, read-only `AppendInputPayload.deliveryId` field on
+a frozen payload object. Each outbound delivery gets a distinct `deliveryId`
+(even when content is identical), unacknowledged redeliveries and Worker
+restarts before `seenInbound` is persisted preserve that same `deliveryId`, and
+the token is opaque (never derived from plaintext, actor ID, conversation ID, or
+ingress secrets). Adapters cannot alter `deliveryId`, forge protocol ACKs, or
+expand permissions through it. Completed-message deduplication in `WorkerClient`
+(`seenInbound`) remains unchanged, and adapters without `supportsAppendInput`
+still never have `appendInput` invoked.
 The originally authorized Worker must not echo scoped plaintext through
 other result/status/log channels; the Router does not sanitize arbitrary Worker
 reports. This API does not promise exactly-once external side effects.
