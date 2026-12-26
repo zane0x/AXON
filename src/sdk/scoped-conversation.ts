@@ -14,6 +14,7 @@ import {
   parseReasoningProposal,
   presentedSlots,
   validSuggestionSlots,
+  validSelectedGoalsSource,
   reasoningCapabilitiesSet,
   renderSynthesisText,
   resolveScopedGoalRef,
@@ -21,6 +22,7 @@ import {
   scopedScopeKey,
   scopedSnapshotRef,
   selectedGoalsGroupHash,
+  selectedSuggestionHash,
   synthesisViewHash,
   validateGoalDetail,
   validateGoalDetailDisclosure,
@@ -60,6 +62,7 @@ import {
 export {
   resolveScopedGoalRef,
   selectedGoalsGroupHash,
+  selectedSuggestionHash,
   type ScopedGoalDetail,
   type ScopedGoalDetailDisclosure,
   type ScopedGoalDetailFact,
@@ -215,7 +218,7 @@ export interface ScopedConversationJournal extends Pick<ConversationJournal, "re
   /** Required when `"selected_goals"` reasoning capability is enabled: record an ordered
    * multi-goal comparison set separately while keeping legacy `conversation_replies.ids` at `'[]'`. */
   rememberSelectedGoals?(scope: string, sequence: number, ids: readonly string[],
-    presentation?: { readonly slots: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void;
+    presentation?: { readonly slots?: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void;
   /** Required when `"selected_goals"` reasoning capability is enabled: validate that a previously
    * captured multi-goal selection source still matches the exact latest live confirmed reply under
    * the persisted monotonic clock. */
@@ -413,13 +416,16 @@ export interface ScopedConversationTransport {
   ready?(binding: ConversationBinding, signal: AbortSignal): boolean | Promise<boolean>;
   /** Return true only after definitive delivery. For delayed/asynchronous egress, atomically
    * recheck membership and disclosure against the current scope using matchesScopedDisclosure,
-   * or decline. Do not retain/retry a stale or uncertain payload.
-   * When offered, return deliveredWithSuggestions(shown) to confirm both delivery and
+   * or decline. Do not retain/retry a stale or uncertain payload. */
+  send(binding: ConversationBinding, reply: ScopedConversationReply, signal: AbortSignal,
+    disclosure: ScopedDisclosure): boolean | Promise<boolean>;
+  /** Optional alternative to send for eligible suggestions. The same egress checks apply.
+   * Return deliveredWithSuggestions(shown) to confirm both delivery and
    * actual presentation in one decision. Use the exact suggestions from this reply in
    * display order, with null for an unverified position. A plain true confirms delivery only. */
-  send(binding: ConversationBinding, reply: ScopedConversationReply, signal: AbortSignal,
+  sendWithSuggestions?(binding: ConversationBinding, reply: ScopedConversationReply, signal: AbortSignal,
     disclosure: ScopedDisclosure,
-    deliveredWithSuggestions?: (shown: readonly (ScopedSynthesisSuggestion | null)[]) => ScopedSuggestionReceipt,
+    deliveredWithSuggestions: (shown: readonly (ScopedSynthesisSuggestion | null)[]) => ScopedSuggestionReceipt,
   ): DeliveryResult | Promise<DeliveryResult>;
 }
 export interface ScopedConversationOptions {
@@ -902,19 +908,7 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
     if (!exact(synthesisCheck, expectedCheckKeys)) return false;
     if (hasSelectedGoalsSource) {
       const s = proof.selectedGoalsSource;
-      if (!isPlainObject(s) || !exact(s, ["sequence", "expiresAt", "groupHash"])) return false;
-      if (
-        typeof s.sequence !== "number" ||
-        !Number.isSafeInteger(s.sequence) ||
-        s.sequence < 1 ||
-        typeof s.expiresAt !== "number" ||
-        !Number.isSafeInteger(s.expiresAt) ||
-        s.expiresAt < 1 ||
-        typeof s.groupHash !== "string" ||
-        !HEX64.test(s.groupHash)
-      ) {
-        return false;
-      }
+      if (!validSelectedGoalsSource(s)) return false;
       if (!hasSelectionCheck || !isPlainObject(synthesisCheck.selectionCheck)) return false;
       if (!exact(synthesisCheck.selectionCheck, ["nowMs", "currentSelection"])) return false;
       const sc = synthesisCheck.selectionCheck;
@@ -922,8 +916,8 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         return false;
       }
       const cs = sc.currentSelection;
-      if (!isPlainObject(cs) || !exact(cs, ["sequence", "expiresAt", "groupHash"])) return false;
-      if (cs.sequence !== s.sequence || cs.expiresAt !== s.expiresAt || cs.groupHash !== s.groupHash) {
+      if (!validSelectedGoalsSource(cs) || cs.sequence !== s.sequence || cs.expiresAt !== s.expiresAt ||
+          cs.groupHash !== s.groupHash || cs.suggestionHash !== s.suggestionHash) {
         return false;
       }
     } else if (hasSelectionCheck) {
@@ -937,7 +931,8 @@ export function matchesScopedDisclosure(proof: ScopedDisclosure, binding: Conver
         !synthesis.selectedGoalsDependency ||
         synthesis.selectedGoalsDependency.sequence !== s.sequence ||
         synthesis.selectedGoalsDependency.expiresAt !== s.expiresAt ||
-        synthesis.selectedGoalsDependency.groupHash !== s.groupHash
+        synthesis.selectedGoalsDependency.groupHash !== s.groupHash ||
+        synthesis.selectedGoalsDependency.suggestionHash !== s.suggestionHash
       ) {
         return false;
       }
@@ -1496,7 +1491,8 @@ export class ScopedConversationHost {
       const rawSelectedGoals=claim.selectedGoals;
       const rawSelectionSource=claim.selectionSource;
       const rawSlots = claim.suggestionSlots;
-      if (rawSlots !== undefined && (!Array.isArray(rawSelectedGoals) || !validSuggestionSlots(rawSlots, rawSelectedGoals.length))) {
+      if (rawSlots !== undefined && (!this.suggestionBindings || !Array.isArray(rawSelectedGoals) ||
+          !validSuggestionSlots(rawSlots, rawSelectedGoals.length))) {
         throw new TurnFailure("unavailable");
       }
       const slots = rawSlots === undefined ? undefined : Object.freeze(rawSlots.slice());
@@ -1525,7 +1521,7 @@ export class ScopedConversationHost {
             !Number.isSafeInteger(rawSelectionSource.expiresAt) ||
             rawSelectionSource.expiresAt<1 ||
             typeof rawSelectionSource.groupHash!=="string" ||
-            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,copiedSelectedGoals,slots)
+            rawSelectionSource.groupHash!==selectedGoalsGroupHash(scope,copiedSelectedGoals)
           ) {
             throw new TurnFailure("unavailable");
           }
@@ -1543,10 +1539,10 @@ export class ScopedConversationHost {
       } else if (rawSelectedGoals!==undefined || rawSelectionSource!==undefined) {
         throw new TurnFailure("unavailable");
       }
+      let usedSelectedGoalsSource: ScopedSelectedGoalsSourceProof | undefined;
       const isCapturedSelectionLive=(): boolean =>
         capturedSelectionSource!==undefined &&
-        this.options.journal.isSelectionSnapshotLive!(scope,capturedSelectionSource,claim.sequence)===true;
-      let usedSelectedGoalsSource: ScopedSelectedGoalsSourceProof | undefined;
+        this.options.journal.isSelectionSnapshotLive!(scope,usedSelectedGoalsSource ?? capturedSelectionSource,claim.sequence)===true;
       const rawTopic = claim.topic;
       const staleGenerationTopicPresent = Boolean(
         this.topicEnabled &&
@@ -2064,7 +2060,7 @@ export class ScopedConversationHost {
             if (!isCapturedSelectionLive()) {
               throw new TurnFailure("stale");
             }
-            usedSelectedGoalsSource=capturedSelectionSource;
+            usedSelectedGoalsSource ??= capturedSelectionSource;
             const byHash=new Map(current.goals.map(g=>[digest([scope,g.id]),g]));
             const matched=previousGroup.map(h=>byHash.get(h));
             if (matched.some(g=>g===undefined)) {
@@ -2078,6 +2074,15 @@ export class ScopedConversationHost {
                 outcome:"not_found",
               }));
               continue;
+            }
+            // A successful read exposes the mapping. Absent or suppressed positions
+            // leave the evidence-only dependency and its legacy hash unchanged.
+            if (slots && usedSelectedGoalsSource) {
+              usedSelectedGoalsSource = Object.freeze({
+                ...usedSelectedGoalsSource,
+                suggestionHash: selectedSuggestionHash(usedSelectedGoalsSource.groupHash, slots),
+              });
+              if (!isCapturedSelectionLive()) throw new TurnFailure("stale");
             }
             sawFilteredList=true;
             const refs=new Set<string>();
@@ -2651,7 +2656,7 @@ export class ScopedConversationHost {
       try {
         const view = synthesisView;
         const disclosure = Object.freeze(proof);
-        if (this.suggestionBindings && isMultiGroup && view && view.suggestions.length > 0) {
+        if (this.suggestionBindings && isMultiGroup && view && view.suggestions.length > 0 && transport.sendWithSuggestions) {
           // Only a returned receipt can commit slots. A factory call before or after
           // resolving a boolean ACK has no effect, even in an earlier promise reaction.
           const receipts = new WeakMap<ScopedSuggestionReceipt, typeof confirmedSlots>();
@@ -2661,7 +2666,7 @@ export class ScopedConversationHost {
             return receipt;
           };
           const result = await call("uncertain", () =>
-            transport.send(binding, reply, abort.signal, disclosure, deliveredWithSuggestions));
+            transport.sendWithSuggestions!(binding, reply, abort.signal, disclosure, deliveredWithSuggestions));
           if (result !== true) {
             if (!result || !receipts.has(result)) return {status:"uncertain"};
             confirmedSlots = receipts.get(result);
@@ -2682,7 +2687,7 @@ export class ScopedConversationHost {
         if (isMultiGroup) {
           try {
             const hashes = synthesisGoalIds.map(gid => digest([scope, gid]));
-            if (confirmedSlots) {
+            if (confirmedSlots || usedSelectedGoalsSource?.suggestionHash !== undefined) {
               this.options.journal.rememberSelectedGoals!(scope, claim.sequence, hashes,
                 { slots: confirmedSlots, source: usedSelectedGoalsSource });
             } else this.options.journal.rememberSelectedGoals!(scope, claim.sequence, hashes);

@@ -80,6 +80,28 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         false,
       );
 
+      // Check the installed declarations from a consumer, including callers that
+      // forward the four-argument transport result as Promise<boolean> (#173).
+      const transportCheck = path.join(consumerDir, "transport.mts");
+      fs.writeFileSync(transportCheck, `
+        import type { ConversationBinding, ScopedConversationReply, ScopedConversationTransport,
+          ScopedDisclosure } from "axon/sdk";
+        export async function forward(t: ScopedConversationTransport, b: ConversationBinding,
+          r: ScopedConversationReply, s: AbortSignal, p: ScopedDisclosure): Promise<boolean> {
+          return await t.send(b, r, s, p);
+        }
+        export const legacy: ScopedConversationTransport = { send(b, r, s, p) { return true; } };
+        export const optedIn: ScopedConversationTransport = {
+          async send(b, r, s, p) { return true; },
+          async sendWithSuggestions(b, r, s, p, delivered) {
+            return r.synthesis ? delivered(r.synthesis.suggestions) : false;
+          },
+        };
+      `);
+      execFileSync("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
+        "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
+        { cwd: repoRoot, stdio: "pipe" });
+
       // Verify all 3 subpath exports load cleanly under plain Node
       const exportsOut = execFileSync(
         process.execPath,

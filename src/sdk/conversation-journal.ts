@@ -9,7 +9,7 @@ import type {
   ScopedSelectedGoalsSourceProof,
   ScopedTopicLiveState,
 } from "./scoped-conversation.js";
-import { selectedGoalsGroupHash, validSuggestionSlots } from "./scoped-reasoning.js";
+import { selectedGoalsGroupHash, selectedSuggestionHash, validSuggestionSlots } from "./scoped-reasoning.js";
 
 const token = (value: string) => typeof value === "string" && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const bindingId = (value: unknown): value is string =>
@@ -575,7 +575,8 @@ export class SqliteConversationJournal implements ConversationJournal {
         }
       }
       const clarificationField = selectionClarificationRequired ? { selectionClarificationRequired: true } : {};
-      const slots = selectedGoals && latest ? this.suggestionSlots(scope, latest.sequence, selectedGoals.length) : undefined;
+      const slots = options?.suggestionBindings && selectedGoals && latest
+        ? this.suggestionSlots(scope, latest.sequence, selectedGoals.length) : undefined;
       const selectionSourceField =
         allowMulti && latest && selectedGoals !== undefined && groupExpiresAt !== undefined && !selectionClarificationRequired
           ? {
@@ -584,7 +585,7 @@ export class SqliteConversationJournal implements ConversationJournal {
               selectionSource: Object.freeze({
                 sequence: latest.sequence,
                 expiresAt: groupExpiresAt,
-                groupHash: selectedGoalsGroupHash(scope, selectedGoals, slots),
+                groupHash: selectedGoalsGroupHash(scope, selectedGoals),
               }),
             }
           : {};
@@ -828,15 +829,19 @@ export class SqliteConversationJournal implements ConversationJournal {
       ) {
         return false;
       }
+      const groupHash = selectedGoalsGroupHash(scope, parsed);
+      if (groupHash !== captured.groupHash) return false;
+      if (captured.suggestionHash === undefined) return true;
       const slots = this.suggestionSlots(scope, captured.sequence, parsed.length);
-      return selectedGoalsGroupHash(scope, parsed, slots) === captured.groupHash;
+      return slots !== undefined && selectedSuggestionHash(groupHash, slots) === captured.suggestionHash;
     });
     return tx.immediate();
   }
 
   /** Read the current exact live retained multi-goal selection state and persisted monotonic clock
-   * for trusted egress adapters passing `synthesisCheck.selectionCheck` to `matchesScopedDisclosure`. */
-  readLiveSelectionState(binding: ConversationBinding): ScopedSelectedGoalsLiveState {
+   * for trusted egress adapters passing `synthesisCheck.selectionCheck` to `matchesScopedDisclosure`.
+   * The proof requests the extra check only. Never copy a supplied digest into the live result. */
+  readLiveSelectionState(binding: ConversationBinding, source?: ScopedSelectedGoalsSourceProof): ScopedSelectedGoalsLiveState {
     if (!binding || !bindingId(binding.actorId) || !bindingId(binding.conversationId)) {
       throw new Error("Invalid conversation binding");
     }
@@ -887,12 +892,16 @@ export class SqliteConversationJournal implements ConversationJournal {
       ) {
         return Object.freeze({ nowMs: now, retained: null });
       }
+      const groupHash = selectedGoalsGroupHash(scope, parsed);
+      const slots = source?.suggestionHash !== undefined
+        ? this.suggestionSlots(scope, row.sequence, parsed.length) : undefined;
       return Object.freeze({
         nowMs: now,
         retained: Object.freeze({
           sequence: row.sequence,
           expiresAt: groupRow.expires_at,
-          groupHash: selectedGoalsGroupHash(scope, parsed, this.suggestionSlots(scope, row.sequence, parsed.length)),
+          groupHash,
+          ...(slots ? { suggestionHash: selectedSuggestionHash(groupHash, slots) } : {}),
         }),
       });
     });
@@ -1005,7 +1014,7 @@ export class SqliteConversationJournal implements ConversationJournal {
    * `conversation_replies` so older binaries never see `selection.length > 1` or fall back to an
    * earlier single selection. */
   rememberSelectedGoals(scope: string, sequence: number, ids: readonly string[],
-    presentation?: { readonly slots: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void {
+    presentation?: { readonly slots?: readonly (number | null)[]; readonly source?: ScopedSelectedGoalsSourceProof }): void {
     if (
       !token(scope) ||
       !Number.isSafeInteger(sequence) ||
@@ -1015,7 +1024,7 @@ export class SqliteConversationJournal implements ConversationJournal {
       ids.length > conversationMaxGoals ||
       !ids.every(token) ||
       new Set(ids).size !== ids.length ||
-      (presentation !== undefined && !validSuggestionSlots(presentation.slots, ids.length))
+      (presentation?.slots !== undefined && !validSuggestionSlots(presentation.slots, ids.length))
     ) {
       throw new Error("Invalid conversation selection");
     }
@@ -1031,7 +1040,10 @@ export class SqliteConversationJournal implements ConversationJournal {
           WHERE scope = ? AND sequence = ? AND expires_at > ? AND resolved = 0`)
         .get(scope, sequence, now) as { message_key: string; expires_at: number; suggestion_slots: string | null } | undefined;
       if (!claimRow) return;
-      if (presentation && (claimRow.suggestion_slots !== "[]" || (source && source.expiresAt <= now))) return;
+      if (source && source.expiresAt <= now) return;
+      // A newer direct turn cancels only presentation. Apply normal reply and
+      // unresolved-turn fences below to the evidence, exactly as for a boolean ACK.
+      const slots = claimRow.suggestion_slots === "[]" ? presentation?.slots : undefined;
       const fence = this.db
         .prepare(
           "SELECT superseded_before_sequence, superseded_expires_at, unresolved_sequence, unresolved_expires_at FROM conversation_selection_fence WHERE scope = ?",
@@ -1101,7 +1113,7 @@ export class SqliteConversationJournal implements ConversationJournal {
       ).run(scope, sequence, groupExpiresAt, JSON.stringify(ids));
       this.db.prepare(
         "UPDATE conversation_claims SET resolved = 1, suggestion_slots = ? WHERE scope = ? AND sequence = ? AND expires_at > ?",
-      ).run(presentation ? JSON.stringify(presentation.slots) : null, scope, sequence, now);
+      ).run(slots ? JSON.stringify(slots) : null, scope, sequence, now);
       if (maxOlderExp > groupExpiresAt) {
         this.db
           .prepare(

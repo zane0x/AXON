@@ -15,7 +15,7 @@ const goal = (name: string): ConversationGoal =>
   ({ id: "private-id-" + name, title: "Card " + name, phase: "running", blocker: "none" });
 const [a, b, c] = ["A", "B", "C"].map(goal);
 type Provider = ScopedConversationOptions["propose"];
-type Confirm = NonNullable<Parameters<ScopedConversationTransport["send"]>[4]>;
+type Confirm = Parameters<NonNullable<ScopedConversationTransport["sendWithSuggestions"]>>[4];
 type Display = (suggestions: readonly ScopedSynthesisSuggestion[], confirm: Confirm) => ReturnType<Confirm> | boolean;
 const showAll: Display = (s, confirm) => confirm(s);
 const direct = () => ({ kind: "direct", text: "General discussion" });
@@ -56,7 +56,7 @@ function fixture() {
   const check = (binding: ConversationBinding, reply: ScopedConversationReply, proof: ScopedDisclosure,
     preferenceCheck?: ScopedPreferenceDisclosureCheck) => {
     const live = proof.kind === "snapshot_synthesis" && proof.selectedGoalsSource
-      ? journal.readLiveSelectionState(binding) : undefined;
+      ? journal.readLiveSelectionState(binding, proof.selectedGoalsSource) : undefined;
     return matchesScopedDisclosure(proof, binding, state.authorized, scope(), reply.facts, undefined, reply.direct,
       reply.synthesis ? { synthesis: reply.synthesis, ...(live ? {
         selectionCheck: { nowMs: live.nowMs, currentSelection: live.retained },
@@ -75,13 +75,18 @@ function fixture() {
     const result = await host.handle({ binding: config.binding ?? actor, messageId: config.key ?? "q" + ++n,
       text: "Which goal did your first suggestion concern?" }, {
       ready: config.transport?.ready,
-      send(binding, r, signal, proof, confirm) {
+      send(binding, r, signal, proof) {
         reply = r;
-        offered = confirm !== undefined;
-        if (config.transport?.send) return config.transport.send(binding, r, signal, proof, confirm);
+        if (config.transport?.send) return config.transport.send(binding, r, signal, proof);
+        return check(binding, r, proof);
+      },
+      sendWithSuggestions: config.transport?.send && !config.transport.sendWithSuggestions ? undefined :
+        (binding, r, signal, proof, confirm) => {
+        reply = r;
+        offered = true;
+        if (config.transport?.sendWithSuggestions) return config.transport.sendWithSuggestions(binding, r, signal, proof, confirm);
         if (!check(binding, r, proof)) return false;
-        if (confirm && config.display) return config.display(r.synthesis!.suggestions, confirm);
-        return true;
+        return config.display ? config.display(r.synthesis!.suggestions, confirm) : true;
       },
     });
     return { turns, result, reply, offered };
@@ -169,11 +174,21 @@ describe("confirmed presentation of scoped suggestions (#173)", () => {
 });
 
 describe("suggestion delivery and authorization boundaries", () => {
+  it("calls the legacy transport exactly once with four arguments if the optional method is absent", async () => {
+    const f = fixture();
+    const send = vi.fn(() => true);
+    const sent = await f.ask(comparison(), { transport: { send } });
+    expect(sent.result.status).toBe("delivered");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]).toHaveLength(4);
+    expect(group((await f.ask(follow)).turns)).not.toHaveProperty("suggestionGoalRefs");
+  });
+
   it.each(["receipt", "boolean", "discarded", "promise", "timer", "second receipt"])(
     "binds only the definitive send result across processes (%s)", async mode => {
       const f = fixture();
       let late: Promise<unknown> | undefined;
-      const sent = await f.ask(comparison(), { transport: { send(b, r, _signal, proof, delivered) {
+      const sent = await f.ask(comparison(), { transport: { sendWithSuggestions(b, r, _signal, proof, delivered) {
         if (!delivered || !f.check(b, r, proof)) return false;
         const shown = r.synthesis!.suggestions;
         if (mode === "receipt") return Promise.resolve(delivered(shown));
@@ -243,8 +258,8 @@ describe("suggestion delivery and authorization boundaries", () => {
 
   it("does not accept a delayed presentation report after a synchronous ACK", async () => {
     const f = fixture();
-    const sent = await f.ask(comparison(), { transport: { send(_b, r, _signal, _p, confirm) {
-      queueMicrotask(() => confirm!(r.synthesis!.suggestions));
+    const sent = await f.ask(comparison(), { transport: { sendWithSuggestions(_b, r, _signal, _p, confirm) {
+      queueMicrotask(() => confirm(r.synthesis!.suggestions));
       return true;
     } } });
     expect(sent.result.status).toBe("delivered");
@@ -260,8 +275,8 @@ describe("suggestion delivery and authorization boundaries", () => {
       let reported = false;
       const attempt = await f.ask(comparison([1, 0], [0, 1]), {
         options: { timeoutMs: mode === "timeout" ? 300 : 5000 },
-        transport: { send(_b, r, _s, _p, confirm) {
-          confirm!(r.synthesis!.suggestions);
+        transport: { sendWithSuggestions(_b, r, _s, _p, confirm) {
+          confirm(r.synthesis!.suggestions);
           reported = true;
           if (mode === "throw") throw Error("unknown delivery");
           if (mode === "timeout") return ack;
@@ -280,18 +295,18 @@ describe("suggestion delivery and authorization boundaries", () => {
     }
   });
 
-  it.each(["comparison", "direct", "unconfirmed"])("rejects a late ACK after a newer %s", async mode => {
+  it.each(["comparison", "direct", "expired direct", "unconfirmed"])("drops late bindings after a newer %s", async mode => {
     const f = fixture();
     const other = f.open(30_000);
     onTestFinished(() => other.close());
     let newer;
-    const delayed = await f.ask(comparison(), { transport: { async send(_b, r, _s, _p, confirm) {
-      const receipt = confirm!(r.synthesis!.suggestions);
-      newer = await f.ask(mode === "direct" ? direct : comparison([0, 1], [0, 1]), {
+    const delayed = await f.ask(comparison(), { transport: { async sendWithSuggestions(_b, r, _s, _p, confirm) {
+      const receipt = confirm(r.synthesis!.suggestions);
+      newer = await f.ask(mode.endsWith("direct") ? direct : comparison([0, 1], [0, 1]), {
         options: { journal: other }, display: showAll,
         transport: mode === "unconfirmed" ? { send: () => false } : undefined,
       });
-      if (mode !== "comparison") f.state.now += 30_001;
+      if (mode === "expired direct" || mode === "unconfirmed") f.state.now += 30_001;
       return receipt;
     } } });
     expect(delayed.result.status).toBe("delivered");
@@ -299,7 +314,11 @@ describe("suggestion delivery and authorization boundaries", () => {
     f.restart();
     const next = await f.ask(follow);
     if (mode === "comparison") expect(displayed(next.turns)).toEqual(["Card A", "Card B"]);
-    else expect(next.turns[0].hasSelectedGoals).toBe(false);
+    else if (mode === "unconfirmed") expect(next.turns[0].hasSelectedGoals).toBe(false);
+    else {
+      expect(group(next.turns).items.map(i => i.title)).toEqual(["Card A", "Card B"]);
+      expect(group(next.turns)).not.toHaveProperty("suggestionGoalRefs");
+    }
   });
 
   it("ignores duplicate claims and isolates actors, rooms and revoked membership", async () => {
@@ -339,8 +358,8 @@ describe("suggestion delivery and authorization boundaries", () => {
     await f.ask(comparison(), { display: showAll });
     f.restart();
     const late = await f.ask(comparison([0, 1], [0, 1], true), { transport: {
-      send(_b, r, _s, _p, confirm) {
-        const receipt = confirm!(r.synthesis!.suggestions);
+      sendWithSuggestions(_b, r, _s, _p, confirm) {
+        const receipt = confirm(r.synthesis!.suggestions);
         f.state.now += 30_001;
         return receipt;
       },
@@ -365,6 +384,51 @@ describe("suggestion delivery and authorization boundaries", () => {
 });
 
 describe("binding-aware selected_goals disclosure", () => {
+  it("keeps evidence-only proofs identical with or without a stored presentation", async () => {
+    const captures: ScopedDisclosure[] = [];
+    for (const display of [undefined, showAll]) {
+      const f = fixture();
+      await f.ask(comparison(), { display });
+      f.restart();
+      const read = await f.ask(follow, { reasoning: { suggestionBindings: false }, transport: {
+        send(b, r, _signal, proof) {
+          if (proof.kind !== "snapshot_synthesis" || !r.synthesis) return false;
+          captures.push(proof);
+          const { nowMs, retained } = f.journal.readLiveSelectionState(b);
+          return matchesScopedDisclosure(proof, b, true, f.readScope(), undefined, undefined, undefined,
+            { synthesis: r.synthesis, selectionCheck: { nowMs, currentSelection: retained } });
+        },
+      } });
+      expect(read.result.status).toBe("delivered");
+      expect(group(read.turns)).not.toHaveProperty("suggestionGoalRefs");
+      expect(read.reply?.synthesis?.selectedGoalsDependency).not.toHaveProperty("suggestionHash");
+    }
+    expect(captures[0]).toEqual(captures[1]);
+  });
+
+  it("rejects legacy state and stripped dependencies for an actually consumed mapping", async () => {
+    const f = fixture();
+    await f.ask(comparison(), { display: showAll });
+    const outcomes: boolean[] = [];
+    const read = await f.ask(follow, { transport: { send(b, r, _signal, proof) {
+      if (proof.kind !== "snapshot_synthesis" || !proof.selectedGoalsSource?.suggestionHash || !r.synthesis) return false;
+      const { nowMs, retained } = f.journal.readLiveSelectionState(b);
+      if (!retained) return false;
+      const selectionCheck = { nowMs, currentSelection: retained };
+      outcomes.push(
+        matchesScopedDisclosure(proof, b, true, f.readScope(), undefined, undefined, undefined,
+          { synthesis: r.synthesis, selectionCheck }),
+        matchesScopedDisclosure({ ...proof, selectedGoalsSource: retained }, b, true, f.readScope(),
+          undefined, undefined, undefined, {
+            synthesis: { ...r.synthesis, selectedGoalsDependency: retained }, selectionCheck,
+          }),
+      );
+      return f.check(b, r, proof);
+    } } });
+    expect(read.result.status).toBe("delivered");
+    expect(outcomes).toEqual([false, false]);
+  });
+
   it("requires the current preference and selection checks together, including at provider handoff", async () => {
     const f = fixture();
     const preference = { preferences: ["pref:compact"], revision: "rev-1", expiresAt: 150_000 };
@@ -374,8 +438,11 @@ describe("binding-aware selected_goals disclosure", () => {
         enabled: true, allowedPreferences: preference.preferences, authorizePreferences: () => allowed,
         readPreferences: () => ({ status: "authorized", ...preference }),
         authorizeProviderHandoff: h => {
-          if (h.selectedGoalsSource && h.selectedGoalsSource.groupHash !==
-              f.journal.readLiveSelectionState(h.binding).retained?.groupHash) return "stale";
+          if (h.selectedGoalsSource) {
+            const live = f.journal.readLiveSelectionState(h.binding, h.selectedGoalsSource).retained;
+            if (live?.groupHash !== h.selectedGoalsSource.groupHash ||
+                live.suggestionHash !== h.selectedGoalsSource.suggestionHash) return "stale";
+          }
           return allowed ? "allow" : "denied";
         },
       },
@@ -407,7 +474,8 @@ describe("binding-aware selected_goals disclosure", () => {
     const reverse = other.journal.readLiveSelectionState(actor).retained!;
     expect(source.sequence).toBe(reverse.sequence);
     expect(source.expiresAt).toBe(reverse.expiresAt);
-    expect(source.groupHash).not.toEqual(reverse.groupHash);
+    expect(source).toEqual(reverse);
+    expect(source).not.toHaveProperty("suggestionHash");
     const results: boolean[] = [];
     const egress = await f.ask(follow, { transport: { async send(binding, reply, _signal, proof) {
       results.push(f.check(binding, reply, proof), other.check(binding, reply, proof),

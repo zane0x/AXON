@@ -362,12 +362,13 @@ reasoning: {
     - When a synthesis used `"selected_goals"`, `ScopedDisclosure`
       (`kind: "snapshot_synthesis"`) carries `selectedGoalsSource` and
       `ScopedSynthesisView` carries matching `selectedGoalsDependency`, which
-      is committed under the distinct `axon.scoped-conversation.synthesis.v2.selected-goals`
-      `synthesisHash` domain so older validators fail closed. Ordinary
+      uses the `axon.scoped-conversation.synthesis.v2.selected-goals` domain
+      for evidence alone, v3 with preferences, or v4 when a displayed
+      suggestion mapping was exposed. Ordinary
       syntheses without `selectedGoalsDependency` preserve the exact
       `axon.scoped-conversation.synthesis.v1` hash domain for reciprocal
       compatibility with `alpha.53`. Trusted egress adapters must call
-      `journal.readLiveSelectionState(binding)` and pass
+      `journal.readLiveSelectionState(binding, disclosure.selectedGoalsSource)` and pass
       `selectionCheck: { nowMs, currentSelection }` inside the 8th argument
       (`synthesisCheck`) of `matchesScopedDisclosure`. Missing, expired
       (`nowMs >= expiresAt`), mismatched, stripped, or cross-supplied
@@ -508,18 +509,23 @@ reasoning: {
 }
 ```
 
-For a qualifying multi-goal synthesis with suggestions, `send` receives an
-optional fifth argument, `deliveredWithSuggestions`. Return its result only
-after definitive delivery. The following transport assumes that the channel
+The four-argument `send` retains its boolean acknowledgment contract. If both
+the option and the transport's `sendWithSuggestions` method are present, the
+host calls that method in place of `send` for qualifying multi-goal syntheses
+with suggestions. Return its receipt only after definitive delivery. The
+following transport assumes that the channel
 atomically checks membership and disclosure at egress and returns the exact
 suggestion objects it actually presented with their targets, in display order.
 
 ```ts
 const transport: ScopedConversationTransport = {
-  async send(binding, reply, signal, proof, deliveredWithSuggestions) {
+  async send(binding, reply, signal, proof) {
+    return (await channel.verifyAndDeliver(binding, reply, signal, proof)).delivered
+  },
+  async sendWithSuggestions(binding, reply, signal, proof, deliveredWithSuggestions) {
     const result = await channel.verifyAndDeliver(binding, reply, signal, proof)
     if (!result.delivered) return false
-    if (!deliveredWithSuggestions || !result.confirmedDisplay) return true
+    if (!result.confirmedDisplay) return true
     return deliveredWithSuggestions(result.confirmedDisplay)
   },
 }
@@ -548,10 +554,16 @@ const transport: ScopedConversationTransport = {
 
 `SqliteConversationJournal` stores only bounded evidence indices and nulls
 with the original claim. No suggestion text, raw goal ID or historical fact
-is required. The existing selection source hash commits to these positions
-when present. The actor, destination, expiry and live selection checks remain
-mandatory, including `readLiveSelectionState` at actual egress. A newer claim
-blocks a late presentation receipt. Custom journals supporting the option
+is required. `groupHash` always covers the ordered evidence alone. Only a read
+that exposes the mapping adds `suggestionHash` to the selection dependency.
+At actual egress, pass `proof.selectedGoalsSource` as the second argument to
+`journal.readLiveSelectionState` to recompute that digest from current data.
+Omitting it requests legacy evidence-only state and cannot validate a reply
+that used a mapping. The actor, destination, expiry and live selection checks
+remain mandatory. A newer direct reply cancels a pending presentation receipt
+while allowing ordinary evidence retention under the usual fences. A superseding
+comparison or an expired source cannot restore the older mapping.
+Custom journals supporting the option
 must atomically capture and validate the same ordered indices, fence late
 writes and commit them with the selected group. An evidence-only journal
 can omit the association.
