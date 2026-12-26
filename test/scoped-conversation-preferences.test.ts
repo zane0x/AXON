@@ -16,6 +16,8 @@ import {
   type ScopedGoalDetail,
   type ScopedModelTurn,
   type ScopedPreferenceDisclosureCheck,
+  type ScopedPreferenceHandoffDecision,
+  type ScopedPreferenceProviderHandoff,
   type ScopedPreferenceReadResult,
   type ScopedPreferenceSourceProof,
 } from "../src/sdk/index.js";
@@ -48,7 +50,7 @@ interface StoredPreference {
 function createMemoryPreferenceSource() {
   const byActor = new Map<string, StoredPreference>();
   const roomGrants = new Set<string>();
-  const calls = { authorize: 0, read: 0 };
+  const calls = { authorize: 0, read: 0, handoff: 0 };
 
   return {
     calls,
@@ -89,6 +91,26 @@ function createMemoryPreferenceSource() {
         revision: entry.revision,
         expiresAt: entry.expiresAt,
       };
+    },
+    authorizeProviderHandoff(
+      handoff: ScopedPreferenceProviderHandoff,
+      isMember = true,
+    ): ScopedPreferenceHandoffDecision {
+      calls.handoff++;
+      if (!isMember || !roomGrants.has(bindingKey(handoff.binding))) return "denied";
+      const current = byActor.get(handoff.binding.actorId);
+      if (!current) return "stale";
+      if (handoff.nowMs >= handoff.preferences.expiresAt) return "stale";
+      const sorted = [...current.preferences].sort();
+      if (
+        current.revision !== handoff.preferences.revision ||
+        current.expiresAt !== handoff.preferences.expiresAt ||
+        sorted.length !== handoff.preferences.preferences.length ||
+        !sorted.every((p, idx) => p === handoff.preferences.preferences[idx])
+      ) {
+        return "stale";
+      }
+      return "allow";
     },
     checkFor(
       binding: ConversationBinding,
@@ -186,7 +208,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           )
         ).status,
       ).toBe("delivered");
-      expect(src.calls).toEqual({ authorize: 0, read: 0 });
+      expect(src.calls).toEqual({ authorize: 0, read: 0, handoff: 0 });
       expect(Object.hasOwn(seenTurns[1], "preferences")).toBe(false);
 
       // Option validation (including when enabled: false)
@@ -223,12 +245,21 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
         }),
       ).toThrow(RangeError);
       expect(() =>
+        makeHost({
+          enabled: true,
+          allowedPreferences: [...CATALOG],
+          authorizePreferences: () => true,
+          readPreferences: () => ({ status: "absent" }),
+        }),
+      ).toThrow(RangeError);
+      expect(() =>
         makeHost(
           {
             enabled: true,
             allowedPreferences: [...CATALOG],
             authorizePreferences: () => true,
             readPreferences: () => ({ status: "absent" }),
+            authorizeProviderHandoff: () => "allow",
           },
           customJournalNoClock,
         ),
@@ -256,6 +287,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => src.authorizePreferences(b),
           readPreferences: (b) => src.readPreferences(b),
+          authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
         },
         propose: (turn) => {
           if (turn.text === "Try write") {
@@ -311,6 +343,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => src.authorizePreferences(b),
           readPreferences: (b) => src.readPreferences(b),
+          authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
         },
         propose: (turn) => {
           turns.push({ binding: currentBinding, turn });
@@ -471,6 +504,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             allowedPreferences: [...CATALOG],
             authorizePreferences: (b) => src.authorizePreferences(b),
             readPreferences: (b) => src.readPreferences(b),
+            authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
           },
           propose: () => {
             sc.mutate(src, directExp);
@@ -507,6 +541,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             allowedPreferences: [...CATALOG],
             authorizePreferences: (b) => rSrc.authorizePreferences(b),
             readPreferences: (b) => rSrc.readPreferences(b),
+            authorizeProviderHandoff: (h) => rSrc.authorizeProviderHandoff(h),
           },
           reasoning: { enabled: true, capabilities: ["list_goals"] },
           propose: () => {
@@ -539,6 +574,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => raceSrc.authorizePreferences(b),
           readPreferences: (b) => raceSrc.readPreferences(b),
+          authorizeProviderHandoff: (h) => raceSrc.authorizeProviderHandoff(h),
         },
         propose: () => ({ kind: "direct", text: "Answer." }),
       });
@@ -613,6 +649,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => src.authorizePreferences(b),
           readPreferences: (b) => src.readPreferences(b),
+          authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
         },
         propose: () => {
           proposeCalls++;
@@ -724,6 +761,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             maxPreferences: 2,
             authorizePreferences: () => true,
             readPreferences: c.read as never,
+            authorizeProviderHandoff: () => "allow",
           },
           propose: () => ({ kind: "direct", text: "ok" }),
         });
@@ -747,6 +785,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             throw new Error("auth down");
           },
           readPreferences: () => ({ status: "absent" }),
+          authorizeProviderHandoff: () => "allow",
         },
         propose: () => ({ kind: "direct", text: "ok" }),
       });
@@ -773,6 +812,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             revision: "rev-mut",
             expiresAt: BASE_TIME + 60_000,
           }),
+          authorizeProviderHandoff: () => "allow",
         },
         propose: (turn) => {
           seenTurnPrefs = turn.preferences;
@@ -809,6 +849,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => src.authorizePreferences(b),
           readPreferences: (b) => src.readPreferences(b),
+          authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
         },
         propose: (turn) => {
           if (turn.text === "Try tool") return { kind: "tool", name: "status", target: { title: "Compile" } };
@@ -868,6 +909,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => src.authorizePreferences(b),
           readPreferences: (b) => src.readPreferences(b),
+          authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
         },
         reasoning: {
           enabled: true,
@@ -1323,13 +1365,14 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
       fs.writeFileSync(
         consumerFile,
         [
-          `import { matchesScopedDisclosure, type ConversationBinding, type ScopedDisclosure, type ScopedPreferenceDisclosureCheck, type ScopedConversationOptions } from "./decl/sdk/index.js";`,
-          `export function checkLegacyAndNew(b: ConversationBinding, d: ScopedDisclosure, p: ScopedPreferenceDisclosureCheck) {`,
+          `import { matchesScopedDisclosure, type ConversationBinding, type ScopedDisclosure, type ScopedPreferenceDisclosureCheck, type ScopedPreferenceHandoffDecision, type ScopedPreferenceProviderHandoff, type ScopedPreferenceStatus, type ScopedConversationOptions } from "./decl/sdk/index.js";`,
+          `export function checkLegacyAndNew(b: ConversationBinding, d: ScopedDisclosure, p: ScopedPreferenceDisclosureCheck, h: ScopedPreferenceProviderHandoff): ScopedPreferenceHandoffDecision {`,
           `  const a = matchesScopedDisclosure(d, b, true);`,
           `  const c = matchesScopedDisclosure(d, b, true, undefined, undefined, undefined, undefined, undefined, p);`,
-          `  return a && c;`,
+          `  return a && c && h.binding.actorId ? "allow" : "denied";`,
           `}`,
           `export type PrefOptCheck = ScopedConversationOptions["preferences"];`,
+          `export type PrefStatusCheck = ScopedPreferenceStatus;`,
         ].join("\n"),
         "utf8",
       );
@@ -1383,6 +1426,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
               readCalls++;
               return src.readPreferences(b);
             },
+            authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
           },
           propose: () => {
             proposeCalls++;
@@ -1426,6 +1470,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             allowedPreferences: [...CATALOG],
             authorizePreferences: (b) => src.authorizePreferences(b),
             readPreferences: (b) => src.readPreferences(b),
+            authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
           },
           reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
           propose: () => {
@@ -1469,6 +1514,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
             allowedPreferences: [...CATALOG],
             authorizePreferences: (b) => src.authorizePreferences(b),
             readPreferences: (b) => src.readPreferences(b),
+            authorizeProviderHandoff: (h) => src.authorizeProviderHandoff(h),
           },
           propose: (turn) =>
             turn.outcomes.length
@@ -1514,6 +1560,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
           allowedPreferences: [...CATALOG],
           authorizePreferences: (b) => tSrc.authorizePreferences(b),
           readPreferences: (b) => tSrc.readPreferences(b),
+          authorizeProviderHandoff: (h) => tSrc.authorizeProviderHandoff(h),
         },
         propose: (turn) => {
           tProposeCalls++;
@@ -1554,6 +1601,7 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
                   allowedPreferences: [...CATALOG],
                   authorizePreferences: (b: ConversationBinding) => src.authorizePreferences(b),
                   readPreferences: (b: ConversationBinding) => src.readPreferences(b),
+                  authorizeProviderHandoff: (h: ScopedPreferenceProviderHandoff) => src.authorizeProviderHandoff(h),
                 },
               }
             : {}),
@@ -1566,17 +1614,185 @@ describe("ScopedConversationHost opt-in confirmed preferences (#164)", () => {
 
       const enabledHost = makeHost(true);
       const readsBeforeUnauth = src.calls.read;
+      const handoffsBeforeUnauth = src.calls.handoff;
       const unauthRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-unauth", text: "Q" }, { send: () => true });
       expect(unauthRes).toMatchObject({ status: "delivered", preferenceStatus: "unauthorized" });
       expect(src.calls.read).toBe(readsBeforeUnauth);
+      expect(src.calls.handoff).toBe(handoffsBeforeUnauth);
 
       src.grant(ACTOR_A_ROOM_1);
+      const handoffsBeforeAbsent = src.calls.handoff;
       const absentRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-absent", text: "Q" }, { send: () => true });
       expect(absentRes).toMatchObject({ status: "delivered", preferenceStatus: "absent" });
+      expect(src.calls.handoff).toBe(handoffsBeforeAbsent);
 
       src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", BASE_TIME + 60_000);
       const appliedRes = await enabledHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "ps-applied", text: "Q" }, { send: () => true });
       expect(appliedRes).toMatchObject({ status: "delivered", preferenceStatus: "applied" });
+    } finally {
+      journal.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("enforces synchronous joint authorizeProviderHandoff against Dot's reverse-ordering repros (8094682142), topic drift, and fail-closed decisions", async () => {
+    const tmp = createTempJournalDir();
+    let clock = BASE_TIME;
+    const journal = new SqliteConversationJournal(tmp.dbPath, { now: () => clock });
+    try {
+      // Dot's exact reverse-ordering repro: live room membership ends during awaited
+      // authorizePreferences or readPreferences, immediately before Proposal 1 or Proposal 2.
+      for (const phase of ["auth_before_p1", "read_before_p1", "auth_before_p2", "read_before_p2"] as const) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        const src = createMemoryPreferenceSource();
+        src.grant(ACTOR_A_ROOM_1);
+        src.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", exp);
+        let isMember = true;
+        let prefAuthCalls = 0;
+        let prefReadCalls = 0;
+        let proposeCalls = 0;
+        let sendCalls = 0;
+        const observedHandoffs: ScopedPreferenceProviderHandoff[] = [];
+
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: [],
+          authorize: () => isMember,
+          readScope: () => FULL_SCOPE,
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: async (b) => {
+              prefAuthCalls++;
+              if (phase === "auth_before_p1" && prefAuthCalls === 2) isMember = false;
+              if (phase === "auth_before_p2" && proposeCalls === 1 && prefAuthCalls >= 4) isMember = false;
+              return src.authorizePreferences(b);
+            },
+            readPreferences: async (b) => {
+              prefReadCalls++;
+              if (phase === "read_before_p1" && prefReadCalls === 2) isMember = false;
+              if (phase === "read_before_p2" && proposeCalls === 1 && prefReadCalls >= 4) isMember = false;
+              return src.readPreferences(b);
+            },
+            authorizeProviderHandoff: (handoff) => {
+              observedHandoffs.push(handoff);
+              expect(Object.isFrozen(handoff)).toBe(true);
+              return src.authorizeProviderHandoff(handoff, isMember);
+            },
+          },
+          reasoning: { enabled: true, capabilities: ["list_goals", "selected_goals"] },
+          propose: (turn) => {
+            proposeCalls++;
+            // Host-only handoff fields never leak onto ScopedModelTurn
+            expect(Object.hasOwn(turn, "binding")).toBe(false);
+            expect(Object.hasOwn(turn, "snapshotHash")).toBe(false);
+            expect(Object.hasOwn(turn, "detailHash")).toBe(false);
+            expect(Object.hasOwn(turn, "nowMs")).toBe(false);
+            if (!turn.observations?.length) return { kind: "read", capability: "list_goals" };
+            const listObs = turn.observations[0];
+            if (listObs.capability === "list_goals") {
+              return {
+                kind: "synthesize",
+                evidence: listObs.items.map((item) => ({ goalRef: item.goalRef, observationRefs: [listObs.ref] })),
+              };
+            }
+            return { kind: "clarify" };
+          },
+        });
+
+        const res = await host.handle(
+          { binding: ACTOR_A_ROOM_1, messageId: `rev-${phase}`, text: "List" },
+          { send: () => { sendCalls++; return true; } },
+        );
+        expect(res.status).toBe("denied");
+        expect(sendCalls).toBe(0);
+        if (phase.endsWith("p1")) {
+          expect(proposeCalls).toBe(0);
+        } else {
+          expect(proposeCalls).toBe(1);
+          expect(observedHandoffs.some((h) => h.snapshotHash !== undefined)).toBe(true);
+        }
+      }
+
+      // Fail-closed handoff return values: "stale", "denied", async Promise, invalid value, throw
+      const decisionCases: Array<{ id: string; guard: () => unknown; expected: string }> = [
+        { id: "hf-stale", guard: () => "stale", expected: "stale" },
+        { id: "hf-denied", guard: () => "denied", expected: "denied" },
+        { id: "hf-promise", guard: () => Promise.resolve("allow"), expected: "authorization_error" },
+        { id: "hf-invalid", guard: () => true, expected: "authorization_error" },
+        { id: "hf-throw", guard: () => { throw new Error("handoff fail"); }, expected: "authorization_error" },
+      ];
+      for (const dc of decisionCases) {
+        clock += 1_000;
+        const exp = clock + 60_000;
+        let proposeCalls = 0;
+        const host = new ScopedConversationHost({
+          journal,
+          allowedTools: ["status"],
+          authorize: () => true,
+          readScope: () => FULL_SCOPE,
+          preferences: {
+            enabled: true,
+            allowedPreferences: [...CATALOG],
+            authorizePreferences: () => true,
+            readPreferences: () => ({ status: "authorized", preferences: ["pref:summary_first"], revision: "r1", expiresAt: exp }),
+            authorizeProviderHandoff: dc.guard as never,
+          },
+          propose: () => {
+            proposeCalls++;
+            return { kind: "direct", text: "Should never run" };
+          },
+        });
+        const res = await host.handle({ binding: ACTOR_A_ROOM_1, messageId: dc.id, text: "Q" }, { send: () => true });
+        expect(res.status).toBe(dc.expected);
+        expect(proposeCalls).toBe(0);
+      }
+
+      // Topic revocation at synchronous handoff receives exact handoff.topic and blocks propose
+      clock += 1_000;
+      const tExp = clock + 60_000;
+      const tSrc = createMemoryPreferenceSource();
+      tSrc.grant(ACTOR_A_ROOM_1);
+      tSrc.set(ACTOR_A_ROOM_1.actorId, ["pref:summary_first"], "rev-1", tExp);
+      let topicAllowedAtHandoff = true;
+      let capturedTopicHandoff: ScopedPreferenceProviderHandoff | undefined;
+      let tProposeCalls = 0;
+      const topicHost = new ScopedConversationHost({
+        journal,
+        allowedTools: ["status"],
+        authorize: () => true,
+        readScope: () => FULL_SCOPE,
+        topicRetention: {
+          enabled: true,
+          allowedTopics: ["topic:alpha"],
+          authorizeTopic: () => true,
+          ttlMs: 30_000,
+        },
+        preferences: {
+          enabled: true,
+          allowedPreferences: [...CATALOG],
+          authorizePreferences: (b) => tSrc.authorizePreferences(b),
+          readPreferences: (b) => tSrc.readPreferences(b),
+          authorizeProviderHandoff: (h) => {
+            capturedTopicHandoff = h;
+            if (h.topic && !topicAllowedAtHandoff) return "denied";
+            return tSrc.authorizeProviderHandoff(h);
+          },
+        },
+        propose: (turn) => {
+          tProposeCalls++;
+          return { kind: "direct", text: turn.text, topic: "topic:alpha" };
+        },
+      });
+      expect((await topicHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "hf-t-seed", text: "seed" }, { send: () => true })).status).toBe("delivered");
+      topicAllowedAtHandoff = false;
+      tProposeCalls = 0;
+      const topicBlocked = await topicHost.handle({ binding: ACTOR_A_ROOM_1, messageId: "hf-t-block", text: "follow" }, { send: () => true });
+      expect(topicBlocked.status).toBe("denied");
+      expect(tProposeCalls).toBe(0);
+      expect(capturedTopicHandoff?.topic?.topic).toBe("topic:alpha");
+      expect(capturedTopicHandoff?.topic?.policyGeneration).toBe(1);
     } finally {
       journal.close();
       tmp.cleanup();

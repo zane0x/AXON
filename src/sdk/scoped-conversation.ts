@@ -118,6 +118,16 @@ export type ScopedPreferenceReadResult =
       readonly revision: string;
       readonly expiresAt: number;
     };
+export type ScopedPreferenceHandoffDecision = "allow" | "denied" | "stale";
+export interface ScopedPreferenceProviderHandoff {
+  readonly binding: ConversationBinding;
+  readonly preferences: ScopedPreferenceSourceProof;
+  readonly nowMs: number;
+  readonly topic?: ScopedTopicSourceProof & { readonly policyGeneration: number };
+  readonly snapshotHash?: string;
+  readonly detailHash?: string;
+  readonly selectedGoalsSource?: ScopedSelectedGoalsSourceProof;
+}
 export interface ScopedPreferenceOptions {
   readonly enabled: boolean;
   /** Host-approved catalog of opaque preference identifiers (1..100 unique entries). Required when `enabled` is true. */
@@ -135,6 +145,16 @@ export interface ScopedPreferenceOptions {
     binding: ConversationBinding,
     signal: AbortSignal,
   ) => ScopedPreferenceReadResult | Promise<ScopedPreferenceReadResult>;
+  /** Synchronous trusted host-side guard invoked immediately before every preference-bearing
+   * `propose` call with the exact current binding and applicable live dependencies (never exposed
+   * to the model). Must jointly verify live membership, preference validity, and any active
+   * topic/snapshot dependencies and return literal `"allow"`, `"denied"`, or `"stale"`.
+   * Async/thenable returns, other values, or thrown errors fail closed with `authorization_error`.
+   * Hosts that cannot jointly validate live dependencies at handoff must decline or leave
+   * preferences disabled. Required when `enabled` is true. */
+  readonly authorizeProviderHandoff?: (
+    handoff: ScopedPreferenceProviderHandoff,
+  ) => ScopedPreferenceHandoffDecision;
 }
 export type ScopedPreferenceStatus = "applied" | "absent" | "unauthorized";
 export interface ScopedPreferenceDisclosureCheck {
@@ -1351,6 +1371,9 @@ export class ScopedConversationHost {
         if (typeof po.readPreferences !== "function") {
           throw new RangeError("readPreferences callback is required when preferences is enabled");
         }
+        if (typeof po.authorizeProviderHandoff !== "function") {
+          throw new RangeError("authorizeProviderHandoff callback is required when preferences is enabled");
+        }
         if (typeof options.journal.readMonotonicNow !== "function") {
           throw new RangeError("Journal must implement readMonotonicNow when preferences is enabled");
         }
@@ -1812,7 +1835,64 @@ export class ScopedConversationHost {
           } : {}),
           ...(selectionClarificationRequired ? {selectionClarificationRequired:true} : {}),
         });
-        const plan=await call("model_error",async()=>parse(await this.options.propose(turn,abort.signal),this.topicEnabled,this.reasoningEnabled));
+        let handoffFailure: TurnFailure["status"] | undefined;
+        const plan=await call("model_error",async()=>{
+          if (usedPreferences!==undefined) {
+            let nowMs: number;
+            try {
+              nowMs=readJournalMonotonicNow();
+            } catch {
+              handoffFailure="unavailable";
+              return undefined;
+            }
+            if (
+              nowMs>=usedPreferences.expiresAt ||
+              (usedTopicSnapshot!==undefined && !isCapturedTopicLive()) ||
+              (usedSelectedGoalsSource!==undefined && !isCapturedSelectionLive())
+            ) {
+              handoffFailure="stale";
+              return undefined;
+            }
+            const detailHash=inspectedDetails.size>0 && initialHash!==undefined
+              ? detailSetHash(scope,initialHash,[...inspectedDetails.values()])
+              : undefined;
+            const handoff: ScopedPreferenceProviderHandoff=Object.freeze({
+              binding,
+              preferences:usedPreferences,
+              nowMs,
+              ...(usedTopicSnapshot!==undefined
+                ? {
+                    topic:Object.freeze({
+                      policyGeneration:this.topicPolicyGeneration,
+                      topic:usedTopicSnapshot.topic,
+                      sequence:usedTopicSnapshot.sequence,
+                      expiresAt:usedTopicSnapshot.expiresAt,
+                    }),
+                  }
+                : {}),
+              ...(initialHash!==undefined ? {snapshotHash:initialHash} : {}),
+              ...(detailHash!==undefined ? {detailHash} : {}),
+              ...(usedSelectedGoalsSource!==undefined ? {selectedGoalsSource:usedSelectedGoalsSource} : {}),
+            });
+            let decision: unknown;
+            try {
+              decision=this.options.preferences!.authorizeProviderHandoff!(handoff);
+            } catch {
+              handoffFailure="authorization_error";
+              return undefined;
+            }
+            if (decision!=="allow") {
+              handoffFailure=decision==="denied"
+                ? "denied"
+                : decision==="stale"
+                  ? "stale"
+                  : "authorization_error";
+              return undefined;
+            }
+          }
+          return parse(await this.options.propose(turn,abort.signal),this.topicEnabled,this.reasoningEnabled);
+        });
+        if (handoffFailure!==undefined) throw new TurnFailure(handoffFailure);
         if (!plan) throw new TurnFailure("model_error");
         if (plan.kind==="read_only") { answer={code:"read_only",text:readOnlyText}; break; }
         if (plan.kind==="clarify") {

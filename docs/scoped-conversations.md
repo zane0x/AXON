@@ -560,6 +560,7 @@ preferences: {
   maxPreferences: 5, // default 5, range 1..10
   authorizePreferences: (binding, signal) => hostAuth.canReadPreferences(binding, signal),
   readPreferences: (binding, signal) => hostPrefs.readConfirmed(binding, signal),
+  authorizeProviderHandoff: (handoff) => hostAuth.checkJointHandoffSync(handoff),
 }
 ```
 
@@ -621,6 +622,21 @@ preferences: {
     currentScope, reply.facts, topicCheck, reply.direct, synthesisCheck,
     preferenceCheck)`. Missing, unauthorized, expired, changed, mismatched,
     downgraded, stripped, or cross-supplied preference metadata fails closed.
+  - **Synchronous trusted provider-handoff guard (`authorizeProviderHandoff`)**:
+    Required when `preferences.enabled === true` (omitted and never called when
+    disabled or when no preference is applied). Immediately before every
+    preference-bearing `propose` call — on the exact same synchronous tick, with
+    zero intervening `await` — the host invokes
+    `authorizeProviderHandoff(handoff)` with the deeply frozen
+    `ScopedPreferenceProviderHandoff` (`binding`, `preferences`, `nowMs`, plus
+    any active `topic`, `snapshotHash`, `detailHash`, and `selectedGoalsSource`;
+    never exposed to the model). It must return literal `"allow"`, `"denied"`,
+    or `"stale"`; async/thenable returns, invalid values, or thrown errors fail
+    closed with `authorization_error`. Hosts that cannot jointly validate live
+    membership, preference, topic, and snapshot dependencies synchronously at
+    handoff must decline or leave `preferences` disabled. AXON makes no
+    freshness claim stronger than what the embedding host's synchronous handoff
+    guard and atomic egress validation enforce.
   - **Validation limits**: `matchesScopedDisclosure` is a pure in-process
     integrity/freshness validator, not standalone authentication or cross-source
     atomicity. Plain `membership`/`snapshot` prose without `exposeDirect` /
