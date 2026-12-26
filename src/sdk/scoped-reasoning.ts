@@ -56,6 +56,37 @@ export interface ScopedReasoningOptions {
   readonly maxBatchGoals?: number;
   /** Max reasoning read calls per turn (default 3, range 1..5). */
   readonly maxReads?: number;
+  /** Opt-in: attach immutable per-turn `ScopedModelTurn.reasoningBudget` metadata describing remaining
+   * read and proposal-round allowances while leaving enforcement exclusively in the host. Defaults to false. */
+  readonly exposeBudget?: boolean;
+}
+
+/** Immutable, per-turn technical budget projection exposed to reasoning providers when
+ * `reasoning.enabled === true` and `reasoning.exposeBudget === true`. Contains no task facts,
+ * user identifiers, credentials, or mutable internal state; grants no authority, credits, or
+ * access to data. Enforcement remains exclusively in the host. */
+export interface ScopedReasoningBudget {
+  /** Validated host limit on reasoning read calls per conversation turn (`1..5`, default `3`). */
+  readonly maxReads: number;
+  /** Reasoning read calls already completed in this turn (`0..maxReads`). Each logical read
+   * (including a multi-goal `goal_facts_batch`) counts once. */
+  readonly readsUsed: number;
+  /** Remaining read allowance under `maxReads` (`maxReads - readsUsed`), independent of model turns. */
+  readonly remainingReads: number;
+  /** Validated host limit on total provider proposal callbacks in this turn (`1..6`, default `4`). */
+  readonly maxModelTurns: number;
+  /** Proposal callbacks already completed before the current callback (`0..maxModelTurns - 1`,
+   * exclusive of the current callback). */
+  readonly modelTurnsUsed: number;
+  /** Proposal callbacks remaining **inclusive** of the current callback (`maxModelTurns - modelTurnsUsed`, `>= 1`). */
+  readonly remainingModelTurns: number;
+  /** Proposal callbacks available **after** the current callback completes (**exclusive** of the current
+   * callback: `remainingModelTurns - 1`, `0` on the final usable model round). */
+  readonly remainingModelTurnsAfterCurrent: number;
+  /** Advisory flag: `true` iff another reasoning `read` fits under both `remainingReads > 0` and
+   * `remainingModelTurnsAfterCurrent > 0` (reserving at least one later callback to synthesize/clarify)
+   * and no legacy `tool` call has occurred in this turn. */
+  readonly canRead: boolean;
 }
 
 export interface ScopedReasoningGoalSummary {
