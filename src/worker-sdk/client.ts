@@ -33,6 +33,7 @@ import {
 } from "./semantic-result.js";
 import type {
   AppendInputResult,
+  DeliveredAppendInputPayload,
   QueryAttemptResult,
   WorkerActiveAttemptState,
   WorkerAttemptAuthorizationCheckResult,
@@ -936,7 +937,7 @@ export class WorkerClient {
         this.pendingAppendInputVersions.set(msg.attemptId, boundVersion);
       }
       try {
-        result = await this.adapter.appendInput({
+        const payload = {
           taskId: msg.taskId,
           attemptId: msg.attemptId,
           inputVersion: msg.inputVersion,
@@ -944,7 +945,14 @@ export class WorkerClient {
           substantive: msg.substantive,
           inReplyToRequestId: msg.inReplyToRequestId,
           resultSubmitter,
+        } as DeliveredAppendInputPayload;
+        Object.defineProperty(payload, "deliveryId", {
+          value: msg.messageId,
+          enumerable: true,
+          writable: false,
+          configurable: false,
         });
+        result = await this.adapter.appendInput(payload);
       } finally {
         if (msg.substantive) {
           this.pendingAppendInputVersions.delete(msg.attemptId);

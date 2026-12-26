@@ -68,8 +68,22 @@ export interface AppendInputPayload {
   content: string;
   substantive: boolean;
   inReplyToRequestId?: string;
+  /** Optional on manual/test literals for backward compatibility; always present as a
+   * non-writable, non-configurable own property when delivered by `WorkerClient`. */
+  readonly deliveryId?: string;
   /** Updated semantic result submitter bound to this appended inputVersion. */
   readonly resultSubmitter?: AttemptResultSubmitter;
+}
+
+/** Narrowed delivered payload type for `WorkerClient` and explicit SDK consumers that
+ * require non-optional `deliveryId`. `WorkerAdapter.appendInput` continues to accept
+ * `AppendInputPayload` so existing direct callback callers compile unchanged. */
+export interface DeliveredAppendInputPayload extends AppendInputPayload {
+  /** Stable, SDK-owned read-only outbound delivery identifier from the Router
+   * `attempt.append_input` envelope (`messageId`). Distinct deliveries with identical
+   * content receive distinct IDs; redeliveries of an unacknowledged envelope preserve
+   * the same ID. Opaque and never derived from plaintext, actor IDs, or ingress secrets. */
+  readonly deliveryId: string;
 }
 
 export interface AppendInputResult {
