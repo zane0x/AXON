@@ -11,6 +11,7 @@ interface InboxInput {
   message: AgentMessage;
   name: string;
   attention: boolean;
+  contract?: string;
   revision: string;
   policyRevision: string;
   expiresAt: number;

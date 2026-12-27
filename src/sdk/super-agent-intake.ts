@@ -328,6 +328,8 @@ export interface SuperAgentPolicySnapshot {
 }
 
 export interface SuperAgentPolicyQuery {
+  /** Authenticated local room, only with opt-in Router ownership. */
+  readonly conversationRef?: string;
   readonly stage: "pre_gate" | "pre_effect";
   readonly sourceKind: string;
   readonly sourceInstanceId: string;
@@ -730,7 +732,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
 // own submission, never in a last-recipient slot or in the assessment view.
 export function createThreadIntake(options: Omit<SuperAgentIntakeOptions, "submitEvent">,
     submit: (event: InboundEvent, signal: AbortSignal, trigger: SuperAgentTrigger) =>
-      ReturnType<SuperAgentIntakeOptions["submitEvent"]>): SuperAgentIntake {
+      ReturnType<SuperAgentIntakeOptions["submitEvent"]>, privateRoom = false): SuperAgentIntake {
   if (!options || typeof options.readPolicy !== "function" || typeof submit !== "function") {
     throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
   }
@@ -1333,6 +1335,7 @@ export function createThreadIntake(options: Omit<SuperAgentIntakeOptions, "submi
       }
 
       const policyQueryBase = {
+        ...(privateRoom && { conversationRef: trigger.thread.localThreadId }),
         sourceKind: trigger.source.kind,
         sourceInstanceId: trigger.source.instanceId,
         sourceLabel: keys.sourceLabel,

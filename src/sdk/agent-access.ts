@@ -5,7 +5,7 @@ import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
 import type { AgentMessage, AgentReceipt } from "./super-agent.js";
 import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, TriggerSchema,
-  type SuperAgentPolicyQuery, type SuperAgentPolicySnapshot, type SuperAgentScopedKeys,
+  type SuperAgentExistingWorkRef, type SuperAgentPolicyQuery, type SuperAgentPolicySnapshot, type SuperAgentScopedKeys,
   type SuperAgentSourceInstance } from "./super-agent-intake.js";
 import { deriveReturnEventId, scopedKey, token } from "./return-keys.js";
 import type { InboundEvent } from "./types.js";
@@ -14,6 +14,7 @@ export interface AgentPorts {
   store?: AgentInboxStore;
   now(): string;
   active(): boolean;
+  binding(query: SuperAgentPolicyQuery, allowCompleted: boolean): SuperAgentExistingWorkRef | undefined;
   track<T>(work: Promise<T>): Promise<T>;
   inspect(message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined;
   report: AgentInbox["report"];
@@ -38,7 +39,7 @@ const request = z.object({
 // exists. It cannot create an event, call a model or choose a destination.
 export function durableAccess(options: AgentDurableIntake, identity: SuperAgentSourceInstance, name: string,
     principalId: string, revision: string, readPolicy: (q: SuperAgentPolicyQuery) => SuperAgentPolicySnapshot,
-    conversation?: string) {
+    conversation?: string, privateRoom = false, contract?: string) {
   const ttlMs = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).parse(options.ttlMs);
   const isMember = options.isMember.bind(options);
   const source = identity.eventSource!;
@@ -50,14 +51,14 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
     const parsed = request.safeParse(message);
     if (!parsed.success || (parsed.data.inReplyTo && !conversation)) return;
     const { id, principal, conversationRef, text, occurredAt } = parsed.data;
-    if (!principal.verified || principal.actorId !== principalId || principalId === identity.selfActorId ||
+    if ((privateRoom && principal.isBot) || !principal.verified || principal.actorId !== principalId || principalId === identity.selfActorId ||
         !text.trim() || !TriggerSchema.safeParse({ source: identity, thread: { localThreadId: conversationRef },
           principal, localEventId: id, kind: "direct_request", occurredAt, text }).success ||
         !member(conversationRef, occurredAt, now)) return;
     const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: id });
     const policy = PolicySnapshotSchema.parse(readPolicy({ stage, sourceKind: identity.kind,
       sourceInstanceId: identity.instanceId, sourceLabel: source, principalId, triggerKind: "direct_request",
-      threadKey: keys.threadKey }));
+      threadKey: keys.threadKey, ...(privateRoom && { conversationRef }) }));
     if (policy.sourceEnabled && policy.principalAuthorized && !policy.revoked && policy.allowedScopes.length &&
         (!principal.isBot || policy.allowBotActors)) return policy;
   }
@@ -67,7 +68,7 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
       taskId?: string) {
     const entry = store?.read(source, route.localWorkKey);
     if (!entry || !["submitting", "routed"].includes(entry.state) ||
-        entry.name !== name || entry.conversation !== conversation || entry.attention !== !!route.attention ||
+        entry.contract !== contract || entry.name !== name || entry.conversation !== conversation || entry.attention !== !!route.attention ||
         entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
         !isDeepStrictEqual(entry.identity, identity) || !(entry.expiresAt > Date.parse(now)) ||
         (entry.state === "routed" && entry.taskId !== taskId)) return false;
@@ -76,7 +77,7 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
       const first = entry.clarificationId && store?.read(source, entry.clarificationId);
       if (!first || first.state !== "closed" || first.turn?.state !== "sent" ||
           first.turn.proposal.kind !== "clarify" || first.message.inReplyTo ||
-          first.conversation !== conversation || first.revision !== revision || first.name !== name ||
+          first.contract !== contract || first.conversation !== conversation || first.revision !== revision || first.name !== name ||
           first.policyRevision !== entry.policyRevision || first.message.conversationRef !== conversationRef ||
           !isDeepStrictEqual(first.identity, identity) || !(first.expiresAt > Date.parse(now)) ||
           check(first.message, now)?.revision !== entry.policyRevision ||

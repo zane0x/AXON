@@ -34,7 +34,7 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
 
   function valid(entry: InboxEntry) {
     const p = check(entry.message, "pre_effect");
-    return entry.name === name && entry.conversation === provider.name && entry.attention === attention &&
+    return entry.contract === config.contract && entry.name === name && entry.conversation === provider.name && entry.attention === attention &&
       entry.revision === revision && isDeepStrictEqual(entry.identity, identity) && p?.revision === entry.policyRevision &&
       p.assessmentEnabled !== false && entry.expiresAt > Date.parse(now());
   }

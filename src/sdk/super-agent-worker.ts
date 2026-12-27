@@ -46,7 +46,10 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
     execute: (packet: TaskPacket, control: AgentExecution<State>, plan?: CheckedPlan, reads?: AgentReads) => string | Promise<string>,
     continuation?: Continuation<State>,
     prepare?: (packet: TaskPacket, signal: AbortSignal, saved?: AgentCheckpoint, reads?: AgentReads) => Promise<CheckedPlan | undefined>,
-    memory?: PinnedMemory): WorkerClient {
+    memory?: PinnedMemory,
+    contract?: { resource?: string; compatible(packet: TaskPacket, saved?: AgentCheckpoint): boolean }): WorkerClient {
+  const { workerId } = connection;
+  const resources = contract?.resource ? [contract.resource] : [name, ...(connection.resources ?? [])];
   const allowUpdates = mode !== "commands";
   function decode(json: string): State {
     if (!continuation || Buffer.byteLength(json) > 8192) throw new Error("Invalid checkpoint");
@@ -96,7 +99,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
           decode(json);
           agentCheckpoint = { revision: continuation.revision, json, ...(plan && { plan }) };
         } else if (args.length) throw new Error("No continuation configured");
-        const id = agentCheckpoint ? waitId(connection.workerId, packet, prompt, agentCheckpoint) : randomUUID();
+        const id = agentCheckpoint ? waitId(workerId, packet, prompt, agentCheckpoint) : randomUUID();
         return new Promise<string>((resume, reject) => {
           job.waiting = { id, resume };
           void job.callbacks.requestInput({ kind: "clarification", requestId: id, prompt, agentCheckpoint }).catch(reject);
@@ -141,13 +144,14 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
   }
 
   const adapter: WorkerAdapter = {
-    capabilities: { runtime: "axon.super-agent", resources: [name, ...(connection.resources ?? [])],
+    capabilities: { runtime: "axon.super-agent", resources,
       supportsAppendInput: allowUpdates, supportsQuery: true, supportsCancel: mode === "planner", supportsResume: !!continuation,
       maxConcurrency: 4, inputAckGranularity: "processed" },
     listActiveExecutions: () => Array.from(active.values()).filter(job => !job.submitted).map(summary),
     async startAttempt(packet, callbacks) {
       if (packet.childWriteLease || packet.capabilityGrants || packet.monetaryReservation ||
-          (allowUpdates && (packet.context.agent as { continuationRevision?: string } | undefined)?.continuationRevision !== continuation?.revision) ||
+          (contract ? !contract.compatible(packet) :
+            (packet.context.agent as { route?: { execution?: string } } | undefined)?.route?.execution !== undefined) ||
           !packet.taskId.startsWith("tsk_ret_") || active.has(packet.attemptId)) {
         return { accepted: false, preExecutionRejected: true };
       }
@@ -161,15 +165,15 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         : { found: false, querySupported: true };
     },
     restoreWaiting({ packet, requestId, prompt, checkpoint }, callbacks) {
-      const saved = packet.context.agent as { route?: { name?: string }; continuationRevision?: string } | undefined;
-      if (!continuation || checkpoint.revision !== continuation.revision || saved?.continuationRevision !== checkpoint.revision ||
-          saved.route?.name !== name || !packet.taskId.startsWith("tsk_ret_") || packet.authScope.mode !== "read_only" ||
+      if (!continuation || checkpoint.revision !== continuation.revision || !contract?.compatible(packet, checkpoint) ||
+          !packet.taskId.startsWith("tsk_ret_") || packet.authScope.mode !== "read_only" ||
           packet.childWriteLease || packet.capabilityGrants || packet.monetaryReservation || active.has(packet.attemptId) ||
-          waitId(connection.workerId, packet, prompt, checkpoint) !== requestId) return false;
+          waitId(workerId, packet, prompt, checkpoint) !== requestId) return false;
       try {
+        const saved = structuredClone(checkpoint);
         const state = decode(checkpoint.json);
         const job: Execution = { packet: structuredClone(packet), initialVersion: packet.inputVersion, callbacks, controller: new AbortController(),
-          working: memory && new AgentWorkingMemory(memory), waiting: { id: requestId, resume: () => void run(job, { state, checkpoint }) } };
+          working: memory && new AgentWorkingMemory(memory), waiting: { id: requestId, resume: () => void run(job, { state, checkpoint: saved }) } };
         active.set(packet.attemptId, job);
         return true;
       } catch { return false; }

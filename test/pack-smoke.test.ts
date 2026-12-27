@@ -87,7 +87,8 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
-      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs", "memory.mjs"];
+      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs", "memory.mjs",
+        "private-host.mjs", "private-worker.mjs"];
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
@@ -101,12 +102,19 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
-      const [observation, standard, expanded] = await Promise.all([
+      const [observation, standard, expanded, rooms] = await Promise.all([
         run("compiled/progress-consumer.mjs"),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
+        demo("private"),
       ]);
       expect(observation.trim()).toBe("external observation ok");
+      expect(rooms).toContain("Obsolete v0 Worker stayed idle.");
+      expect(rooms).toContain("desk > Which book number (1–2)?");
+      expect(rooms).toContain("shelf > Which book number (1–3)?");
+      expect(rooms).toContain("Revoked room withheld progress and the quoted answer.");
+      expect(rooms).toContain("desk > Sky");
+      expect(rooms).toContain("Two plans, two file reads, one resume and one verified result.");
 
       // Check the installed declarations from a consumer, including callers that
       // forward the four-argument transport result as Promise<boolean> (#173).

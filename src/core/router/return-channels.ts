@@ -1,3 +1,4 @@
+import { routerBinding } from "./agent-ownership.js";
 import { completeOriginals, original, runningAssignment } from "./agent-originals.js";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentReportRequest, AgentReport } from "../../sdk/agent-attention.js";
@@ -123,6 +124,18 @@ export class ReturnHost {
             return { taskId: id, context: JSON.parse(task.contextJson) };
           }, {
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
+            binding: (query, allowCompleted) => this.store.transaction(() => {
+              const { taskId } = query;
+              if (!taskId || !this.active(c) || !this.permitsAgent(taskId)) return;
+              const origin = this.outbox.destination(taskId);
+              if (!origin || origin.conversationRef !== query.conversationRef) return;
+              const { route } = JSON.parse(this.store.getTask(taskId)!.contextJson).agent;
+              if (route.threadKey !== query.threadKey || route.relationKey !== query.relationKey ||
+                  route.localWorkKey !== query.localWorkKey || route.policyRevision !== query.mandatePolicyRevision ||
+                  route.scope !== query.scope) return;
+              const { source, principalId, revision } = c;
+              return routerBinding(this.store, taskId, { source, principalId, revision, agentPlugin: c.agent!.work.name }, allowCompleted);
+            }),
             inspect: (message, keys) => this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
             progress: ref => this.progress(c, ref), describe: describeProgress,
@@ -197,7 +210,15 @@ export class ReturnHost {
   permitsAppend(msg: AttemptAppendInputMessage) {
     try {
       const task = this.store.getTask(msg.taskId);
-      if (!task || !this.memoryAllowed(task)) return false;
+      if (!task) return false;
+      const context = JSON.parse(task.contextJson);
+      if (!context.agent?.memory) {
+        const origin = this.outbox.destination(task.taskId);
+        const agent = origin && this.agent(origin);
+        return !!agent && this.permitsAgent(task.taskId) && agent.current(context, task.taskId) &&
+          context.subscriptionEvents[msg.inputVersion - 2]?.summary === msg.content;
+      }
+      if (!this.memoryAllowed(task)) return false;
       const row = original(this.store, task, msg.inputVersion);
       return row.input === msg.content && row.kind === (msg.inReplyToRequestId ? "answer" : "correction");
     } catch { return false; }
@@ -252,7 +273,7 @@ export class ReturnHost {
     if (proof === "pending") return { disposition: "unavailable", reason: "routing_pending", stage: "uncertain" };
     if (!proof || proof.routingStatus !== "ROUTED" || !this.permitsAgent(proof.taskId)) throw new Error();
     const task = this.store.getTask(proof.taskId)!;
-    if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId)) throw new Error();
+    if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId, false, true)) throw new Error();
     return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
   }
 
@@ -351,7 +372,7 @@ export class ReturnHost {
       if (!this.configured(row) || !this.permitsAgent(row.taskId)) return;
       const task = this.store.getTask(row.taskId)!;
       const agent = this.channels.get(row.source)?.agent;
-      if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention)) return;
+      if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention, true)) return;
       return verifiedReport(this.store, row, this.followUps, status);
     } catch { return; }
   }
@@ -425,7 +446,7 @@ export class ReturnHost {
       if (!agent) return true;
       const task = this.store.getTask(taskId);
       return !!task && this.permitsAgent(taskId) && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
-        agent.current(JSON.parse(task.contextJson), taskId);
+        agent.current(JSON.parse(task.contextJson), taskId, false, kind === "result_ready");
     };
     if (!permitted()) return;
     const channel = this.channels.get(source)!;

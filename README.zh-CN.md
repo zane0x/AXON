@@ -108,6 +108,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-memory.mjs`，在 37 次更新中保留三条排除条件。
 [限定工作上下文大小](docs/super-agent.md#recall-original-inputs)后，Router 重启仍能逐条核对原文，再返回正确的数量。
 
+运行 `node examples/run-private.mjs`，体验[分开编写的 Router 和 Worker](docs/super-agent.md#separate-the-router-and-worker)。
+同一位读者在两个私聊中查询不同的目录。替换进程后，一个私聊继续回答原问题，另一个因撤权无法查看进度或回答。Router 负责核对任务归属。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

@@ -1187,6 +1187,7 @@ export class RouterService {
           const freshTask = guard.task;
           checkAccess();
           if (agent && (!this.returnHost!.permitsAgent(freshTask.taskId) ||
+              (agent.routerOwned && !agent.current(JSON.parse(freshTask.contextJson), freshTask.taskId)) ||
               !this.returnHost!.permitsAnswer(event, origin!, freshTask.taskId))) throw new Error("Agent authorization changed");
           if (proposal.action === "ignore") {
             this.store.updateEventRouting(
@@ -1619,7 +1620,7 @@ export class RouterService {
       }
 
       checkAccess();
-      if (agent && !agent.current(plan.context, candidateTaskId)) throw new Error("Agent authorization changed");
+      if (agent && !agent.routerOwned && !agent.current(plan.context, candidateTaskId)) throw new Error("Agent authorization changed");
       command?.checkPlan(plan);
       command?.check();
       this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now, true);
@@ -1647,6 +1648,11 @@ export class RouterService {
         });
       }
 
+      // A candidate ID alone proves nothing. Resolve ownership only after
+      // binding the original event and subscriptions, still inside admission.
+      if (agent?.routerOwned && !agent.current(plan.context, candidateTaskId)) {
+        throw new Error("Private work could not be established");
+      }
       const trigger = this.enqueueTriggerTx(
         candidateTaskId,
         "task_created",
@@ -3784,8 +3790,12 @@ export class RouterService {
     return this.store.transaction(() => {
       this.ensureWorkerAllowed(workerId);
       const attempt = this.store.getAttempt(attemptId);
-      if (!this.returnHost || !this.isConnectionActive(workerId) || !this.store.getWorker(workerId)?.online ||
-          attempt?.workerId !== workerId || attempt.taskId !== taskId) throw new RouterConflictError("Original unavailable");
+      const worker = this.store.getWorker(workerId), task = this.store.getTask(taskId);
+      if (!this.returnHost || !this.isConnectionActive(workerId) || !worker?.online || !task ||
+          attempt?.workerId !== workerId || attempt.taskId !== taskId ||
+          (JSON.parse(task.contextJson).agent?.route?.execution && !this.workerMatchesTaskRequirements(worker, task))) {
+        throw new RouterConflictError("Original unavailable");
+      }
       return this.returnHost.original(taskId, attemptId, version, revision);
     });
   }
@@ -9107,9 +9117,31 @@ export class RouterService {
     }
   }
 
+  // Avoid exposing a queued private assignment after access or the execution
+  // contract changes, including HTTP catch-up and a replacement Worker.
+  private agentDispatchAllowed(task: TaskRecord, packet?: TaskPacket): boolean {
+    if (!privateTask(task.taskId)) return true;
+    try {
+      const { taskId } = task;
+      const context = JSON.parse(task.contextJson);
+      const route = context.agent?.route;
+      if (!route?.execution && !route?.ownership) return true;
+      const origin = this.store.returns?.destination(taskId);
+      const agent = origin && this.returnHost?.agent(origin);
+      if (!agent || !this.returnHost!.permitsAgent(taskId) || !agent.current(context, taskId) ||
+          !isDeepStrictEqual(JSON.parse(task.requiredResourcesJson), [route.execution ?? agent.work.name])) return false;
+      if (!packet) return true;
+      const attempt = this.store.getAttempt(packet.attemptId);
+      const worker = attempt && this.store.getWorker(attempt.workerId);
+      return task.status === "DISPATCHING" && task.activeAttemptId === packet.attemptId &&
+        task.inputVersion === packet.inputVersion && !!worker && this.workerMatchesTaskRequirements(worker, task) &&
+        isDeepStrictEqual(packet.context, context) && isDeepStrictEqual(JSON.parse(attempt.packetJson), packet);
+    } catch { return false; }
+  }
+
   private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
     const task = this.store.getTask(taskId);
-    if (task && packet && !this.followUps.canDispatch(task, packet)) return false;
+    if (task && packet && (!this.followUps.canDispatch(task, packet) || !this.agentDispatchAllowed(task, packet))) return false;
     if(packet){
       const att=this.store.getAttempt(packet.attemptId);
       if (packet.childWriteLease || this.writeLeasePacket(att)) {
@@ -9773,7 +9805,7 @@ export class RouterService {
         const pick = group && this.rankNextChild(group);
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
-        if (!this.followUps.canDispatch(task)) continue;
+        if (!this.followUps.canDispatch(task) || !this.agentDispatchAllowed(task)) continue;
         const grants=this.capabilityRecords(task.taskId,task.inputVersion);
         if(grants.length && (!this.grantExecutionGates(task) || grants.some(r=>r.binding ||
             r.grant.request.phase!==task.phase) || !this.allGrantPoliciesCurrent(task,grants))) continue;
@@ -10238,9 +10270,17 @@ export class RouterService {
           confirmedWait(this.store, this.returnHost, task, att);
         return wait ? [{ ...query, agentWait: wait }] : [query];
       }
-      if (task && safeParseJson<{ agent?: { memory?: unknown } }>(task.contextJson, {}).agent?.memory &&
-          (!att || att.workerId !== workerId || task.activeAttemptId !== msg.attemptId ||
-            !this.returnHost?.permitsAppend(msg))) return [];
+      if (!task) return [];
+      const context = safeParseJson<{ agent?: { memory?: unknown; route?: { ownership?: string; execution?: string } } } | null>(
+        task.contextJson, null);
+      if (!context) return [];
+      const route = context.agent?.route;
+      if (context.agent?.memory || route?.ownership || route?.execution) {
+        const worker = this.store.getWorker(workerId);
+        if (!att || att.workerId !== workerId || task.activeAttemptId !== msg.attemptId ||
+            (route?.execution && (!worker || !this.workerMatchesTaskRequirements(worker, task))) ||
+            !this.returnHost?.permitsAppend(msg)) return [];
+      }
       if (msg.inReplyToRequestId?.startsWith("agent-wait:") &&
           (!task || !att || att.workerId !== workerId || !confirmedWait(this.store, this.returnHost, task, att, msg))) return [];
       return [msg];

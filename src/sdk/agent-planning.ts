@@ -1,9 +1,9 @@
 import type { AgentMemory, AgentOriginal } from "./agent-memory.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { AgentCheckpointPlanSchema } from "../protocol/index.js";
-import type { AgentPlan } from "./super-agent.js";
-import { plain } from "./return-keys.js";
+import { AgentCheckpointPlanSchema, type AuthScope } from "../protocol/index.js";
+import type { AgentJob, AgentPlan } from "./super-agent.js";
+import { plain, token } from "./return-keys.js";
 
 export interface AgentRevision {
   readonly inputVersion: number;
@@ -30,6 +30,39 @@ export type AgentPlanner = (input: AgentPlanningInput, control: { readonly signa
 export const agentPlanSchema = AgentCheckpointPlanSchema;
 export const planSchema = agentPlanSchema.omit({ inputVersion: true });
 export type CheckedPlan = z.infer<typeof agentPlanSchema>;
+export const routeSchema = z.object({
+  name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
+  threadKey: token, relationKey: token, summary: z.string(),
+  localWorkKey: token, taskId: token.optional(),
+  answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
+  durable: z.literal(true).optional(), attention: z.literal(true).optional(),
+  ownership: z.literal("router").optional(), execution: token.optional(),
+}).strict();
+export const stateSchema = z.object({
+  memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
+  continuationRevision: token.optional(), repair: z.literal(true).optional(),
+  // Only a change of objective advances the asynchronous planning version.
+  planVersion: z.number().int().positive().optional(),
+  route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
+}).strict();
+export type Route = z.infer<typeof routeSchema>;
+export const scopeFor = (scope: string): AuthScope =>
+  ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
+
+export type AgentState = z.infer<typeof stateSchema>;
+
+export function agentJob(taskId: string, version: number, context: Record<string, unknown>, state: AgentState,
+    proposed: unknown): AgentJob {
+  const input = planningInput(taskId, version, context, state);
+  const plan = state.planVersion || state.repair
+    ? checkedPlan(proposed, state.planVersion ?? 1, context) : state.plan;
+  if (!state.planVersion && !isDeepStrictEqual({ goal: plan.goal, steps: plan.steps }, state.plan)) {
+    throw new Error("Admission plan changed");
+  }
+  return Object.freeze({ ...input, goal: plan.goal, steps: Object.freeze(plan.steps),
+    ...(!!context.reworkPlan && { reworkInstructions: z.string().min(1).max(2000).parse(context.reworkInstructions) }) });
+}
+
 export const historyLimit = 32;
 const text = z.string().min(1).max(4000);
 const correction = z.object({ kind: z.literal("super_agent.correction"), summary: text });

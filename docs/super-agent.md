@@ -37,7 +37,76 @@ The second run adds one row to the catalog. The blue report becomes
 acknowledgement, stored text artifact and number of replies. The driver removes
 its temporary database on exit.
 
+## Separate the Router and Worker
+
+Run the [synthetic driver](../examples/run-private.mjs) with a production install.
+
+```sh
+node node_modules/axon/examples/run-private.mjs
+```
+
+The application consists of two modules. Both import from `axon/sdk`.
+
+- The [Router module](../examples/private-host.mjs) exports
+  `defineSuperAgentHost({ name, execution, source, durableIntake, ownership,
+  readPolicy, conversation, memory, authorize, deliver, verify })` as its default.
+  Pass that file to `axon router start --super-agent`. It owns the authenticated
+  transport, current grants, destination checks and independent reference data.
+- The [Worker module](../examples/private-worker.mjs) calls
+  `defineSuperAgentWorker({ name, scope, revision, planner, execute, continuation, memory })`.
+  Call the returned factory with `{ workerId, routerUrl, authToken }` and
+  `await worker.connect()`. Only this module needs the file reader. The Router
+  schedules compatible work. Neither module imports the other.
+
+Use the same name and memory limits on both sides. The Router's
+`execution: { revision: "v1", continuation: "c1" }` matches the Worker's
+`revision: "v1"` and `continuation.revision: "c1"`. Omit both continuation
+settings for a live-only question. Supply a Worker planner unless the Router
+supplies a synchronous `plan`. Change the execution revision for incompatible
+planner, executor or domain changes and the continuation revision for changes
+to saved data or resume behavior. The scoped resource also pins planning mode,
+memory limits and repair support. A mismatched Worker cannot consume the
+assignment or parse the checkpoint. Replacing a waiting Worker requires
+the same Worker ID and contract. Keep the Router database and source identity.
+
+### Let the Router prove private ownership
+
+Set `ownership: "router"` with `durableIntake` for a single authenticated
+human's private, read-only requests. This also works with the combined
+`defineSuperAgent`. Authenticate every message, including its conversation
+and any quoted delivery ID. Check live membership in `isMember`. In this mode
+`readPolicy` receives the local `conversationRef` so it can look up the caller's
+actual scope and current policy revision. Omit `workBinding`. The application
+needs no task map, including on the first input with memory enabled.
+
+The Router matches the original inbox request, scoped event, destination,
+subscriptions, task and attempt under current authorization. A proposal or
+a task ID cannot establish ownership. Expiry, cancellation, transfer,
+conflicting evidence, changed grants and explicit denials (including
+`workBinding: null`) block use. A verified completed report can still be
+delivered or read under current access. It never reopens the task.
+Keep explicit bindings for external ownership and automatic repair. For
+split execution with `followUpRejected`, set `repair: true` on the Worker.
+Without the ownership option, existing binding requirements still apply.
+
+The driver gives one reader two rooms. Each Worker reads a different
+`catalog.txt`. An obsolete Worker stays idle. After replacing the Router and
+Workers and changing a file, the desk answer still selects `Sky` from saved
+state. The other room loses membership and can neither see progress nor
+answer. The driver checks both module guards, two plans, two reads, one
+resume and one verified result. Replays produce no additional delivery.
+
+**Isolation limits.** The driver trusts its local IPC parent. Fresh processes,
+minimal environments and separate working directories prevent accidental
+dependency sharing. They provide no OS sandbox. The resource label selects
+a contract and authenticates nobody. Treat holders of the shared Router
+token as trusted. Enforce actual file, network and service access in the
+host environment. Keep secrets out of job data and checkpoints, which can
+be persisted by the Router.
+
 ## Supply the domain and transport
+
+The combined entry point below uses explicit grants.
 
 ```js
 import { defineSuperAgent } from "axon/sdk";
@@ -158,8 +227,8 @@ observations stay silent. Return one strict `AgentConversationProposal`.
 | `{ kind: "delegate", scope, summary }` | Recheck the permitted scope and enter the ordinary admission gate. Only the independent verifier can establish success. |
 
 Keep templates and checked answers within 450 characters. Change `name` if
-the provider or the meaning of a key changes. For progress, supply a current
-owner `workBinding` even for v1. The Router filters by source, principal,
+the provider or the meaning of a key changes. Progress requires a current owner
+binding even for v1. Supply `workBinding` unless using Router ownership. The Router filters by source, principal,
 revision and conversation. It only repeats a live question with a matching
 `sent` receipt. Multiple candidates produce a `choose` reply with up to 20
 numbered titles. With an asynchronous planner the label comes from the
@@ -280,8 +349,8 @@ agent definition when reopening work.
 ### Choose which results interrupt
 
 `attention.decide(target)` is a synchronous, repeatable policy over individually
-verified results. Supply the live owner `workBinding` described above for
-each result, including v1. The Router checks it again after asynchronous
+verified results. Each result requires current ownership, including v1.
+Supply `workBinding` unless using Router ownership. The Router checks it again after asynchronous
 authorization. Continue to enforce recipient access at transport time.
 
 | Decision | Behavior |
@@ -428,8 +497,8 @@ It never receives the Worker's summary. Await each read within its run.
 A correction invalidates older readers. A live `ask` returns the new answer
 directly and leaves the original snapshot pinned.
 
-- Supply a current `workBinding` in `readPolicy` whenever a task ID is present,
-  including v1. The Router checks the source, policy, scope, owner, live
+- Unless using Router ownership, supply a current `workBinding` in
+  `readPolicy` whenever a task ID is present, including v1. The Router checks the source, policy, scope, owner, live
   attempt and version on each read, plus membership and expiry with
   `durableIntake`. A reader cannot select a task or change a grant.
 - `maxBytes` accepts 1024 through 1048576. Keep
@@ -535,7 +604,7 @@ continuation: {
 - A live Worker continues its original promise. On replacement the existing
   reconciliation query restores only the wait. The Router checks the exact
   processed question, sent receipt, version, assignment, origin, subscription,
-  read-only scope and current policy including the open owner `workBinding`.
+  read-only scope and current policy including the open owner binding.
   Wait for `WAITING_INPUT` on the same attempt before answering via the original
   source. The Router checks again at answer handoff. Only then does a fresh
   Worker call `resume` with the next input version. Verification and the

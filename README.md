@@ -113,6 +113,10 @@ Run `node examples/run-memory.mjs` to keep three exclusions across 37 updates.
 The [bounded working view](docs/super-agent.md#recall-original-inputs)
 lets a fresh Router check the exact words before returning the count.
 
+Run `node examples/run-private.mjs` to try [separate Router and Worker modules](docs/super-agent.md#separate-the-router-and-worker).
+One reader uses two private catalogs. After process replacement, one question
+resumes and the other room loses access. The Router checks task ownership.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

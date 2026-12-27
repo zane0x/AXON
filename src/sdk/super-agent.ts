@@ -2,7 +2,7 @@ import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-
 import { AgentReads, verificationReader, type VerificationContext } from "./agent-history.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { AuthScope, TaskPacket } from "../protocol/index.js";
+import type { TaskPacket } from "../protocol/index.js";
 import type { WorkerClient, WorkerClientOptions } from "../worker-sdk/index.js";
 import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext, WorkPluginEventProposal } from "./types.js";
 import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
@@ -18,9 +18,10 @@ import {
   type SuperAgentPolicySnapshot, type SuperAgentPrincipal, type SuperAgentSourceInstance,
 } from "./super-agent-intake.js";
 import {
-  checkedPlan, clarifiedWords, historyLimit, planningInput, planSchema, runPlanner,
-  type AgentPlanner, type AgentPlanningInput, type CheckedPlan,
+  agentJob, clarifiedWords, historyLimit, planSchema, routeSchema, scopeFor, stateSchema,
+  type AgentPlanner, type AgentPlanningInput, type AgentState, type Route,
 } from "./agent-planning.js";
+import { executionResource, executionWorker, memoryLimits } from "./agent-execution.js";
 import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
 
 export interface AgentMessage {
@@ -87,6 +88,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
   readonly assessor?: SuperAgentAssessor;
   readonly durableIntake?: AgentDurableIntake;
+  /** Derive same-owner private work from the Router. Requires durable intake. */
+  readonly ownership?: "router";
   readonly conversation?: AgentConversation;
   /** Opt in to bounded working views and attempt-scoped original input reads. */
   readonly memory?: AgentMemoryOptions;
@@ -111,9 +114,19 @@ export interface SuperAgentCommands extends ReturnCommandOptions {
 }
 
 export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
-export interface SuperAgent {
+export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
+    "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
+  /** Without a synchronous plan, the Worker must provide a planner. */
+  readonly execution: { readonly revision: string; readonly continuation?: string };
+  readonly memory?: Omit<AgentMemoryOptions, "summarize">;
+}
+
+export interface SuperAgentHost {
   readonly plugin: AxonPlugin;
   readonly channels: readonly ReturnChannel[];
+}
+
+export interface SuperAgent extends SuperAgentHost {
   worker(connection: AgentConnection): WorkerClient;
 }
 
@@ -125,53 +138,28 @@ export interface AgentAdapter {
   attention?: AgentAttention;
   boundedReceipts: boolean;
   memoryBytes?: number;
+  routerOwned?: boolean;
   sourceCurrent(): boolean;
   access(event: InboundEvent, ref: string, store: AgentPorts["store"], now: string, taskId?: string): boolean;
   start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
     { taskId: string; context: Record<string, unknown> } | undefined, ports: AgentPorts): Promise<void>;
   matchesRoot(event: InboundEvent, context: string, version: number, scope: string, goal: string): boolean;
   relation(event: InboundEvent): string;
-  current(context: Record<string, unknown>, taskId: string, requireBinding?: boolean): boolean;
+  current(context: Record<string, unknown>, taskId: string, requireBinding?: boolean, allowCompleted?: boolean): boolean;
   permitsResume(packet: TaskPacket, revision: string, conversationRef: string): boolean;
   plan(event: InboundEvent): TaskPlan;
   amend(ctx: WorkPluginContext, event: InboundEvent, answering: boolean): WorkPluginEventProposal;
 }
 
-const routeSchema = z.object({
-  name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
-  threadKey: token, relationKey: token, summary: z.string(),
-  localWorkKey: token, taskId: token.optional(),
-  answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
-  durable: z.literal(true).optional(), attention: z.literal(true).optional(),
-}).strict();
-const stateSchema = z.object({
-  memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
-  continuationRevision: token.optional(), repair: z.literal(true).optional(),
-  // Only a change of objective advances the asynchronous planning version.
-  planVersion: z.number().int().positive().optional(),
-  route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
-}).strict();
-type Route = z.infer<typeof routeSchema>;
-const scopeFor = (scope: string): AuthScope =>
-  ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
-
-type AgentState = z.infer<typeof stateSchema>;
-
-function agentJob(taskId: string, version: number, context: Record<string, unknown>, state: AgentState,
-    proposed: unknown): AgentJob {
-  const input = planningInput(taskId, version, context, state);
-  const plan = state.planVersion || state.repair
-    ? checkedPlan(proposed, state.planVersion ?? 1, context) : state.plan;
-  if (!state.planVersion && !isDeepStrictEqual({ goal: plan.goal, steps: plan.steps }, state.plan)) {
-    throw new Error("Admission plan changed");
-  }
-  return Object.freeze({ ...input, goal: plan.goal, steps: Object.freeze(plan.steps),
-    ...(!!context.reworkPlan && { reworkInstructions: z.string().min(1).max(2000).parse(context.reworkInstructions) }) });
+function host(work: WorkPlugin, channel: ReturnChannel): SuperAgentHost {
+  const plugin: AxonPlugin = { name: work.name, register: ctx => ctx.registerWorkPlugin(work) };
+  return Object.freeze({ plugin: Object.freeze(plugin), channels: Object.freeze([channel]) });
 }
 
-function compose(work: WorkPlugin, channel: ReturnChannel, worker: SuperAgent["worker"]): SuperAgent {
-  const plugin: AxonPlugin = { name: work.name, register: ctx => ctx.registerWorkPlugin(work) };
-  return Object.freeze({ plugin: Object.freeze(plugin), channels: Object.freeze([channel]), worker });
+/** Trusted Router callbacks only. No execution module is required here. */
+export function defineSuperAgentHost(options: SuperAgentHostOptions): SuperAgentHost {
+  const execution = z.object({ revision: token, continuation: token.optional() }).strict().parse(options.execution);
+  return configure(options, execution.continuation, execution.revision);
 }
 
 /** A single authenticated source and its private read-only execution domain. */
@@ -184,69 +172,98 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
     }
     const pair = defineReturnCommands(options);
     const execute = options.execute.bind(options);
-    return compose(pair.work, pair.channel, connection =>
-      createAgentWorker(connection, pair.work.name, "commands", (packet, control) => execute(packet, control.signal)));
+    const worker = (connection: AgentConnection) => createAgentWorker(connection, pair.work.name,
+      "commands", (packet, control) => execute(packet, control.signal));
+    return Object.freeze({ ...host(pair.work, pair.channel), worker });
   }
+  if (!!options.plan === !!options.planner || (!options.planner && options.plannerTimeoutMs !== undefined)) {
+    throw new Error("Provide either plan or planner");
+  }
+  const worker = executionWorker(options, undefined, !!options.followUpRejected);
+  return Object.freeze({ ...configure(options, options.continuation?.revision), worker });
+}
 
-  const { name, source, assessor } = options;
+function configure(options: Omit<SuperAgentHostOptions, "execution">, continuation?: string, execution?: string): SuperAgentHost {
+  const { name, source, assessor, ownership } = options;
+  if (ownership !== undefined && (ownership !== "router" || !options.durableIntake || options.followUpRejected)) {
+    throw new Error("Router ownership requires durable private intake without automatic repair");
+  }
+  const local = ownership === "router";
+  let owner: AgentPorts | undefined;
   const { kind, instanceId, selfActorId, principalId, revision, eventSource = kind + ":" + instanceId } = source;
   const identity = Object.freeze({ kind, instanceId, selfActorId, eventSource });
   [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
-  const readPolicy = options.readPolicy.bind(options);
+  const policyFor = options.readPolicy.bind(options);
+
+  // The host grants real access. Only the association can come from the
+  // paired Router. An explicit denial or conflict can never be filled in.
+  function policy(query: SuperAgentPolicyQuery, allowCompleted = false): SuperAgentPolicySnapshot {
+    if (!local) return policyFor(query);
+    if (!owner?.active() || !query.conversationRef) throw new Error("No current private source");
+    const snapshot = PolicySnapshotSchema.parse(policyFor(Object.freeze(query)));
+    if (!query.taskId) return snapshot;
+    const checked = owner.binding(query, allowCompleted);
+    const supplied = snapshot.workBinding;
+    if (!checked || (supplied !== undefined && !isDeepStrictEqual(checked, supplied))) {
+      return { ...snapshot, workBinding: null };
+    }
+    return { ...snapshot, workBinding: checked };
+  }
+  const readPolicy = (query: SuperAgentPolicyQuery) => policy(query);
   const memory = options.memory && pinMemory(options.memory);
-  const budget = memory && { maxBytes: memory.maxBytes, softFraction: memory.softFraction, hardFraction: memory.hardFraction };
+  const budget = memoryLimits(memory);
   if (options.conversation && (!options.durableIntake || assessor)) {
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
   const conversation = options.conversation && pinConversation(options.conversation);
-  const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name,
-    principalId, revision, readPolicy, conversation?.name);
   const attention = options.attention && pinAttention(options.attention);
   const plan = options.plan?.bind(options);
-  const planner = options.planner?.bind(options);
-  if (!!plan === !!planner || (!planner && options.plannerTimeoutMs !== undefined)) {
-    throw new Error("Provide either plan or planner");
-  }
-  const timeout = z.number().int().min(1).max(30_000).parse(options.plannerTimeoutMs ?? 5000);
+  const planner = !plan;
   const preflight = options.preflight?.bind(options);
   const followUp = options.followUpRejected?.bind(options);
   const verify = options.verify.bind(options);
-  const execute = options.execute.bind(options);
   const sourceStart = source.start;
   const start = sourceStart.bind(source);
-  const opt = options.continuation;
-  const continuation = opt && {
-    revision: token.parse(opt.revision), parse: opt.parse.bind(opt), resume: opt.resume.bind(opt),
-  };
+  const resource = (scope: string) => execution && executionResource(name, scope, execution,
+    planner, continuation, budget, !!followUp);
+  // Pending private intake also belongs to this registration, even before
+  // an assessor has selected a scope or a task exists.
+  const contract = local || execution ? JSON.stringify([ownership, resource("*")]) : undefined;
+  const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name,
+    principalId, revision, readPolicy, conversation?.name, local, contract);
 
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
-  function current(route: Route, taskId?: string): boolean {
+  function current(route: Route, taskId?: string, allowCompleted = false): boolean {
     if (route.name !== name || route.revision !== revision || route.taskId !== taskId ||
+        route.execution !== resource(route.scope) || route.ownership !== ownership || (local && route.isBot) ||
         !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
     const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
-    const policy = PolicySnapshotSchema.parse(readPolicy({
+    const ref = local && owner?.store?.read(eventSource, localWorkKey)?.message.conversationRef;
+    const grant = PolicySnapshotSchema.parse(policy({
+      ...(ref && { conversationRef: ref }),
       stage: "pre_effect", sourceKind: kind, sourceInstanceId: instanceId, sourceLabel: eventSource,
       principalId, scope, threadKey, triggerKind: taskId ? "follow_up" : "direct_request",
       ...(taskId && { relationKey, taskId, localWorkKey, mandatePolicyRevision: policyRevision }),
-    }));
-    const b = policy.workBinding;
-    return policy.sourceEnabled && !policy.revoked && policy.principalAuthorized &&
-      (!route.isBot || policy.allowBotActors === true) && policy.revision === policyRevision &&
-      policy.allowedScopes.includes(scope) && (!taskId || (b?.taskId === taskId &&
-        b.localWorkKey === localWorkKey && b.status === "open" && b.ownedByPrincipal === true &&
+    }, allowCompleted));
+    const b = grant.workBinding;
+    return grant.sourceEnabled && !grant.revoked && grant.principalAuthorized &&
+      (!route.isBot || grant.allowBotActors === true) && grant.revision === policyRevision &&
+      grant.allowedScopes.includes(scope) && (!taskId || (b?.taskId === taskId &&
+        b.localWorkKey === localWorkKey && (b.status === "open" || (local && allowCompleted && b.status === "terminal")) &&
+        b.ownedByPrincipal === true &&
         b.mandatePolicyRevision === policyRevision && b.mandateScope === scope));
   }
 
   function configured(state: AgentState) {
-    return isDeepStrictEqual(state.memory, budget) && state.route.name === name && state.continuationRevision === continuation?.revision &&
+    return isDeepStrictEqual(state.memory, budget) && state.route.name === name && state.continuationRevision === continuation &&
       !!state.planVersion === !!planner && !!state.repair === !!followUp &&
       (state.planVersion ?? 1) <= state.version;
   }
 
-  function permitted(state: AgentState, taskId: string, repair: boolean) {
-    return configured(state) && current(state.route) && ((state.version === 1 && !repair && !memory) ||
-      current({ ...state.route, taskId }, taskId));
+  function permitted(state: AgentState, taskId: string, requireBinding: boolean, allowCompleted = false) {
+    return configured(state) && current(state.route) && ((state.version === 1 && !requireBinding && !memory && !local) ||
+      current({ ...state.route, taskId }, taskId, allowCompleted));
   }
 
   const work: WorkPlugin = {
@@ -308,7 +325,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   };
 
   const adapter: AgentAdapter = {
-    work: Object.freeze(work), attention, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
+    work: Object.freeze(work), attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
       source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
       (source.eventSource ?? source.kind + ":" + source.instanceId) === eventSource && source.start === sourceStart,
@@ -330,10 +347,10 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         isDeepStrictEqual(JSON.parse(scope), scopeFor(state.route.scope));
     },
     relation: event => routeSchema.parse(event.payload.route).relationKey,
-    current: (context, taskId, requireBinding = false) =>
-      permitted(stateSchema.parse(context.agent), taskId, requireBinding || !!context.reworkPlan),
+    current: (context, taskId, requireBinding = false, allowCompleted = false) =>
+      permitted(stateSchema.parse(context.agent), taskId, requireBinding || !!context.reworkPlan, allowCompleted),
     permitsResume(packet, revision, conversationRef) {
-      if (!continuation || revision !== continuation.revision) return false;
+      if (!continuation || revision !== continuation) return false;
       const state = stateSchema.parse(packet.context.agent);
       const { route } = state;
       const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: route.localWorkKey });
@@ -352,13 +369,13 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         { goal: "Read-only report", steps: ["Plan and execute within the assigned scope"] };
       return {
         title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
-        requiredResources: [name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true,
+        requiredResources: [resource(route.scope) ?? name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true,
           ...(continuation && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
         ...(followUp && { verificationFollowUp: true, reworkPolicy: { affinity: "none", maxReworks: 1 } }),
         context: { agent: { route, plan: proposal, request: text, input: text, version: 1, ...(budget && { memory: budget }),
           ...(planner && { planVersion: 1 }), ...(followUp && { repair: true }),
-          ...(continuation && { continuationRevision: continuation.revision }) } },
+          ...(continuation && { continuationRevision: continuation }) } },
       };
     },
     amend(ctx, event, answering) {
@@ -376,14 +393,17 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           ...(planner && !answering && { planVersion: ctx.inputVersion + 1 }) } } };
     },
     async start(intake, lookup, ports) {
+      if (local && owner?.active()) throw new Error("Already bound to another Router");
+      if (local) owner = ports;
       const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean,
           link: Pick<Route, "answer" | "clarificationOffset"> = {}) =>
         createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
           const env = readSuperAgentInboundEnvelope(event)!;
           const target = trigger.attributedWork;
           // Store stable decision fields only. Mandate issue time changes on replay.
+          const scope = env.mandate?.scope ?? env.admittedScope!;
           const route: Route = {
-            name, revision, scope: env.mandate?.scope ?? env.admittedScope!,
+            name, revision, scope, ...(local && { ownership }), ...(execution && { execution: resource(scope) }),
             policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
             threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
             localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
@@ -395,7 +415,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
             payload: { route } }, trigger.thread.localThreadId);
           if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
           return { ...receipt, eventId: event.eventId };
-        });
+        }, local);
 
       const gate = makeGate(assessor);
       const handle = async (message: AgentMessage, intakeGate = gate): Promise<AgentReceipt> => {
@@ -440,7 +460,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
 
       if (durable && !ports.store) throw new Error("Durable intake requires the Router inbox");
       const inbox = durable && createDurableInbox({
-        options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, attention: !!attention,
+        options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
         conversation, progress: ports.progress, describe: ports.describe,
         check: (message, stage) => ports.active() ? durable.check(message, ports.now(), stage) : undefined,
@@ -451,6 +471,9 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
       });
       const receive: AgentReceive = async message => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+        if (local && (message?.principal?.isBot || message?.kind === "observation")) {
+          return { disposition: "denied", reason: "private_requests_only" };
+        }
         if (message?.inReplyTo !== undefined && (!conversation || message.kind !== "request")) {
           return { disposition: "denied", reason: "invalid_reply_link" };
         }
@@ -502,30 +525,5 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
     start() { throw new Error("Agent requires its paired Router"); }, stop: source.stop?.bind(source),
     authorize: options.authorize.bind(options), deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
   };
-  function jobFor(packet: TaskPacket, plan?: CheckedPlan, reads?: AgentReads) {
-    const state = stateSchema.parse(packet.context.agent);
-    if (!configured(state)) throw new Error("Incompatible agent");
-    const job = agentJob(packet.taskId, packet.inputVersion, packet.context, state, plan);
-    return reads ? reads.view(job) : job;
-  }
-
-  return compose(work, Object.freeze(channel), connection =>
-    createAgentWorker(connection, name, planner ? "planner" : "agent",
-      (packet, control, plan, reads) => execute(jobFor(packet, plan, reads), control),
-      continuation && { ...continuation, resume: (packet, state, control, plan, reads) =>
-        continuation.resume(jobFor(packet, plan, reads), state, control) },
-      async (packet, signal, saved, reads) => {
-        const { context, taskId, inputVersion } = packet;
-        const state = stateSchema.parse(context.agent);
-        if (!configured(state) || packet.goal !== state.plan.goal ||
-            !isDeepStrictEqual(packet.authScope, scopeFor(state.route.scope))) throw new Error("Invalid assignment");
-        if (!planner && !followUp) return;
-        if (saved || context.reworkInstructions !== undefined) {
-          return checkedPlan(saved ? saved.plan : context.reworkPlan, state.planVersion ?? 1, context);
-        }
-        if (!planner) return { ...state.plan, inputVersion: 1 };
-        if (state.planVersion !== inputVersion) throw new Error("Missing clarification plan");
-        const input = planningInput(taskId, inputVersion, context, state);
-        return runPlanner(planner, reads ? reads.view(input) : input, signal, timeout);
-      }, memory));
+  return host(work, Object.freeze(channel));
 }

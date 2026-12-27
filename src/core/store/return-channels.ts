@@ -29,6 +29,7 @@ export interface ReturnStore {
   pending(): PendingReturn[];
   indexInput?(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string): void;
   inputAt?(taskId: string, version: number): { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
+  uncontested?(taskId: string, subscriptionKey: string): boolean;
   activeAgentTaskIds?(origin: ReturnOrigin): string[];
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
@@ -46,6 +47,8 @@ export class SqliteReturns implements ReturnStore {
     // boots without an adapter. Shared polling only ever selects status 'pending'.
     // Replace the earlier two-kind trigger atomically on existing databases.
     db.transaction(() => db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_task ON subscriptions(task_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_agent_assignment ON messages(task_id, msg_type, direction, attempt_id);
       CREATE TABLE IF NOT EXISTS return_origins (
         event_id TEXT PRIMARY KEY REFERENCES events(event_id),
         source TEXT NOT NULL, principal_id TEXT NOT NULL,
@@ -143,6 +146,23 @@ export class SqliteReturns implements ReturnStore {
   inputAt(taskId: string, version: number) {
     return this.db.prepare("SELECT event_id AS eventId, kind, fingerprint FROM agent_input_versions WHERE task_id = ? AND version = ?")
       .get(taskId, version) as { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
+  }
+
+  // Reject ambiguous routing even if the usual newest match is correct.
+  // Cancellation and an assignment to another worker both end local proof.
+  uncontested(taskId: string, subscriptionKey: string) {
+    const exact = this.db.prepare(`SELECT task_id FROM subscriptions
+      WHERE match_type = ? AND match_key = ? AND active = 1 LIMIT 2`);
+    for (const [type, key] of [["task_id", taskId], ["event_key", subscriptionKey]]) {
+      const rows = exact.all(type, key) as { task_id: string }[];
+      if (rows.length !== 1 || rows[0].task_id !== taskId) return false;
+    }
+    return !this.db.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND direction = 'outbound'
+        AND msg_type = 'attempt.cancel' LIMIT 1`).get(taskId) &&
+      !this.db.prepare(`SELECT 1 FROM attempts a WHERE a.task_id = ? AND NOT EXISTS (
+        SELECT 1 FROM messages m WHERE m.task_id = a.task_id AND m.attempt_id = a.attempt_id
+          AND m.direction = 'outbound' AND m.msg_type = 'attempt.assign'
+        GROUP BY m.attempt_id HAVING COUNT(*) = 1 AND MAX(m.worker_id) = a.worker_id)`).get(taskId);
   }
 
   activeAgentTaskIds(origin: ReturnOrigin) {

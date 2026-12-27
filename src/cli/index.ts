@@ -168,15 +168,16 @@ async function main(): Promise<void> {
     if ((principalId || revision) && (!agentPath || !principalId || !revision)) {
       throw new Error("--super-agent-verifier and --super-agent-verifier-revision require each other and --super-agent");
     }
-    let agent: import("../sdk/index.js").SuperAgent | undefined;
+    let agent: import("../sdk/index.js").SuperAgentHost | undefined;
     if (agentPath) {
       if (returnPath || positionals.length || (!path.isAbsolute(agentPath) && !agentPath.startsWith("./") &&
           !agentPath.startsWith("../"))) throw new Error("--super-agent requires one local module and owns its return channels");
       const file = fs.realpathSync(agentPath);
       if (!fs.statSync(file).isFile()) throw new Error("Expected a regular agent module");
       agent = (await import(pathToFileURL(file).href)).default;
-      if (!agent || typeof agent.plugin?.register !== "function" || typeof agent.worker !== "function" ||
-          !Array.isArray(agent.channels) || !agent.channels.length) throw new Error("Expected a Super Agent");
+      if (!agent || typeof agent.plugin?.register !== "function" || !Array.isArray(agent.channels) ||
+          !agent.channels.length || (!(agent.channels[0] as AgentChannel)[agentAdapter] &&
+          (!("worker" in agent) || typeof agent.worker !== "function"))) throw new Error("Expected a Super Agent");
     }
     let returnChannels: readonly import("../sdk/index.js").ReturnChannel[] | undefined;
     if (agent) returnChannels = agent.channels;

@@ -1,0 +1,123 @@
+import { isDeepStrictEqual } from "node:util";
+import { TaskPacketSchema } from "../../protocol/index.js";
+import { deriveReturnEventId } from "../../sdk/return-keys.js";
+import { deriveSuperAgentScopedKeys, type SuperAgentExistingWorkRef } from "../../sdk/super-agent-intake.js";
+import type { ReturnOrigin } from "../store/return-channels.js";
+import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
+import { original } from "./agent-originals.js";
+import { returnTarget } from "./agent-reports.js";
+import { currentReply } from "./return-reply.js";
+import { privateTask, sameOrigin, scopedKey } from "./return-intake.js";
+
+type Owner = Pick<ReturnOrigin, "source" | "principalId" | "revision"> & { agentPlugin: string };
+
+// Only the original assignment can continue, including a reconnect of that
+// exact attempt. A queued append may be newer than the last acknowledged one.
+function consistentAttempt(store: Store, task: TaskRecord, route: unknown): boolean {
+  const { taskId, activeAttemptId, inputVersion, status, pendingInputRequestJson } = task;
+  const attempts = store.listAttemptsByTask(taskId);
+  if (status === "OPEN") return !attempts.length && !activeAttemptId && !pendingInputRequestJson;
+  const [attempt] = attempts;
+  if (attempts.length !== 1 || attempt.taskId !== taskId || attempt.phase !== task.phase ||
+      attempt.status !== status || attempt.dispatchedInputVersion !== inputVersion || attempt.error ||
+      !Number.isSafeInteger(attempt.acceptedInputVersion) || attempt.acceptedInputVersion > inputVersion) return false;
+  const packet = TaskPacketSchema.strict().parse(JSON.parse(attempt.packetJson));
+  if (packet.taskId !== taskId || packet.attemptId !== attempt.attemptId || packet.phase !== task.phase ||
+      packet.goal !== task.goal || packet.inputVersion > inputVersion ||
+      !isDeepStrictEqual(packet.authScope, JSON.parse(task.authScopeJson)) ||
+      !isDeepStrictEqual(packet.deliverableSpec, JSON.parse(task.deliverableSpecJson)) ||
+      !isDeepStrictEqual((packet.context.agent as { route: unknown }).route, route) ||
+      packet.priorAttempt || packet.childWriteLease || packet.capabilityGrants ||
+      packet.monetaryReservation || packet.nativeResultRecovery || packet.requiredDynamicResources) return false;
+  if (status === "COMPLETED") {
+    const report = store.returns?.digests?.report(taskId);
+    if (!report || activeAttemptId || pendingInputRequestJson || attempt.executionHandle !== attempt.attemptId ||
+        attempt.acceptedInputVersion !== inputVersion || report.row.attemptId !== attempt.attemptId) return false;
+    const state = report.state;
+    const reply = currentReply(store, report.row, returnTarget(report.row), undefined,
+      state === "sent" ? "sent" : state === "silent" || state === "available" ? "suppressed" : "pending");
+    return typeof reply === "object" && reply.kind === "result_ready";
+  }
+  if (attempt.attemptId !== activeAttemptId || attempt.resultJson || attempt.verificationJson) return false;
+  if (status === "DISPATCHING") return !pendingInputRequestJson && attempt.executionHandle === null &&
+    attempt.acceptedInputVersion === 0 && packet.inputVersion === inputVersion;
+  if (!["RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE"].includes(status) ||
+      attempt.executionHandle !== activeAttemptId || attempt.acceptedInputVersion < packet.inputVersion) return false;
+  if (!pendingInputRequestJson) return status !== "WAITING_INPUT";
+  const pending: PendingInputRequest = JSON.parse(pendingInputRequestJson);
+  const row = pending.requestMessageId && store.getMessage(pending.requestMessageId);
+  return status !== "RUNNING" && pending.kind === "clarification" && pending.attemptId === activeAttemptId &&
+    attempt.acceptedInputVersion === inputVersion && !!row && row.msgType === "attempt.request_input" &&
+    row.workerId === attempt.workerId && row.attemptId === activeAttemptId && row.taskId === taskId &&
+    row.direction === "inbound" && row.deliveryState === "processed";
+}
+
+// ReturnHost separately verifies the live source, configured adapter, exact
+// admission and membership. This local fact never overrides a host denial.
+export function routerBinding(store: Store, taskId: string, expected: Owner,
+    allowCompleted = false): SuperAgentExistingWorkRef | undefined {
+  try {
+    return store.transaction((): SuperAgentExistingWorkRef | undefined => {
+      const returns = store.returns;
+      const eventId = returns?.rootEventId(taskId);
+      if (!returns || !eventId || !privateTask(taskId)) return;
+      const task = store.getTask(taskId), event = store.getEventById(eventId);
+      const origin = returns.origin(eventId), owner = returns.destination(taskId);
+      const { source, principalId, revision, agentPlugin } = expected;
+      if (!task || task.taskId !== taskId || task.pluginName !== agentPlugin || task.phase !== "execute" ||
+          !origin || origin.rootTaskId !== taskId || origin.commandPlugin !== undefined ||
+          origin.source !== source || origin.principalId !== principalId || origin.revision !== revision ||
+          origin.agentPlugin !== agentPlugin || owner?.agentPlugin !== agentPlugin || !sameOrigin(origin, owner) ||
+          !event || event.source !== source || event.eventId !== eventId || event.taskId !== taskId ||
+          event.kind !== "super_agent.request" || event.routingStatus !== "ROUTED" || event.groupKey || task.groupKey ||
+          !event.subscriptionKey || !returns.uncontested?.(taskId, event.subscriptionKey) ||
+          store.listSubscriptionsByTask(taskId).length !== 2) return;
+
+      const context = JSON.parse(task.contextJson);
+      const { agent } = context;
+      const route = JSON.parse(event.payloadJson).route;
+      if (route.ownership !== "router" || route.durable !== true || route.isBot !== false ||
+          route.taskId !== undefined || route.name !== agentPlugin || route.revision !== revision ||
+          !isDeepStrictEqual(route, agent.route) || agent.version !== task.inputVersion ||
+          agent.request !== event.rawText || !route.policyRevision || !route.scope ||
+          !Number.isSafeInteger(task.inputVersion) || task.inputVersion < 1 ||
+          (task.inputVersion === 1 && agent.input !== agent.request) ||
+          !isDeepStrictEqual(JSON.parse(task.requiredResourcesJson), [route.execution ?? agentPlugin]) ||
+          !isDeepStrictEqual(JSON.parse(task.authScopeJson), { mode: "read_only", allowedResources: [route.scope],
+            allowedActions: [], forbiddenActions: [] })) return;
+      const entry = returns.inbox?.read(source, route.localWorkKey);
+      if (!entry || entry.name !== agentPlugin || entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
+          (entry.state === "submitting" ? entry.taskId !== undefined : entry.state !== "routed" || entry.taskId !== taskId)) return;
+      const { message, identity } = entry;
+      if (message.kind !== "request" || message.id !== route.localWorkKey || message.conversationRef !== origin.conversationRef ||
+          message.principal.verified !== true || message.principal.isBot || message.principal.actorId !== principalId ||
+          message.occurredAt !== event.occurredAt || (entry.combined ?? message.text) !== event.rawText ||
+          identity.selfActorId === principalId || identity.eventSource !== source) return;
+      if (message.inReplyTo) {
+        const first = entry.clarificationId && returns.inbox?.read(source, entry.clarificationId);
+        if (!first || first.state !== "closed" || first.turn?.state !== "sent" ||
+            first.turn.proposal.kind !== "clarify" || first.message.principal.isBot) return;
+      }
+      const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: origin.conversationRef, localEventId: message.id });
+      if (keys.threadKey !== route.threadKey || keys.relationKey !== route.relationKey ||
+          scopedKey(origin, keys.relationKey) !== event.subscriptionKey || deriveReturnEventId(origin, keys.eventId) !== eventId ||
+          deriveReturnEventId(origin, keys.dedupKey) !== event.dedupKey ||
+          store.getEventByDedupKey(event.dedupKey)?.eventId !== eventId ||
+          store.getEventByDedupKey(eventId) || store.getEventById(event.dedupKey)) return;
+
+      const terminal = task.status === "COMPLETED";
+      if ((terminal && !allowCompleted) || task.approvalGateJson || context.__requiresVerification === false ||
+          !isDeepStrictEqual(JSON.parse(task.revokedActionsJson ?? "[]"), []) ||
+          !isDeepStrictEqual(JSON.parse(task.approvedKeysJson ?? "[]"), []) ||
+          store.goalOwners?.getBinding(taskId) || store.getChildSlot(taskId) || store.getTaskChildPlanLimits(taskId) ||
+          store.continuation?.getContinuationPolicy(taskId) || store.eventTriage?.getCycleByTaskId(taskId) ||
+          store.monetaryBudget?.getLatestAuthorization(taskId) || store.capabilityGrants?.list(taskId).length ||
+          agent.repair || context.reworkPlan || store.getTaskReworkBinding(taskId) || store.getTaskReworkPolicy(taskId) ||
+          !consistentAttempt(store, task, route)) return;
+      if (agent.memory && (original(store, task, 1).input !== agent.request ||
+          original(store, task, task.inputVersion).input !== agent.input)) return;
+      return { taskId, localWorkKey: message.id, status: terminal ? "terminal" : "open", ownedByPrincipal: true,
+        mandatePolicyRevision: entry.policyRevision, mandateScope: route.scope };
+    });
+  } catch { return; }
+}

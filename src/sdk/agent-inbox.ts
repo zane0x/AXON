@@ -17,6 +17,7 @@ export interface DurableInboxConfig {
   revision: string;
   name: string;
   attention: boolean;
+  contract?: string;
   assessor?: SuperAgentAssessor;
   now(): string;
   conversation?: AgentConversation;
@@ -123,7 +124,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (row && !isDeepStrictEqual(row.message, message)) {
         return { disposition: "withheld", reason: "conflicting_source_message" };
       }
-      if (row && (row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
+      if (row && (row.contract !== config.contract || row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
           row.revision !== revision || !isDeepStrictEqual(row.identity, identity) ||
           row.policyRevision !== policy.revision || !(Date.parse(now()) < row.expiresAt))) return denied();
 
@@ -168,7 +169,8 @@ export function createDurableInbox(config: DurableInboxConfig) {
         const expiresAt = Math.min(Number.MAX_SAFE_INTEGER, Date.parse(message.occurredAt) + ttlMs);
         if (!Number.isSafeInteger(expiresAt) || !(Date.parse(now()) < expiresAt)) return denied();
         if (conversation && policy.assessmentEnabled === false) return denied();
-        const input = { source, id, identity, message, name, attention, revision, policyRevision: policy.revision };
+        const input = { source, id, identity, message, name, attention, revision, policyRevision: policy.revision,
+          ...(config.contract && { contract: config.contract }) };
         row = conversation && turns
           ? store.insert({ ...input, ...turns.prepare(message, policy.revision, expiresAt),
             conversation: conversation.name, assessor: conversation.name })
