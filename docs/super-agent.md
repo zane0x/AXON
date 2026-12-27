@@ -549,6 +549,14 @@ against the instructions and the domain data.
   interrupt blocking JavaScript or undo external work. Reconnection keeps
   a live Worker. A fresh process can only restore a confirmed wait.
 
+## Share an allowance across private calls
+
+[Role profiles and settlement](roles.md) walks through the installed
+`node node_modules/axon/examples/run-roles.mjs` example, including a slow
+corrected plan and an unknown receipt recovered after restart. Each of
+assessment, planning, reader decisions and independent verification can
+use an explicit local implementation or a separately priced profile.
+
 ## Group private corrections
 
 Run the [installed inventory](../examples/run-schedule.mjs) from a project

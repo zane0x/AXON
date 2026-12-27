@@ -73,7 +73,7 @@ export interface AgentPlanningInput extends AgentRevision {
   readonly history: readonly AgentRevision[];
 }
 
-export type AgentPlanner = (input: AgentPlanningInput, control: { readonly signal: AbortSignal }) =>
+export type AgentPlanner = (input: AgentPlanningInput, control: { readonly signal: AbortSignal; readonly operationId?: string }) =>
   AgentPlan | Promise<AgentPlan>;
 
 export const agentPlanSchema = AgentCheckpointPlanSchema;

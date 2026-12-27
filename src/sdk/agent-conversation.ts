@@ -43,7 +43,7 @@ export interface AgentConversation {
   readonly name: string;
   readonly replies: Readonly<Record<string, string>>;
   readonly questions: Readonly<Record<string, string>>;
-  propose(view: AgentConversationView, signal: AbortSignal): AgentConversationProposal | Promise<AgentConversationProposal>;
+  propose(view: AgentConversationView, signal: AbortSignal, operationId?: string): AgentConversationProposal | Promise<AgentConversationProposal>;
   /** Optional pure, independent check of general answers against trusted data.
    * Without this check only host-authored reply keys are accepted. */
   checkAnswer?(request: string, answer: string): boolean;
@@ -72,11 +72,12 @@ function catalog(input: Readonly<Record<string, string>>) {
   return Object.freeze(z.record(key, line).parse(input));
 }
 
-export function pinConversation(input: AgentConversation): AgentConversation {
+export function pinConversation(input: AgentConversation, isolated = false): AgentConversation {
   return Object.freeze({
     language: z.enum(["en", "zh-CN"]).optional().parse(input.language),
     name: token.parse(input.name), replies: catalog(input.replies), questions: catalog(input.questions),
-    propose: input.propose.bind(input), checkAnswer: input.checkAnswer?.bind(input),
+    propose: input.propose.bind(isolated ? undefined : input),
+    checkAnswer: input.checkAnswer?.bind(isolated ? undefined : input),
     reconcile: input.reconcile?.bind(input),
     authorize: input.authorize.bind(input), deliver: input.deliver.bind(input), receipt: input.receipt?.bind(input),
   });

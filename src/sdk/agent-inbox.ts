@@ -10,6 +10,7 @@ import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import { AssessmentProposalSchema, type SuperAgentAssessor, type SuperAgentSourceInstance } from "./super-agent-intake.js";
 
 export interface DurableInboxConfig {
+  roles?: import("./agent-allowance.js").RoleGate;
   store: AgentInboxStore;
   options: AgentDurableIntake;
   source: string;

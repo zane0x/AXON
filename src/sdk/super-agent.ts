@@ -27,6 +27,7 @@ import {
   agentJob, clarifiedWords, historyLimit, observationsSchema, planSchema, routeSchema, scopeFor, stateSchema,
   type AgentPlanner, type AgentPlanningInput, type AgentState, type Route,
 } from "./agent-planning.js";
+import { bindAllowance, type AgentAllowance } from "./agent-allowance.js";
 import { executionResource, executionWorker, memoryLimits } from "./agent-execution.js";
 import { pinSchedule, type AgentPlannerSchedule } from "./agent-schedule.js";
 import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
@@ -136,7 +137,7 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readonly followUpRejected?: WorkPlugin["followUpRejected"];
   readonly continuation?: AgentContinuation<State>;
   execute(job: AgentJob, execution: AgentExecution<State>): string | Promise<string>;
-  verify(job: AgentJob, artifact: string, signal?: AbortSignal): boolean | Promise<boolean>;
+  verify(job: AgentJob, artifact: string, signal?: AbortSignal, operationId?: string): boolean | Promise<boolean>;
 }
 
 export interface SuperAgentCommands extends ReturnCommandOptions {
@@ -155,6 +156,8 @@ export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
   /** One explicit change alert per delivered item. Single private source only. */
   readonly alerts?: AgentAlerts;
   readonly progress?: AgentHostProgress;
+  /** Optional immutable role profiles shared with the private Worker. */
+  readonly allowance?: AgentAllowance;
   /** Match the private Worker's optional correction scheduling contract. */
   readonly plannerSchedule?: AgentPlannerSchedule;
   /** Without a synchronous plan, the Worker must provide a planner. */
@@ -219,6 +222,7 @@ function host(work: WorkPlugin, channel: ReturnChannel): SuperAgentHost {
 export function defineSuperAgentHost(options: SuperAgentHostOptions | AgentSourceHostOptions): SuperAgentHost {
   const execution = z.object({ revision: token, continuation: token.optional() }).strict().parse(options.execution);
   if ("sources" in options) {
+    if ("allowance" in options) throw Error("Role profiles require a single source");
     if ("plannerSchedule" in options) throw Error("Scheduled corrections require a single source");
     return sourceHost(options, (surface, key) => configure(surface, execution.continuation, execution.revision, key));
   }
@@ -280,7 +284,12 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   if (options.conversation && (!options.durableIntake || assessor)) {
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
-  const conversation = options.conversation && pinConversation(options.conversation);
+  const roles = bindAllowance(options.allowance, name, { principalId });
+  const conversation = options.conversation && pinConversation(options.conversation, !!roles);
+  if (roles && (!local || !execution || !memory || !conversation || conversation.reconcile ||
+      options.plan || progress || continuation || surface || options.alerts || options.successor)) {
+    throw Error("Role profiles require a split private conversation with a Worker planner and memory");
+  }
   if (options.overview !== undefined && (options.overview !== true || !local || !conversation)) {
     throw Error("Overview requires a Router-owned private conversation");
   }
@@ -311,13 +320,13 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   if (schedule && (!local || !execution || !planner || !memory || progress || surface)) {
     throw Error("Scheduled corrections require split Router-owned private planning with memory");
   }
-  const preflight = options.preflight?.bind(options);
+  const preflight = options.preflight?.bind(roles ? undefined : options);
   const followUp = options.followUpRejected?.bind(options);
-  const verify = options.verify.bind(options);
+  const verify = options.verify.bind(roles ? undefined : options);
   const sourceStart = source.start;
   const start = sourceStart.bind(source);
   const resource = (scope: string) => execution && executionResource(name, scope, execution,
-    planner, continuation, budget, !!followUp, progress?.revision, schedule);
+    planner, continuation, budget, !!followUp, progress?.revision, schedule, roles?.binding);
   // Pending private intake also belongs to this registration, even before
   // an assessor has selected a scope or a task exists.
   const contract = local || execution ? JSON.stringify([ownership, resource("*"), ...(classifyReply ? ["withdraw.v1"] : []), ...(surface ? [surface] : [])]) : undefined;
@@ -327,7 +336,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
   function current(route: Route, taskId?: string, allowCompleted = false, receiptOnly = false): boolean {
-    if (!!route.scheduledPlanner !== !!schedule || route.surface !== surface || route.name !== name ||
+    if ((roles && route.scope !== roles.scope) || !!route.scheduledPlanner !== !!schedule || route.surface !== surface || route.name !== name ||
         route.revision !== revision || route.taskId !== taskId ||
         route.execution !== resource(route.scope) || route.ownership !== ownership || !!route.withdrawal !== !!classifyReply || (local && route.isBot) ||
         (route.predecessor && !approve) || !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
@@ -407,7 +416,16 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           if (!authorized()) return rejected("not_authorized");
           if (complete !== true) return rejected(complete === false ? "preflight_failed" : "invalid_check");
         }
-        const ok = await verify(job, result.conclusion, signal);
+        let ok: boolean;
+        if (roles) {
+          const { memory: _memory, ...view } = job;
+          try {
+            ok = await roles.invoke("verifier", { key: ctx.taskId, inputVersion: version, scope: job.scope,
+              input: [view, result.conclusion] }, signal, id => verify(job, result.conclusion, signal, id));
+          } catch {
+            return reads?.failed ? unavailable() : rejected("verification_unavailable");
+          }
+        } else ok = await verify(job, result.conclusion, signal);
         if (reads?.failed) return unavailable();
         if (!authorized()) return rejected("not_authorized");
         return ok === true ? { status: "verified", summary: "Verified report", reasons: [] } :
@@ -617,7 +635,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const inbox = durable && createDurableInbox({
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
-        conversation, progress: ports.progress, describe: ports.describe, day: ports.day,
+        conversation, roles, progress: ports.progress, describe: ports.describe, day: ports.day,
         successor: approve && successorAdmission(ports.previous, authorize, approve),
         check: (message, stage, scope) => ports.active() ? durable.check(message, ports.now(), stage, scope) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,

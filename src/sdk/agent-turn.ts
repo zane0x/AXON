@@ -21,7 +21,7 @@ function template(catalog: Readonly<Record<string, string>>, key: string) {
 }
 
 export function conversationTurns(config: DurableInboxConfig, provider: AgentConversation) {
-  const { store, source, principalId, revision, identity, attention, name, check, now, progress, describe } = config;
+  const { store, roles, source, principalId, revision, identity, attention, name, check, now, progress, describe } = config;
   const refs = store.references(() => Date.parse(now()));
   const scopeFor = (m: AgentMessage, policy: string) => conversationScopeKey({ actorId: principalId,
     conversationId: digest(["axon.agent.turn.v1", name, source, revision, identity.kind, identity.instanceId,
@@ -37,7 +37,7 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
     const p = check(entry.message, "pre_effect");
     return entry.contract === config.contract && entry.name === name && entry.conversation === provider.name && entry.attention === attention &&
       entry.revision === revision && isDeepStrictEqual(entry.identity, identity) && p?.revision === entry.policyRevision &&
-      p.assessmentEnabled !== false && entry.expiresAt > Date.parse(now());
+      p.assessmentEnabled !== false && (!roles || p.allowedScopes.includes(roles.scope)) && entry.expiresAt > Date.parse(now());
   }
 
   // References are transport metadata. Neither an ordinal on its own nor a
@@ -184,7 +184,7 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
       const policy = check(message);
       if ((!items && !config.day) || !policy || policy.revision !== policyRevision || policy.assessmentEnabled === false) return withheld();
       const view: AgentConversationView = Object.freeze({
-        text: message.text, openCandidateCount: items?.length ?? 0, permittedScopes: Object.freeze([...policy.allowedScopes]),
+        text: message.text, openCandidateCount: items?.length ?? 0, permittedScopes: Object.freeze(roles ? [roles.scope] : [...policy.allowedScopes]),
         ...(ref?.clarification && { clarification: ref.clarification }),
         ...(ref?.slots && { selectionCount: ref.slots.length }),
       });
@@ -193,7 +193,12 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
       entry = store.advance(entry, { state: "assessing", probes: probe ? entry.probes! + 1 : 0 });
       const raw = await runWithTimeout<AgentConversationProposal | "unknown">(5000, signal => {
         if (!current(entry)) return "unknown";
-        return probe ? provider.reconcile!(message, signal) : provider.propose(view, signal);
+        if (probe) return provider.reconcile!(message, signal);
+        if (!roles) return provider.propose(view, signal);
+        // Only the projected view crosses this boundary. The private reference,
+        // exact event identity and policy stay in the trusted admission path.
+        return roles.invoke("assessment", { key: deliveryId, inputVersion: 1, scope: roles.scope,
+          input: [view, message.occurredAt] }, signal, id => provider.propose(view, signal, id));
       }, "conversation proposal");
       if (!current(entry)) return withheld();
       if (raw === "unknown") return uncertain();

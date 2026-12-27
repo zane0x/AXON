@@ -191,3 +191,40 @@ export function computeMonetaryBudgetSummary(
     ...(strategyMaxSpend !== undefined ? { strategyMaxSpend } : {}),
   };
 }
+
+/** Private callbacks and continuations cross their effect boundary on commit. */
+export function exposedReservation(auth: MonetaryAuthorizationRecord, reservationId: string, taskId: string,
+    operationKind: MonetaryReservationRecord["operationKind"], operationId: string, inputVersion: number,
+    maxAmount: number, now: string, requestSha256: string): MonetaryReservationRecord {
+  const { rootTaskId } = auth;
+  return {
+    reservationId,
+    rootTaskId,
+    taskId,
+    operationKind,
+    operationId,
+    requestSha256,
+    inputVersion,
+    authorizationId: auth.authorizationId,
+    authorizationVersion: auth.version,
+    costUnit: auth.costUnit,
+    reservedAmount: maxAmount,
+    status: "reserved",
+    exposed: true,
+    reservedAt: now,
+    expiresAt: auth.expiresAt,
+    actualAmount: null,
+    overrunAmount: null,
+    providerReceiptId: null,
+    receiptSha256: null,
+    meteredAt: null,
+    settledAt: null,
+    provisionalAmount: null,
+    provisionalReceiptId: null,
+    provisionalMeteredAt: null,
+    lateAfterExpiry: false,
+    lateAfterRevocation: false,
+    pendingReason: null,
+    updatedAt: now,
+  };
+}

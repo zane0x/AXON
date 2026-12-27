@@ -1,3 +1,4 @@
+import type { RoleGate } from "./agent-allowance.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isPromise } from "node:util/types";
@@ -90,7 +91,7 @@ export interface AgentReaderOptions {
   authorize(job: AgentJob): boolean;
   /** An immutable domain snapshot, independent of proposed actions. */
   dataVersion(job: AgentJob): string;
-  propose(this: void, view: AgentReaderView): unknown | Promise<unknown>;
+  propose(this: void, view: AgentReaderView, operationId?: string): unknown | Promise<unknown>;
   /** Construct the candidate artifact for the independent host verifier. */
   render(job: AgentJob, conclusion: string, evidence: Facts): string;
   readonly maxReads?: number;
@@ -241,6 +242,11 @@ export function defineAgentReaderProgress(options: Domain & { readonly repeatabl
 
 /** Execution-only adapter for defineSuperAgentWorker. The Router owns input,
  * admission, question delivery, verification and the final return channel. */
+// Only the SDK reader can bind a metered proposal loop. Do not put the
+// allowance, an invocation capability or host metadata on executor controls.
+export const roleReaders = new WeakMap<object,
+  (job: AgentJob, control: Omit<Control, "suspend">, roles: RoleGate) => Promise<string>>();
+
 export function defineAgentReader(options: AgentReaderOptions): AgentReader {
   const { revision, maxReads, maxModelTurns, authorize, dataVersion, catalog, tools, contract } = readerDomain(options);
   const timeoutMs = z.number().int().min(1).max(30_000).parse(options.timeoutMs ?? 5000);
@@ -254,7 +260,7 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
     return saved;
   }
 
-  async function run(job: AgentJob, control: Control, saved?: Saved): Promise<string> {
+  async function run(job: AgentJob, control: Control, saved?: Saved, roles?: RoleGate): Promise<string> {
     const progress = control.progress;
     if (job.reworkInstructions !== undefined || !!progress !== !!contract) stop("unavailable");
     if (progress && (saved || progress[readerProgress]?.revision !== contract)) stop("unavailable");
@@ -384,7 +390,11 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
             ...(observations && { observations }), tools, facts, budget, canAsk, ...(saved && { question: saved.question }) },
             reads - facts.length);
           if (progress) await record("proposing");
-          action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
+          const proposal = await call(() => roles
+            ? roles.invoke("reader", { key: job.taskId, inputVersion, scope: job.scope, turn,
+                input: [revision, pinned, view] }, signal, id => boxed(propose(view, id)))
+            : boxed(propose(view)));
+          action = parseReaderProposal(proposal.value);
         }
         await refresh();
         switch (action.kind) {
@@ -432,8 +442,10 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
       clearTimeout(alarm);
     }
   }
+  const execute = (job: AgentJob, control: AgentExecution<Saved>) => run(job, control);
+  roleReaders.set(execute, (job, control, roles) => run(job, control, undefined, roles));
   return Object.freeze({
-    execute: (job: AgentJob, control: AgentExecution<Saved>) => run(job, control),
+    execute,
     continuation: Object.freeze<AgentContinuation<Saved>>({
       revision, parse,
       resume: async (job, state, control) => run(job, control, parse(state)),
