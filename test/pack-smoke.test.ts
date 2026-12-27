@@ -16,17 +16,25 @@ function findTarball(dir: string): string {
   return path.join(dir, files[0]);
 }
 
+// Every child must finish before an assertion can unwind the fixture. A
+// failing sibling must not orphan a compiler or a writer to NODE_COMPILE_CACHE.
+async function finishGroup<T extends unknown[]>(jobs: [...T]) {
+  const settled = await Promise.allSettled(jobs);
+  const errors = settled.flatMap(r => r.status === "rejected" ? [r.reason] : []);
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, errors.map(String).join("\n"));
+  return Promise.all(jobs); // Already fulfilled. Retain tuple types.
+}
+
 async function stopProc(child: ChildProcess | null): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
+    const kill = setTimeout(() => child.kill("SIGKILL"), 2000);
+    child.once("close", () => {
+      clearTimeout(kill);
       resolve();
-    }, 2000);
+    });
+    child.kill("SIGTERM");
   });
 }
 
@@ -40,6 +48,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
 
     let routerProc: ChildProcess | null = null;
     let workerProc: ChildProcess | null = null;
+    const failures: unknown[] = [];
 
     try {
       const repoRoot = process.cwd();
@@ -119,14 +128,16 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
-      // This fixture launches a series of short-lived CLI observers. Let
-      // it span both demo groups, and propagate any failure at the join.
-      const observer = Promise.allSettled([compile().then(() => run("compiled/progress-consumer.mjs"))]);
-      const [standard, expanded, rooms, withdrawn, recoveredScan, slots] = await Promise.all([
+      // Keep the process fan-out bounded on a shared CI runner.
+      const [standard, expanded, observation] = await finishGroup([
         demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
-        demo("private"), demo("withdraw"), demo("progress"), demo("slots"),
+        compile().then(() => run("compiled/progress-consumer.mjs")),
         checkPackedSources(consumerDir, axonBin),
+      ]);
+      expect(observation.trim()).toBe("external observation ok");
+      const [rooms, withdrawn, recoveredScan, slots] = await finishGroup([
+        demo("private"), demo("withdraw"), demo("progress"), demo("slots"),
       ]);
       expect(recoveredScan).toContain("1 plan, 11 reads, 11 commits, 1 verification, 1 delivery.");
       expect(recoveredScan).toContain("Changed catalog blocked the old scan.");
@@ -242,8 +253,11 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       }
 
       // Declaration checks and the second group of installed demos are independent.
-      const [planner, digest, chat, memory, successor, sources, waits] = await Promise.all([
-        demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"), demo("sources"), demo("wait"),
+      const [planner, digest, chat, memory] = await finishGroup([
+        demo("planner"), demo("digest"), demo("conversation"), demo("memory"),
+      ]);
+      const [successor, sources, waits] = await finishGroup([
+        demo("successor"), demo("sources"), demo("wait"),
         promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
           { cwd: repoRoot, timeout: 30_000 }),
@@ -338,8 +352,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       // database names, logs and ephemeral ports. Keep the same time limits.
       const consumer = async (name: string) => (await promisify(execFile)(process.execPath,
         [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
-      // Start these before the synchronous SDK probes and join below.
-      const consumers = Promise.all([
+      const [returns, reviews, commands, reader] = await finishGroup([
         consumer("return"), consumer("review"), consumer("command"), demo("reader"),
       ]);
 
@@ -732,9 +745,6 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(resolvedOut.trim()).toBe("scoped resolved ok");
 
-      const [[returns, reviews, commands, reader], [observation]] = await Promise.all([consumers, observer]);
-      if (observation.status === "rejected") throw observation.reason;
-      expect(observation.value.trim()).toBe("external observation ok");
       expect(returns.trim()).toBe("catalog returns ok");
       expect(reviews.trim()).toBe("catalog reviews ok");
       expect(commands.trim()).toBe("private commands ok");
@@ -962,11 +972,15 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       await worker({type:"message.ack",targetMessageId:resent.messageId,attemptId:inventory.attemptId,inputVersion:2,stage:"processed"});
       expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"processed"});
       expect((await api("tasks/"+inventory.taskId)).task.inputVersion).toBe(2);
+    } catch (error) {
+      failures.push(error);
     } finally {
-      await stopProc(workerProc);
-      await stopProc(routerProc);
+      await finishGroup([stopProc(workerProc), stopProc(routerProc)]).catch(error => failures.push(error));
       vi.unstubAllEnvs();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+      catch (error) { failures.push(error); }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, failures.map(String).join("\n"));
   }, 120_000); // Includes production install, consumer type checks and all bounded CLI processes.
 });
