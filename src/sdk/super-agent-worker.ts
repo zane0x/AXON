@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { plain } from "./return-keys.js";
 import type { AgentCheckpoint, AgentProgressMarker, TaskPacket } from "../protocol/index.js";
 import { WorkerClient, type WorkerAdapter, type WorkerExecutionCallbacks } from "../worker-sdk/index.js";
+import { canonicalResultJson } from "../worker-sdk/semantic-result.js";
 import { historyLimit, observationsSchema, type AgentState, type CheckedPlan } from "./agent-planning.js";
 import type { AgentConnection, AgentExecution } from "./super-agent.js";
 
@@ -19,6 +20,8 @@ interface Execution {
   working?: AgentWorkingMemory;
   submitted?: boolean;
   prepared?: boolean;
+  parking?: string;
+  observed?: boolean;
   waiting?: { id: string; suspended?: true; resume(text: string): void };
 }
 
@@ -29,6 +32,12 @@ export function waitId(workerId: string, packet: TaskPacket, prompt: string, che
   const value = [workerId, taskId, attemptId, inputVersion, context.agent, prompt, checkpoint.revision, checkpoint.json,
     ...(checkpoint.plan ? [checkpoint.plan, context.subscriptionEvents ?? []] : [])];
   return (checkpoint.suspended ? "agent-wait:suspended:" : "agent-wait:") + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+export function observationWaitId(workerId: string, packet: TaskPacket, checkpoint: AgentCheckpoint) {
+  const { taskId, attemptId, inputVersion, context } = packet;
+  const value = [workerId, taskId, attemptId, inputVersion, context.agent, context.subscriptionEvents ?? [], checkpoint];
+  return "agent-observation:" + createHash("sha256").update(canonicalResultJson(value)).digest("hex");
 }
 
 interface Continuation<State> {
@@ -51,12 +60,14 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
     execute: (packet: TaskPacket, control: AgentExecution<State>, plan?: CheckedPlan, reads?: AgentReads) => string | Promise<string>,
     continuation?: Continuation<State>,
     prepare?: (packet: TaskPacket, signal: AbortSignal, saved: AgentCheckpoint | undefined, reads: AgentReads | undefined,
-      track: TrackInvocation) => Promise<CheckedPlan | undefined>,
+      track: TrackInvocation, observing?: boolean) => Promise<CheckedPlan | undefined>,
     memory?: PinnedMemory,
-    contract?: { resource?: string; progress?: AgentWorkerProgress; compatible(packet: TaskPacket, saved?: AgentCheckpoint): boolean }): WorkerClient {
+    contract?: { resource?: string; repair?: boolean; progress?: AgentWorkerProgress;
+      compatible(packet: TaskPacket, saved?: AgentCheckpoint, observing?: boolean): boolean }): WorkerClient {
   const { workerId } = connection;
   const resources = contract?.resource ? [contract.resource] : [name, ...(connection.resources ?? [])];
   const progress = contract?.progress;
+  const observationWait = !!(contract?.resource && continuation && memory && !progress && !contract.repair);
   const maxConcurrency = 4;
   const allowUpdates = mode !== "commands";
   function decode(json: string): State {
@@ -82,7 +93,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
   }
   function hasCapacity() {
     const running = new Set(executing.keys());
-    for (const [id, job] of active) if (!job.waiting?.suspended && !job.submitted) running.add(id);
+    for (const [id, job] of active) if (!job.waiting?.suspended && !job.parking && !job.submitted) running.add(id);
     return running.size < maxConcurrency;
   }
   function workingFor(packet: TaskPacket) {
@@ -119,7 +130,8 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         await job.callbacks.reportFailed("Agent input history overflow");
         return;
       }
-      const plan = await prepare?.(packet, signal, saved ?? restored?.checkpoint, reads, call => invoke(attemptId, call));
+      const plan = await prepare?.(packet, signal, saved ?? restored?.checkpoint, reads,
+        call => invoke(attemptId, call), !!restored && job.observed);
       if (signal.aborted) return;
       if (reads?.failed) throw new Error("Unverified planning input");
       let invoked = true;
@@ -130,8 +142,10 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
           packet.inputVersion === version && job.initialVersion === version,
           marker => job.callbacks.commitAgentProgress!(marker, signal));
       }
+      let suspension: { prompt?: string; json: string } | undefined;
       const ask: AgentExecution<State>["ask"] = (prompt, ...args) => {
-        if (scan?.started() || !invoked || signal.aborted || reads?.failed || job.waiting || packet.context.reworkPlan || !prompt.trim()) {
+        if (suspension || scan?.started() || !invoked || signal.aborted || reads?.failed ||
+            job.waiting || packet.context.reworkPlan || !prompt.trim()) {
           throw new Error("Invalid clarification");
         }
         asked = true;
@@ -162,17 +176,19 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       // Never publish the question from inside the callback. A finally
       // block, a pending read or an older invocation may still be working.
       const boundary = Object.freeze({});
-      let suspension: { prompt: string; json: string } | undefined;
+      const park = (state: State, prompt?: string): never => {
+        if (!invoked || asked || signal.aborted || (prompt !== undefined && !prompt.trim()) ||
+            scan?.started() || packet.context.reworkPlan) throw Error("Invalid suspension");
+        plain(state);
+        suspension = { prompt, json: JSON.stringify(state) };
+        asked = true;
+        throw boundary;
+      };
+      const route = (packet.context.agent as AgentState | undefined)?.route;
       const suspend = continuation && contract?.resource && !saved && !restored && job.initialVersion === version &&
-        (packet.context.agent as AgentState).route.ownership === "router" ?
-        (prompt: string, state: State): never => {
-          if (!invoked || asked || signal.aborted || !prompt.trim() || job.initialVersion !== version ||
-              scan?.started() || packet.context.reworkPlan) throw Error("Invalid suspension");
-          plain(state);
-          suspension = { prompt, json: JSON.stringify(state) };
-          asked = true;
-          throw boundary;
-        } : undefined;
+        route?.ownership === "router" ? (prompt: string, state: State) => park(state, prompt ?? "") : undefined;
+      const waitForObservation = observationWait && route?.surface && route.ownership === "router" &&
+        !restored && !job.observed && job.callbacks.commitAgentObservationWait ? (state: State) => park(state) : undefined;
       // Completed reads use ordinary observer checkpoints. A question may
       // still suspend, and these status updates never authorize replay.
       const activity = {
@@ -190,6 +206,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         text = await invoke(attemptId, () => restored
           ? continuation!.resume(structuredClone(packet), restored.state, activity, plan, reads)
           : execute(structuredClone(packet), { ...activity, ask, ...(suspend && { suspend }),
+            ...(waitForObservation && { waitForObservation }),
             ...(scan && { progress: scan.api }) }, plan, reads));
         if (suspension) throw Error("Suspension intercepted");
       } catch (error) {
@@ -199,8 +216,15 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         const { prompt, json } = suspension;
         const state = decode(json);
         const checkpoint: AgentCheckpoint = { suspended: true, revision: continuation.revision, json, ...(plan && { plan }) };
-        const id = waitId(workerId, packet, prompt, checkpoint);
         reads?.close();
+        if (prompt === undefined) {
+          // An ordinary append can overtake the save. Keep that path available
+          // until the Router confirms the wait, without continuing the callback.
+          job.parking = observationWaitId(workerId, packet, checkpoint);
+          held = !await job.callbacks.commitAgentObservationWait!(version, job.parking, checkpoint, signal).catch(() => false);
+          return;
+        }
+        const id = waitId(workerId, packet, prompt, checkpoint);
         job.working?.close();
         job.working = undefined;
         job.waiting = { id, suspended: true, resume() {
@@ -246,7 +270,8 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
 
   function start(packet: TaskPacket, callbacks: WorkerExecutionCallbacks, initialVersion = packet.inputVersion) {
     const working = active.get(packet.attemptId)?.working ?? workingFor(packet);
-    const job = { packet, callbacks, initialVersion, working, controller: new AbortController() };
+    const job = { packet, callbacks, initialVersion, working, controller: new AbortController(),
+      observed: active.get(packet.attemptId)?.observed };
     active.set(packet.attemptId, job);
     // Let WorkerClient enqueue acceptance (or a processed update) first.
     setImmediate(() => void run(job));
@@ -255,10 +280,11 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
   const adapter: WorkerAdapter = {
     capabilities: { runtime: "axon.super-agent", resources,
       ...(progress && { agentInstanceId: progress.instanceId }),
+      ...(observationWait && { supportsObservationWait: true }),
       supportsAppendInput: allowUpdates, supportsQuery: true, supportsCancel: allowUpdates, supportsResume: !!continuation || !!progress,
       maxConcurrency, inputAckGranularity: "processed" },
     listActiveExecutions() {
-      const live = Array.from(active.values()).filter(job => !job.submitted).map(summary);
+      const live = Array.from(active.values()).filter(job => !job.submitted && !job.parking).map(summary);
       for (const attemptId of executing.keys()) {
         const inputVersion = cancelled.get(attemptId);
         if (inputVersion) live.push({ attemptId, executionHandle: attemptId, inputVersion, state: "running" });
@@ -286,6 +312,52 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       return job && !job.prepared && !job.submitted && (!handle || handle === id) ? { found: true, querySupported: true, ...summary(job),
         ...(continuation && job.waiting && { lastCheckpointId: job.waiting.id }) }
         : { found: false, querySupported: true };
+    },
+    prepareObservation(message, callbacks) {
+      const { taskId, attemptId, agentObservationResume: release } = message;
+      if (!release || !observationWait || !continuation || !contract || !message.substantive ||
+          !message.observationRevision || message.inReplyToRequestId !== undefined || !taskId.startsWith("tsk_ret_") ||
+          cancelled.has(attemptId) || executing.has(attemptId) || !hasCapacity()) return;
+      const { packet, saved, checkpoint, checkpointId } = release;
+      const prior = active.get(attemptId);
+      if ((prior && prior.parking !== checkpointId) || !checkpoint.suspended ||
+          checkpoint.revision !== continuation.revision || packet.inputVersion !== message.inputVersion ||
+          saved.inputVersion >= packet.inputVersion || [packet, saved].some(p =>
+            p.taskId !== taskId || p.attemptId !== attemptId || p.childWriteLease || p.capabilityGrants ||
+            p.monetaryReservation || p.priorAttempt || p.nativeResultRecovery || p.requiredDynamicResources) ||
+          !contract.compatible(saved, checkpoint) || !contract.compatible(packet, undefined, true) ||
+          observationWaitId(workerId, saved, checkpoint) !== checkpointId) return;
+      const before = saved.context.agent as AgentState;
+      const current = packet.context.agent as AgentState;
+      const facts = current.observations ?? [];
+      const latest = facts.at(-1);
+      if (!current.route.surface || !isDeepStrictEqual(current.route, before.route) || current.request !== before.request ||
+          !isDeepStrictEqual(current.plan, before.plan) || !latest || latest.inputVersion <= saved.inputVersion ||
+          latest.revision !== message.observationRevision || latest.value !== message.content ||
+          !isDeepStrictEqual(facts.filter(f => f.inputVersion <= saved.inputVersion), before.observations ?? [])) return;
+      // Passive facts after the last correction do not change the objective.
+      let objective = packet.inputVersion;
+      while (objective > saved.inputVersion && facts.some(f => f.inputVersion === objective)) objective--;
+      if ((current.planVersion && current.planVersion !== objective) ||
+          (objective === saved.inputVersion && current.input !== before.input)) return;
+      const state = decode(checkpoint.json);
+      if (cancelled.has(attemptId) || active.get(attemptId) !== prior || !hasCapacity()) return;
+      prior?.controller.abort();
+      prior?.working?.close();
+      const job: Execution = { packet: structuredClone(packet), initialVersion: saved.inputVersion, callbacks,
+        controller: new AbortController(), working: workingFor(packet), prepared: true, observed: true };
+      const restored = { state, checkpoint: structuredClone(checkpoint) };
+      active.set(attemptId, job);
+      return approved => {
+        if (!job.prepared || active.get(attemptId) !== job) return;
+        job.prepared = false;
+        if (approved) setImmediate(() => void run(job, restored));
+        else {
+          job.controller.abort();
+          job.working?.close();
+          active.delete(attemptId);
+        }
+      };
     },
     prepareProgress({ packet, marker, ownerId }, callbacks) {
       const { attemptId } = packet;

@@ -1,3 +1,4 @@
+import { parked, waitingFor } from "./agent-observation-wait.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
 import type { PreviousReport } from "../../sdk/agent-access.js";
@@ -263,7 +264,8 @@ export class ReturnHost {
 
   private readable(taskId: string, attemptId: string, version: number) {
     const task = this.store.getTask(taskId);
-    if (!task || !runningAssignment(this.store, task, attemptId, version) || !this.memoryAllowed(task)) {
+    if (!task || !runningAssignment(this.store, task, attemptId, version) ||
+        parked(this.store, this.store.getAttempt(attemptId)!) || !this.memoryAllowed(task)) {
       throw new Error("Original input unavailable");
     }
     return task;
@@ -292,11 +294,12 @@ export class ReturnHost {
       if (!c.agent.current(context, row.taskId, true)) return null;
       const { taskId, activeAttemptId, inputVersion, phase, status } = row;
       const att = activeAttemptId && this.store.getAttempt(activeAttemptId);
+      const waiting = att && waitingFor(this.store, row, att);
       const units = att && scanEvidence(this.store, this, row, att)?.marker?.units;
       if (!this.active(c) || !this.permitsAgent(taskId) || !c.agent.current(context, taskId, true)) return null;
       return { authorized: true, scope: context.agent.route.scope, serverInstanceId: this.serverInstanceId,
         observedAtMs: Date.parse(this.now()), task: { taskId, activeAttemptId, inputVersion, phase, status },
-        pendingInput: !!row.pendingInputRequestJson, units: typeof units === "number" ? units : null,
+        pendingInput: !!row.pendingInputRequestJson, ...(waiting && { waitingFor: waiting }), units: typeof units === "number" ? units : null,
         attempt: att ? { taskId, attemptId: att.attemptId, acceptedInputVersion: att.acceptedInputVersion,
           phase: att.phase, status: att.status, lastHeartbeatAt: att.lastHeartbeatAt,
           lastProgressAt: att.lastProgressAt, lastCheckpointId: att.lastCheckpointId } : null };

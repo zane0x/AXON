@@ -127,6 +127,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-sources.mjs`，体验[订阅另一个来源提供的证据](docs/super-agent.md#subscribe-to-evidence-from-another-source)。
 发布清单送达后，Worker 读取指定版本的导出项。两个私聊使用相同的会话号和消息号，Router 重启后仍会分别核验并回复。
 
+运行 `node examples/run-wait.mjs`，查看[等待外部事实时如何释放执行槽位](docs/super-agent.md#release-a-slot-while-waiting-for-evidence)。
+四个任务跨重启等待发布清单。清单到达前，第五个问题就能得到核验后的答复。执行槽位空出后，已收到清单且仍获授权的任务会继续执行。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

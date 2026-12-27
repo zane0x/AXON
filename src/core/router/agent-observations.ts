@@ -8,6 +8,7 @@ import type { InboundEvent } from "../../sdk/types.js";
 import type { ObservationLink } from "../store/agent-observations.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { Store } from "../store/types.js";
+import { observationReceipt, parked } from "./agent-observation-wait.js";
 import { sameOrigin, storedReturnEvent } from "./return-intake.js";
 
 const selection = z.object({ source: token, thread: token }).strict();
@@ -59,8 +60,8 @@ export class ObservationLinks {
 
   // Reauthorize use of accepted facts independently of receiving a new one.
   // Called after the ordinary admission checks, without recursing into them.
-  permits(origin: ReturnOrigin, taskId: string, state: AgentState) {
-    if (!state.observations) return true;
+  permits(origin: ReturnOrigin, taskId: string, state: AgentState, requireLink = false) {
+    if (!requireLink && !state.observations) return true;
     const link = this.store.returns?.links?.byTask(taskId);
     return link?.active === 1 && link.binding === this.grant(origin, state, link);
   }
@@ -74,6 +75,9 @@ export class ObservationLinks {
     const time = Date.parse(occurredAt);
     if (!origin || link.active !== 1 || !(time >= Date.parse(link.openedAt) && time <= Date.parse(this.now())) ||
         !task || task.pendingInputRequestJson || !["OPEN", "RUNNING", "NEEDS_RECONCILE"].includes(task.status)) return;
+    const att = task.activeAttemptId && this.store.getAttempt(task.activeAttemptId);
+    const wait = att && parked(this.store, att);
+    if (wait && att && !observationReceipt(this.store, task, att, wait)) return;
     const context = JSON.parse(task.contextJson);
     if (!this.active(origin.source)?.current(context, taskId, true)) return;
     const state = stateSchema.parse(context.agent);

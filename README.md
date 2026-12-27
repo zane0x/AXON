@@ -138,6 +138,10 @@ Run `node examples/run-sources.mjs` to [subscribe to evidence from another sourc
 A checklist selects the release to inspect. Two private requests with identical
 local IDs receive independent, verified replies across a Router restart.
 
+Run `node examples/run-wait.mjs` to [release a slot while waiting for evidence](docs/super-agent.md#release-a-slot-while-waiting-for-evidence).
+Four assignments wait through a restart. The fifth gets a verified answer before
+any checklist arrives. Queued observations resume as capacity returns.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

@@ -897,6 +897,93 @@ duplicate, stale, late, dropped and revoked updates. The multi-source host
 requires Router ownership and bounded memory. It does not support carrying
 over a delivered report or resuming an immutable scan.
 
+## Release a slot while waiting for evidence
+
+Four readers have already asked complete questions. Each needs a different
+release checklist. A fifth question can be answered from today's catalog.
+Run the [installed example](../examples/run-wait.mjs) with one four-slot
+Worker and a local feed.
+
+```sh
+node node_modules/axon/examples/run-wait.mjs
+```
+
+The [host](../examples/wait-host.mjs) uses the same
+[explicit subscription](#subscribe-to-evidence-from-another-source).
+Set `execution: { revision: "v1", continuation: "v1" }`, configure memory on
+both sides and bind each request to its own authorized thread before it
+can reach the wait. The example binds the first four before connecting
+the Worker. Keep the original single-source setup for ordinary questions.
+
+On the [Worker](../examples/wait-worker.mjs), add a matching continuation.
+This smaller example accepts one exact question. The caller supplies a
+reader for two approved snapshots. The host independently checks the result.
+
+```ts
+import { defineSuperAgentWorker, type AgentJob } from "axon/sdk";
+
+export function checklist(read: (version: "atlas.1" | "atlas.2", signal: AbortSignal) =>
+    Promise<readonly string[]>) {
+  const request = "Does the listed release export rainMap?";
+  async function check(job: AgentJob, signal: AbortSignal) {
+    const version = job.observations?.at(-1)?.value;
+    if (job.request !== request || job.input !== request ||
+        (version !== "atlas.1" && version !== "atlas.2")) throw Error("Unsupported request");
+    const names = await read(version, signal);
+    return names.includes("rainMap") ? "Yes" : "No";
+  }
+  return defineSuperAgentWorker<string>({
+    name: "catalog", scope: "public", revision: "v1", memory: {},
+    planner: () => ({ goal: "Check the release", steps: ["Inspect exports"] }),
+    execute(job, control) {
+      if (job.observations?.length) return check(job, control.signal);
+      if (!control.waitForObservation || job.input !== request) throw Error("Cannot wait");
+      return control.waitForObservation("rainMap");
+    },
+    continuation: {
+      revision: "v1",
+      parse(raw) {
+        if (raw !== "rainMap") throw Error("Invalid checkpoint");
+        return raw;
+      },
+      resume(job, name, { signal }) {
+        if (name !== "rainMap") throw Error("Unknown export");
+        return check(job, signal);
+      },
+    },
+  });
+}
+```
+
+`waitForObservation(state)` ends the invocation. Let it unwind through
+`finally` and keep detached work out of the callback. State must round-trip
+through the synchronous parser and fit in 8192 bytes of UTF-8 JSON. The
+Router records a checkpoint only after the callback exits. A fact that
+wins the race before commitment follows the ordinary active update path,
+so check for existing evidence in `execute`.
+
+After commitment the Worker has no active callback or heartbeat for that
+assignment. The private `inbox.observe(original)` view sets `waitingFor` to
+`"observation"`, then `"capacity"` when new evidence is queued. Both have
+`pendingInput: false`. The progress observer reports `waiting_observation`
+or `waiting_capacity`. A [suspended question](#release-a-slot-at-a-question)
+still requires a human response.
+
+The Router retains the attempt and exact input versions across restart.
+A correction stays in human history and invalidates the saved plan. Only
+a later observation version than the checkpoint makes the task eligible.
+The Worker receives all accepted facts in order and resumes once with the
+latest instructions. The Router rechecks both policies, membership, link,
+execution contract and available capacity before releasing the work.
+Keep the Worker ID stable on replacement. A withdrawal stops a parked
+assignment locally. Dropping the subscription permanently prevents release.
+
+This path supports one observation checkpoint per read-only assignment.
+Keep state independent of mutable user preferences and validate the current
+instructions in `resume`. Rotate the continuation revision for incompatible
+changes. An uncertain handoff after approval follows ordinary reconciliation.
+There is no automatic replay of a potentially running callback.
+
 ## Revise a delivered report
 
 A reader asks for functions excluding `debug*`, then answers a question

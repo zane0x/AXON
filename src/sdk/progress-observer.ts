@@ -11,6 +11,7 @@ const detail = z.object({
   task: z.object({
     taskId: id, activeAttemptId: id.nullable(), inputVersion: positive, phase: id, status: id,
   }),
+  waitingFor: z.enum(["observation", "capacity"]).optional(),
   pendingInput: z.boolean(), paused: z.boolean().optional(),
   attempt: z.object({
     taskId: id, attemptId: id, acceptedInputVersion: count, phase: id, status: id,
@@ -57,7 +58,7 @@ export interface ProgressObserverOptions {
 
 export interface ProgressObservation {
   readonly router: "reachable" | "unavailable" | "unknown";
-  readonly activity: "running" | "waiting_input" | "paused" | "cancelling" | "inactive" | "unknown";
+  readonly activity: "running" | "waiting_input" | "waiting_observation" | "waiting_capacity" | "paused" | "cancelling" | "inactive" | "unknown";
   readonly heartbeat: "recent" | "overdue" | "unknown";
   readonly progress: "first" | "unchanged" | "advanced" | "unknown";
   readonly checkpoint: ProgressAssessmentView["checkpoint"] | "unknown";
@@ -103,7 +104,12 @@ function compare(d: ProgressDetail, now: number, opts: Limits, previous?: Progre
     return { ...base, activity: "inactive" };
   }
   if (!attempt || task.activeAttemptId !== attempt.attemptId || task.taskId !== attempt.taskId ||
-      task.phase !== attempt.phase || attempt.acceptedInputVersion !== task.inputVersion) return base;
+      task.phase !== attempt.phase) return base;
+  if (d.waitingFor && !d.pendingInput && task.status === "RUNNING" && attempt.status === "RUNNING" &&
+      attempt.acceptedInputVersion > 0 && attempt.acceptedInputVersion <= task.inputVersion) {
+    return { ...base, activity: d.waitingFor === "observation" ? "waiting_observation" : "waiting_capacity", nextStep: "wait" };
+  }
+  if (attempt.acceptedInputVersion !== task.inputVersion) return base;
   if (attempt.status === "CANCEL_REQUESTED") return { ...base, activity: "cancelling", nextStep: "wait" };
   if (![task.status, attempt.status].every(s => s === "RUNNING" || s === "WAITING_INPUT")) return base;
 

@@ -1,3 +1,4 @@
+import { parked } from "./agent-observation-wait.js";
 import { appendRecent } from "../../sdk/agent-history.js";
 import type { AgentOriginal } from "../../sdk/agent-memory.js";
 import { completeOriginals } from "./agent-originals.js";
@@ -133,6 +134,12 @@ export function occupiesSlot(store: Store, att: AttemptRecord) {
   if (!privateTask(att.taskId)) return true;
   const task = store.getTask(att.taskId);
   if (!task) return true;
+  const wait = parked(store, att);
+  if (wait && att.lastCheckpointId === wait.checkpointId && att.acceptedInputVersion === wait.version) {
+    // Only a live preparation holds capacity. A rejected offer stays fenced
+    // until the input changes or a replacement reconnects.
+    return !!wait.offer && store.getMessage(wait.offer)?.deliveryState !== "rejected";
+  }
   const answer = pendingAnswer(store, att);
   if (!answer && !task.pendingInputRequestJson?.includes("agent-wait:suspended:")) return true;
   return !readWait(store, undefined, task, att, answer, true)?.checkpoint.suspended;

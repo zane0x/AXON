@@ -83,7 +83,8 @@ export interface AgentContinuation<State> {
   readonly revision: string;
   /** Pure synchronous validator. Throw on malformed or obsolete data. */
   parse(raw: unknown): State;
-  /** Runs only after replacement and an authorized answer. job.input is the answer. */
+  /** For a human answer, job.input is the answer. For a subscribed fact,
+   * job.input stays human and job.observations holds the new evidence. */
   resume(job: AgentJob, state: State, control: Pick<AgentExecution, "attemptId" | "signal">): string | Promise<string>;
 }
 
@@ -94,6 +95,9 @@ export interface AgentExecution<State = never> {
   /** End the invocation at a durable question. Let the signal unwind all
    * the way out of execute. Only offered on split, Router-owned continuations. */
   suspend?(prompt: string, state: State): never;
+  /** End this invocation until the task's authorized subscription advances.
+   * Requires a split multi-source host, memory and a matching continuation. */
+  waitForObservation?(state: State): never;
   /** Wait for the next authorized correction on this execution. */
   ask(prompt: string, ...args: [State] extends [never] ? [] : [state: State]): Promise<string>;
 }

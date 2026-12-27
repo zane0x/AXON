@@ -1,3 +1,4 @@
+import { waitingFor } from "./agent-observation-wait.js";
 import { inspectTaskAttention } from "../../sdk/task-attention.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { Store, TaskRecord } from "../store/types.js";
@@ -71,7 +72,8 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
         }
         let question;
         try { question = questionFor(store, origin, task); } catch { /* Keep the task visible without a link. */ }
-        return { taskId, localWorkKey, title, phase, status, inputVersion,
+        const waiting = attempt && waitingFor(store, task, attempt);
+        return { taskId, localWorkKey, title, phase, status: waiting ? "WAITING_" + waiting.toUpperCase() : status, inputVersion,
           ...(activeAttemptId && { attemptId: activeAttemptId }), ...(question && { question }) };
       });
     });
@@ -92,7 +94,9 @@ export function describeProgress(items: readonly AgentProgressItem[]): { kind: "
     return { kind: "choose", text: ["Which task do you mean? Reply with its number.", ...choices].join("\n") };
   }
   const [item] = items;
-  const state = item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :
+  const state = item.status === "WAITING_OBSERVATION" ? "waiting for a subscribed observation" :
+    item.status === "WAITING_CAPACITY" ? "waiting for execution capacity" :
+    item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :
     item.status === "NEEDS_RECONCILE" ? "awaiting confirmation" : item.status.toLowerCase();
   return { kind: "progress", text: progressLabel(item) + " · " + item.phase + " phase · " + state +
     (item.question ? "\n" + item.question.prompt : "") };

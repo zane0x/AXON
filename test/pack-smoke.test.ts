@@ -96,7 +96,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
         "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
         "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor",
-        "sources-host", "sources-worker", "run-sources"].map(name => "examples/" + name + ".mjs");
+        "sources-host", "sources-worker", "run-sources", "wait-host", "wait-worker", "run-wait"].map(name => "examples/" + name + ".mjs");
       fs.mkdirSync(path.join(consumerDir, "examples"));
       for (const name of demos) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
@@ -232,11 +232,17 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       }
 
       // Declaration checks and the second group of installed demos are independent.
-      const [planner, digest, chat, memory, successor, sources] = await Promise.all([
-        demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"), demo("sources"),
+      const [planner, digest, chat, memory, successor, sources, waits] = await Promise.all([
+        demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"), demo("sources"), demo("wait"),
         promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
           { cwd: repoRoot }),
+      ]);
+      expect(waits.trim().split("\n")).toEqual([
+        "4 subscribed waits, no human questions.",
+        "Fifth answer verified before any checklist.",
+        "4 checklists queued. 3 resumed after capacity returned. 1 revoked.",
+        "Pending checklist resumed once after restart.",
       ]);
       expect(sources.trim().split("\n")).toEqual([
         "feed > atlas.1 does not export rainMap.",
@@ -711,6 +717,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
       const [returns, reviews, commands, reader] = await Promise.all([
         consumer("return"), consumer("review"), consumer("command"), demo("reader"),
+        checkPackedSources(consumerDir, axonBin),
       ]);
       expect(returns.trim()).toBe("catalog returns ok");
       expect(reviews.trim()).toBe("catalog reviews ok");
@@ -728,7 +735,6 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       });
       expect(helpOut).toContain("AXON");
       expect(helpOut).toContain("--source");
-      await checkPackedSources(consumerDir, axonBin);
 
       const write = (name: string, value: unknown) => {
         fs.writeFileSync(path.join(consumerDir,name+".tmp"),JSON.stringify(value));

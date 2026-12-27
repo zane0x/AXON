@@ -9,6 +9,17 @@ export interface ObservationLink {
   active: number;
 }
 
+// Pointers into the existing message journal. A reservation can be
+// superseded until the Router commits the Worker's acceptance.
+export interface ObservationWait {
+  messageId: string;
+  binding: string;
+  checkpointId: string;
+  version: number;
+  offer: string | null;
+  released: number;
+}
+
 // One private task and one source-local thread. The row survives removal
 // so an old subscribe call or a replay cannot silently retarget the feed.
 export class SqliteObservationLinks {
@@ -18,6 +29,29 @@ export class SqliteObservationLinks {
       opened_at TEXT NOT NULL, binding TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
       UNIQUE(observer, thread)
     )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS agent_observation_waits (
+      attempt TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+      message_id TEXT NOT NULL UNIQUE, binding TEXT NOT NULL, checkpoint_id TEXT NOT NULL,
+      version INTEGER NOT NULL, offer TEXT, released INTEGER NOT NULL DEFAULT 0
+    )`);
+  }
+
+  wait(attempt: string) {
+    return this.db.prepare(`SELECT message_id AS messageId, binding, checkpoint_id AS checkpointId,
+      version, offer, released FROM agent_observation_waits WHERE attempt = ?`)
+      .get(attempt) as ObservationWait | undefined;
+  }
+
+  park(attempt: string, row: Omit<ObservationWait, "offer" | "released">) {
+    this.db.prepare(`INSERT INTO agent_observation_waits(attempt, message_id, binding, checkpoint_id, version)
+      VALUES (?, ?, ?, ?, ?)`).run(attempt, row.messageId, row.binding, row.checkpointId, row.version);
+  }
+
+  advance(attempt: string, prior: ObservationWait, offer: string | null, release = false) {
+    const result = this.db.prepare(`UPDATE agent_observation_waits SET offer = ?, released = ?
+      WHERE attempt = ? AND message_id = ? AND offer IS ? AND released = 0`)
+      .run(offer, Number(release), attempt, prior.messageId, prior.offer);
+    if (!result.changes) throw Error("Observation wait changed");
   }
 
   byTask(taskId: string) {

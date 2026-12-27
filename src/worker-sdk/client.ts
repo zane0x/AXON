@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import {
   AgentProgressMarkerSchema,
+  type AttemptAppendInputMessage,
   type AttemptQueryMessage,
   type RouterMessageAck,
   type AttemptResultMessage,
@@ -459,7 +460,7 @@ export class WorkerClient {
     this.heartbeatTimer = setInterval(() => {
       if (!this.isConnected()) return;
       for (const [attemptId, info] of this.activeAttempts.entries()) {
-        if (info.terminal) continue;
+        if (info.terminal || info.observationWaitId) continue;
         void this.sendEphemeral({
           messageId: genMsgId("hb"),
           timestamp: new Date().toISOString(),
@@ -514,7 +515,8 @@ export class WorkerClient {
     // An HTTP sync copy cannot authorize a launch or consume the later
     // WebSocket query's identity. Only the originating socket can finish it.
     const progress = msg.type === "attempt.query" && msg.agentProgress ? msg : undefined;
-    if (progress && (!ws || this.ws !== ws || !this.isConnected())) return;
+    const release = msg.type === "attempt.append_input" && msg.agentObservationResume;
+    if ((progress || release) && (!ws || this.ws !== ws || !this.isConnected() || this.stopped)) return;
     // Deduplicate inbound commands by messageId
     const cached = this.seenInbound.get(msg.messageId);
     if (cached) {
@@ -545,7 +547,7 @@ export class WorkerClient {
       if (activeEntry && activeEntry.taskId === msg.taskId) {
         activeEntry.cancelRequested = true;
       }
-    } else if (msg.type === "attempt.append_input" && msg.substantive) {
+    } else if (msg.type === "attempt.append_input" && msg.substantive && !release) {
       const activeEntry = this.activeAttempts.get(msg.attemptId);
       if (activeEntry && activeEntry.taskId === msg.taskId && !activeEntry.nativeUnresolvedReceipt) {
         activeEntry.latestKnownInputVersion = Math.max(
@@ -926,6 +928,10 @@ export class WorkerClient {
     }
 
     if (msg.type === "attempt.append_input") {
+      if (msg.agentObservationResume) {
+        if (ws) await this.prepareObservation(msg, ws);
+        return;
+      }
       const entry = this.activeAttempts.get(msg.attemptId);
       if (entry?.nativeUnresolvedReceipt) {
         const ack:WorkerToRouterMessage={messageId:genMsgId("ack"),timestamp:new Date().toISOString(),type:"message.ack",
@@ -998,6 +1004,7 @@ export class WorkerClient {
           result.stage === "processed")
       ) {
         entry.inputVersion = boundVersion;
+        delete entry.observationWaitId;
         if (
           !entry.cancelRequested &&
           !entry.supersededByAttemptId &&
@@ -1264,7 +1271,7 @@ export class WorkerClient {
     }
   }
 
-  // These two exchanges are bound to the current socket, never the replay
+  // These exchanges are bound to the current socket, never the replay
   // outbox. An ordinary delivery waiter also fires on a negative ACK.
   private sendProgress(ws: WebSocket, frame: WorkerToRouterMessage & { attemptId: string },
       current: () => boolean, signal?: AbortSignal): Promise<boolean> {
@@ -1291,6 +1298,42 @@ export class WorkerClient {
         ws.send(body, error => { if (error) stop(); });
       })().catch(stop);
     });
+  }
+
+  private async prepareObservation(message: AttemptAppendInputMessage, ws: WebSocket) {
+    const { taskId, attemptId, inputVersion, agentObservationResume: release } = message;
+    const prior = this.activeAttempts.get(attemptId);
+    const current = () => this.ws === ws && this.isConnected() && !this.stopped &&
+      this.activeAttempts.get(attemptId) === prior && !this.abortedAttempts.has(attemptId) &&
+      !this.findOutboxResult(attemptId) && !this.findSubmittedResult(attemptId) &&
+      !this.pendingAppendInputVersions.has(attemptId) && (!prior || (prior.taskId === taskId &&
+        prior.observationWaitId === release?.checkpointId && prior.inputVersion === release?.saved.inputVersion &&
+        prior.latestKnownInputVersion === prior.inputVersion && !prior.terminal && !prior.cancelRequested &&
+        !prior.failed && !prior.supersededByAttemptId));
+    let finish;
+    if (release && current() && this.adapter.capabilities.supportsObservationWait) {
+      try {
+        finish = this.adapter.prepareObservation?.(message, this.createCallbacks(taskId, attemptId, undefined, inputVersion));
+      } catch { /* Invalid or incompatible checkpoint. */ }
+    }
+    let approved = false;
+    try {
+      // An old receipt, including an HTTP sync copy, cannot authorize launch.
+      this.seenInbound.set(message.messageId, []);
+      this.persistState();
+      const ack = { messageId: genMsgId("ack"), timestamp: new Date().toISOString(), type: "message.ack" as const,
+        targetMessageId: message.messageId, attemptId, inputVersion };
+      if (!finish) {
+        await this.sendEphemeral({ ...ack, stage: "rejected" }, ws);
+        return;
+      }
+      if (await this.sendProgress(ws, { ...ack, stage: "processed" }, current) && current()) {
+        this.upsertActiveAttempt(attemptId, { taskId, executionHandle: attemptId, inputVersion,
+          latestKnownInputVersion: inputVersion, terminal: false });
+        this.persistState();
+        approved = true;
+      }
+    } finally { finish?.(approved); }
   }
 
   private async prepareProgress(query: AttemptQueryMessage, ws: WebSocket): Promise<boolean> {
@@ -1553,6 +1596,26 @@ export class WorkerClient {
     return {
       ...((nativeEnabled || this.activeAttempts.get(attemptId)?.nativeResultRecoveryEnabled) ? {nativeResultRecoveryEnabled:true as const} : {}),
       readAgentOriginal: (version, revision, signal) => this.readAgentOriginal(taskId, attemptId, version, revision, signal),
+      commitAgentObservationWait: async (inputVersion, checkpointId, checkpoint, signal) => {
+        const ws = this.ws;
+        const entry = this.activeAttempts.get(attemptId);
+        const current = () => !!entry && this.activeAttempts.get(attemptId) === entry && entry.taskId === taskId &&
+          entry.executionHandle === attemptId && entry.inputVersion === inputVersion && entry.latestKnownInputVersion === inputVersion &&
+          !entry.terminal && !entry.cancelRequested && !entry.supersededByAttemptId && !entry.failed &&
+          !this.abortedAttempts.has(attemptId) && !this.pendingAppendInputVersions.has(attemptId) &&
+          !this.findSubmittedResult(attemptId);
+        if (!ws || !entry || !current() || !checkpoint.suspended) return false;
+        entry.observationWaitId = checkpointId;
+        const committed = await this.sendProgress(ws, {
+          type: "attempt.status", messageId: genMsgId("park"), timestamp: new Date().toISOString(),
+          taskId, attemptId, kind: "progress", executionHandle: attemptId, checkpointId,
+          agentObservationWait: { inputVersion, checkpoint: { ...checkpoint, suspended: true } },
+        }, current, signal);
+        if (!committed || !current() || signal.aborted) return false;
+        this.activeAttempts.delete(attemptId);
+        this.persistState();
+        return true;
+      },
       commitAgentProgress: async (marker, signal) => {
         const ws = this.ws;
         const current = () => {
@@ -2069,7 +2132,7 @@ export class WorkerClient {
   private listNonTerminalTrackedAttempts(): WorkerTrackedAttemptRef[] {
     const out: WorkerTrackedAttemptRef[] = [];
     for (const [attemptId, info] of this.activeAttempts.entries()) {
-      if (info.terminal) continue;
+      if (info.terminal || info.observationWaitId) continue;
       out.push({ taskId: info.taskId, attemptId });
     }
     return out;
@@ -2244,14 +2307,12 @@ export class WorkerClient {
     }
   }
 
-  private async sendEphemeral(msg: WorkerToRouterMessage): Promise<void> {
-    if (!this.isConnected() || !this.ws) return;
+  private async sendEphemeral(msg: WorkerToRouterMessage, ws = this.ws): Promise<void> {
+    if (!ws || this.ws !== ws || !this.isConnected()) return;
     if (this.hooks?.onBeforeSend) {
       const allow = await this.hooks.onBeforeSend(msg);
       if (allow === false) return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-    }
+    if (this.ws === ws && this.isConnected()) ws.send(JSON.stringify(msg));
   }
 }

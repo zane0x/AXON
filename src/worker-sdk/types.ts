@@ -2,6 +2,7 @@ import type {
   ActiveExecutionSummary,
   AgentCheckpoint,
   AgentProgressMarker,
+  AttemptAppendInputMessage,
   AttemptQueryMessage,
   AttemptResultPayload,
   DeliveredResultReceipt,
@@ -36,6 +37,9 @@ export type WorkerAttemptAuthorizationCheckResult =
     };
 
 export interface WorkerExecutionCallbacks {
+  /** Stop tracking this execution only after the Router commits the wait. */
+  commitAgentObservationWait?(inputVersion: number, checkpointId: string, checkpoint: AgentCheckpoint,
+    signal: AbortSignal): Promise<boolean>;
   /** Wait for a durable Router receipt for this exact progress marker. */
   commitAgentProgress?(marker: AgentProgressMarker, signal: AbortSignal): Promise<void>;
   /** One authorized original for this assignment and its current version. */
@@ -129,6 +133,7 @@ export interface WorkerAttemptRef {
 
 export interface WorkerActiveAttemptState {
   taskId: string;
+  observationWaitId?: string;
   executionHandle?: string;
   terminal: boolean;
   /** Durable attempt.result messageId per inputVersion, shared across direct delivery and query recovery. */
@@ -201,6 +206,9 @@ export interface WorkerAdapter {
   ): void | Promise<void>;
   /** Reattach a confirmed read-only question only. Never start or replay work here. */
   restoreWaiting?(wait: NonNullable<AttemptQueryMessage["agentWait"]>, callbacks: WorkerExecutionCallbacks): boolean;
+  /** Reserve only. Launch exclusively after the live Router confirms the release. */
+  prepareObservation?(message: AttemptAppendInputMessage, callbacks: WorkerExecutionCallbacks):
+    ((approved: boolean) => void) | undefined;
   /** Reserve only. Execute exclusively after finish(true) on the same connection. */
   prepareProgress?(value: NonNullable<AttemptQueryMessage["agentProgress"]>, callbacks: WorkerExecutionCallbacks):
     { instanceId: string; finish(approved: boolean): void } | undefined;

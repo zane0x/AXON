@@ -1,3 +1,4 @@
+import { observationReceipt, parked } from "./agent-observation-wait.js";
 import { isDeepStrictEqual } from "node:util";
 import { AttemptCancelAckMessageSchema, AttemptCancelMessageSchema, AttemptQueryMessageSchema,
   AttemptQueryResponseMessageSchema, AttemptResultPayloadSchema } from "../../protocol/index.js";
@@ -83,6 +84,9 @@ export function withdrawalEvidence(store: Store, proof: WithdrawalProof): Eviden
           attempt.dispatchedInputVersion !== inputVersion || attempt.error) return "unknown";
       if (held) return cancelId === undefined && task.status === "COMPLETED" && task.activeAttemptId === null &&
         finished(store, attempt, inputVersion) ? "stopped" : "unknown";
+      const wait = parked(store, attempt);
+      if (!cancelId && wait && !wait.offer && cancelled && attempt.status === "CANCELLED" &&
+          observationReceipt(store, task, attempt, wait)) return "stopped";
       if (!cancelId || attempt.resultJson || attempt.verificationJson) return "unknown";
       const evidence = cancellation(store.listMessagesByTask(taskId), attempt, cancelId);
       if (cancelled && attempt.status === "CANCELLED" && evidence === "stopped") return "stopped";
