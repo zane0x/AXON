@@ -94,7 +94,8 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       }
       // The existing external observer fixture also emits progress-catalog.mjs.
       const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
-        "slots-host", "slots-worker", "run-slots"].map(name => "examples/" + name + ".mjs");
+        "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
+        "reader-worker", "run-reader"].map(name => "examples/" + name + ".mjs");
       fs.mkdirSync(path.join(consumerDir, "examples"));
       for (const name of demos) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
@@ -684,21 +685,26 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "updated-consumer.mjs", "updated-catalog.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
       }
-      const returns = execFileSync(process.execPath, ["return-consumer.mjs", axonBin], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
-      expect(returns.trim()).toBe("catalog returns ok");
-      const reviews = execFileSync(process.execPath, ["review-consumer.mjs", axonBin], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
-      expect(reviews.trim()).toBe("catalog reviews ok");
       for (const fixture of ["examples/return-commands.mjs", "test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
       }
-      const commands = execFileSync(process.execPath, ["command-consumer.mjs", axonBin], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
+      // One production install. These isolated CLI fixtures use distinct
+      // database names, logs and ephemeral ports. Keep the same time limits.
+      const consumer = async (name: string) => (await promisify(execFile)(process.execPath,
+        [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
+      const [returns, reviews, commands, reader] = await Promise.all([
+        consumer("return"), consumer("review"), consumer("command"), demo("reader"),
+      ]);
+      expect(returns.trim()).toBe("catalog returns ok");
+      expect(reviews.trim()).toBe("catalog reviews ok");
       expect(commands.trim()).toBe("private commands ok");
+      expect(reader).toContain("Saved list restored. The correction cancelled the unfinished desk read.");
+      expect(reader).toContain("4 completed reads. No progress credit for the cancelled read.");
+      expect(reader).toContain("Verified Herons nesting [list, marsh, seal]");
+      expect(reader).toContain("Verified Terns arriving [list, cove, survey, stamp]");
+      expect(reader).toContain("Unknown tool blocked before any read.");
+      expect(reader).toContain("Verifier rejected the incomplete proof.");
+      expect(reader).toContain("Revocation blocked further reads.");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
         encoding: "utf8",

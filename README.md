@@ -126,6 +126,10 @@ after two real interruptions. The 11-file catalog uses one plan and 11 work read
 Run `node examples/run-slots.mjs` separately to [release a slot at a question](docs/super-agent.md#release-a-slot-at-a-question)
 and preserve a queued answer across restart.
 
+Run `node examples/run-reader.mjs` to [connect a provider and read tools](docs/super-agent.md#connect-a-provider-and-read-tools).
+Follow two different citation chains, resume a question after restart and see the
+private host reject incomplete proof. The example uses synthetic notes and a local provider.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

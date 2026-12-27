@@ -1,3 +1,5 @@
+import { trackReader } from "./agent-reader.js";
+import { AgentReaderError } from "./agent-reader-contract.js";
 import { scanControl, validateMarker, type AgentWorkerProgress } from "./agent-scan.js";
 import { AgentWorkingMemory, type AgentOriginal, type PinnedMemory } from "./agent-memory.js";
 import { AgentReads, appendRecent } from "./agent-history.js";
@@ -161,7 +163,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       // block, a pending read or an older invocation may still be working.
       const boundary = Object.freeze({});
       let suspension: { prompt: string; json: string } | undefined;
-      const suspend = continuation && contract?.resource && !saved && !restored &&
+      const suspend = continuation && contract?.resource && !saved && !restored && job.initialVersion === version &&
         (packet.context.agent as AgentState).route.ownership === "router" ?
         (prompt: string, state: State): never => {
           if (!invoked || asked || signal.aborted || !prompt.trim() || job.initialVersion !== version ||
@@ -171,11 +173,23 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
           asked = true;
           throw boundary;
         } : undefined;
+      // Completed reads use ordinary observer checkpoints. A question may
+      // still suspend, and these status updates never authorize replay.
+      const activity = {
+        attemptId, signal,
+        [trackReader]: <T>(call: () => T | Promise<T>) => invoke(attemptId, call),
+        reportRead(units: number) {
+          if (!invoked || signal.aborted || reads?.failed || scan || job.waiting || active.get(attemptId) !== job ||
+              packet.inputVersion !== version || !Number.isSafeInteger(units) || units < 1) throw Error("Stale read");
+          return job.callbacks.reportProgress({ checkpointId: "reader:v" + version + ":" + units,
+            summary: "Completed read " + units });
+        },
+      };
       let text: string;
       try {
         text = await invoke(attemptId, () => restored
-          ? continuation!.resume(structuredClone(packet), restored.state, { attemptId, signal }, plan, reads)
-          : execute(structuredClone(packet), { attemptId, signal, ask, ...(suspend && { suspend }),
+          ? continuation!.resume(structuredClone(packet), restored.state, activity, plan, reads)
+          : execute(structuredClone(packet), { ...activity, ask, ...(suspend && { suspend }),
             ...(scan && { progress: scan.api }) }, plan, reads));
         if (suspension) throw Error("Suspension intercepted");
       } catch (error) {
@@ -208,7 +222,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       await job.callbacks.deliverResult({ inputVersion: packet.inputVersion, conclusion: text,
         evidence: [], artifacts: [textArtifact(packet.taskId, packet.inputVersion, text, !!packet.context.reworkPlan)],
         unresolved: [], ...(plan && { metadata: { agentPlan: plan } }) }, { waitForAck: allowUpdates });
-    } catch {
+    } catch (error) {
       if (!signal.aborted && scan?.uncertain()) {
         // A lost ACK may have committed the point. Never submit a result or
         // turn uncertainty into a failure that starts unrelated work.
@@ -219,7 +233,8 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         held = true;
         await job.callbacks.reportProgress({ checkpointId: "agent:input-unavailable:v" + version,
           summary: "Original input unavailable. Check access and retry with a correction." });
-      } else if (!signal.aborted) await job.callbacks.reportFailed("Read-only execution failed");
+      } else if (!signal.aborted) await job.callbacks.reportFailed(error instanceof AgentReaderError
+        ? "Read-only execution stopped: " + error.code : "Read-only execution failed");
     } finally {
       reads?.close();
       if (!held && active.get(attemptId) === job) {

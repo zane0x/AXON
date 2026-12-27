@@ -33,3 +33,7 @@ export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource
   SuperAgentHost, SuperAgentHostOptions } from "./super-agent.js";
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";
 export { defineSuperAgentWorker, type SuperAgentWorkerOptions } from "./agent-execution.js";
+export { defineAgentReader, defineAgentReadTool, type AgentReaderOptions, type AgentReader,
+  type AgentReadTool, type AgentReadToolOptions } from "./agent-reader.js";
+export { AgentReaderError, type AgentReaderErrorCode, type AgentReaderView,
+  type AgentReaderProposal, type AgentReadFact } from "./agent-reader-contract.js";

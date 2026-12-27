@@ -118,6 +118,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 两次强制结束并替换 Router 和 Worker 后，11 个文件各读取一次，只规划一次。
 单独运行 `node examples/run-slots.mjs`，验证[主动挂起后释放执行槽位](docs/super-agent.md#release-a-slot-at-a-question)，以及满载时回答如何跨重启排队。
 
+运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。
+示例用两组合成笔记和本地推理函数展示如何追查不同的引用、重启后续接问题，以及由私有宿主拒绝证据不完整的结果。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

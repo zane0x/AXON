@@ -695,6 +695,124 @@ continuation: {
   answer. Use an idempotent transport for external effects. The default
   `ask(prompt)` without `continuation` still requires a live Worker.
 
+## Connect a provider and read tools
+
+Use `defineAgentReader` when your provider chooses one read or question at
+a time. Keep your existing private host and standalone Worker. Run the
+[installed example](../examples/run-reader.mjs) with no model account or
+external service.
+
+```sh
+node node_modules/axon/examples/run-reader.mjs
+```
+
+The reader asks for the latest eligible note and excludes drafts. In the
+delta catalog, the provider asks which area to search. A fresh Router and
+Worker resume with the saved index and the answer “North”. During the desk
+read, “Field notes only.” supersedes that work. The new computation uses all
+three original instructions. The bay catalog has an extra link to follow.
+
+| Catalog | Calls in order | Independently verified report |
+| --- | --- | --- |
+| Delta | list → desk (cancelled) → list → marsh → seal | Herons nesting [list, marsh, seal] |
+| Bay | list → cove → survey → stamp | Terns arriving [list, cove, survey, stamp] |
+
+The driver also proposes an undeclared tool, omits the final citation and
+revokes access during a read. It checks the Router's recorded progress and
+verification decisions. None of these controls delivers a result.
+
+### Adopt the adapter
+
+On the [Worker](../examples/reader-worker.mjs), supply your domain's tools,
+snapshot version and live permission check. Replace the deterministic
+[provider](../examples/reader-provider.mjs) with any function that takes
+the same view and returns one proposal. For example, with the two tools
+and catalog bindings from the Worker module, the entire execution setup is
+
+```js
+import { defineAgentReader, defineSuperAgentWorker } from "axon/sdk";
+import { propose } from "./reader-provider.mjs";
+
+const createWorker = defineSuperAgentWorker({
+  name: "notes", scope: "public", revision: "v1", memory: {},
+  ...defineAgentReader({
+    revision: "notes1", tools: [list, open], dataVersion: () => version,
+    authorize: authorized, propose,
+    render(_job, conclusion, evidence) {
+      const sources = evidence.map(f => f.tool === "list" ? "list" : f.args.id);
+      return conclusion + " [" + sources.join(", ") + "]";
+    },
+  }),
+});
+await createWorker({ workerId: "notes", routerUrl, authToken }).connect();
+```
+
+On the [host](../examples/reader-host.mjs), set `ownership: "router"`,
+`memory: {}` and `execution: { revision: "v1", continuation: "notes1" }`.
+Keep the authenticated source, durable intake, policy, plan and private
+delivery on that side. Supply a fixed `verify(job, text)` there. The sample
+reopens its own fixture, checks which note is latest under the current
+instructions and reconstructs the full citation chain. A candidate containing
+only real references can still be incomplete. Only the host can approve it.
+Rotate the execution and continuation revisions when their contracts change.
+
+### What each layer can do
+
+- **Provider** receives a detached, frozen data view with exact `instructions`
+  in input order, optional intake `clarification`, public `tools`, `facts`,
+  the scoped reasoning `budget`, `canAsk` and any prior `question`. Treat
+  external prose in a fact as uncertain data. Administrative IDs, the internal
+  plan, credentials, source address and callbacks stay outside the view.
+  The application must approve all public descriptions, user text and fact
+  fields for this provider. AXON does not scrub secrets embedded in prose.
+- **Domain** registers 1–16 narrow operations with `defineAgentReadTool`.
+  `parseArgs` and `parseResult` must return equivalent plain JSON or throw.
+  `allow(job, args, prior)` checks current scope, input restrictions and
+  discovery of the requested reference. `read(job, args, signal)` performs
+  the read. `accept(job, args, value, prior)` checks that the result matches
+  exactly what the domain permits. These guards must return literal `true`.
+  Keep validation synchronous and repeatable. The adapter rechecks facts
+  before reuse, including after an answer. Use `dataVersion(job)` to identify
+  an immutable snapshot, and `authorize(job)` for live domain permission.
+- **Adapter** dispatches one validated proposal per turn. A `read` names a
+  registered `tool` and object `args`. An `ask` carries a clarification
+  `prompt`. A `finish` carries a `conclusion` and a nonempty `evidence` list
+  of observed `fact.ref` strings, once each in observation order. Only those
+  exact facts reach `render`. A `block` carries a reason and ends execution.
+  No proposal can register operations, approve a result or deliver a report.
+  Repeated reads, invalid references and exhausted budgets raise a bounded
+  `AgentReaderError.code`. Raw error and block text stay off the channel.
+- **Operator** authenticates and isolates the host, Worker and provider.
+  Local callback code is trusted and runs with process privileges. Run
+  untrusted reasoning behind an isolation boundary that exchanges only the
+  data view and proposal. Never expose a generic command, file or URL tool.
+
+### Freshness and recovery limits
+
+With `memory` enabled on both sides, the adapter recalls omitted originals
+and checks the accepted input against the Router before acting and using
+results. Without this option only complete local history is usable and the
+domain must supply live authorization between Router checks. A correction
+aborts the previous computation and starts with new instructions and no old
+facts. A withdrawal fences late work. A deadline bounds waiting for callbacks,
+but cannot forcibly stop arbitrary JavaScript or detached activity.
+
+The default budget is four reads (1–5), six provider calls (2–6) and 5000 ms
+per active invocation (1–30000 ms). Configure `maxReads`, `maxModelTurns`
+and `timeoutMs`. One turn is reserved to finish. A question spends a turn.
+An authorized answer starts a fresh active deadline with the remaining calls
+and reads. Limits include 128 input versions, a 65536-byte view, 1024-byte
+arguments, a 4096-byte result per read and an 8192-byte question checkpoint
+in UTF-8 JSON. Oversized or unavailable context stops the adapter.
+
+Each accepted read records ordinary progress for its input version. A single
+[suspended question](#release-a-slot-at-a-question) can resume across process
+replacement after confirmed delivery. The Router authorizes the answer and the
+adapter checks the saved prefix against this attempt, instructions, plan,
+catalog and current permissions. A progress notification alone cannot restore
+computation. Keep [immutable scan recovery](#resume-an-immutable-scan) separate.
+The adapter refuses scan mode and corrective verification passes.
+
 ## Resume an immutable scan
 
 Run these independent examples after building, or use the installed paths shown here.

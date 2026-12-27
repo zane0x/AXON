@@ -1,0 +1,289 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { isPromise } from "node:util/types";
+import { z } from "zod";
+import {
+  AgentReaderError, parseReaderProposal, readerFactSchema, readerToolSchema, readerView, safeReaderData, snapshot,
+  type AgentReaderView, type AgentReadFact, type AgentReaderErrorCode as Reason,
+} from "./agent-reader-contract.js";
+import type { AgentRevision } from "./agent-planning.js";
+import { scopedReasoningBudget } from "./scoped-reasoning.js";
+import type { AgentContinuation, AgentExecution, AgentJob } from "./super-agent.js";
+import { token } from "./return-keys.js";
+
+type Facts = readonly AgentReadFact[];
+function stop(code: Reason): never { throw new AgentReaderError(code); }
+function checked<T>(code: Reason, read: () => T): T {
+  try { return read(); } catch { return stop(code); }
+}
+
+// Parsers may reject a field but may not silently strip, coerce or introduce
+// one. Keep aliases retained by the parser separate from the accepted data.
+function exact<T>(raw: unknown, parse: (raw: unknown) => T, code: Reason, bytes: number): T {
+  return checked(code, () => {
+    const data = snapshot(raw, bytes);
+    const parsed = parse(structuredClone(data));
+    if (!safeReaderData(parsed, bytes) || !isDeepStrictEqual(data, parsed)) stop(code);
+    return data as T;
+  });
+}
+
+// Box plain callback results before crossing an await. A data object with a
+// "then" accessor must reach the descriptor checks without invoking it.
+function boxed(raw: unknown) {
+  return isPromise(raw) ? raw.then(value => ({ value })) : { value: raw };
+}
+
+export interface AgentReadToolOptions<A extends object, R> {
+  readonly name: string;
+  readonly description: string;
+  parseArgs(raw: unknown): A;
+  parseResult(raw: unknown): R;
+  /** Recheck resource membership and required discoveries in prior facts. */
+  allow(job: AgentJob, args: A, prior: Facts): boolean;
+  read(job: AgentJob, args: A, signal: AbortSignal): unknown | Promise<unknown>;
+  /** Validate the exact public result against the authoritative domain. */
+  accept(job: AgentJob, args: A, value: R, prior: Facts): boolean;
+}
+
+const prepare = Symbol("prepare read");
+export interface AgentReadTool {
+  readonly name: string;
+  readonly description: string;
+  [prepare](job: AgentJob, args: unknown, prior: Facts): {
+    read(signal: AbortSignal): unknown | Promise<unknown>;
+    check(value: unknown): unknown;
+  };
+}
+
+/** Bind the typed argument/result pair before combining heterogeneous tools. */
+export function defineAgentReadTool<A extends object, R>(options: AgentReadToolOptions<A, R>): AgentReadTool {
+  const { name, description } = readerToolSchema.parse({ name: options.name, description: options.description });
+  const parseArgs = options.parseArgs.bind(options), parseResult = options.parseResult.bind(options);
+  const allow = options.allow.bind(options), read = options.read.bind(options), accept = options.accept.bind(options);
+  return Object.freeze({
+    name, description,
+    [prepare](job: AgentJob, raw: unknown, prior: Facts) {
+      const args = exact(raw, parseArgs, "invalid_arguments", 1024);
+      if (checked("forbidden", () => allow(job, args, prior)) !== true) stop("forbidden");
+      return {
+        read: (signal: AbortSignal) => read(job, args, signal),
+        check(raw: unknown) {
+          const value = exact(raw, parseResult, "invalid_result", 4096);
+          if (checked("invalid_result", () => accept(job, args, value, prior)) !== true) stop("invalid_result");
+          return value;
+        },
+      };
+    },
+  });
+}
+
+export interface AgentReaderOptions {
+  /** Also set execution.continuation to this revision on the private host. */
+  readonly revision: string;
+  readonly tools: readonly AgentReadTool[];
+  /** Synchronous, live domain permission for this assignment and input. */
+  authorize(job: AgentJob): boolean;
+  /** An immutable domain snapshot, independent of proposed actions. */
+  dataVersion(job: AgentJob): string;
+  propose(this: void, view: AgentReaderView): unknown | Promise<unknown>;
+  /** Construct the candidate artifact for the independent host verifier. */
+  render(job: AgentJob, conclusion: string, evidence: Facts): string;
+  readonly maxReads?: number;
+  readonly maxModelTurns?: number;
+  /** Active time per invocation, excluding the wait for an answer. */
+  readonly timeoutMs?: number;
+}
+
+const checkpoint = z.object({
+  version: z.number().int().positive().max(127),
+  question: z.string().min(1).max(500).refine(s => !!s.trim()),
+  facts: z.array(readerFactSchema).max(5),
+  snapshotId: z.string().regex(/^[0-9a-f]{64}$/),
+  binding: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+type Saved = z.infer<typeof checkpoint>;
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// Account for callbacks that ignore cancellation even after the deadline.
+// These hooks are never accessible to the provider.
+export const trackReader = Symbol("track reader");
+type Control = Pick<AgentExecution<Saved>, "signal" | "attemptId" | "suspend" | "progress"> & {
+  [trackReader]?<T>(call: () => T | Promise<T>): Promise<T>;
+  reportRead?(units: number): Promise<void>;
+};
+
+export interface AgentReader {
+  execute(job: AgentJob, control: AgentExecution<Saved>): Promise<string>;
+  readonly continuation: AgentContinuation<Saved>;
+}
+
+/** Execution-only adapter for defineSuperAgentWorker. The Router owns input,
+ * admission, question delivery, verification and the final return channel. */
+export function defineAgentReader(options: AgentReaderOptions): AgentReader {
+  const revision = token.parse(options.revision);
+  const maxReads = z.number().int().min(1).max(5).parse(options.maxReads ?? 4);
+  const maxModelTurns = z.number().int().min(2).max(6).parse(options.maxModelTurns ?? 6);
+  const timeoutMs = z.number().int().min(1).max(30_000).parse(options.timeoutMs ?? 5000);
+  // Calling with the options object as receiver would expose every tool
+  // and permission callback through the provider's implicit 'this'.
+  const { propose } = options;
+  const authorize = options.authorize.bind(options);
+  const dataVersion = options.dataVersion.bind(options), render = options.render.bind(options);
+  const catalog = new Map<string, AgentReadTool>();
+  for (const tool of options.tools) {
+    if (catalog.has(tool.name) || !Object.isFrozen(tool) || typeof tool[prepare] !== "function") {
+      throw TypeError("Expected distinct, defined read tools");
+    }
+    catalog.set(tool.name, tool);
+  }
+  if (!catalog.size || catalog.size > 16) throw RangeError("Expected 1–16 read tools");
+  const tools = Array.from(catalog.values(), ({ name, description }) => ({ name, description }));
+
+  function parse(raw: unknown): Saved {
+    const saved = exact(raw, value => checkpoint.parse(value), "invalid_checkpoint", 8192);
+    if (saved.facts.length > maxReads || saved.facts.length + 1 >= maxModelTurns) stop("invalid_checkpoint");
+    return saved;
+  }
+
+  async function run(job: AgentJob, control: Control, saved?: Saved): Promise<string> {
+    if (control.progress || job.reworkInstructions !== undefined) stop("unavailable");
+    const end = performance.now() + timeoutMs;
+    const timer = new AbortController();
+    const alarm = setTimeout(() => timer.abort(), timeoutMs);
+    const signal = AbortSignal.any([control.signal, timer.signal]);
+    const aborted = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(new AgentReaderError(control.signal.aborted ? "stale" : "deadline")),
+        { once: true }));
+    void aborted.catch(() => {});
+    let pinned: string | undefined;
+    let domainJob = job;
+    const current = () => {
+      if (control.signal.aborted) stop("stale");
+      if (signal.aborted || performance.now() >= end) stop("deadline");
+      if (checked("forbidden", () => authorize(domainJob)) !== true) stop("forbidden");
+      const version = checked("stale", () => token.parse(dataVersion(domainJob)));
+      if (pinned !== undefined && pinned !== version) stop("stale");
+      return version;
+    };
+    async function call<T>(action: () => T | Promise<T>, error: Reason = "failed"): Promise<T> {
+      current();
+      let value: T;
+      try {
+        const pending = control[trackReader] ? control[trackReader](action) : action();
+        value = await Promise.race([pending, aborted]);
+      } catch { current(); return stop(error); }
+      current();
+      return value;
+    }
+    try {
+      pinned = current();
+      const { inputVersion, memory, history, clarification } = job;
+      if (!Number.isSafeInteger(inputVersion) || inputVersion < 1 || inputVersion > 128) stop("limit");
+      const missing = inputVersion - history.length;
+      if (!history.length || missing < 0 || missing !== (memory?.omittedThrough ?? 0)) stop("unavailable");
+      const instructions: AgentRevision[] = [];
+      for (let i = 1; i <= inputVersion; i++) {
+        const row = i <= missing ? await call(() => memory!.recall(i), "unavailable") : history[i - missing - 1];
+        if (row.inputVersion !== i || (i === 1 && row.input !== job.request) ||
+            (i === inputVersion && row.input !== job.input)) stop("stale");
+        instructions.push({ inputVersion: i, input: row.input, ...(row.kind && { kind: row.kind }) });
+      }
+
+      // Policy over an earlier restriction must see the same original words
+      // as the provider even if the Worker's working view omitted them.
+      domainJob = Object.freeze({ ...job, history: checked("limit", () => snapshot(instructions, 65_536)) });
+      // Only a successful read or a single question continues the loop, so
+      // recovery never needs counters supplied by the provider.
+      const version = saved?.version ?? inputVersion;
+      const snapshotId = digest(pinned);
+      if (saved && saved.snapshotId !== snapshotId) stop("stale");
+      if (saved && (inputVersion !== version + 1 ||
+          (instructions.at(-1)?.kind && instructions.at(-1)?.kind !== "answer"))) stop("invalid_checkpoint");
+      const identity = digest(["axon.reader.v1", revision, tools, maxReads, maxModelTurns,
+        job.taskId, control.attemptId, job.scope, job.goal, job.steps, pinned,
+        clarification, instructions.slice(0, version)]);
+      const binding = (question: string, facts: Facts) => digest([identity, question, facts]);
+      if (saved && saved.binding !== binding(saved.question, saved.facts)) stop("invalid_checkpoint");
+
+      const facts: AgentReadFact[] = saved ? [...saved.facts] : [];
+      function validateFacts() {
+        current();
+        for (const [index, fact] of facts.entries()) {
+          const tool = catalog.get(fact.tool);
+          if (!tool) stop("unknown_tool");
+          tool[prepare](domainJob, fact.args, Object.freeze(facts.slice(0, index))).check(fact.value);
+        }
+        current();
+      }
+      // With bounded memory this is also a live Router check of the exact
+      // accepted version, attempt, membership and authorization.
+      async function refresh() {
+        if (memory) {
+          const row = await call(() => memory.recall(inputVersion), "unavailable");
+          if (row.inputVersion !== inputVersion || row.input !== job.input) stop("stale");
+        }
+        validateFacts();
+      }
+
+      for (let turn = facts.length + Number(!!saved); turn < maxModelTurns; turn++) {
+        await refresh();
+        const budget = scopedReasoningBudget(maxReads, facts.length, maxModelTurns, turn);
+        const canAsk = !!control.suspend && !saved && version < 128 &&
+          budget.remainingModelTurnsAfterCurrent >= (facts.length ? 1 : 2);
+        const view = readerView({ instructions, ...(clarification && { clarification }), tools, facts,
+          budget, canAsk, ...(saved && { question: saved.question }) });
+        const action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
+        await refresh();
+        switch (action.kind) {
+          case "block": return stop("blocked");
+          case "ask": {
+            if (!canAsk || !control.suspend) stop("limit");
+            const point = parse({ version, snapshotId, facts, question: action.prompt, binding: binding(action.prompt, facts) });
+            current();
+            return control.suspend(action.prompt, point);
+          }
+          case "finish": {
+            let previous = -1;
+            const evidence = action.evidence.map(ref => {
+              const index = facts.findIndex(f => f.ref === ref);
+              if (index <= previous) stop("invalid_evidence");
+              previous = index;
+              return facts[index];
+            });
+            const text = checked("invalid_evidence", () => render(domainJob, action.conclusion, Object.freeze(evidence)));
+            if (typeof text !== "string" || !text.trim() || !safeReaderData(text, 8192)) stop("invalid_evidence");
+            validateFacts();
+            return text;
+          }
+          case "read": {
+            if (!budget.canRead) stop("limit");
+            const { tool, args } = action;
+            const definition = catalog.get(tool);
+            if (!definition) stop("unknown_tool");
+            if (facts.some(f => f.tool === tool && isDeepStrictEqual(f.args, args))) stop("repeated_read");
+            const prior = Object.freeze([...facts]);
+            const operation = definition[prepare](domainJob, args, prior);
+            const result = await call(() => boxed(operation.read(signal)));
+            const raw = checked("invalid_result", () => snapshot(result.value, 4096));
+            await refresh();
+            const value = definition[prepare](domainJob, args, prior).check(raw);
+            const ref = "obs:" + digest([identity, instructions, facts.length, tool, args, value]).slice(0, 24);
+            facts.push(Object.freeze({ ref, tool, args, value }));
+            if (control.reportRead) await call(() => control.reportRead!(facts.length), "unavailable");
+          }
+        }
+      }
+      return stop("limit");
+    } finally {
+      clearTimeout(alarm);
+    }
+  }
+  return Object.freeze({
+    execute: (job: AgentJob, control: AgentExecution<Saved>) => run(job, control),
+    continuation: Object.freeze<AgentContinuation<Saved>>({
+      revision, parse,
+      resume: async (job, state, control) => run(job, control, parse(state)),
+    }),
+  });
+}
