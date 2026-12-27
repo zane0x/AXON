@@ -70,7 +70,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
   const { workerId } = connection;
   const resources = contract?.resource ? [contract.resource] : [name, ...(connection.resources ?? [])];
   const progress = contract?.progress;
-  const observationWait = !!(contract?.resource && continuation && memory && !progress && !contract.repair);
+  const observationWait = !!(contract?.resource && continuation && memory && !progress);
   const maxConcurrency = 4;
   const allowUpdates = mode !== "commands";
   function decode(json: string): State {
@@ -202,7 +202,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       const route = (packet.context.agent as AgentState | undefined)?.route;
       const suspend = continuation && contract?.resource && !saved && !restored && job.initialVersion === version &&
         route?.ownership === "router" ? (prompt: string, state: State) => park(state, prompt ?? "") : undefined;
-      const waitForObservation = observationWait && route?.surface && route.ownership === "router" &&
+      const waitForObservation = observationWait && !packet.context.reworkPlan && route?.surface && route.ownership === "router" &&
         !restored && !job.observed && job.callbacks.commitAgentObservationWait ? (state: State) => park(state) : undefined;
       // Completed reads use ordinary observer checkpoints. A question may
       // still suspend, and these status updates never authorize replay.

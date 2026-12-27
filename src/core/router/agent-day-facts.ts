@@ -30,7 +30,7 @@ export function failed(task: TaskRecord, attempt: AttemptRecord) {
 
 // A rejected result leaves the task in VERIFYING with no active execution.
 // Its report and the verifier's reasons are never reader-facing evidence.
-function rejectedAttempt(task: TaskRecord, attempt: AttemptRecord): boolean {
+export function rejectedAttempt(task: TaskRecord, attempt: AttemptRecord): boolean {
   try {
     return attempt.taskId === task.taskId && attempt.phase === task.phase && attempt.status === "COMPLETED" &&
       attempt.executionHandle === attempt.attemptId && attempt.dispatchedInputVersion === task.inputVersion &&

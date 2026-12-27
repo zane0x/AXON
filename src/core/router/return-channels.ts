@@ -276,7 +276,8 @@ export class ReturnHost {
 
   private admittedInputs(origin: ReturnOrigin, task: TaskRecord) {
     const state = JSON.parse(task.contextJson).agent;
-    if (state.route.surface && !this.observations.permits(origin, task.taskId, state)) return false;
+    if (state.route.surface && (state.repair && !this.followUps.bound(task) ||
+        !this.observations.permits(origin, task.taskId, state))) return false;
     return (!state.route.surface && !["COMPLETED", "DISPATCHING"].includes(task.status)) ||
       completeOriginals(this.store, task);
   }

@@ -18,7 +18,7 @@ const fact = (eventId = "ready", revision = 7): InboundEvent => ({ eventId, sour
 const original = () => request("target", "  Check titles  ");
 const outcome = (job: AgentJob) => job.input + "/" + (job.observations?.at(-1)?.value ?? "-");
 
-function fixture(hooks?: WorkerClientTransportHooks) {
+function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
   const tmp = createTempDbPath(), replies: ReturnReply[] = [];
   let close: (() => Promise<void>) | undefined, release!: () => void;
   const cleanup = new Promise<void>(resolve => { release = resolve; });
@@ -54,12 +54,15 @@ function fixture(hooks?: WorkerClientTransportHooks) {
       authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; },
     });
     const host = defineSuperAgentHost({ name: "catalog", ownership: "router", memory: {}, verify,
+      ...(repair && { followUpRejected: ({ remaining }: { remaining: number }) => remaining
+        ? { action: "rework" as const, instructions: "Check the original selection" }
+        : { action: "review" as const, prompt: "Check titles?", summary: "Need a decision" } }),
       execution: { revision: "v1", continuation: "v1" }, sources: [surface("chat"), surface("feed")],
       observations: [{ revision: flags.projection, source: { name: "feed", start(send) { emit = send; } },
         authorize: () => flags.authorized,
         project: e => ({ revision: Number(e.payload.revision), value: String(e.payload.value) }) }] });
     const store = new SqliteStore(tmp.dbPath), plugins = new PluginRegistry();
-    await plugins.use(host.plugin);
+    await plugins.use(host.plugin, repair ? { goalPrincipal: { principalId: "verifier", revision: "v1" } } : undefined);
     const workerId = "reader", authToken = "fixture";
     const router = new RouterService({ store, plugins, allowedWorkers: [workerId, "spare"], returnChannels: host.channels,
       heartbeatIntervalMs: flags.heartbeatIntervalMs, now: () => new Date(Date.now() + flags.offset) });
@@ -68,7 +71,7 @@ function fixture(hooks?: WorkerClientTransportHooks) {
     const sources = new SourceHost();
     const connection = { routerUrl: url, authToken, autoReconnect: false, hooks };
     const create = (workerId: string, revision: string) => defineSuperAgentWorker<string>({
-      name: "catalog", revision, memory: {}, scope: "books",
+      name: "catalog", revision, memory: {}, scope: "books", ...(repair && { repair: true as const }),
       planner, execute, continuation: { revision: "v1", resume, parse(raw) {
         if (typeof raw !== "string") throw Error("Invalid cursor");
         if (flags.revokeOnParse) flags.authorized = false;
@@ -392,6 +395,55 @@ describe("private observation checkpoints", () => {
     expect(h.planner).toHaveBeenCalledTimes(2);
     expect(h.execute).toHaveBeenCalledOnce();
     expect(h.resume).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("repairs exactly once with the confirmed edits and observation after replacement (success=%s)", async success => {
+    const h = fixture(undefined, true), first = await h.start();
+    const correction = { ...request("edit", "Count only"), conversationRef: first.message.conversationRef,
+      kind: "correction" as const, replyTo: first.message.id };
+    expect(await first.receive(correction)).toMatchObject({ disposition: "accepted_follow_up", taskId: first.id });
+    const next = await h.boot();
+    await next.worker.connect();
+    await next.waiting(first.message, "observation");
+    h.resume.mockReturnValueOnce("Wrong");
+    if (!success) h.execute.mockReturnValueOnce("Still wrong");
+    await next.emit(fact());
+    const reply = await next.delivered(first.id, success ? "result_ready" : "review_required");
+    expect(reply).toMatchObject({ inputVersion: 3, source: "chat" });
+    if (success) expect(reply).toMatchObject({ conclusion: "Count only/build-7" });
+    expect(h.replies).toHaveLength(1);
+    expect(h.verify).toHaveBeenCalledTimes(2);
+    expect(h.resume).toHaveBeenCalledOnce();
+    expect(h.execute).toHaveBeenCalledTimes(2);
+    for (const [job] of [h.execute.mock.calls[1], h.verify.mock.calls[1]]) {
+      expect(job).toMatchObject({ taskId: first.id, inputVersion: 3, request: first.message.text, input: correction.text,
+        goal: "Count only", reworkInstructions: "Check the original selection",
+        observations: [{ inputVersion: 3, revision: 7, value: "build-7" }] });
+    }
+    expect(next.store.listAttemptsByTask(first.id)).toHaveLength(2);
+    await next.emit(fact("again", 8));
+    await next.router.flushPendingNotifications();
+    expect(h.replies).toHaveLength(1);
+  });
+
+  it("cannot repair on an unconfirmed observation receipt", async () => {
+    const h = fixture(undefined, true), first = await h.start();
+    const next = await h.boot();
+    await next.worker.connect();
+    let release!: (result: string) => void;
+    h.resume.mockReturnValueOnce(new Promise<string>(resolve => { release = resolve; }));
+    await next.emit(fact());
+    await waitUntil(() => h.resume.mock.calls.length === 1);
+    const offer = next.store.returns!.links!.wait(first.attemptId)!;
+    expect(offer.released).toBe(1);
+    next.store.updateMessageDelivery(offer.offer!, "rejected", "missing proof", new Date().toISOString());
+    release("Wrong");
+    await waitUntil(() => next.store.getTask(first.id)?.status === "VERIFYING");
+    next.router.schedulePendingTasks();
+    await next.router.flushPendingNotifications();
+    expect(next.store.listAttemptsByTask(first.id)).toHaveLength(1);
+    expect(h.execute).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(0);
   });
 
   it("withdraws a parked task without running the cursor or waiting for the feed", async () => {

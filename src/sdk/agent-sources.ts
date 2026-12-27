@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AgentPorts } from "./agent-access.js";
 import { stateSchema } from "./agent-planning.js";
 import { token } from "./return-keys.js";
-import { agentAdapter, type AgentChannel, type AgentMessage, type SuperAgentHost, type SuperAgentHostOptions } from "./super-agent.js";
+import { agentAdapter, rejectionPolicy, type AgentChannel, type AgentMessage, type SuperAgentHost, type SuperAgentHostOptions } from "./super-agent.js";
 import type { AxonPlugin, InboundEvent, SourceAdapter, WorkPlugin } from "./types.js";
 
 export type AgentRequestRef = Pick<AgentMessage, "id" | "principal" | "conversationRef">;
@@ -30,7 +30,7 @@ export interface AgentSurface extends Pick<SuperAgentHostOptions, "source" | "re
 }
 
 export interface AgentSourceHostOptions extends Pick<SuperAgentHostOptions,
-    "name" | "execution" | "plan" | "verify" | "preflight"> {
+    "name" | "execution" | "plan" | "verify" | "preflight" | "followUpRejected"> {
   readonly sources: readonly AgentSurface[];
   readonly observations?: readonly AgentObservationSource[];
   readonly ownership: "router";
@@ -103,13 +103,15 @@ export function sourceHost(options: AgentSourceHostOptions,
   const labels = new Set<string>();
   const { name, execution, memory, ownership, plan } = options;
   const verify = options.verify.bind(options), preflight = options.preflight?.bind(options);
+  const followUpRejected = options.followUpRejected?.bind(options);
   const channels = options.sources.map((item: AgentSurface) => {
     const { source, conversation, withdrawal, assessor, durableIntake } = item;
     const label = source.eventSource ?? source.kind + ":" + source.instanceId;
     if (labels.has(label) || !durableIntake) throw Error("Duplicate or incomplete private source");
+    if ("followUpRejected" in item && item.followUpRejected !== undefined) throw Error("Use one shared verifier policy");
     labels.add(label);
     const surface = createHash("sha256").update(JSON.stringify(["axon.surface.v1", label])).digest("hex");
-    const host = configure({ source, name, execution, ownership, memory, overview: item.overview, plan: plan?.bind(options), verify, preflight,
+    const host = configure({ source, name, execution, ownership, memory, followUpRejected, overview: item.overview, plan: plan?.bind(options), verify, preflight,
       readPolicy: item.readPolicy.bind(item), authorize: item.authorize.bind(item), deliver: item.deliver.bind(item),
       receipt: item.receipt?.bind(item), conversation, withdrawal, assessor, durableIntake }, surface);
     const channel = host.channels[0] as AgentChannel;
@@ -129,6 +131,7 @@ export function sourceHost(options: AgentSourceHostOptions,
   const work: WorkPlugin = {
     name, requiresVerification: true, matches: () => false, deriveGroupKey: () => undefined,
     createInitialPlan() { throw Error("Private source required"); },
+    ...(followUpRejected && { followUpRejected: rejectionPolicy(followUpRejected) }),
     recheckAttemptAuthorization(ctx, signal) { return domain(ctx.context).recheckAttemptAuthorization!(ctx, signal); },
     verifyResult(ctx, ...args) { return domain(ctx.context).verifyResult(ctx, ...args); },
   };

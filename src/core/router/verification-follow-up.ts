@@ -11,6 +11,7 @@ import { agentPlanSchema } from "../../sdk/agent-planning.js";
 import type { PluginRegistry } from "../plugins/registry.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { AttemptRecord, MessageRecord, NotificationRecord, Store, TaskRecord } from "../store/types.js";
+import { observationOffer, releasedObservation } from "./agent-observation-wait.js";
 import { privateTask } from "./return-intake.js";
 
 const rejection = z.object({
@@ -27,13 +28,14 @@ export type ReworkInput = Pick<AttemptAppendInputMessage, "inputVersion" | "cont
 
 // acceptedInputVersion is a high-water mark. It can advance past a missing
 // acknowledgement, or on "submitted". Replay the actual exchange instead.
-function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: TaskPacket) {
+function processedInputs(store: Store, task: TaskRecord, rows: MessageRecord[], attempt: AttemptRecord, packet: TaskPacket) {
   const { taskId, attemptId, workerId, dispatchedInputVersion } = attempt;
   if (packet.inputVersion >= dispatchedInputVersion || attempt.acceptedInputVersion !== dispatchedInputVersion) return;
   const inputs: AttemptAppendInputMessage[] = [];
   const receipts: string[] = [];
   let assignment: string | undefined, accepted: string | undefined;
   let version = packet.inputVersion;
+  let release: ReturnType<typeof releasedObservation>;
   for (const row of rows) {
     if (row.attemptId !== attemptId) continue;
     if (row.msgType === "attempt.cancel") return;
@@ -52,7 +54,12 @@ function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: 
       accepted = reply.messageId;
     } else if (row.msgType === "attempt.append_input") {
       const update = AttemptAppendInputMessageSchema.parse(raw);
-      version += Number(update.substantive);
+      if (privateTask(task.taskId) && observationOffer(update.messageId)) {
+        if (!accepted || release) return;
+        release = releasedObservation(store, task, attempt, update, version);
+        if (!release) return;
+        version = update.inputVersion;
+      } else version += Number(update.substantive);
       // The Router may queue an amendment while acceptance is still in
       // flight. The Worker must accept the assignment before confirming it.
       if (!assignment || row.direction !== "outbound" || update.taskId !== taskId ||
@@ -69,7 +76,7 @@ function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: 
     }
   }
   if (version !== dispatchedInputVersion || receipts.length !== inputs.length) return;
-  return { inputs, proof: digest([assignment, accepted, packet, inputs, receipts]) };
+  return { inputs, proof: digest([assignment, accepted, packet, inputs, receipts, ...(release ? [release] : [])]) };
 }
 
 // Stored with the existing rework policy. Neither task context nor a notification
@@ -142,7 +149,7 @@ export class VerificationFollowUps {
               !isDeepStrictEqual(packet.deliverableSpec, JSON.parse(task.deliverableSpecJson))) return;
         }
         if (packet.inputVersion !== attempt.dispatchedInputVersion) {
-          const exchange = processedInputs(rows ??= this.store.listMessagesByTask(task.taskId), attempt, packet);
+          const exchange = processedInputs(this.store, task, rows ??= this.store.listMessagesByTask(task.taskId), attempt, packet);
           if (!exchange) return;
           proofs.push(exchange.proof);
           for (const { messageId, inputVersion, content, substantive, inReplyToRequestId } of exchange.inputs) {

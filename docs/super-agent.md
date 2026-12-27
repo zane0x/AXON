@@ -89,7 +89,7 @@ a task ID cannot establish ownership. Expiry, cancellation, transfer,
 conflicting evidence, changed grants and explicit denials (including
 `workBinding: null`) block use. A verified completed report can still be
 delivered or read under current access. It never reopens the task.
-Keep explicit bindings for external ownership and automatic repair. For
+Keep explicit bindings for external ownership and single-source repair. For
 split execution with `followUpRejected`, set `repair: true` on the Worker.
 Without the ownership option, existing binding requirements still apply.
 
@@ -1072,6 +1072,16 @@ uses synthetic snapshots, checks both receipts after restart and exercises
 duplicate, stale, late, dropped and revoked updates. The multi-source host
 requires Router ownership and bounded memory. It does not support carrying
 over a delivered report or resuming an immutable scan.
+
+For [one corrective pass](#allow-one-corrective-pass), set
+`followUpRejected` on the shared host, register its independent verifier
+and set `repair: true` on the matching Worker. A confirmed observation
+handoff can carry multiple edits made while waiting. The Router checks
+the original checkpoint, the processed offer and acknowledgement, the
+current grants for both sources and all indexed inputs. A rejection can
+then authorize one fresh attempt on that exact version. It uses the
+corrected plan and observation without a second wait. A second rejection
+can prompt one private review. Missing evidence leaves the work unverified.
 
 ## Release a slot while waiting for evidence
 

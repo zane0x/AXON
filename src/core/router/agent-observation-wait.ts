@@ -59,13 +59,13 @@ function proof(store: Store, task: TaskRecord, att: AttemptRecord, msg: AttemptS
   if (!point || msg.kind !== "progress" || !msg.checkpointId || msg.agentProgress || msg.evidence ||
       msg.error || msg.decodeFailureReceipt || msg.taskId !== task.taskId || msg.attemptId !== att.attemptId ||
       att.executionHandle !== att.attemptId || msg.executionHandle !== att.attemptId ||
-      att.acceptedInputVersion !== point.inputVersion || att.dispatchedInputVersion !== task.inputVersion) return;
+      att.dispatchedInputVersion !== task.inputVersion) return;
   const pair = packets(store, task, att, point.inputVersion);
   if (!pair) return;
   const saved = pair.saved.context.agent as AgentState;
   const { checkpoint } = point;
   if (checkpoint.revision !== saved.continuationRevision || !checkpoint.suspended ||
-      (saved.planVersion ? checkpoint.plan?.inputVersion !== saved.planVersion : !!checkpoint.plan) ||
+      ((saved.planVersion || saved.repair) ? checkpoint.plan?.inputVersion !== (saved.planVersion ?? 1) : !!checkpoint.plan) ||
       Buffer.byteLength(checkpoint.json) > 8192 ||
       msg.checkpointId !== observationWaitId(att.workerId, pair.saved, checkpoint)) return;
   const raw = JSON.parse(checkpoint.json);
@@ -90,7 +90,9 @@ function live(store: Store, host: ReturnHost, task: TaskRecord, att: AttemptReco
 export function parkObservation(store: Store, host: ReturnHost, task: TaskRecord, att: AttemptRecord,
     msg: AttemptStatusMessage) {
   const links = store.returns?.links;
-  if (!links || links.wait(att.attemptId) || !runningAssignment(store, task, att.attemptId, task.inputVersion)) return false;
+  if (!links || links.wait(att.attemptId) || JSON.parse(task.contextJson).reworkPlan ||
+      att.acceptedInputVersion !== msg.agentObservationWait?.inputVersion ||
+      !runningAssignment(store, task, att.attemptId, task.inputVersion)) return false;
   const checked = proof(store, task, att, msg);
   const binding = checked && live(store, host, task, att, checked.packet);
   if (!checked || !binding) return false;
@@ -102,11 +104,31 @@ export function parkObservation(store: Store, host: ReturnHost, task: TaskRecord
 // A historical receipt can establish quiescence even after revocation.
 // Continuing the work additionally requires the live checks below.
 export function observationReceipt(store: Store, task: TaskRecord, att: AttemptRecord, wait: ObservationWait) {
+  if (wait.released || att.acceptedInputVersion !== wait.version || att.lastCheckpointId !== wait.checkpointId) return;
+  return recordedWait(store, task, att, wait);
+}
+
+// Only the processed offer can cover more than one version. Rebuild the
+// original checkpoint, all admitted edits and the fact delivered with it.
+// This is historical evidence only and cannot resume a second execution.
+export function releasedObservation(store: Store, task: TaskRecord, att: AttemptRecord,
+    update: AttemptAppendInputMessage, previous: number) {
+  const wait = store.returns?.links?.wait(att.attemptId);
+  if (wait?.released !== 1 || wait.offer !== update.messageId || wait.version !== previous ||
+      update.inputVersion !== task.inputVersion || update.inputVersion !== att.acceptedInputVersion ||
+      !update.substantive || update.inReplyToRequestId || update.agentObservationResume) return;
+  const receipt = recordedWait(store, task, att, wait);
+  const fact = receipt?.current.observations?.at(-1);
+  if (receipt?.current.repair && fact && fact.inputVersion > previous &&
+      fact.revision === update.observationRevision && fact.value === update.content) return wait;
+}
+
+function recordedWait(store: Store, task: TaskRecord, att: AttemptRecord, wait: ObservationWait) {
   try {
     const row = store.getMessage(wait.messageId);
     if (!row || row.direction !== "inbound" || row.workerId !== att.workerId || row.taskId !== task.taskId ||
         row.attemptId !== att.attemptId || row.msgType !== "attempt.status" || row.deliveryState !== "processed" ||
-        att.lastCheckpointId !== wait.checkpointId || store.returns?.links?.byTask(task.taskId)?.binding !== wait.binding) return;
+        store.returns?.links?.byTask(task.taskId)?.binding !== wait.binding) return;
     const msg = AttemptStatusMessageSchema.strict().parse(JSON.parse(row.payloadJson));
     if (msg.messageId !== wait.messageId || msg.checkpointId !== wait.checkpointId ||
         msg.agentObservationWait?.inputVersion !== wait.version) return;

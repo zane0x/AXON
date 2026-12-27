@@ -88,7 +88,7 @@ export class ObservationLinks {
     const wait = att && parked(this.store, att);
     if (wait && att && !observationReceipt(this.store, task, att, wait)) return;
     const context = JSON.parse(task.contextJson);
-    if (!this.active(origin.source)?.current(context, taskId, true)) return;
+    if (context.reworkPlan || !this.active(origin.source)?.current(context, taskId, true)) return;
     const state = stateSchema.parse(context.agent);
     if (link.binding !== this.grant(origin, state, link)) return;
     return { origin, state, task, att };

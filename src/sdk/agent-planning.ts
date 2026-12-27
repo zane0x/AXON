@@ -98,10 +98,10 @@ export const stateSchema = z.object({
   // An amendment or new evidence advances the asynchronous planning version.
   planVersion: z.number().int().positive().optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
-}).strict().refine(({ previous, route, memory, observations, version, planVersion, progressRevision, continuationRevision, repair }) =>
+}).strict().refine(({ previous, route, memory, observations, version, planVersion, progressRevision, continuationRevision }) =>
   !!previous === !!route.predecessor &&
   (!(previous || route.surface) || (!!memory && route.ownership === "router" && !!route.execution && route.durable && !route.isBot)) &&
-  (!route.surface || (!previous && !progressRevision && !repair)) &&
+  (!route.surface || (!previous && !progressRevision)) &&
   (!observations || (route.surface && observations.every(row => row.inputVersion <= version &&
     (!planVersion || row.inputVersion <= planVersion || !!continuationRevision)))));
 export type Route = z.infer<typeof routeSchema>;

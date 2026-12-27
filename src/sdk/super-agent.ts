@@ -218,6 +218,14 @@ function host(work: WorkPlugin, channel: ReturnChannel): SuperAgentHost {
   return Object.freeze({ plugin: Object.freeze(plugin), channels: Object.freeze([channel]) });
 }
 
+export function rejectionPolicy(decide: NonNullable<WorkPlugin["followUpRejected"]>): NonNullable<WorkPlugin["followUpRejected"]> {
+  return result => {
+    if (result.verification.reasons.length !== 1) return null;
+    const [reason] = result.verification.reasons;
+    return reason === "independent_check_failed" || reason === "preflight_failed" ? decide(result) : null;
+  };
+}
+
 /** Trusted Router callbacks only. No execution module is required here. */
 export function defineSuperAgentHost(options: SuperAgentHostOptions | AgentSourceHostOptions): SuperAgentHost {
   const execution = z.object({ revision: token, continuation: token.optional() }).strict().parse(options.execution);
@@ -252,8 +260,9 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
 
 function configure(options: Omit<SuperAgentHostOptions, "execution">, continuation?: string, execution?: string, surface?: string): SuperAgentHost {
   const { name, source, assessor, ownership } = options;
-  if (ownership !== undefined && (ownership !== "router" || !options.durableIntake || options.followUpRejected)) {
-    throw new Error("Router ownership requires durable private intake without automatic repair");
+  if (ownership !== undefined && (ownership !== "router" || !options.durableIntake ||
+      (options.followUpRejected && !surface))) {
+    throw new Error("Router ownership requires durable intake and a multi-source host for repair");
   }
   const local = ownership === "router";
   if (options.progress && (!local || !execution)) throw Error("Progress requires split, Router-owned private execution");
@@ -373,11 +382,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   const work: WorkPlugin = {
     name, requiresVerification: true, matches: () => false, deriveGroupKey: () => undefined,
     createInitialPlan() { throw new Error("Private agent source required"); },
-    ...(followUp && { followUpRejected(result) {
-      if (result.verification.reasons.length !== 1) return null;
-      const [reason] = result.verification.reasons;
-      return reason === "independent_check_failed" || reason === "preflight_failed" ? followUp(result) : null;
-    } }),
+    ...(followUp && { followUpRejected: rejectionPolicy(followUp) }),
     recheckAttemptAuthorization(ctx) {
       const state = stateSchema.parse(ctx.context.agent);
       return state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
