@@ -62,7 +62,8 @@ export function currentReply(store: Store, row: Omit<PendingReturn, "state" | "g
   if (original.taskId !== taskId || original.attemptId !== attemptId || original.messageId !== requestMessageId ||
       original.requestId !== requestId || original.kind !== questionKind ||
       original.prompt !== prompt || !isDeepStrictEqual(original.options, options)) return "expired";
-  const recovering = allowSuspendedReceipt && status === "sent" &&
+  const recovering = allowSuspendedReceipt && (status === "sent" ||
+    (status === "pending" && "state" in row && row.state === "unknown")) &&
     task.status === "NEEDS_RECONCILE" && attempt.status === "NEEDS_RECONCILE";
   if ((!recovering && (!["RUNNING", "WAITING_INPUT"].includes(task.status) || !["RUNNING", "WAITING_INPUT"].includes(attempt.status))) ||
       attempt.acceptedInputVersion !== inputVersion || store.listMessagesByTask(taskId).some(m =>

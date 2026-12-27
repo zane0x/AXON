@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { AttemptRequestInputMessageSchema, TaskPacketSchema,
   type AttemptAppendInputMessage, type AttemptQueryMessage } from "../../protocol/index.js";
 import { waitId } from "../../sdk/super-agent-worker.js";
+import type { QuestionReservation } from "../store/return-channels.js";
 import type { AttemptRecord, PendingInputRequest, Store, TaskRecord } from "../store/types.js";
 import type { ReturnHost } from "./return-channels.js";
 import { privateTask, scopedKey, storedReturnEvent } from "./return-intake.js";
@@ -35,8 +36,20 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
   return readWait(store, host, task, att, answer, false);
 }
 
+// Only the answer inbox may validate a question before its send completes.
+// Return no checkpoint, Worker packet, capacity credit or execution authority.
+export function reservedPrompt(store: Store, host: ReturnHost, task: TaskRecord, att: AttemptRecord,
+    reservation: QuestionReservation) {
+  if (reservation.state !== "unknown" || reservation.taskId !== task.taskId ||
+      reservation.attemptId !== att.attemptId || reservation.inputVersion !== task.inputVersion ||
+      reservation.phase !== task.phase) return;
+  const wait = readWait(store, host, task, att, undefined, false, reservation);
+  if (wait?.checkpoint.suspended) return { requestId: wait.requestId, prompt: wait.prompt };
+}
+
 function readWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord,
-    answer: AttemptAppendInputMessage | undefined, capacityOnly: boolean): AttemptQueryMessage["agentWait"] {
+    answer: AttemptAppendInputMessage | undefined, capacityOnly: boolean,
+    reservation?: QuestionReservation): AttemptQueryMessage["agentWait"] {
   try {
     const { taskId } = task;
     const { attemptId, workerId } = att;
@@ -50,7 +63,7 @@ function readWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, 
         store.goalOwners?.getBinding(taskId) || !isDeepStrictEqual(JSON.parse(task.authScopeJson), packet.authScope) ||
         att.acceptedInputVersion !== version || att.dispatchedInputVersion !== task.inputVersion ||
         task.status !== att.status || att.resultJson || att.verificationJson) return;
-    const sent = store.returns?.sentQuestion?.(taskId, attemptId, version, task.phase);
+    const sent = reservation ?? store.returns?.sentQuestion?.(taskId, attemptId, version, task.phase);
     if (!sent) return;
     const pending: PendingInputRequest = JSON.parse(sent.question);
     const { requestId, requestMessageId, prompt } = pending;

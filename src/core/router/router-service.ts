@@ -697,7 +697,8 @@ export class RouterService {
         }, this.serverInstanceId, {
           intervalMs: this.progressStallTimeoutMs, heartbeatMaxAgeMs: this.heartbeatTimeoutMs,
           noWorker: task => !this.store.listWorkers().some(w => w.online && this.workerMatchesTaskRequirements(w, task)),
-        }, (id, owner, instance) => this.recheckProgress(id, owner, instance));
+        }, (id, owner, instance) => this.recheckProgress(id, owner, instance),
+        (taskId, attemptId, version) => this.releaseWaitQuery(taskId, attemptId, version));
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
@@ -1237,6 +1238,12 @@ export class RouterService {
               taskId: freshTask.taskId,
               conflict: false,
             };
+          }
+
+          if (agent && origin && latestEvt && proposal.action === "update_input" &&
+              this.returnHost!.deferCorrection(origin, freshTask, latestEvt)) {
+            return { alreadyFinalized: true as const, routingStatus: "PENDING" as const,
+              taskId: null, conflict: false };
           }
 
           this.store.updateEventRouting(
@@ -3771,8 +3778,11 @@ export class RouterService {
             continue;
           }
         }
-        if (row.msgType === "attempt.query" && row.attemptId &&
-            this.store.returns?.inbox?.scans?.get(row.attemptId)?.markerId) continue;
+        if (row.msgType === "attempt.query" && row.attemptId) {
+          if (this.store.returns?.inbox?.scans?.get(row.attemptId)?.markerId) continue;
+          const task = row.taskId && this.store.getTask(row.taskId);
+          if (task && task.activeAttemptId === row.attemptId && this.returnHost?.awaitingQuestionReceipt(task)) continue;
+        }
         if (row.msgType === "attempt.append_input" && row.taskId) {
           // Suspended answers and observations have a single guarded WebSocket handoff.
           if (observationOffer(row.messageId)) continue;
@@ -10601,7 +10611,7 @@ export class RouterService {
           // Check the complete receipt and live mandate on actual reconnect.
           const task = privateTask(att.taskId) && this.store.getTask(att.taskId);
           if (task && task.pendingInputRequestJson && durableAgent(this.store, task, att) &&
-              !this.isConnectionActive(att.workerId)) continue;
+              (!this.isConnectionActive(att.workerId) || this.returnHost?.awaitingQuestionReceipt(task))) continue;
           this.markAttemptUnknownTx(
             att,
             `reconcile timed out after ${this.reconcileTimeoutMs}ms without confirmation`,
@@ -10740,6 +10750,9 @@ export class RouterService {
           if (agentProgress) return [{ ...query, agentProgress }];
         }
         const wait = confirmedWait(this.store, this.returnHost, task, att, pendingAnswer(this.store, att));
+        // An unadorned query could turn a valid suspended wait into UNKNOWN.
+        // Leave the same durable query pending until delivery is confirmed.
+        if (!wait && this.returnHost?.awaitingQuestionReceipt(task)) return [];
         return wait ? [{ ...query, agentWait: wait }] : [query];
       }
       if (observationOffer(msg.messageId)) {
@@ -10830,6 +10843,21 @@ export class RouterService {
       for(const msg of claimed)this.grantEgress.add(msg.messageId);
       try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
     });
+  }
+
+  private releaseWaitQuery(taskId: string, attemptId: string, version: number) {
+    const task = this.store.getTask(taskId), att = this.store.getAttempt(attemptId);
+    if (task?.status !== "NEEDS_RECONCILE" || task.inputVersion !== version || task.activeAttemptId !== attemptId ||
+        !att || !this.isConnectionActive(att.workerId) ||
+        !confirmedWait(this.store, this.returnHost, task, att)?.checkpoint.suspended) return;
+    const row = this.store.listPendingOutboundMessages(att.workerId).find(m => m.taskId === taskId &&
+      m.attemptId === attemptId && m.msgType === "attempt.query" && m.deliveryState === "pending");
+    if (!row) return;
+    const query = safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null);
+    if (query?.type !== "attempt.query" || query.messageId !== row.messageId || query.taskId !== taskId ||
+        query.attemptId !== attemptId || query.executionHandle !== att.executionHandle) return;
+    this.store.updateAttempt(attemptId, { updatedAt: this.nowIso() });
+    this.trySendOutbound(att.workerId, query);
   }
 
   private trySendOutbound(

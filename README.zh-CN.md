@@ -140,6 +140,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-answers.mjs`，体验[在重启期间回答问题](docs/super-agent.md#answer-during-a-restart)。
 读者在 Worker 重连前引用已送达的问题，回答一次。即使 Router 再次重启，Worker 仍能收到原话，无需重复提问。
 
+运行 `node examples/run-quoted.mjs`，在问题的送达回执返回前引用它作答。
+示例分别演示即时确认、重启后确认、始终无法确认时如何处理这条回答。
+
 运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。
 示例用两组合成笔记和本地推理函数展示如何追查不同的引用、重启后续接问题，以及由私有宿主拒绝证据不完整的结果。
 

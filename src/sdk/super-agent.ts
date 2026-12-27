@@ -148,7 +148,7 @@ export interface SuperAgentCommands extends ReturnCommandOptions {
 export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
 export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
     "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
-  /** Keep exact, quoted answers to suspended private questions through a handoff.
+  /** Keep exact quotes across question delivery and Worker handoff.
    * Pure synchronous domain check. Reject ambiguous replies. */
   readonly recoverAnswers?: { accepts(text: string, prompt: string): boolean };
   /** Optional explicit revisions of this private reader's verified deliveries. */

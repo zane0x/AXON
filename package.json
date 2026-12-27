@@ -79,6 +79,7 @@
     "examples/answers-host.mjs",
     "examples/answers-worker.mjs",
     "examples/run-answers.mjs",
+    "examples/run-quoted.mjs",
     "examples/run-progress.mjs",
     "examples/slots-host.mjs",
     "examples/slots-worker.mjs",

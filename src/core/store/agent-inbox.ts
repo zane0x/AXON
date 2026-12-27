@@ -6,15 +6,17 @@ import { SqliteAgentReferences } from "./agent-references.js";
 import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentSourceInstance } from "../../sdk/super-agent-intake.js";
 
-export interface AnswerBinding {
+export type AnswerBinding = {
   root: string;
   taskId: string;
   attemptId: string;
   workerId: string;
   inputVersion: number;
   requestId: string;
-  sentAt: string;
-}
+} & ({ sentAt: string; reservation?: never } | {
+  reservation: { generation: number; startedAt: string };
+  sentAt?: never;
+});
 
 interface InboxInput {
   source: string;
@@ -38,6 +40,7 @@ interface InboxInput {
 interface InboxProgress {
   state: "received" | "assessing" | "decided" | "submitting" | "routed" | "closed";
   probes?: number;
+  supersededBy?: { eventId: string; fingerprint: string };
   turn?: AgentTurn;
   proposal?: SuperAgentAssessmentProposal;
   taskId?: string;
@@ -88,9 +91,12 @@ export class SqliteAgentInbox implements AgentInboxStore {
       );
       CREATE INDEX IF NOT EXISTS agent_inbox_pending ON agent_inbox(source)
         WHERE state NOT IN ('routed', 'closed');
-      CREATE UNIQUE INDEX IF NOT EXISTS agent_inbox_answer ON agent_inbox(
+      -- Retain the immutable source ID after a definite non-send, but
+      -- allow a fresh answer to a later delivery of that same question.
+      CREATE UNIQUE INDEX IF NOT EXISTS agent_inbox_active_answer ON agent_inbox(
         json_extract(input_json,'$.answer.attemptId'), json_extract(input_json,'$.answer.inputVersion'))
-        WHERE json_type(input_json,'$.answer') = 'object';
+        WHERE state = 'received' AND json_type(input_json,'$.answer') = 'object';
+      DROP INDEX IF EXISTS agent_inbox_answer;
     `);
   }
 
@@ -118,7 +124,7 @@ export class SqliteAgentInbox implements AgentInboxStore {
 
   answer(attemptId: string, version: number) {
     const row = this.db.prepare(`SELECT source, local_id AS id FROM agent_inbox
-      WHERE json_type(input_json,'$.answer') = 'object'
+      WHERE state = 'received' AND json_type(input_json,'$.answer') = 'object'
         AND json_extract(input_json,'$.answer.attemptId') = ?
         AND json_extract(input_json,'$.answer.inputVersion') = ?`).get(attemptId, version) as
       { source: string; id: string } | undefined;

@@ -28,7 +28,7 @@ import { commandAdapter, type CommandAdapter, type CommandChannel } from "../../
 import { deriveReturnEventId, plain, prepareReturnEvent, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
 import type { PendingReturn, ReturnOrigin, ReturnStore } from "../store/return-channels.js";
 import type { AttemptAppendInputMessage } from "../../protocol/index.js";
-import type { NotificationStatus, Store, TaskRecord } from "../store/types.js";
+import type { EventRecord, NotificationStatus, Store, TaskRecord } from "../store/types.js";
 import { privateTask, sameOrigin, storedReturnEvent } from "./return-intake.js";
 import { agentProgress, describeProgress } from "./agent-progress.js";
 import { currentReply } from "./return-reply.js";
@@ -77,7 +77,8 @@ export class ReturnHost {
       private readonly now: () => string, private readonly followUps: VerificationFollowUps,
       private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string,
       private readonly health: DayHealth,
-      private readonly recheckProgress: (taskId: string, ownerId: string, instanceId: string) => boolean) {
+      private readonly recheckProgress: (taskId: string, ownerId: string, instanceId: string) => boolean,
+      private readonly releaseWaitQuery: (taskId: string, attemptId: string, version: number) => void) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
     this.observations = new ObservationLinks(store, now, source => {
@@ -365,12 +366,36 @@ export class ReturnHost {
       id => this.permitsAgent(id) && c.agent!.current(JSON.parse(this.store.getTask(id)!.contextJson), id, true));
   }
 
-  // Called only after the exact Worker waiting response has committed.
+  deferCorrection(origin: ReturnOrigin, task: TaskRecord, event: EventRecord) {
+    return this.channels.get(origin.source)?.answers?.deferCorrection(task, event);
+  }
+
+  awaitingQuestionReceipt(task: TaskRecord, deliveryId?: string) {
+    const { activeAttemptId: attemptId, inputVersion, taskId } = task;
+    if (!attemptId || !task.pendingInputRequestJson) return false;
+    const held = this.outbox.inbox?.answer?.(attemptId, inputVersion);
+    const id = held?.message.inReplyTo;
+    if (!held?.answer?.reservation || !id || (deliveryId && deliveryId !== id) ||
+        !this.channels.get(held.source)?.answers || held.answer.taskId !== taskId) return false;
+    const delivery = this.outbox.questionReservation?.(id);
+    return delivery?.state === "unknown" && delivery.generation === held.answer.reservation.generation &&
+      delivery.taskId === taskId && delivery.attemptId === attemptId && delivery.inputVersion === inputVersion &&
+      delivery.phase === task.phase && delivery.question === task.pendingInputRequestJson;
+  }
+
+  // Both the question delivery and the Worker wait must be confirmed.
+  // Whichever commits last revisits the same immutable inbox entry.
   reconcileAnswer(attemptId: string, version: number) {
     try {
       const row = this.outbox.inbox?.answer?.(attemptId, version);
       const c = row && this.channels.get(row.source);
-      if (row && c?.answers && this.active(c)) void this.track(c.answers.resume(row));
+      if (row && c?.answers && this.active(c)) void this.track(c.answers.resume(row, async record => {
+        const event = storedReturnEvent(record), origin = this.outbox.origin(record.eventId);
+        if (origin && row.answer && sameOrigin(origin, this.outbox.destination(row.answer.taskId)) &&
+            origin.agentPlugin === c.agent?.work.name && this.inspect(c, event, origin, true) === "pending") {
+          await this.ingest(event, origin);
+        }
+      }));
     } catch { /* A missing inbox cannot undo an already committed Worker response. */ }
   }
 
@@ -646,7 +671,11 @@ export class ReturnHost {
     const target = returnTarget(row);
     const { source, taskId, kind } = target;
     const check = () => {
-      const reply = currentReply(this.store, row, target, this.followUps);
+      // A restart may leave both the transport and the Worker uncertain.
+      // Allow only a read-only probe of this already reserved question.
+      const task = row.kind === "needs_input" && row.state === "unknown" && this.store.getTask(taskId);
+      const probeHeld = !!task && this.awaitingQuestionReceipt(task, row.deliveryId);
+      const reply = currentReply(this.store, row, target, this.followUps, "pending", probeHeld);
       if (reply === "expired") this.outbox.resolve(row, reply, this.now());
       return typeof reply === "object" ? reply : undefined;
     };
@@ -678,14 +707,24 @@ export class ReturnHost {
     if (row.state === "ready" && !this.outbox.reserve(row)) return;
     const probe = row.state === "unknown" && agent?.boundedReceipts;
     if (probe && !this.outbox.digests?.reserveProbe(row, this.now())) return;
-    const outcome = row.state === "ready" ? await channel.deliver(Object.freeze(returnBody))
-      : probe ? await readReceipt(() => channel.receipt!(target)) : await channel.receipt!(target);
+    const finish = row.state === "ready" && kind === "needs_input" ? channel.answers?.beginDelivery(row) : undefined;
+    let outcome;
+    try {
+      outcome = row.state === "ready" ? await channel.deliver(Object.freeze(returnBody))
+        : probe ? await readReceipt(() => channel.receipt!(target)) : await channel.receipt!(target);
+    } finally { finish?.(); }
     // Only these two literal adapter responses can resolve an uncertain call.
     if (outcome === "sent" || outcome === "not_sent") {
       const generation = row.state === "ready" || probe ? row.generation + 1 : row.generation;
       const stale = kind === "review_required" && outcome === "not_sent" &&
         currentReply(this.store, row, target, this.followUps) === "expired";
-      this.outbox.resolve({ ...row, generation, state: "unknown" }, stale ? "expired" : outcome, this.now());
+      const resolved = this.outbox.resolve({ ...row, generation, state: "unknown" }, stale ? "expired" : outcome, this.now());
+      if (resolved && outcome === "sent" && kind === "needs_input" && channel.answers) {
+        if (this.outbox.inbox?.answer?.(row.attemptId, row.inputVersion)?.answer?.reservation) {
+          this.releaseWaitQuery(taskId, row.attemptId, row.inputVersion);
+        }
+        this.reconcileAnswer(row.attemptId, row.inputVersion);
+      }
     }
   }
 

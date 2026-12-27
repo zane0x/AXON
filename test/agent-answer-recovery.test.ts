@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import { defineSuperAgentHost, defineSuperAgentWorker, type AgentInbox, type AgentMessage, type AgentReceipt,
-  type AgentReceive, type ReturnReply } from "../src/sdk/index.js";
+  type AgentReceive, type ReturnReceipt, type ReturnReply } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const prompt = "Saturday or Sunday?", words = "  Sunday, please!  ";
@@ -12,15 +12,18 @@ const start = Date.now();
 const request = (id: string): AgentMessage => ({ kind: "request", id, text: "Check hours", principal,
   occurredAt: new Date(start).toISOString(), conversationRef: "desk" });
 
-function fixture({ optIn = true, sent = true, withdrawal = false, simple = false, liveAsk = false } = {}) {
+function fixture({ optIn = true, sent = true, withdrawal = false, simple = false, liveAsk = false, barrier = false } = {}) {
   const tmp = createTempDbPath();
   const replies: ReturnReply[] = [];
   const policy = { optIn, member: true, grant: true, compatible: true, confirm: false, now: start };
   const propose = vi.fn(() => ({ kind: "delegate" as const, scope: "library", summary: "Hours" }));
   const planner = vi.fn(() => ({ goal: "Hours", steps: ["Read the selected day"] }));
   const execute = vi.fn(), resume = vi.fn(), verify = vi.fn();
+  let settle!: (outcome: ReturnReceipt) => void;
+  const sending = new Promise<ReturnReceipt>(resolve => { settle = resolve; });
+  const probe = vi.fn<() => ReturnReceipt>(() => "unknown");
   let close: (() => Promise<void>) | undefined;
-  onTestFinished(async () => { await close?.(); tmp.cleanup(); });
+  onTestFinished(async () => { settle("unknown"); await close?.(); tmp.cleanup(); });
 
   async function boot(duringStartup?: AgentMessage) {
     await close?.();
@@ -40,7 +43,12 @@ function fixture({ optIn = true, sent = true, withdrawal = false, simple = false
       ...(policy.optIn && { recoverAnswers: { accepts: (text: string, question: string) =>
         question === prompt && [words, "Saturday"].includes(text) } }),
       ...(withdrawal && { withdrawal: { classifyReply: () => policy.confirm ? "confirm" as const : "answer" as const } }),
-      authorize: () => true, deliver(reply) { replies.push(reply); return sent ? "sent" : "unknown"; },
+      authorize: () => true, deliver(reply) {
+        replies.push(reply);
+        if (barrier && replies.length === 1 && reply.kind === "needs_input") return sending;
+        return sent ? "sent" : "unknown";
+      },
+      ...(barrier && { receipt: probe }),
       verify(job, result) { verify(job.input); return job.inputVersion === 2 && result === "Open " + job.input; },
     });
     const store = new SqliteStore(tmp.dbPath), plugins = new PluginRegistry();
@@ -83,8 +91,203 @@ function fixture({ optIn = true, sent = true, withdrawal = false, simple = false
     await first.connect();
     return first.ask("hours");
   }
-  return { boot, suspend, replies, policy, propose, planner, execute, resume, verify };
+  return { boot, suspend, replies, policy, propose, planner, execute, resume, verify, settle, probe };
 }
+
+async function duringSend(options: Parameters<typeof fixture>[0] = {}) {
+  const h = fixture({ withdrawal: true, barrier: true, ...options });
+  const s = await h.boot();
+  await s.connect();
+  const root = request("hours");
+  const { taskId } = await s.receive(root);
+  await waitUntil(() => h.replies.length === 1);
+  const [question] = h.replies;
+  expect(s.store.returns!.pending()).toMatchObject([{ deliveryId: question.deliveryId, state: "unknown", generation: 1 }]);
+  h.policy.now += 100;
+  const quote = { ...root, id: "early", text: words, inReplyTo: question.deliveryId, occurredAt: new Date(h.policy.now).toISOString() };
+  return { h, s, root, quote, question, id: taskId! };
+}
+
+describe("answers while the private question is being delivered", () => {
+  it("holds a single quote before the transport resolves and applies it only after sent", async () => {
+    const { h, s, quote, question, id } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    expect(await s.inbox.lookup(quote)).toEqual(pending);
+    const held = s.store.returns!.inbox!.answer!(question.attemptId, 1);
+    expect(held).toMatchObject({ message: quote, state: "received" });
+    const page = await s.inbox.overview!({ principal, conversationRef: "desk" });
+    expect(page).toMatchObject({ items: [{ group: "blocked", reason: "input_queued" }] });
+    expect(JSON.stringify(page)).not.toContain("Sunday");
+    expect(s.store.getTask(id)).toMatchObject({ inputVersion: 1, status: "WAITING_INPUT" });
+    expect(s.store.listMessagesByTask(id).some(m => m.msgType === "attempt.append_input")).toBe(false);
+    expect(s.store.listEventsByTask(id)).toHaveLength(1);
+    expect(h.resume).not.toHaveBeenCalled();
+    h.policy.now += 500;
+    h.settle("sent");
+    expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(await s.inbox.lookup(quote)).toMatchObject({ ...stored, taskId: id });
+    expect(h.replies.map(r => r.kind)).toEqual(["needs_input", "result_ready"]);
+    expect(h.resume.mock.calls).toEqual([["Check hours", words, 2]]);
+    expect(h.verify.mock.calls).toEqual([[words]]);
+    for (const callback of [h.propose, h.planner, h.execute]) expect(callback).toHaveBeenCalledOnce();
+    expect(h.probe).not.toHaveBeenCalled();
+  });
+  it("requires a typed current quote, preserves the first answer and conceals conflicts", async () => {
+    const { h, s, quote, question, id } = await duringSend({ simple: true });
+    for (const invalid of [{ principal: { actorId: "other", verified: true } }, { principal: { ...principal, verified: false } },
+      { principal: { ...principal, isBot: true } }, { conversationRef: "other" }, { inReplyTo: "invented" },
+      { text: "yes" }, { occurredAt: new Date(start - 1).toISOString() }, { replyTo: "hours" }]) {
+      expect((await s.receive({ ...quote, ...invalid })).stage).not.toBe("received");
+    }
+    expect(s.store.returns!.inbox!.answer!(question.attemptId, 1)).toBeUndefined();
+    const rival = { ...quote, id: "second", text: "Saturday" };
+    const [first, second] = await Promise.all([s.receive(quote), s.receive(rival)]);
+    expect(first).toEqual(pending);
+    expect(second.stage).not.toBe("received");
+    expect(await s.receive(quote)).toEqual(pending);
+    expect(await s.inbox.lookup(rival)).toEqual({ disposition: "unavailable", reason: "no_receipt" });
+    for (const changed of [{ ...quote, text: rival.text }, { ...quote, conversationRef: "other" }]) {
+      expect((await s.inbox.lookup(changed)).disposition).toBe("withheld");
+    }
+    h.settle("sent");
+    await s.delivered(id, "result_ready");
+    expect(await s.receive(quote)).toMatchObject({ ...stored, taskId: id });
+    expect(h.resume.mock.calls).toEqual([["Check hours", words, 2]]);
+    expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+  });
+
+  it.each(["scope", "membership", "expiry", "classifier", "withdraw", "correction"])(
+    "does not consume the held answer after a change to %s", async change => {
+      const { s, h, quote, id } = await duringSend();
+      expect(await s.receive(quote)).toEqual(pending);
+      if (change === "scope") h.policy.grant = false;
+      if (change === "membership") h.policy.member = false;
+      if (change === "expiry") h.policy.now += 600_000;
+      if (change === "classifier" || change === "correction") h.policy.confirm = true;
+      if (change === "withdraw") {
+        expect(await s.receive({ kind: "withdraw", replyTo: "hours", id: "stop", principal, conversationRef: "desk",
+          occurredAt: quote.occurredAt })).toMatchObject({ disposition: "accepted" });
+      }
+      h.settle("sent");
+      await waitUntil(() => !s.store.returns!.pending().length);
+      if (change === "correction") {
+        const correction = { ...request("update"), kind: "correction" as const, replyTo: "hours", text: "Saturday" };
+        expect((await s.receive(correction)).disposition).toBe("accepted_follow_up");
+        await s.delivered(id, "result_ready");
+        expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+        expect((await s.inbox.lookup(quote)).disposition).toBe("withheld");
+      } else {
+        expect(s.store.getTask(id)?.inputVersion).toBe(1);
+        expect(s.store.listMessagesByTask(id).some(m => m.msgType === "attempt.append_input")).toBe(false);
+        expect(h.resume).not.toHaveBeenCalled();
+        expect(h.verify).not.toHaveBeenCalled();
+        if (change !== "classifier") expect((await s.inbox.lookup(quote)).stage).not.toBe("received");
+      }
+    });
+
+  it.each([false, true])("honors a superseding correction to the root before confirmation (restart=%s)", async restart => {
+    const { s, h, quote, id, question } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.policy.now += 100;
+    const correction = { ...request("update"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    expect((await s.receive(correction)).taskId).toBeUndefined();
+    expect(s.store.getTask(id)?.inputVersion).toBe(1);
+    expect(h.resume).not.toHaveBeenCalled();
+    h.settle(restart ? "unknown" : "sent");
+    h.probe.mockReturnValue("sent");
+    const current = restart ? await h.boot() : s;
+    if (restart) await current.connect();
+    expect(await current.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+    expect((await current.inbox.lookup(quote)).disposition).toBe("withheld");
+    expect(current.store.listPendingEvents()).toHaveLength(0);
+  });
+
+  it("keeps the latest correction when an older one arrives out of order", async () => {
+    const { s, h, quote, id } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.policy.now += 100;
+    const latest = { ...request("latest"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    const earlier = { ...latest, id: "delayed", text: "Monday", occurredAt: new Date(h.policy.now - 50).toISOString() };
+    await s.receive(latest);
+    await s.receive(earlier);
+    expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+    h.settle("sent");
+    await s.delivered(id, "result_ready");
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+    expect(s.store.listPendingEvents()).toHaveLength(0);
+  });
+
+  it("waits to query a reconnected Worker until the matching send is confirmed", async () => {
+    const { h, s, quote, id, question } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.settle("unknown");
+    const gap = await h.boot();
+    await gap.connect();
+    const queries = () => gap.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.query");
+    await waitUntil(() => queries().length > 0);
+    expect(queries().map(m => m.deliveryState)).toEqual(["pending"]);
+    expect(h.resume).not.toHaveBeenCalled();
+    h.policy.now += 5000;
+    h.probe.mockReturnValue("sent");
+    await gap.router.flushPendingNotifications();
+    expect(await gap.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(queries()).toHaveLength(1);
+    expect(h.resume.mock.calls).toEqual([["Check hours", words, 2]]);
+    expect(h.verify).toHaveBeenCalledOnce();
+  });
+
+  it("retires the quote on not_sent even if the same delivery ID is later confirmed", async () => {
+    const { h, s, quote, question, id } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.settle("not_sent");
+    await waitUntil(() => !s.store.returns!.inbox!.answer!(question.attemptId, 1));
+    h.policy.now += 100;
+    await s.router.flushPendingNotifications();
+    await s.delivered(id, "needs_input");
+    expect(h.replies.map(r => r.deliveryId)).toEqual([question.deliveryId, question.deliveryId]);
+    expect((await s.receive(quote)).disposition).toBe("withheld");
+    expect(h.resume).not.toHaveBeenCalled();
+    const fresh = { ...quote, id: "after-retry", text: "Saturday", occurredAt: new Date(h.policy.now).toISOString() };
+    expect(await s.receive(fresh)).toMatchObject({ disposition: "accepted_follow_up", taskId: id });
+    await s.delivered(id, "result_ready");
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+  });
+
+  it("keeps an uncertain delivery inert until its exact probe confirms it across restart", async () => {
+    const { h, s, quote, id, question } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.settle("unknown");
+    const gap = await h.boot();
+    expect(h.probe).toHaveBeenCalledOnce();
+    expect(await gap.inbox.lookup(quote)).toEqual(pending);
+    expect(gap.store.getTask(id)).toMatchObject({ status: "NEEDS_RECONCILE", inputVersion: 1 });
+    expect(h.resume).not.toHaveBeenCalled();
+    h.policy.now += 5000;
+    h.probe.mockReturnValue("sent");
+    const after = await h.boot();
+    expect(h.probe).toHaveBeenCalledTimes(2);
+    expect(after.store.returns!.sentQuestionTask!(question.deliveryId)).toBe(id);
+    expect(await after.inbox.lookup(quote)).toEqual(pending);
+    expect(h.resume).not.toHaveBeenCalled();
+    await after.connect();
+    expect(await after.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(h.resume.mock.calls).toEqual([["Check hours", words, 2]]);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies.map(r => r.kind)).toEqual(["needs_input", "result_ready"]);
+  });
+
+  it.each([{ optIn: false }, { liveAsk: true }])("keeps the existing boundaries for %j", async options => {
+    const { h, s, quote, question } = await duringSend(options);
+    expect((await s.receive(quote)).stage).not.toBe("received");
+    h.settle("sent");
+    await waitUntil(() => !s.store.returns!.pending().length);
+    expect(s.store.returns!.inbox!.answer!(question.attemptId, 1)).toBeUndefined();
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+});
 
 describe("private suspended answers across a handoff", () => {
   it.each([true, false])("persists custody through another restart (during source startup=%s)", async startup => {

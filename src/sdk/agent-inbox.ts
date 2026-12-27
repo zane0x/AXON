@@ -127,7 +127,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!policy || message.kind !== "request" || message.principal.actorId !== principalId) return denied();
       const { id } = message;
       let row = store.read(source, id);
-      if (row?.answer) return denied(); // Only the matching Worker reconciliation can revisit this quote.
+      if (row?.answer) return denied(); // Revisit only on question delivery or Worker confirmation.
       if (ref) {
         const { deliveryId, digestId } = ref;
         if (!config.successor || !token.safeParse(deliveryId).success || message.inReplyTo ||

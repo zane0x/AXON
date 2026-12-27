@@ -1504,23 +1504,40 @@ times. The authenticated transport supplies the original reader and room,
 one stable message ID, the actual timestamp and the quoted question's
 `deliveryId` as `inReplyTo`. Call `receive` once with a normal `kind: "request"`.
 Keep the exact event for optional `inbox.lookup(event)`. The Router stores
-the original words with the assignment, attempt, version and confirmed
-question in its existing private inbox. Protect the SQLite file accordingly.
+the original words with the assignment, attempt, version and exact
+question reservation in its existing private inbox. Protect the SQLite file accordingly.
 
 | Evidence | What the source can tell the reader |
 | --- | --- |
-| `stage: "received"`, `reason: "answer_received"`, `disposition: "unavailable"` | “I have your answer. Waiting for the Worker to confirm the question.” Leave the original version unchanged. |
+| `stage: "received"`, `reason: "answer_received"`, `disposition: "unavailable"` | “I have your answer. Waiting for confirmation.” Leave the original version unchanged. |
 | `stage: "routed"` | The Router adopted the answer. A live answer can return `accepted_follow_up`. Exact replay or lookup returns `duplicate` and the original task ID, including after completion while authorized. |
 | Version 2 `accepted`, then `verified` and `delivered` in the private timeline | The Worker confirmed the new version, the verifier approved the report and the transport confirmed delivery. Each step has its own evidence. |
 
-Only a sent, still outstanding `suspend()` clarification qualifies. One
-answer wins custody. A changed replay or a fresh ID quoting a closed question
+Run `node node_modules/axon/examples/run-quoted.mjs` to try answering before
+the send receipt arrives. The [driver](../examples/run-quoted.mjs) pauses
+the real private delivery callback while the reader quotes the question.
+It checks immediate confirmation, confirmation after replacing both processes,
+and an unresolved receipt. No case requires a second answer.
+
+Only the current `suspend()` clarification qualifies. During its actual
+`deliver` call, a quote dated at or after the start of that reservation can
+be held. A prior unknown send does not open intake. The private overview
+shows `input_queued` without the words. No version changes or continuation
+runs until the exact delivery is confirmed. If the transport returns
+`not_sent`, the held answer cannot carry over to a retry, even if the
+delivery ID stays the same. After restart, the existing bounded, read-only
+`receipt` checks can confirm an uncertain delivery. Without proof it stays
+unresolved. Never infer delivery from the answer.
+
+One answer wins custody. A changed replay or a fresh ID quoting a closed question
 cannot reuse it. Keep ambiguous replies such as “yes” out of the allowlist.
 If withdrawal is enabled its classifier must also allow the answer. Only
 an authenticated withdrawal action can stop work. A withdrawal or a newer
 admitted correction takes precedence.
 
-Recovery runs on confirmation of the original wait by the assigned Worker.
+Recovery requires both a sent receipt and the original Worker wait.
+A reconnect before confirmation leaves the recovery query pending until
+the receipt arrives. A confirmed delivery can also wait for a reconnect.
 The Router rechecks the checkpoint, sent receipt, membership, scope, policy,
 input version and expiry before using the normal follow-up and capacity
 path. Waiting, chat, source replay and lookup trigger no recovery or model

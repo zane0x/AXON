@@ -19,6 +19,18 @@ export interface PendingReturn extends ReturnTarget {
   state: "ready" | "unknown";
 }
 
+export interface QuestionReservation {
+  taskId: string;
+  attemptId: string;
+  inputVersion: number;
+  phase: string;
+  eventId: string;
+  key: string;
+  question: string;
+  generation: number;
+  state: "unknown" | "sent";
+}
+
 export interface ReturnStore {
   readonly links?: SqliteObservationLinks;
   readonly inbox?: AgentInboxStore;
@@ -30,6 +42,7 @@ export interface ReturnStore {
   rootEventId(taskId: string): string | undefined;
   sentReportTask?(deliveryId: string): string | undefined;
   sentQuestionTask?(deliveryId: string): string | undefined;
+  questionReservation?(deliveryId: string): QuestionReservation | undefined;
   pending(): PendingReturn[];
   indexInput?(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string): void;
   inputAt?(taskId: string, version: number): { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
@@ -38,7 +51,7 @@ export interface ReturnStore {
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
   reserve(row: PendingReturn): boolean;
-  resolve(row: PendingReturn, outcome: ReturnReceipt | "expired", now: string): void;
+  resolve(row: PendingReturn, outcome: ReturnReceipt | "expired", now: string): boolean | void;
 }
 
 const identity = "source, principal_id AS principalId, revision, conversation_ref AS conversationRef";
@@ -179,6 +192,20 @@ export class SqliteReturns implements ReturnStore {
         origin.conversationRef, origin.agentPlugin) as string[];
   }
 
+  // A bounded receipt probe increments both counters. Final confirmation
+  // adds one more generation. A new delivery after not_sent always has a
+  // different reservation, even though the notification ID is unchanged.
+  questionReservation(deliveryId: string) {
+    return this.db.prepare(`SELECT n.task_id AS taskId, n.attempt_id AS attemptId, r.input_version AS inputVersion,
+        r.phase, r.origin_event_id AS eventId, n.idempotency_key AS key, r.question, r.state,
+        r.generation - r.digest_checks - (r.state = 'sent') AS generation
+      FROM notifications n JOIN return_receipts r USING(notification_id)
+      JOIN return_origins o ON o.event_id = r.origin_event_id AND o.task_id = n.task_id
+      WHERE n.notification_id = ? AND n.kind = 'needs_input' AND r.question IS NOT NULL
+        AND ((n.status = 'return_pending' AND r.state = 'unknown') OR (n.status = 'sent' AND r.state = 'sent'))`)
+      .get(deliveryId) as QuestionReservation | undefined;
+  }
+
   sentQuestionTask(deliveryId: string) {
     return this.db.prepare(`SELECT n.task_id FROM notifications n JOIN return_receipts r USING(notification_id)
       WHERE n.notification_id = ? AND n.kind = 'needs_input' AND n.status = 'sent'
@@ -212,20 +239,27 @@ export class SqliteReturns implements ReturnStore {
       .run(row.deliveryId, row.generation, row.deliveryId).changes === 1;
   }
 
-  resolve(row: PendingReturn, outcome: ReturnReceipt | "expired", now: string): void {
+  resolve(row: PendingReturn, outcome: ReturnReceipt | "expired", now: string) {
     if (outcome === "unknown") return;
     // Expiring a stale question cannot determine an earlier call's outcome.
     const state = outcome === "not_sent" ? "ready" :
       outcome === "expired" && row.state === "unknown" ? "unknown" : outcome;
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       const changed = this.db.prepare(`UPDATE return_receipts SET state = ?, generation = generation + 1
         WHERE notification_id = ? AND generation = ? AND state = ?`)
         .run(state, row.deliveryId, row.generation, row.state);
-      if (changed.changes && outcome !== "not_sent") {
-        this.db.prepare(`UPDATE notifications SET status = ?, updated_at = ?
-          WHERE notification_id = ? AND status = 'return_pending'`)
-          .run(outcome === "sent" ? "sent" : "suppressed", now, row.deliveryId);
+      if (changed.changes && outcome === "not_sent" && row.kind === "needs_input") {
+        const held = this.inbox.answer?.(row.attemptId, row.inputVersion);
+        if (held?.answer?.reservation && held.message.inReplyTo === row.deliveryId) {
+          this.inbox.advance(held, { state: "closed" });
+        }
       }
+      if (changed.changes && outcome !== "not_sent") {
+        return this.db.prepare(`UPDATE notifications SET status = ?, updated_at = ?
+          WHERE notification_id = ? AND status = 'return_pending'`)
+          .run(outcome === "sent" ? "sent" : "suppressed", now, row.deliveryId).changes === 1;
+      }
+      return false;
     })();
   }
 }
