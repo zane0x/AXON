@@ -374,6 +374,139 @@ if (mode === "phase1") {
     assert.equal(detailBefore.attempts[0].acceptedInputVersion, 1);
     assert.equal(seen.get(a.taskId).inputs.length, 0);
 
+    // Round 3 check 1: Atomic single-call readPolicy.workBinding forwards exact identity; static-only or pre_effect omission fails closed
+    const atomicQueries = [];
+    let supplyAtomicBindingAtPreGate = false;
+    const atomicIntake = createSuperAgentIntake({
+      readPolicy: (q) => {
+        atomicQueries.push({
+          stage: q.stage,
+          relationKey: q.relationKey,
+          taskId: q.taskId,
+          localWorkKey: q.localWorkKey,
+          scope: q.scope,
+          mandatePolicyRevision: q.mandatePolicyRevision,
+        });
+        return {
+          revision: "r1",
+          sourceEnabled: true,
+          principalAuthorized: true,
+          allowedScopes: ["catalog.fix"],
+          ...(supplyAtomicBindingAtPreGate && q.stage === "pre_gate"
+            ? {
+                workBinding: {
+                  taskId: a.taskId,
+                  localWorkKey: "7",
+                  status: "open",
+                  ownedByPrincipal: true,
+                  mandateScope: "catalog.fix",
+                  mandatePolicyRevision: "r1",
+                },
+              }
+            : {}),
+        };
+      },
+      submitEvent: (event) => postEvent(event),
+    });
+    const staticRejected = await atomicIntake.handle({
+      source: sourceA,
+      localEventId: "8-static-only",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.700Z",
+      text: "Static only",
+      attributedWork: { taskId: a.taskId, localWorkKey: "7" },
+    });
+    assert.equal(staticRejected.disposition, "withheld");
+    assert.equal(staticRejected.reason, "live_work_binding_required");
+    assert.equal(atomicQueries[0].relationKey, a.relationKey);
+    assert.equal(atomicQueries[0].taskId, a.taskId);
+    assert.equal(atomicQueries[0].localWorkKey, "7");
+
+    supplyAtomicBindingAtPreGate = true;
+    atomicQueries.length = 0;
+    const omitPreEffectRejected = await atomicIntake.handle({
+      source: sourceA,
+      localEventId: "8-omit-pre-effect",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.750Z",
+      text: "Omitted at pre_effect",
+      attributedWork: { taskId: a.taskId, localWorkKey: "7" },
+    });
+    assert.equal(omitPreEffectRejected.disposition, "withheld");
+    assert.equal(omitPreEffectRejected.reason, "live_work_binding_required");
+    assert.equal(atomicQueries.length, 2);
+    assert.equal(atomicQueries[1].stage, "pre_effect");
+    assert.equal(atomicQueries[1].relationKey, a.relationKey);
+    assert.equal(atomicQueries[1].taskId, a.taskId);
+    assert.equal(atomicQueries[1].localWorkKey, "7");
+    assert.equal(atomicQueries[1].scope, "catalog.fix");
+    assert.equal(atomicQueries[1].mandatePolicyRevision, "r1");
+
+    // Round 3 check 2: Binding mutation DURING awaited readPolicy("pre_effect") is caught by post-policy resolveWorkBinding
+    const driftOrder = [];
+    let driftStatus = "open";
+    const driftIntake = createSuperAgentIntake({
+      readPolicy: async (q) => {
+        driftOrder.push("policy:" + q.stage);
+        if (q.stage === "pre_effect") {
+          assert.equal(q.relationKey, a.relationKey);
+          assert.equal(q.taskId, a.taskId);
+          assert.equal(q.localWorkKey, "7");
+          assert.equal(q.scope, "catalog.fix");
+          assert.equal(q.mandatePolicyRevision, "r1");
+          await new Promise((r) => setTimeout(r, 10));
+          driftStatus = "terminal";
+        }
+        return {
+          revision: "r1",
+          sourceEnabled: true,
+          principalAuthorized: true,
+          allowedScopes: ["catalog.fix"],
+        };
+      },
+      resolveWorkBinding: (q) => {
+        driftOrder.push("binding:" + q.stage);
+        return {
+          taskId: a.taskId,
+          localWorkKey: "7",
+          status: driftStatus,
+          ownedByPrincipal: true,
+          mandateScope: "catalog.fix",
+          mandatePolicyRevision: "r1",
+        };
+      },
+      submitEvent: (event) => postEvent(event),
+    });
+    const driftOut = await driftIntake.handle({
+      source: sourceA,
+      localEventId: "8-drift",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.800Z",
+      text: "Drifted during final policy read",
+      attributedWork: { taskId: a.taskId, localWorkKey: "7" },
+    });
+    assert.equal(driftOut.disposition, "withheld");
+    assert.equal(driftOut.reason, "target_terminal");
+    assert.deepEqual(driftOrder, [
+      "binding:pre_gate",
+      "policy:pre_gate",
+      "policy:pre_effect",
+      "binding:pre_effect",
+    ]);
+
+    const detailAfterDrift = await getTaskDetail(a.taskId);
+    assert.equal(detailAfterDrift.task.inputVersion, 1);
+    assert.equal(detailAfterDrift.attempts[0].acceptedInputVersion, 1);
+
     // #187 check 3: Restore exact scope -> fast correction moves task & acceptedInputVersion to 2 (0 assessor calls)
     allowedScopes = ["catalog.fix"];
     const corrA = await intake.handle({
@@ -600,6 +733,19 @@ if (mode === "phase1") {
     });
     assert.equal(malloryConcurrent.disposition, "denied");
     assert.equal(malloryConcurrent.taskId, undefined);
+    const diffContextConcurrent = await dedupIntake.handle({
+      source: sourceA,
+      localEventId: "15",
+      thread: { localThreadId: "12" },
+      principal: { actorId: "alice", verified: true },
+      kind: "direct_request",
+      occurredAt: "2026-12-27T07:00:10.000Z",
+      text: "concurrent",
+      context: { attributes: { note: "different" } },
+    });
+    assert.equal(diffContextConcurrent.disposition, "withheld");
+    assert.equal(diffContextConcurrent.reason, "conflicting_in_flight_event");
+    assert.equal(diffContextConcurrent.taskId, undefined);
     releaseFirst();
     await p1;
 
