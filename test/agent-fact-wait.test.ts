@@ -23,9 +23,10 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
   let close: (() => Promise<void>) | undefined, release!: () => void;
   const cleanup = new Promise<void>(resolve => { release = resolve; });
   onTestFinished(async () => { release(); await close?.(); tmp.cleanup(); });
-  const flags = { paused: false, cleaning: false, member: true, authorized: true, revokeOnParse: false,
+  const flags = { paused: false, cleaning: false, reader: true, member: true, authorized: true, revokeOnParse: false,
     observer: "reader", policy: "p1", scope: "books", projection: "v1", selected: true,
     offset: 0, heartbeatIntervalMs: 5000 };
+  const onDecision = vi.fn<() => void>();
   const planner = vi.fn((job: AgentPlanningInput) => ({ goal: job.input.trim(), steps: ["Read"] }));
   const verify = vi.fn((job: AgentJob, text: string) => text === outcome(job));
   const resume = vi.fn<AgentContinuation<string>["resume"]>(job => outcome(job));
@@ -46,7 +47,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
       source: { eventSource, kind: "library", instanceId: eventSource,
         principalId: eventSource === "chat" ? "reader" : flags.observer, selfActorId: "bot",
         revision: "s1", start(fn, access) { if (eventSource === "chat") { receive = fn; inbox = access!; } } },
-      durableIntake: { ttlMs: 120_000, isMember: () => eventSource === "chat" || flags.member },
+      durableIntake: { ttlMs: 120_000, isMember: () => eventSource === "chat" ? flags.reader : flags.member },
       readPolicy: () => ({ sourceEnabled: true, principalAuthorized: true, revision: flags.policy, allowedScopes: [flags.scope] }),
       conversation: { name: "desk", replies: {}, questions: {}, authorize: () => true, deliver: () => "sent",
         propose: () => ({ kind: "delegate", scope: "books", summary: "Check books" }) },
@@ -54,9 +55,11 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
       authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; },
     });
     const host = defineSuperAgentHost({ name: "catalog", ownership: "router", memory: {}, verify,
-      ...(repair && { followUpRejected: ({ remaining }: { remaining: number }) => remaining
-        ? { action: "rework" as const, instructions: "Check the original selection" }
-        : { action: "review" as const, prompt: "Check titles?", summary: "Need a decision" } }),
+      ...(repair && { followUpRejected({ remaining }: { remaining: number }) {
+        onDecision();
+        return remaining ? { action: "rework" as const, instructions: "Check the original selection" }
+          : { action: "review" as const, prompt: "Check titles?", summary: "Need a decision" };
+      } }),
       execution: { revision: "v1", continuation: "v1" }, sources: [surface("chat"), surface("feed")],
       observations: [{ revision: flags.projection, source: { name: "feed", start(send) { emit = send; } },
         authorize: () => flags.authorized,
@@ -132,7 +135,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
     const attemptId = s.store.listAttemptsByTask(id)[0].attemptId;
     return { ...s, message, id, attemptId };
   }
-  return { boot, start, flags, replies, release, execute, resume, planner, verify, dbPath: tmp.dbPath };
+  return { boot, start, flags, replies, release, execute, resume, planner, verify, onDecision, dbPath: tmp.dbPath };
 }
 
 // Pause the actual reliable acceptance on the Worker, after assignment.
@@ -424,6 +427,28 @@ describe("private observation checkpoints", () => {
     await next.emit(fact("again", 8));
     await next.router.flushPendingNotifications();
     expect(h.replies).toHaveLength(1);
+  });
+
+  it.each(["reader", "observer", "link"])("does not debit a repair when %s permission changes inside the policy", async lost => {
+    const h = fixture(undefined, true), first = await h.start();
+    const edit = { ...request("edit", "Count only"), conversationRef: first.message.conversationRef,
+      kind: "correction" as const, replyTo: first.message.id };
+    expect(await first.receive(edit)).toMatchObject({ disposition: "accepted_follow_up" });
+    const next = await h.boot();
+    await next.worker.connect();
+    h.resume.mockReturnValueOnce("Wrong");
+    h.onDecision.mockImplementationOnce(() => {
+      if (lost === "reader") h.flags.reader = false;
+      if (lost === "observer") h.flags.member = false;
+      if (lost === "link") h.flags.authorized = false;
+    });
+    await next.emit(fact());
+    await waitUntil(() => h.onDecision.mock.calls.length > 0);
+    expect(next.store.getTask(first.id)).toMatchObject({ status: "VERIFYING", inputVersion: 3, activeAttemptId: null });
+    expect(next.router.describeTaskRework(first.id).reworkBudget).toMatchObject({ used: 0, remaining: 1 });
+    expect(next.store.listDecisionsByTask(first.id).some(d => d.proposedAction === "rework")).toBe(false);
+    expect(next.store.listAttemptsByTask(first.id)).toHaveLength(1);
+    expect(h.replies).toHaveLength(0);
   });
 
   it("cannot repair on an unconfirmed observation receipt", async () => {

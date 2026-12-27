@@ -1078,7 +1078,8 @@ For [one corrective pass](#allow-one-corrective-pass), set
 and set `repair: true` on the matching Worker. A confirmed observation
 handoff can carry multiple edits made while waiting. The Router checks
 the original checkpoint, the processed offer and acknowledgement, the
-current grants for both sources and all indexed inputs. A rejection can
+current grants for both sources and all indexed inputs. It checks those
+grants again after the policy returns, before spending the repair. A rejection can
 then authorize one fresh attempt on that exact version. It uses the
 corrected plan and observation without a second wait. A second rejection
 can prompt one private review. Missing evidence leaves the work unverified.

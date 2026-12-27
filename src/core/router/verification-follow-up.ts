@@ -183,7 +183,13 @@ export class VerificationFollowUps {
       } else if (task.activeAttemptId || task.status !== (queued ? "OPEN" : "VERIFYING")) return;
       const origin = this.agentOrigin(task);
       if (origin && !this.currentAgent(task, origin, true)) return;
-      return this.decide(task, attempts, queued);
+      const decision = this.decide(task, attempts, queued);
+      // A host decision may outlive a live grant. Recheck the exact task,
+      // verifier, reader and any linked observer before debiting or dispatch.
+      if (!decision || (origin && (!isDeepStrictEqual(task, this.store.getTask(taskId)) ||
+          !isDeepStrictEqual(origin, this.agentOrigin(task)) || !this.ordinary(task) ||
+          !this.currentAgent(task, origin, true)))) return;
+      return decision;
     } catch { return; }
   }
 
