@@ -27,7 +27,7 @@ export type { AgentConversation, AgentConversationView, AgentConversationProposa
   AgentConversationReply, AgentConversationTarget } from "./agent-conversation.js";
 export type { AgentOriginal, AgentBrief, AgentMemory, AgentMemoryOptions, AgentSummaryInput } from "./agent-memory.js";
 export type { AgentRevision, AgentPlanningInput, AgentPlanner } from "./agent-planning.js";
-export type { AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
+export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
   AgentExecution, AgentContinuation, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent,
   SuperAgentHost, SuperAgentHostOptions } from "./super-agent.js";
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";

@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import { confirmedWait, durableAgent } from "./agent-wait.js";
+import { withdrawalProbeDue } from "./withdrawal-evidence.js";
 import { ReturnHost } from "./return-channels.js";
 import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
 import { privateTask, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
@@ -670,7 +671,20 @@ export class RouterService {
     if (opts.returnChannels !== undefined) {
       this.returnHost = new ReturnHost(this.store, opts.returnChannels,
         (event, origin) => this.ingest(event, origin), name => this.plugins.getWorkPlugin(name),
-        () => this.nowIso(), this.followUps);
+        () => this.nowIso(), this.followUps, taskId => {
+          const now = this.nowIso();
+          const result = this.requestCancelTx(taskId, "private withdrawal", now);
+          if (result.kind === "cancelled") return { send() {} };
+          // A pre-stop query cannot attest the outcome of this operation.
+          for (const row of this.store.listPendingOutboundMessages(result.workerId)) {
+            if (row.attemptId === result.attemptId && row.msgType === "attempt.query") {
+              this.store.updateMessageDelivery(row.messageId, "rejected", "superseded by withdrawal", now);
+            }
+          }
+          return { cancelId: result.cancelMsg.messageId, send: () => {
+            this.trySendOutbound(result.workerId, result.cancelMsg);
+          } };
+        });
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
@@ -4173,7 +4187,8 @@ export class RouterService {
         }
       }
 
-      const reported = activeMap.get(att.attemptId);
+      const withdrawn = privateTask(att.taskId) && this.store.returns?.inbox?.controls?.withdrawn(att.taskId);
+      const reported = withdrawn ? undefined : activeMap.get(att.attemptId);
       if (!opts?.fromHttpSync && att.status === "NEEDS_RECONCILE" && privateTask(att.taskId)) {
         const task = this.store.getTask(att.taskId);
         if (task?.pendingInputRequestJson && durableAgent(this.store, task, att)) {
@@ -4477,7 +4492,7 @@ export class RouterService {
             detail: "attempt belongs to another worker",
           };
         }
-        const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
+        const grantError=this.privateStopError(att, msg) ?? this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
         if(grantError){
           if(!(msg.type==="attempt.status" && msg.kind==="heartbeat"))
             this.insertInboundMessageTx(workerId,att.taskId,attemptId,msg,"rejected",grantError,now);
@@ -5500,6 +5515,35 @@ export class RouterService {
     );
   }
 
+  // After private withdrawal only observations of this exact stop may
+  // advance the attempt. Neither inventory nor an unrelated ACK is proof.
+  private privateStopError(att: AttemptRecord, msg: WorkerToRouterMessage) {
+    if (!privateTask(att.taskId)) return;
+    const stop = this.store.returns?.inbox?.controls?.withdrawn(att.taskId);
+    if (!stop) return;
+    const denied = "private assignment withdrawn";
+    if (att.status !== "CANCEL_REQUESTED" || stop.workerId !== att.workerId ||
+        stop.attemptId !== att.attemptId || !stop.cancelId ||
+        this.store.getTask(att.taskId)?.activeAttemptId !== att.attemptId) return denied;
+    if (msg.type === "attempt.cancel_ack") {
+      const row = this.store.getMessage(msg.inReplyTo);
+      if (msg.inReplyTo === stop.cancelId && msg.taskId === att.taskId && row?.taskId === att.taskId &&
+          row.attemptId === att.attemptId && row.workerId === att.workerId && row.direction === "outbound" &&
+          row.msgType === "attempt.cancel" && ["pending", "sent"].includes(row.deliveryState)) return;
+    }
+    if (msg.type === "attempt.query_response" && !msg.result && !msg.resultMessageId && !msg.decodeFailureReceipt &&
+        this.isCurrentAttemptQuery(att.workerId, msg)) {
+      const rows = this.store.listMessagesByTask(att.taskId);
+      const last = rows.findLastIndex(row => row.attemptId === att.attemptId && row.msgType === "attempt.query" &&
+        row.direction === "outbound" && row.workerId === att.workerId);
+      const cancel = rows.findIndex(row => row.messageId === stop.cancelId);
+      if (cancel >= 0 && last > cancel && rows[last].messageId === msg.inReplyTo &&
+          (!msg.found || (msg.executionHandle === att.attemptId && msg.inputVersion === stop.inputVersion &&
+            att.executionHandle === att.attemptId && JSON.parse(rows[last].payloadJson).executionHandle === att.attemptId))) return;
+    }
+    return denied;
+  }
+
   private applyCancelAckTx(msg: AttemptCancelAckMessage, now: string): void {
     const att = this.store.getAttempt(msg.attemptId)!;
     this.store.updateMessageDelivery(
@@ -5596,6 +5640,11 @@ export class RouterService {
     ) {
       return;
     }
+
+    // A replacement process can honestly report not_found while the
+    // previous callback is still running. Keep the original stop pending.
+    if (owner && this.store.returns?.inbox?.controls?.withdrawn(att.taskId) &&
+        (!msg.querySupported || !msg.found || msg.state !== "cancelled")) return;
 
     if (!msg.querySupported) {
       this.markAttemptUnknownTx(
@@ -6039,6 +6088,11 @@ export class RouterService {
 
       if(this.attemptGrantPacket(att) && (!registeredConnection || !this.isGrantConnectionActive(workerId,registeredConnection))){
         throw new RouterResultVerificationUnavailableError();
+      }
+      if (privateTask(att.taskId) && this.store.returns?.inbox?.controls?.withdrawn(att.taskId)) {
+        const detail = "private assignment withdrawn";
+        this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
       }
       if (this.ownerReworkUnexposed(att)) return { ack: ack("rejected", "owner rework was not handed off") };
       if (this.store.scopedInputs?.quarantined(att.attemptId)) {
@@ -7079,54 +7133,52 @@ export class RouterService {
     };
   }
 
+  private requestCancelTx(taskId: string, reason: string, now: string) {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new RouterNotFoundError(`task '${taskId}' not found`);
+    }
+    if (!task.activeAttemptId) {
+      this.store.deleteTaskReworkBinding(taskId);
+      this.store.updateTask(taskId, {
+        status: "CANCELLED",
+        updatedAt: now,
+      });
+      return { kind: "cancelled" as const };
+    }
+    const att = this.store.getAttempt(task.activeAttemptId)!;
+    this.store.updateAttempt(att.attemptId, {
+      status: "CANCEL_REQUESTED",
+      updatedAt: now,
+    });
+    const cancelMsg: AttemptCancelMessage = {
+      messageId: newId("msg"),
+      timestamp: now,
+      type: "attempt.cancel",
+      taskId,
+      attemptId: att.attemptId,
+      reason,
+    };
+    this.insertOutboundMessageTx(
+      att.workerId,
+      taskId,
+      att.attemptId,
+      cancelMsg,
+      "pending",
+      now,
+    );
+    return {
+      kind: "cancel_requested" as const,
+      attemptId: att.attemptId,
+      workerId: att.workerId,
+      cancelMsg,
+    };
+  }
+
   requestCancel(taskId: string, reason: string): CancelTaskResult {
     const now = this.nowIso();
 
-    const txOut = this.store.transaction(() => {
-      const task = this.store.getTask(taskId);
-      if (!task) {
-        throw new RouterNotFoundError(`task '${taskId}' not found`);
-      }
-
-      if (!task.activeAttemptId) {
-        this.store.deleteTaskReworkBinding(taskId);
-        this.store.updateTask(taskId, {
-          status: "CANCELLED",
-          updatedAt: now,
-        });
-        return { kind: "cancelled" as const };
-      }
-
-      const att = this.store.getAttempt(task.activeAttemptId)!;
-      this.store.updateAttempt(att.attemptId, {
-        status: "CANCEL_REQUESTED",
-        updatedAt: now,
-      });
-
-      const cancelMsg: AttemptCancelMessage = {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "attempt.cancel",
-        taskId,
-        attemptId: att.attemptId,
-        reason,
-      };
-      this.insertOutboundMessageTx(
-        att.workerId,
-        taskId,
-        att.attemptId,
-        cancelMsg,
-        "pending",
-        now,
-      );
-
-      return {
-        kind: "cancel_requested" as const,
-        attemptId: att.attemptId,
-        workerId: att.workerId,
-        cancelMsg,
-      };
-    });
+    const txOut = this.store.transaction(() => this.requestCancelTx(taskId, reason, now));
 
     if (txOut.kind === "cancelled") {
       return { taskId, status: "cancelled" };
@@ -10069,6 +10121,20 @@ export class RouterService {
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
       this.syncMonetaryReservationStatesTx(undefined, now);
+      // Reuse the supervisor and its reliable query protocol. A slow
+      // cooperative cleanup can settle after the first cancellation ACK.
+      const controls = this.store.returns?.inbox?.controls;
+      if (controls) for (const att of this.store.listAttemptsByStatuses(["CANCEL_REQUESTED"])) {
+        if (!privateTask(att.taskId) || !this.isConnectionActive(att.workerId)) continue;
+        const proof = controls.withdrawn(att.taskId);
+        if (!proof?.cancelId || att.attemptId !== proof.attemptId || att.executionHandle !== att.attemptId ||
+            att.workerId !== proof.workerId || this.store.getTask(att.taskId)?.activeAttemptId !== att.attemptId) continue;
+        if (!withdrawalProbeDue(this.store, proof, now)) continue;
+        const msg: AttemptQueryMessage = { type: "attempt.query", messageId: newId("msg"), queryId: newId("qry"),
+          taskId: att.taskId, attemptId: att.attemptId, executionHandle: att.attemptId, timestamp: now };
+        this.insertOutboundMessageTx(att.workerId, att.taskId, att.attemptId, msg, "pending", now);
+        queriesToSend.push({ workerId: att.workerId, msg });
+      }
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",

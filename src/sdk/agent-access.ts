@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
-import type { AgentMessage, AgentReceipt } from "./super-agent.js";
+import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, TriggerSchema,
   type SuperAgentExistingWorkRef, type SuperAgentPolicyQuery, type SuperAgentPolicySnapshot, type SuperAgentScopedKeys,
   type SuperAgentSourceInstance } from "./super-agent-intake.js";
@@ -12,6 +12,8 @@ import type { InboundEvent } from "./types.js";
 
 export interface AgentPorts {
   store?: AgentInboxStore;
+  control?(input: AgentAction | AgentMessage, answer?: (held: AgentMessage) => Promise<AgentReceipt>):
+    Promise<AgentReceipt | undefined>;
   now(): string;
   active(): boolean;
   binding(query: SuperAgentPolicyQuery, allowCompleted: boolean): SuperAgentExistingWorkRef | undefined;

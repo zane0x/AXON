@@ -88,7 +88,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
       const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs", "memory.mjs",
-        "private-host.mjs", "private-worker.mjs"];
+        "private-host.mjs", "private-worker.mjs", "withdraw-host.mjs", "withdraw-worker.mjs"];
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
@@ -102,13 +102,20 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
-      const [observation, standard, expanded, rooms] = await Promise.all([
+      const [observation, standard, expanded, rooms, withdrawn] = await Promise.all([
         run("compiled/progress-consumer.mjs"),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
-        demo("private"),
+        demo("private"), demo("withdraw"),
       ]);
       expect(observation.trim()).toBe("external observation ok");
+      expect(withdrawn).toContain("Queued report stopped before dispatch.");
+      expect(withdrawn).toContain("Shelf B stopped. Shelf A still needs a title.");
+      expect(withdrawn).toContain("Please Stop This One — 2 books");
+      expect(withdrawn).toContain("2 plans, 2 starts, 1 resume, 1 title, 1 verified delivery.");
+      expect(withdrawn).toContain("Planner stopped before execution.");
+      expect(withdrawn).toContain("Execution ignored abort. Stop still pending.");
+      expect(withdrawn).toContain("Held report withdrawn before digest delivery.");
       expect(rooms).toContain("Obsolete v0 Worker stayed idle.");
       expect(rooms).toContain("desk > Which book number (1–2)?");
       expect(rooms).toContain("shelf > Which book number (1–3)?");

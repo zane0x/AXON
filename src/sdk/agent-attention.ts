@@ -1,5 +1,5 @@
 import type { ReturnIdentity, ReturnReceipt, ReturnTarget } from "./return-channel.js";
-import type { AgentMessage, AgentReceipt } from "./super-agent.js";
+import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentPrincipal } from "./super-agent-intake.js";
 
 export interface AgentDurableIntake {
@@ -47,6 +47,6 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
-  lookup(message: AgentMessage): Promise<AgentReceipt>;
+  lookup(message: AgentMessage | AgentAction): Promise<AgentReceipt>;
   report(request: AgentReportRequest): Promise<AgentReport | undefined>;
 }

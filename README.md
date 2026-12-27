@@ -117,6 +117,10 @@ Run `node examples/run-private.mjs` to try [separate Router and Worker modules](
 One reader uses two private catalogs. After process replacement, one question
 resumes and the other room loses access. The Router checks task ownership.
 
+Run `node examples/run-withdraw.mjs` to [withdraw one private request](docs/super-agent.md#withdraw-one-private-request).
+After a restart the reader withdraws one report and uses “Please Stop This One”
+as the other report's title. The demo checks what actually stopped.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

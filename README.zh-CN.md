@@ -111,6 +111,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-private.mjs`，体验[分开编写的 Router 和 Worker](docs/super-agent.md#separate-the-router-and-worker)。
 同一位读者在两个私聊中查询不同的目录。替换进程后，一个私聊继续回答原问题，另一个因撤权无法查看进度或回答。Router 负责核对任务归属。
 
+运行 `node examples/run-withdraw.mjs`，体验[在私聊中撤回一个请求](docs/super-agent.md#withdraw-one-private-request)。
+重启后，读者撤回其中一份报告，把“Please Stop This One”用作另一份的标题。示例会区分已受理、等待停止和已确认停止。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

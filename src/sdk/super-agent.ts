@@ -37,7 +37,16 @@ export interface AgentMessage {
   readonly inReplyTo?: string;
 }
 
+/** Trusted transport actions only. A quoted choice can release the exact held text. */
+export type AgentAction = Pick<AgentMessage, "id" | "principal" | "conversationRef" | "occurredAt"> & (
+  | { readonly kind: "withdraw"; readonly replyTo: string; readonly inReplyTo?: never }
+  | { readonly kind: "withdraw"; readonly inReplyTo: string; readonly replyTo?: never }
+  | { readonly kind: "answer"; readonly inReplyTo: string; readonly replyTo?: never }
+);
+
 export interface AgentReceipt {
+  /** A withdrawal is durable even when the execution outcome is unknown. */
+  readonly withdrawal?: "pending" | "stopped" | "unknown";
   /** Durable intake evidence. A conversational reply is distinct from a verified work result. */
   readonly stage?: "received" | "uncertain" | "routed" | "replied";
   readonly deliveryId?: string;
@@ -46,7 +55,7 @@ export interface AgentReceipt {
   readonly taskId?: string;
 }
 
-export type AgentReceive = (message: AgentMessage) => Promise<AgentReceipt>;
+export type AgentReceive = (message: AgentMessage | AgentAction) => Promise<AgentReceipt>;
 
 export interface AgentSource extends SuperAgentSourceInstance {
   readonly principalId: string;
@@ -91,6 +100,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   /** Derive same-owner private work from the Router. Requires durable intake. */
   readonly ownership?: "router";
   readonly conversation?: AgentConversation;
+  /** Router-owned private conversations only. A classifier cannot authorize a stop. */
+  readonly withdrawal?: { classifyReply(text: string, prompt: string): "answer" | "confirm" };
   /** Opt in to bounded working views and attempt-scoped original input reads. */
   readonly memory?: AgentMemoryOptions;
   readonly attention?: AgentAttention;
@@ -139,6 +150,12 @@ export interface AgentAdapter {
   boundedReceipts: boolean;
   memoryBytes?: number;
   routerOwned?: boolean;
+  withdrawal?: {
+    conversation: AgentConversation;
+    classifyReply(text: string, prompt: string): "answer" | "confirm";
+    member(ref: string, occurredAt: string, now: string): boolean;
+    canRead(context: Record<string, unknown>, taskId: string): boolean;
+  };
   sourceCurrent(): boolean;
   access(event: InboundEvent, ref: string, store: AgentPorts["store"], now: string, taskId?: string): boolean;
   start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
@@ -216,6 +233,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
   const conversation = options.conversation && pinConversation(options.conversation);
+  if (options.withdrawal && (!conversation || !local)) throw new Error("Withdrawal requires a Router-owned conversation");
+  const classifyReply = options.withdrawal?.classifyReply.bind(options.withdrawal);
   const attention = options.attention && pinAttention(options.attention);
   const plan = options.plan?.bind(options);
   const planner = !plan;
@@ -228,28 +247,29 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     planner, continuation, budget, !!followUp);
   // Pending private intake also belongs to this registration, even before
   // an assessor has selected a scope or a task exists.
-  const contract = local || execution ? JSON.stringify([ownership, resource("*")]) : undefined;
+  const contract = local || execution ? JSON.stringify([ownership, resource("*"), ...(classifyReply ? ["withdraw.v1"] : [])]) : undefined;
   const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name,
     principalId, revision, readPolicy, conversation?.name, local, contract);
 
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
-  function current(route: Route, taskId?: string, allowCompleted = false): boolean {
+  function current(route: Route, taskId?: string, allowCompleted = false, receiptOnly = false): boolean {
     if (route.name !== name || route.revision !== revision || route.taskId !== taskId ||
-        route.execution !== resource(route.scope) || route.ownership !== ownership || (local && route.isBot) ||
+        route.execution !== resource(route.scope) || route.ownership !== ownership || !!route.withdrawal !== !!classifyReply || (local && route.isBot) ||
         !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
     const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
     const ref = local && owner?.store?.read(eventSource, localWorkKey)?.message.conversationRef;
-    const grant = PolicySnapshotSchema.parse(policy({
+    const query: SuperAgentPolicyQuery = {
       ...(ref && { conversationRef: ref }),
       stage: "pre_effect", sourceKind: kind, sourceInstanceId: instanceId, sourceLabel: eventSource,
       principalId, scope, threadKey, triggerKind: taskId ? "follow_up" : "direct_request",
       ...(taskId && { relationKey, taskId, localWorkKey, mandatePolicyRevision: policyRevision }),
-    }, allowCompleted));
+    };
+    const grant = PolicySnapshotSchema.parse(receiptOnly ? policyFor(Object.freeze(query)) : policy(query, allowCompleted));
     const b = grant.workBinding;
     return grant.sourceEnabled && !grant.revoked && grant.principalAuthorized &&
       (!route.isBot || grant.allowBotActors === true) && grant.revision === policyRevision &&
-      grant.allowedScopes.includes(scope) && (!taskId || (b?.taskId === taskId &&
+      grant.allowedScopes.includes(scope) && (!taskId || (receiptOnly && b === undefined) || (b?.taskId === taskId &&
         b.localWorkKey === localWorkKey && (b.status === "open" || (local && allowCompleted && b.status === "terminal")) &&
         b.ownedByPrincipal === true &&
         b.mandatePolicyRevision === policyRevision && b.mandateScope === scope));
@@ -325,6 +345,13 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   };
 
   const adapter: AgentAdapter = {
+    ...(classifyReply && durable && conversation && { withdrawal: {
+      conversation, classifyReply, member: durable.member,
+      canRead(context: Record<string, unknown>, taskId: string) {
+        const state = stateSchema.parse(context.agent);
+        return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, false, true);
+      },
+    } }),
     work: Object.freeze(work), attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
       source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
@@ -403,13 +430,19 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           // Store stable decision fields only. Mandate issue time changes on replay.
           const scope = env.mandate?.scope ?? env.admittedScope!;
           const route: Route = {
-            name, revision, scope, ...(local && { ownership }), ...(execution && { execution: resource(scope) }),
+            name, revision, scope, ...(local && { ownership }), ...(classifyReply && { withdrawal: true }), ...(execution && { execution: resource(scope) }),
             policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
             threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
             localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
             ...(durable && { durable: true }), ...(attention && { attention: true }),
             ...(target && { taskId: target.taskId }), ...link,
           };
+          // Recheck the shared source ID after asynchronous assessment. Only
+          // a consumed choice may submit its originally held words as input.
+          const control = ports.store?.controls?.read(eventSource, trigger.localEventId);
+          if (control && (!control.confirmed || !control.consumed || control.taskId !== target?.taskId ||
+              control.input.kind !== "request" || control.input.inReplyTo !== route.answer ||
+              control.input.text !== event.rawText || control.input.occurredAt !== event.occurredAt)) throw new Error();
           if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
           const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
             payload: { route } }, trigger.thread.localThreadId);
@@ -469,7 +502,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         handle: (message, wrapped, guard, offset) =>
           handle(message, makeGate(wrapped, guard, offset ? { clarificationOffset: offset } : {})),
       });
-      const receive: AgentReceive = async message => {
+      const ordinary = async (message: AgentMessage, checked = false): Promise<AgentReceipt> => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
         if (local && (message?.principal?.isBot || message?.kind === "observation")) {
           return { disposition: "denied", reason: "private_requests_only" };
@@ -486,6 +519,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
               if (!inReplyTo || !durable.check(input, ports.now())) throw new Error();
               const task = ports.progress(conversationRef)?.find(t => t.question?.deliveryId === inReplyTo);
               if (task) {
+                if (classifyReply && !checked) throw new Error();
                 if (ports.store!.read(eventSource, input.id)) throw new Error();
                 const live = () => ports.active() && !!durable.check(input, ports.now(), "pre_effect") &&
                   !!ports.progress(conversationRef)?.some(t => t.taskId === task.taskId &&
@@ -509,9 +543,26 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         }
         return handle(message);
       };
+      const routeInput = async (input: AgentMessage | AgentAction, lookup: boolean): Promise<AgentReceipt> => {
+        const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
+        try {
+          if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+          if (classifyReply || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
+            if (!classifyReply || !ports.control) return denied;
+            plain(input);
+            input = structuredClone(input);
+            const result = await ports.control(input, lookup ? undefined : held => ordinary(held, true));
+            if (result) return result;
+          }
+          if (input.kind === "withdraw" || input.kind === "answer") return denied;
+          if (!lookup) return ordinary(input);
+          return inbox ? inbox.lookup(input) : { disposition: "withheld", reason: "no_durable_intake" };
+        } catch { return denied; }
+      };
+      const receive: AgentReceive = message => routeInput(message, false);
       if (!attention && !durable) return start(receive);
       const access: AgentInbox = {
-        lookup: async message => inbox ? inbox.lookup(message) : { disposition: "withheld", reason: "no_durable_intake" },
+        lookup: message => routeInput(message, true),
         report: ports.report,
       };
       await start(message => ports.track(receive(message)), Object.freeze(access));

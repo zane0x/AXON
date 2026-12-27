@@ -96,7 +96,7 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
     (packet, control, plan, reads) => execute(jobFor(packet, plan, reads), control),
     continuation && { ...continuation, resume: (packet, state, control, plan, reads) =>
       continuation.resume(jobFor(packet, plan, reads), state, control) },
-    async (packet, signal, saved, reads) => {
+    async (packet, signal, saved, reads, track) => {
       const { context, taskId, inputVersion } = packet;
       const state = stateFor(packet);
       if (!planner && !repair) return;
@@ -106,6 +106,9 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
       if (!planner) return { ...state.plan, inputVersion: 1 };
       if (state.planVersion !== inputVersion) throw new Error("Missing clarification plan");
       const input = planningInput(taskId, inputVersion, context, state);
-      return runPlanner(planner, reads ? reads.view(input) : input, signal, timeout);
+      // Withdrawal needs evidence of the underlying callback settling, even
+      // when runPlanner has already timed out or lost its race with abort.
+      return runPlanner(state.route.withdrawal ? (job, control) => track(() => planner(job, control)) : planner,
+        reads ? reads.view(input) : input, signal, timeout);
     }, memory, { resource, compatible });
 }

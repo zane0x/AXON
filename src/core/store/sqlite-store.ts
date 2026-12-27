@@ -1879,7 +1879,7 @@ export class SqliteStore implements Store {
   listMessagesByTask(taskId: string): MessageRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC",
+        "SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapMessage);

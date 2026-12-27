@@ -1,3 +1,4 @@
+import { privateActions, type CancelPrivate } from "./agent-withdrawal.js";
 import { routerBinding } from "./agent-ownership.js";
 import { completeOriginals, original, runningAssignment } from "./agent-originals.js";
 import { isDeepStrictEqual } from "node:util";
@@ -57,7 +58,8 @@ export class ReturnHost {
   constructor(private readonly store: Store, list: readonly ReturnChannel[],
       private readonly ingest: (event: InboundEvent, origin: ReturnOrigin) => Promise<{ duplicate: boolean }>,
       private readonly pluginFor: (name: string) => WorkPlugin | undefined,
-      private readonly now: () => string, private readonly followUps: VerificationFollowUps) {
+      private readonly now: () => string, private readonly followUps: VerificationFollowUps,
+      private readonly cancelPrivate: CancelPrivate) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
     if (this.outbox.digests) {
@@ -123,6 +125,10 @@ export class ReturnHost {
               "DISPATCHING", "NEEDS_RECONCILE"].includes(task.status)) return;
             return { taskId: id, context: JSON.parse(task.contextJson) };
           }, {
+            control: c.agent.withdrawal ? privateActions(this.store, c, c.agent, {
+              now: this.now, active: () => this.active(c), admitted: id => this.admitted(id),
+              progress: ref => this.progress(c, ref), cancel: this.cancelPrivate,
+            }) : undefined,
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
             binding: (query, allowCompleted) => this.store.transaction(() => {
               const { taskId } = query;
@@ -182,6 +188,11 @@ export class ReturnHost {
 
   // Bind the live adapter to the original input, not just the current task ID.
   permitsAgent(taskId: string): boolean {
+    return !this.outbox.inbox?.controls?.withdrawn(taskId) && this.admitted(taskId);
+  }
+
+  // Original admission remains available for authenticated stop receipts only.
+  private admitted(taskId: string): boolean {
     try {
       const id = this.outbox.rootEventId(taskId);
       if (!id) return false;

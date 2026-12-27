@@ -36,7 +36,7 @@ export const routeSchema = z.object({
   localWorkKey: token, taskId: token.optional(),
   answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
-  ownership: z.literal("router").optional(), execution: token.optional(),
+  ownership: z.literal("router").optional(), withdrawal: z.literal(true).optional(), execution: token.optional(),
 }).strict();
 export const stateSchema = z.object({
   memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),

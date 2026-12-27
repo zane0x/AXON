@@ -158,7 +158,8 @@ await worker.connect();
   Awaiting `ask` keeps the same execution alive through a Router restart while the
   Worker stays up. A correction during computation aborts the outdated calculation
   and evaluates the new input on that attempt. Honor the signal. The adapter has
-  four live slots. A host execution cannot confirm cancellation. To survive Worker replacement
+  four live slots. Cancellation signals the execution and checks for settlement.
+  To survive Worker replacement
   at a question, opt into the data continuation below.
 - **Independent proof** runs in the Router. `verify(job, report, signal)` must
   check the actual artifact against trusted data and the current input and return
@@ -244,8 +245,9 @@ authenticated transport metadata. Never derive it from the user's text.
   request, a newline and the answer form `job.request` (up to 4,000 UTF-16
   code units combined). `plan`, `planner`, `execute` and `verify` also receive
   `clarification: { request, answer }` with both exact strings.
-- A quote of the original, still outstanding Worker clarification goes straight
-  to that attempt without a proposal. Existing `correction` messages with a
+- By default a quote of a live Worker clarification goes straight to that
+  attempt without a proposal. Enable [withdrawal](#withdraw-one-private-request)
+  to hold ambiguous replies for confirmation. Existing `correction` messages with a
   source-local `replyTo` retain their behavior. Progress checks never answer
   a Worker. This option supports one pre-admission clarification, with no
   cross-source linking, revision of completed work or long-term memory.
@@ -264,6 +266,83 @@ The Router shares its SQLite connection with the scoped conversation journal.
 References last at most 24 hours, subject to the intake TTL, current access
 and journal capacity (100 per scope, 5,000 total). The inbox retains plaintext
 inputs. Protect the database and use a stable source identity across restarts.
+
+## Withdraw one private request
+
+The [title example](../examples/run-withdraw.mjs) uses an installed
+[Router host](../examples/withdraw-host.mjs) and
+[Worker](../examples/withdraw-worker.mjs). Run it without an external service.
+
+```sh
+node node_modules/axon/examples/run-withdraw.mjs
+```
+
+Enable `withdrawal` on the host together with `ownership: "router"`,
+`durableIntake` and `conversation`. Keep these settings across restarts.
+Use a new conversation provider name if the meaning of the buttons changes.
+For a free-text title any words might be an answer, so the example always
+offers a choice before passing a quoted reply to a Worker.
+
+```js
+withdrawal: {
+  classifyReply(text, prompt) { return "confirm"; }
+}
+```
+
+A trusted, deterministic domain check can also return `"answer"` to release
+an unambiguous reply immediately. Neither a proposal nor the classifier can
+withdraw work. Leave this option off to keep the usual quoted-answer behavior.
+
+In `source.start(receive, inbox)`, authenticate the sender, room, action and
+reference in the channel. A button click has a fresh immutable source ID and
+timestamp. Bind the two buttons to the private `kind: "confirm"` reply's
+`deliveryId`. Render it in the thread of `questionDeliveryId`, the exact
+question that was quoted. Send only the chosen action, without text.
+
+```js
+// Inside the authenticated withdrawal button handler
+const action = { kind: "withdraw", id, occurredAt, principal, conversationRef, inReplyTo: deliveryId };
+const receipt = await receive(action);
+const latest = await inbox.lookup(action);
+```
+
+- A clear channel action can also withdraw by `inReplyTo` on the original
+  confirmed live question, or by `replyTo` on the original local request ID.
+  Use exactly one reference. Never take a task ID or action from message text.
+- A typed `kind: "answer"` requires the current confirmed choice. It submits
+  the held words exactly once on the original attempt. A newer choice for
+  the same question supersedes an older one. Uncertain delivery, stale input,
+  expiry, revocation and a different conversation all block selection.
+- Only an `accepted` or exact `duplicate` receipt with a `withdrawal` field
+  attests withdrawal. Reuse the same authenticated event for lookup. The
+  source can display the following states privately. Lookup never sends
+  another cancellation.
+
+| `withdrawal` | Meaning |
+| --- | --- |
+| `pending` | Withdrawal accepted. AXON blocks new work and delivery. Execution may still be running. |
+| `stopped` | No attempt started, or the matching Worker confirmed cancellation by ACK or fresh query. For `reason: "report_withdrawn"` the work already finished and the unsent report was withheld. |
+| `unknown` | Withdrawal remains in force. Evidence is missing or inconclusive, including a replacement Worker reporting no execution. |
+
+The Router commits the withdrawal with the existing cancellation outbox.
+Questions, appends, restoration, results and digests check the fence.
+A held result retains its verified artifact. Already sent or uncertain
+transport effects cannot be recalled. A crash during a confirmation or
+answer can leave an uncertain receipt. Never retry it under a new identity
+as a substitute for proof.
+
+The Worker aborts parked waits and signals callbacks. It counts unsettled
+callbacks, including superseded executions. The supervisor can make up to
+three follow-up queries after a pending acknowledgement. Reconnection can
+also provide fresh evidence. A stop only covers the tracked execution.
+It cannot preempt blocking code, terminate detached work or undo I/O.
+Keep Worker credentials and channel controls trusted.
+
+The driver withdraws a queued request, then replaces both processes with
+two saved questions. It withdraws Shelf B and uses “Please Stop This One”
+as Shelf A's title. It checks two plans, two starts, one resume, one title
+and one verified reply. Separate checks cover a delayed planner, a callback
+that ignores abort and an undelivered digest.
 
 ## Return to one digest after an interruption
 

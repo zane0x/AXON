@@ -60,7 +60,7 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
     return store.transaction((): SuperAgentExistingWorkRef | undefined => {
       const returns = store.returns;
       const eventId = returns?.rootEventId(taskId);
-      if (!returns || !eventId || !privateTask(taskId)) return;
+      if (!returns || !eventId || !privateTask(taskId) || returns.inbox?.controls?.withdrawn(taskId)) return;
       const task = store.getTask(taskId), event = store.getEventById(eventId);
       const origin = returns.origin(eventId), owner = returns.destination(taskId);
       const { source, principalId, revision, agentPlugin } = expected;

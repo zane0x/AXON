@@ -78,7 +78,7 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
   } catch { return; }
 }
 
-function label(item: AgentProgressItem) {
+export function progressLabel(item: AgentProgressItem) {
   // Keep labels on a single line without transport markup or bidi controls.
   const [line] = item.title.split(/[\r\n\v\f\u0085\u2028\u2029]/u, 1);
   const chars = Array.from(line.replace(/[\s\p{Cc}\p{Cf}*_`~\\<>[\]&#|@]+/gu, " ").trim() || "Task");
@@ -88,12 +88,12 @@ function label(item: AgentProgressItem) {
 export function describeProgress(items: readonly AgentProgressItem[]): { kind: "progress" | "choose"; text: string } {
   if (!items.length) return { kind: "progress", text: "No active tasks in this conversation." };
   if (items.length > 1) {
-    const choices = items.map((item, index) => (index + 1) + ". " + label(item));
+    const choices = items.map((item, index) => (index + 1) + ". " + progressLabel(item));
     return { kind: "choose", text: ["Which task do you mean? Reply with its number.", ...choices].join("\n") };
   }
   const [item] = items;
   const state = item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :
     item.status === "NEEDS_RECONCILE" ? "awaiting confirmation" : item.status.toLowerCase();
-  return { kind: "progress", text: label(item) + " · " + item.phase + " phase · " + state +
+  return { kind: "progress", text: progressLabel(item) + " · " + item.phase + " phase · " + state +
     (item.question ? "\n" + item.question.prompt : "") };
 }

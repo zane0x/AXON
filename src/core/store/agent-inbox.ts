@@ -1,3 +1,4 @@
+import { SqliteAgentControls } from "./agent-controls.js";
 import type Database from "better-sqlite3";
 import type { AgentTurn } from "../../sdk/agent-conversation.js";
 import { SqliteAgentReferences } from "./agent-references.js";
@@ -41,6 +42,7 @@ export interface AgentReferences {
 }
 
 export interface AgentInboxStore {
+  readonly controls?: SqliteAgentControls;
   transaction<T>(fn: () => T): T;
   references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
@@ -52,7 +54,9 @@ export interface AgentInboxStore {
 // The local ID is source-wide, including across adapter revisions. Keep the
 // authenticated input immutable and commit each transition before its effect.
 export class SqliteAgentInbox implements AgentInboxStore {
+  readonly controls: SqliteAgentControls;
   constructor(private readonly db: Database.Database) {
+    this.controls = new SqliteAgentControls(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS agent_inbox (
         source TEXT NOT NULL, local_id TEXT NOT NULL, input_json TEXT NOT NULL,
@@ -88,6 +92,7 @@ export class SqliteAgentInbox implements AgentInboxStore {
 
   insert(input: InboxInput): InboxEntry {
     const { source, id, ...body } = input;
+    if (this.controls.read(source, id)) throw new Error("Reserved source action");
     this.db.prepare(`INSERT INTO agent_inbox (source, local_id, input_json, state, generation, progress_json)
       VALUES (?, ?, ?, 'received', 0, '{}')`).run(source, id, JSON.stringify(body));
     return { ...input, state: "received", generation: 0 };

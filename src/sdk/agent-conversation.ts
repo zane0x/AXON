@@ -26,7 +26,9 @@ export type AgentConversationProposal = z.infer<typeof conversationProposal>;
 export interface AgentConversationTarget extends ReturnIdentity {
   readonly conversationRef: string;
   readonly deliveryId: string;
-  readonly kind: "reply" | "clarify" | "progress" | "choose";
+  readonly kind: "reply" | "clarify" | "progress" | "choose" | "confirm";
+  /** The exact confirmed question this answer-or-withdraw choice refers to. */
+  readonly questionDeliveryId?: string;
 }
 
 export interface AgentConversationReply extends AgentConversationTarget {
