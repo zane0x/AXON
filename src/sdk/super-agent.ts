@@ -146,6 +146,9 @@ export interface SuperAgentCommands extends ReturnCommandOptions {
 export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
 export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
     "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
+  /** Keep exact, quoted answers to suspended private questions through a handoff.
+   * Pure synchronous domain check. Reject ambiguous replies. */
+  readonly recoverAnswers?: { accepts(text: string, prompt: string): boolean };
   /** Optional explicit revisions of this private reader's verified deliveries. */
   readonly successor?: AgentSuccessor;
   /** One explicit change alert per delivered item. Single private source only. */
@@ -288,6 +291,11 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   }
   if (options.withdrawal && (!conversation || !local)) throw new Error("Withdrawal requires a Router-owned conversation");
   const classifyReply = options.withdrawal?.classifyReply.bind(options.withdrawal);
+  if (options.recoverAnswers !== undefined && (!conversation || !local || !execution || !continuation ||
+      surface || progress?.[readerProgress] || typeof options.recoverAnswers?.accepts !== "function")) {
+    throw Error("Answer recovery requires a single private Router-owned conversation with a mutable split continuation");
+  }
+  const accepts = options.recoverAnswers?.accepts.bind(options.recoverAnswers);
   const attention = options.attention && pinAttention(options.attention);
   if (options.alerts !== undefined && (!local || !execution || !memory || !attention || surface)) {
     throw Error("Alerts require split Router ownership, memory and single-source attention");
@@ -607,6 +615,12 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         handle: (message, wrapped, guard, offset, predecessor) =>
           handle(message, makeGate(wrapped, guard, predecessor ? { predecessor } : offset ? { clarificationOffset: offset } : {})),
       });
+      const answers = accepts && ports.answers?.(
+        (message, prompt) => !!durable?.check(message, ports.now(), "pre_effect") &&
+          (!classifyReply || classifyReply(message.text, prompt) === "answer") && accepts(message.text, prompt) === true,
+        (message, root, live) => handle({ ...message, kind: "correction", replyTo: root },
+          makeGate(undefined, live, { answer: message.inReplyTo })));
+      if (accepts && !answers) throw Error("Missing private answer inbox");
       const ordinary = async (message: AgentMessage, checked = false): Promise<AgentReceipt> => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
         if (local && (message?.principal?.isBot || message?.kind === "observation")) {
@@ -622,6 +636,10 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
               const input = structuredClone(message);
               const { conversationRef, inReplyTo } = input;
               if (!inReplyTo || !durable.check(input, ports.now())) throw new Error();
+              if (answers && !ports.store!.controls?.read(eventSource, input.id)) {
+                const receipt = await answers(input, false);
+                if (receipt) return receipt;
+              }
               const task = ports.progress(conversationRef)?.find(t => t.question?.deliveryId === inReplyTo);
               if (task) {
                 if (classifyReply && !checked) throw new Error();
@@ -652,10 +670,18 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
         try {
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
-          if (token.safeParse(input.id).success && ports.alertAction?.(input.id)) return denied;
+          const validId = token.safeParse(input.id).success;
+          if (validId && ports.alertAction?.(input.id)) return denied;
+          if (validId && ports.store?.read(eventSource, input.id)?.answer) {
+            plain(input);
+            if (!answers || input.kind !== "request") return denied;
+            const message = structuredClone(input);
+            if (!durable?.check(message, ports.now())) return denied;
+            return await answers(message, true) ?? denied;
+          }
           if (input.kind === "revise") return approve && inbox ? inbox.revise(input, lookup) : denied;
           const control = classifyReply || (progress?.[readerProgress] && input.kind === "correction");
-          if (control || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
+          if (control || (validId && ports.store?.controls?.read(eventSource, input.id))) {
             if (!control || !ports.control) return denied;
             plain(input);
             input = structuredClone(input);

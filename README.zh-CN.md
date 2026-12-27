@@ -130,6 +130,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 
 单独运行 `node examples/run-slots.mjs`，验证[主动挂起后释放执行槽位](docs/super-agent.md#release-a-slot-at-a-question)，以及满载时回答如何跨重启排队。
 
+运行 `node examples/run-answers.mjs`，体验[在重启期间回答问题](docs/super-agent.md#answer-during-a-restart)。
+读者在 Worker 重连前引用已送达的问题，回答一次。即使 Router 再次重启，Worker 仍能收到原话，无需重复提问。
+
 运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。
 示例用两组合成笔记和本地推理函数展示如何追查不同的引用、重启后续接问题，以及由私有宿主拒绝证据不完整的结果。
 

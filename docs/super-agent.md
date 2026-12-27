@@ -1368,6 +1368,62 @@ and egress require fresh authority. Once a handoff may have been exposed,
 recovery is conservative and may require inspection. There is no automatic
 replay of a possibly executed answer.
 
+## Answer during a restart
+
+Run `node node_modules/axon/examples/run-answers.mjs` in an installed
+consumer or `node examples/run-answers.mjs` after a checkout build.
+The [private source](../examples/answers-host.mjs) receives “Sunday” while
+the [Worker](../examples/answers-worker.mjs) is offline. Another room can
+chat. The [driver](../examples/run-answers.mjs) kills the Router again
+before reconnecting the Worker. It counts actual question and report sends,
+checks their private timeline confirmations and verifies one accepted input
+at version 2. It replays the source event only after verified delivery.
+
+For a single private `defineSuperAgentHost` with Router ownership, durable
+intake, a conversation and a split continuation, add one option.
+
+```ts
+recoverAnswers: {
+  accepts: (text, prompt) => prompt === "Saturday or Sunday?" &&
+    (text === "Saturday" || text === "Sunday"),
+},
+```
+
+Use a pure synchronous check for unambiguous answers. It can run several
+times. The authenticated transport supplies the original reader and room,
+one stable message ID, the actual timestamp and the quoted question's
+`deliveryId` as `inReplyTo`. Call `receive` once with a normal `kind: "request"`.
+Keep the exact event for optional `inbox.lookup(event)`. The Router stores
+the original words with the assignment, attempt, version and confirmed
+question in its existing private inbox. Protect the SQLite file accordingly.
+
+| Evidence | What the source can tell the reader |
+| --- | --- |
+| `stage: "received"`, `reason: "answer_received"`, `disposition: "unavailable"` | “I have your answer. Waiting for the Worker to confirm the question.” Leave the original version unchanged. |
+| `stage: "routed"` | The Router adopted the answer. A live answer can return `accepted_follow_up`. Exact replay or lookup returns `duplicate` and the original task ID, including after completion while authorized. |
+| Version 2 `accepted`, then `verified` and `delivered` in the private timeline | The Worker confirmed the new version, the verifier approved the report and the transport confirmed delivery. Each step has its own evidence. |
+
+Only a sent, still outstanding `suspend()` clarification qualifies. One
+answer wins custody. A changed replay or a fresh ID quoting a closed question
+cannot reuse it. Keep ambiguous replies such as “yes” out of the allowlist.
+If withdrawal is enabled its classifier must also allow the answer. Only
+an authenticated withdrawal action can stop work. A withdrawal or a newer
+admitted correction takes precedence.
+
+Recovery runs on confirmation of the original wait by the assigned Worker.
+The Router rechecks the checkpoint, sent receipt, membership, scope, policy,
+input version and expiry before using the normal follow-up and capacity
+path. Waiting, chat, source replay and lookup trigger no recovery or model
+calls for this answer. Missing proof can leave it pending. Lost authority
+or expiry can also hide the receipt. Keep the original source, Worker ID,
+domain revisions and database. No second host queue is needed.
+
+Without the option the previous behavior applies. Ordinary `ask()` and
+conversational clarification prompts retain their existing paths.
+[Immutable readers](#recover-an-immutable-reader) cannot enable this option.
+An exposed continuation still has the existing limits on replay after a
+crash.
+
 ## Existing exact commands
 
 For a dedicated, preauthorized command channel, use the other form of the same entry point.

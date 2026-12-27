@@ -27,6 +27,10 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  answers?(
+    accepts: (message: AgentMessage, prompt: string) => boolean,
+    submit: (message: AgentMessage, root: string, live: () => boolean) => Promise<AgentReceipt>,
+  ): (message: AgentMessage, lookup: boolean) => Promise<AgentReceipt | undefined>;
   recheckProgress?(taskId: string, ownerId: string, instanceId: string): boolean;
   day?: Required<Pick<AgentInbox, "overview" | "detail">> & {
     prepare(input: AgentOverviewRequest, deliveryId: string): Promise<() => AgentOverview>;

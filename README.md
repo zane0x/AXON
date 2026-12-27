@@ -141,6 +141,10 @@ Another request completes while the original scan waits for proof of exit.
 Run `node examples/run-slots.mjs` separately to [release a slot at a question](docs/super-agent.md#release-a-slot-at-a-question)
 and preserve a queued answer across restart.
 
+Run `node examples/run-answers.mjs` to [answer during a restart](docs/super-agent.md#answer-during-a-restart).
+The reader quotes one confirmed question before the Worker reconnects. After
+another restart the original answer reaches the Worker without a second prompt.
+
 Run `node examples/run-reader.mjs` to [connect a provider and read tools](docs/super-agent.md#connect-a-provider-and-read-tools).
 Follow two different citation chains, resume a question after restart and see the
 private host reject incomplete proof. The example uses synthetic notes and a local provider.

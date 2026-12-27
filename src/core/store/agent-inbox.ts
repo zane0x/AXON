@@ -6,6 +6,16 @@ import { SqliteAgentReferences } from "./agent-references.js";
 import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentSourceInstance } from "../../sdk/super-agent-intake.js";
 
+export interface AnswerBinding {
+  root: string;
+  taskId: string;
+  attemptId: string;
+  workerId: string;
+  inputVersion: number;
+  requestId: string;
+  sentAt: string;
+}
+
 interface InboxInput {
   source: string;
   id: string;
@@ -21,6 +31,7 @@ interface InboxInput {
   conversation?: string;
   combined?: string;
   clarificationId?: string;
+  answer?: AnswerBinding;
   successor?: { deliveryId: string; digestId?: string; binding: string; scope: string };
 }
 
@@ -49,6 +60,7 @@ export interface AgentInboxStore {
   transaction<T>(fn: () => T): T;
   references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
+  answer?(attemptId: string, version: number): InboxEntry | undefined;
   successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
   work?(source: string, revision: string, principal: string, room: string, now: number): string[];
@@ -76,6 +88,9 @@ export class SqliteAgentInbox implements AgentInboxStore {
       );
       CREATE INDEX IF NOT EXISTS agent_inbox_pending ON agent_inbox(source)
         WHERE state NOT IN ('routed', 'closed');
+      CREATE UNIQUE INDEX IF NOT EXISTS agent_inbox_answer ON agent_inbox(
+        json_extract(input_json,'$.answer.attemptId'), json_extract(input_json,'$.answer.inputVersion'))
+        WHERE json_type(input_json,'$.answer') = 'object';
     `);
   }
 
@@ -101,9 +116,19 @@ export class SqliteAgentInbox implements AgentInboxStore {
       .get(deliveryId) as { source: string; id: string; binding: string } | undefined;
   }
 
+  answer(attemptId: string, version: number) {
+    const row = this.db.prepare(`SELECT source, local_id AS id FROM agent_inbox
+      WHERE json_type(input_json,'$.answer') = 'object'
+        AND json_extract(input_json,'$.answer.attemptId') = ?
+        AND json_extract(input_json,'$.answer.inputVersion') = ?`).get(attemptId, version) as
+      { source: string; id: string } | undefined;
+    return row && this.read(row.source, row.id);
+  }
+
   pending(source: string): string[] {
     return this.db.prepare(`SELECT local_id FROM agent_inbox
-      WHERE source = ? AND state NOT IN ('routed', 'closed') ORDER BY rowid`).pluck().all(source) as string[];
+      WHERE source = ? AND state NOT IN ('routed', 'closed') AND json_type(input_json,'$.answer') IS NULL
+      ORDER BY rowid`).pluck().all(source) as string[];
   }
 
   // Filter by authenticated scope before loading any task or message.

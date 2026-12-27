@@ -1,4 +1,6 @@
 import { PrivateAlerts } from "./agent-alerts.js";
+import { answerMailbox } from "./agent-answers.js";
+import type { AnswerBinding } from "../store/agent-inbox.js";
 import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
 import { parked, waitingFor } from "./agent-observation-wait.js";
@@ -31,7 +33,8 @@ import { agentProgress, describeProgress } from "./agent-progress.js";
 import { currentReply } from "./return-reply.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
 
-type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; agent?: AgentAdapter; alerts?: PrivateAlerts };
+type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; agent?: AgentAdapter; alerts?: PrivateAlerts;
+  answers?: ReturnType<typeof answerMailbox> };
 const unknown = (): ReturnRoutingReceipt => ({ routingStatus: "UNKNOWN" });
 type Inspection = Exclude<ReturnRoutingReceipt, { routingStatus: "UNKNOWN" }> | "pending" | undefined;
 
@@ -114,16 +117,18 @@ export class ReturnHost {
     }
   }
 
+  private track<T>(work: Promise<T>) {
+    this.intake.add(work);
+    const done = () => this.intake.delete(work);
+    void work.then(done, done);
+    return work;
+  }
+
   private async open(): Promise<void> {
     for (const c of this.channels.values()) {
       if (!this.configured(c)) throw new Error("Return channel changed");
       this.started.push(c);
-      const track = <T>(work: Promise<T>) => {
-        this.intake.add(work);
-        const done = () => this.intake.delete(work);
-        void work.then(done, done);
-        return work;
-      };
+      const track = this.track.bind(this);
       const emit: ReturnEmit = (input, ref) => track(this.admit(c, input, ref));
       const intake: ReturnIntake = {
         submit: (input, ref) => track(this.route(c, input, ref, false)),
@@ -171,9 +176,15 @@ export class ReturnHost {
               respond: (input: AgentAlertAction) => track(c.alerts!.respond(input)),
               publish: (event: AgentAlertEvent) => track(c.alerts!.publish(event)),
             }),
+            answers: (accepts, submit) => {
+              c.answers = answerMailbox(this.store, this, c, c.agent!, this.now, accepts, submit,
+                (message, keys, binding) => this.inspectRequest(c, message, keys, binding));
+              return c.answers.receive;
+            },
             control: c.agent.withdrawal || c.agent.progress?.[readerProgress] ? privateActions(this.store, c, c.agent, {
               now: this.now, active: () => this.active(c), admitted: id => this.admitted(id),
               progress: ref => this.progress(c, ref), cancel: this.cancelPrivate,
+              suspendedRoot: input => c.answers?.withdrawalRoot(input),
             }) : undefined,
             subscription: (original, link, drop) => this.observations.subscription(c.source, original, link, drop),
             publish: event => track(this.observations.publish(c.source, event)),
@@ -352,31 +363,55 @@ export class ReturnHost {
       id => this.permitsAgent(id) && c.agent!.current(JSON.parse(this.store.getTask(id)!.contextJson), id, true));
   }
 
+  // Called only after the exact Worker waiting response has committed.
+  reconcileAnswer(attemptId: string, version: number) {
+    try {
+      const row = this.outbox.inbox?.answer?.(attemptId, version);
+      const c = row && this.channels.get(row.source);
+      if (row && c?.answers && this.active(c)) void this.track(c.answers.resume(row));
+    } catch { /* A missing inbox cannot undo an already committed Worker response. */ }
+  }
+
   // A confirmed question may have been answered between proposal and commit,
   // including if a pending correction is recovered after a Router restart.
   permitsAnswer(event: InboundEvent, origin: ReturnOrigin, taskId: string) {
     const answer = (event.payload.route as { answer?: string }).answer;
     if (answer === undefined) return true;
     const c = this.channels.get(origin.source);
+    const task = this.store.getTask(taskId);
+    const row = task?.activeAttemptId && this.outbox.inbox?.answer?.(task.activeAttemptId, task.inputVersion);
+    if (row) return c?.answers?.matches(row, event) === true;
     return !!c && this.progress(c, origin.conversationRef)?.some(t => t.taskId === taskId &&
       t.question?.deliveryId === answer) === true;
   }
 
-  private inspectRequest(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined {
+  private inspectRequest(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys, answer?: AnswerBinding): AgentReceipt | undefined {
     const eventId = deriveReturnEventId(c, keys.eventId);
     const dedupKey = deriveReturnEventId(c, keys.dedupKey);
     const row = this.store.getEventById(eventId);
     if (!row && !this.store.getEventByDedupKey(dedupKey) && !this.store.getEventByDedupKey(eventId) &&
         !this.store.getEventById(dedupKey)) return;
     if (!row || row.dedupKey !== dedupKey || row.rawText !== message.text || row.occurredAt !== message.occurredAt ||
-        row.kind !== "super_agent.request") throw new Error();
+        row.kind !== (answer ? "super_agent.correction" : "super_agent.request")) throw new Error();
     const { source, principalId, revision } = c;
     const origin = { source, principalId, revision, conversationRef: message.conversationRef, agentPlugin: c.agent!.work.name };
     const proof = this.inspect(c, storedReturnEvent(row), origin, true);
     if (proof === "pending") return { disposition: "unavailable", reason: "routing_pending", stage: "uncertain" };
     if (!proof || proof.routingStatus !== "ROUTED" || !this.permitsAgent(proof.taskId)) throw new Error();
     const task = this.store.getTask(proof.taskId)!;
-    if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId, false, true)) throw new Error();
+    if (answer) {
+      const route = JSON.parse(row.payloadJson).route;
+      const version = answer.inputVersion + 1;
+      const context = JSON.parse(task.contextJson);
+      const attempt = this.store.getAttempt(answer.attemptId);
+      const posted = c.agent!.memoryBytes ? this.outbox.inputAt?.(task.taskId, version) :
+        context.subscriptionEvents?.[version - 2];
+      if (proof.taskId !== answer.taskId || attempt?.taskId !== task.taskId || attempt.workerId !== answer.workerId ||
+          task.inputVersion < version || posted?.eventId !== eventId ||
+          (c.agent!.memoryBytes ? posted.kind !== "answer" : posted.summary !== message.text) || route.taskId !== task.taskId ||
+          route.localWorkKey !== answer.root || route.answer !== message.inReplyTo ||
+          !c.agent!.canRead(context, task.taskId, true)) throw new Error();
+    } else if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId, false, true)) throw new Error();
     return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
   }
 

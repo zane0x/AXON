@@ -11,7 +11,8 @@ import type { VerificationFollowUps } from "./verification-follow-up.js";
 // No routing metadata, raw work context or arbitrary notification details are
 // copied into the delivery body. Recompute after any asynchronous policy call.
 export function currentReply(store: Store, row: Omit<PendingReturn, "state" | "generation">, target: ReturnTarget,
-    followUps: VerificationFollowUps | undefined, status: NotificationStatus = "pending"): ReturnReply | "expired" | "hold" {
+    followUps: VerificationFollowUps | undefined, status: NotificationStatus = "pending",
+    allowSuspendedReceipt = false): ReturnReply | "expired" | "hold" {
   const { taskId, attemptId, inputVersion, kind } = target;
   const expected = kind === "result_ready" || (kind === "needs_input" && status === "sent") ? status : "pending";
   const notice = store.getNotificationByIdempotencyKey(row.key);
@@ -61,7 +62,9 @@ export function currentReply(store: Store, row: Omit<PendingReturn, "state" | "g
   if (original.taskId !== taskId || original.attemptId !== attemptId || original.messageId !== requestMessageId ||
       original.requestId !== requestId || original.kind !== questionKind ||
       original.prompt !== prompt || !isDeepStrictEqual(original.options, options)) return "expired";
-  if (!["RUNNING", "WAITING_INPUT"].includes(task.status) || !["RUNNING", "WAITING_INPUT"].includes(attempt.status) ||
+  const recovering = allowSuspendedReceipt && status === "sent" &&
+    task.status === "NEEDS_RECONCILE" && attempt.status === "NEEDS_RECONCILE";
+  if ((!recovering && (!["RUNNING", "WAITING_INPUT"].includes(task.status) || !["RUNNING", "WAITING_INPUT"].includes(attempt.status))) ||
       attempt.acceptedInputVersion !== inputVersion || store.listMessagesByTask(taskId).some(m =>
         m.attemptId === attemptId && m.direction === "outbound" && m.msgType === "attempt.cancel")) return "hold";
   return { ...target, kind, summary, requestId, prompt, questionKind, ...(options && { options }) };

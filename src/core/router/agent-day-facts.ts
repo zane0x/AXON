@@ -116,6 +116,7 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
   if (!activeAttemptId && status === "OPEN") return facts(evidence.noWorker ? "no_worker" : "idle");
   if (!attempt || !activeAttemptId || attempt.status !== status) return facts("unknown");
   if (task.pendingInputRequestJson || status === "WAITING_INPUT") {
+    if (store.returns?.inbox?.answer?.(activeAttemptId, inputVersion)?.state === "received") return facts("input_queued");
     if (!question) return facts("waiting");
     add("question", question.sentAt);
     return { ...facts("answer", "you"), question: question.prompt };

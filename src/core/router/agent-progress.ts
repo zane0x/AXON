@@ -22,6 +22,7 @@ export interface AgentProgressItem {
 export function questionFor(store: Store, origin: ReturnOrigin, task: TaskRecord) {
   const { taskId, activeAttemptId: attemptId, inputVersion, phase } = task;
   if (!attemptId || !task.pendingInputRequestJson) return;
+  if (store.returns?.inbox?.answer?.(attemptId, inputVersion)?.state === "received") return;
   const attempts = store.listAttemptsByTask(taskId);
   const latest = attempts.at(-1);
   if (latest?.attemptId !== attemptId || latest.resultJson || latest.verificationJson) return;

@@ -34,6 +34,7 @@ interface Hooks {
   active(): boolean;
   admitted(id: string): boolean;
   progress(ref: string): AgentProgressItem[] | undefined;
+  suspendedRoot?(input: Extract<AgentAction, { kind: "withdraw" }>): string | undefined;
   cancel: CancelPrivate;
 }
 
@@ -173,7 +174,8 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
             Date.parse(choice.input.occurredAt) > Date.parse(input.occurredAt))) throw new Error();
         const quoted = choice ? choice.input.inReplyTo : input.inReplyTo;
         const item = quoted && question(input.conversationRef, quoted);
-        const root = input.replyTo ?? (item && item.localWorkKey);
+        const root = input.replyTo ?? (item && item.localWorkKey) ??
+          (input.kind === "withdraw" && !choice ? hooks.suspendedRoot?.(input) : undefined);
         if (!root || (choice && (choice.root !== root || !item || item.taskId !== choice.taskId ||
             item.attemptId !== choice.attemptId))) throw new Error();
         const row = target(input, root);

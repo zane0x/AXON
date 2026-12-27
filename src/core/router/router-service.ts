@@ -1295,6 +1295,11 @@ export class RouterService {
                   !confirmedWait(this.store, this.returnHost, freshTask, attempt)))) {
                 throw new Error("Unconfirmed agent question");
               }
+              // Close custody atomically even if another authorized input
+              // won. Only the exact routed event can prove whose words won.
+              const inbox = this.store.returns?.inbox;
+              const held = inbox?.answer?.(attempt.attemptId, freshTask.inputVersion);
+              if (held) inbox!.advance(held, { state: "closed" });
             }
             if (agent?.memoryBytes) {
               const kind = observed ? "observation" : pending ? "answer" : "correction";
@@ -4551,6 +4556,7 @@ export class RouterService {
       };
     }
 
+    let reconciledAnswer = false;
     const ack = this.store.transaction((): RouterMessageAck => {
       // Re-check inside tx
       const collision=this.store.getMessage(msg.messageId);
@@ -4832,7 +4838,7 @@ export class RouterService {
           this.applyCancelAckTx(msg, now);
           break;
         case "attempt.query_response":
-          this.applyQueryResponseWithoutResultTx(msg, now, registeredConnection);
+          reconciledAnswer = this.applyQueryResponseWithoutResultTx(msg, now, registeredConnection) === true;
           break;
         case "message.ack":
           this.applyWorkerMessageAckTx(workerId, msg, now);
@@ -4857,6 +4863,9 @@ export class RouterService {
       };
     });
 
+    if (reconciledAnswer && msg.type === "attempt.query_response") {
+      this.returnHost?.reconcileAnswer(msg.attemptId, msg.inputVersion!);
+    }
     if (!scopedAck) {
       await this.flushPendingNotifications();
       this.schedulePendingTasks();
@@ -5755,7 +5764,7 @@ export class RouterService {
     msg: AttemptQueryResponseMessage,
     now: string,
     connection?: object,
-  ): void {
+  ): true | void {
     const att = this.store.getAttempt(msg.attemptId)!;
     if (!this.isCurrentChildDispatchQuery(att.workerId, msg)) return;
     const owner = privateTask(att.taskId) && this.store.getTask(att.taskId);
@@ -5958,6 +5967,12 @@ export class RouterService {
             status: "WAITING_INPUT",
             updatedAt: now,
           });
+          if (durable && owner.pendingInputRequestJson && att.status === "NEEDS_RECONCILE" &&
+              connection && this.activeConnections.get(att.workerId) === connection) {
+            const worker = this.store.getWorker(att.workerId);
+            if (worker?.online && worker.runtime === "axon.super-agent" && this.workerMatchesTaskRequirements(worker, owner))
+              return true;
+          }
         }
         break;
       }
