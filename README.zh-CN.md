@@ -93,7 +93,7 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 ## 运行一个 Super Agent
 
 构建后运行 `node examples/run-super-agent.mjs`。第一条目录请求等待澄清时，第二条可以先完成。
-Router 重启后，原 Worker 接收更正，独立验证器核对报告，再将结果发回原会话。
+Router 和 Worker 一起重启后，新的 Worker 在原执行尝试上接收延迟回答，独立验证器核对报告，再将结果发回原会话。
 参见[宿主示例](examples/super-agent.mjs)和[SDK 指南](docs/super-agent.md)。
 
 ## 60 秒本地体验

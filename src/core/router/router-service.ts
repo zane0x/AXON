@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
+import { confirmedWait, durableAgent } from "./agent-wait.js";
 import { ReturnHost } from "./return-channels.js";
 import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
 import { privateTask, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
@@ -1217,6 +1218,13 @@ export class RouterService {
               ? JSON.parse(freshTask.pendingInputRequestJson) as PendingInputRequest : undefined;
             if (pending && (pending.attemptId !== freshTask.activeAttemptId || pending.kind !== "clarification")) {
               throw new Error("Not a current clarification");
+            }
+            if (pending) {
+              const attempt = this.store.getAttempt(pending.attemptId);
+              if (!attempt || (durableAgent(this.store, freshTask, attempt) && (freshTask.status !== "WAITING_INPUT" ||
+                  !confirmedWait(this.store, this.returnHost, freshTask, attempt)))) {
+                throw new Error("Unconfirmed agent question");
+              }
             }
             this.store.updateTask(freshTask.taskId, {
               ...(pending && { pendingInputRequestJson: null }),
@@ -4119,6 +4127,12 @@ export class RouterService {
       }
 
       const reported = activeMap.get(att.attemptId);
+      if (!opts?.fromHttpSync && att.status === "NEEDS_RECONCILE" && privateTask(att.taskId)) {
+        const task = this.store.getTask(att.taskId);
+        if (task?.pendingInputRequestJson && durableAgent(this.store, task, att)) {
+          this.store.updateAttempt(att.attemptId, { updatedAt: now });
+        }
+      }
       if(pinnedLifecycle && att.status!=="CANCEL_REQUESTED"){
         this.store.updateAttempt(att.attemptId,{status:"NEEDS_RECONCILE",updatedAt:now});
         const task=this.store.getTask(att.taskId);
@@ -5517,6 +5531,9 @@ export class RouterService {
   ): void {
     const att = this.store.getAttempt(msg.attemptId)!;
     if (!this.isCurrentChildDispatchQuery(att.workerId, msg)) return;
+    const owner = privateTask(att.taskId) && this.store.getTask(att.taskId);
+    const durable = owner && durableAgent(this.store, owner, att);
+    if (durable && !this.isCurrentAttemptQuery(att.workerId, msg)) return;
 
     this.store.updateMessageDelivery(
       msg.inReplyTo,
@@ -5540,6 +5557,16 @@ export class RouterService {
         now,
       );
       return;
+    }
+
+    if (durable && owner && att.status !== "CANCEL_REQUESTED") {
+      const waiting = owner.pendingInputRequestJson && confirmedWait(this.store, this.returnHost, owner, att);
+      if (!msg.found || ((owner.pendingInputRequestJson || msg.state === "waiting") &&
+          (!waiting || msg.state !== "waiting" || msg.executionHandle !== att.executionHandle ||
+           msg.inputVersion !== owner.inputVersion || msg.lastCheckpointId !== waiting.requestId))) {
+        this.markAttemptUnknownTx(att, "No confirmed Super Agent continuation", now);
+        return;
+      }
     }
 
     if (!msg.found) {
@@ -10027,6 +10054,11 @@ export class RouterService {
       for (const att of reconciling) {
         const recRef = Date.parse(att.updatedAt);
         if (nowMs - recRef > this.reconcileTimeoutMs) {
+          // An offline human wait has no running computation to time out.
+          // Check the complete receipt and live mandate on actual reconnect.
+          const task = privateTask(att.taskId) && this.store.getTask(att.taskId);
+          if (task && task.pendingInputRequestJson && durableAgent(this.store, task, att) &&
+              !this.isConnectionActive(att.workerId)) continue;
           this.markAttemptUnknownTx(
             att,
             `reconcile timed out after ${this.reconcileTimeoutMs}ms without confirmation`,
@@ -10128,6 +10160,28 @@ export class RouterService {
    */
   withProtectedDispatchEgress<T>(messages: readonly RouterToWorkerMessage[], workerId:string,
     send: (current: readonly RouterToWorkerMessage[])=>T): T {
+    // Project recovery data only onto a live, exact query. Never cache it in
+    // the outbox. Both WebSocket and HTTP catch-up pass this boundary.
+    messages = messages.flatMap<RouterToWorkerMessage>(msg => {
+      if ((msg.type !== "attempt.query" && msg.type !== "attempt.append_input") || !privateTask(msg.taskId)) return [msg];
+      const task = this.store.getTask(msg.taskId), att = this.store.getAttempt(msg.attemptId);
+      if (msg.type === "attempt.query") {
+        const { agentWait: _, ...query } = msg;
+        const worker = this.store.getWorker(workerId);
+        if (!task || !att || !durableAgent(this.store, task, att) || att.workerId !== workerId ||
+            query.executionHandle !== att.executionHandle || !this.isConnectionActive(workerId) ||
+            !worker?.online || worker.runtime !== "axon.super-agent" || !this.workerMatchesTaskRequirements(worker, task)) return [query];
+        const row = this.store.getMessage(query.messageId);
+        const wait = row?.workerId === workerId && row.direction === "outbound" &&
+          (row.deliveryState === "pending" || row.deliveryState === "sent") &&
+          isDeepStrictEqual(safeParseJson(row.payloadJson, null), query) &&
+          confirmedWait(this.store, this.returnHost, task, att);
+        return wait ? [{ ...query, agentWait: wait }] : [query];
+      }
+      if (msg.inReplyToRequestId?.startsWith("agent-wait:") &&
+          (!task || !att || att.workerId !== workerId || !confirmedWait(this.store, this.returnHost, task, att, msg))) return [];
+      return [msg];
+    });
     const gate=this.store.dispatchRecovery;
     const protectedAssign=(msg:RouterToWorkerMessage):msg is AttemptAssignMessage =>
       msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg);

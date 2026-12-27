@@ -87,6 +87,13 @@ export const AttemptStatusMessageSchema = z.object({
   decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 
+// Data only. The Router binds it to the original request and confirmed receipt.
+const AgentCheckpointSchema = z.object({
+  revision: z.string().min(1).max(1024),
+  json: z.string().min(1).max(8192),
+}).strict();
+export type AgentCheckpoint = z.infer<typeof AgentCheckpointSchema>;
+
 export const AttemptRequestInputMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.request_input"),
@@ -96,6 +103,7 @@ export const AttemptRequestInputMessageSchema = z.object({
   kind: z.enum(["clarification", "permission", "decision"]),
   prompt: z.string().min(1),
   options: z.array(z.string()).optional(),
+  agentCheckpoint: AgentCheckpointSchema.optional(),
 });
 
 export const AttemptResultMessageSchema = z.object({
@@ -265,6 +273,12 @@ export const AttemptQueryMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.query"),
   queryId: z.string().min(1),
+  agentWait: z.object({
+    packet: TaskPacketSchema,
+    requestId: z.string().min(1),
+    prompt: z.string().min(1),
+    checkpoint: AgentCheckpointSchema,
+  }).strict().optional(),
   taskId: z.string().min(1),
   attemptId: z.string().min(1),
   executionHandle: z.string().optional(),

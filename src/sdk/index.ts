@@ -23,5 +23,5 @@ export * from "./scoped-conversation.js";
 export type * from "./super-agent-intake.js";
 export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInboundEnvelope } from "./super-agent-intake.js";
 export type { AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
-  AgentExecution, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent } from "./super-agent.js";
+  AgentExecution, AgentContinuation, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent } from "./super-agent.js";
 export { defineSuperAgent } from "./super-agent.js";

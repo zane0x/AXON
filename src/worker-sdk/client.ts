@@ -1015,7 +1015,7 @@ export class WorkerClient {
       }
 
       const localNative = this.activeAttempts.get(msg.attemptId);
-      const q: QueryAttemptResult = localNative?.nativeUnresolvedReceipt &&
+      let q: QueryAttemptResult = localNative?.nativeUnresolvedReceipt &&
         localNative.taskId === msg.taskId && (!msg.executionHandle || msg.executionHandle === localNative.executionHandle)
         ? {found:true,querySupported:true,state:"completed",executionHandle:localNative.executionHandle,
           inputVersion:localNative.nativeUnresolvedReceipt.inputVersion,decodeFailureReceipt:localNative.nativeUnresolvedReceipt}
@@ -1059,6 +1059,14 @@ export class WorkerClient {
         this.persistState();
         await this.enqueueReliable(resp);
         return;
+      }
+      const wait = msg.agentWait;
+      if (wait && !q.found && q.querySupported && !localNative && !this.abortedAttempts.has(msg.attemptId) &&
+          this.adapter.capabilities.supportsResume && wait.packet.taskId === msg.taskId && wait.packet.attemptId === msg.attemptId &&
+          msg.executionHandle === msg.attemptId &&
+          this.adapter.restoreWaiting?.(wait, this.createCallbacks(msg.taskId, msg.attemptId, undefined, wait.packet.inputVersion))) {
+        q = { found: true, querySupported: true, state: "waiting", executionHandle: msg.executionHandle,
+          inputVersion: wait.packet.inputVersion, lastCheckpointId: wait.requestId };
       }
       if (q.found && q.querySupported) {
         const prev = this.activeAttempts.get(msg.attemptId);
@@ -1445,6 +1453,7 @@ export class WorkerClient {
           kind: opts.kind,
           prompt: opts.prompt,
           options: opts.options,
+          ...(opts.agentCheckpoint && { agentCheckpoint: opts.agentCheckpoint }),
         });
       },
       deliverResult: async (result: AttemptResultPayload) => {

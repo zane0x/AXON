@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import { defineSuperAgent, type AgentMessage, type AgentReceive, type ReturnReply,
@@ -27,11 +28,11 @@ async function open(agent: SuperAgent, path = ":memory:") {
   return { store, router, worker, generic, async close() { await worker.stop(); await server.stop(); store.close(); } };
 }
 
-async function catalog(overrides: Partial<SuperAgentOptions> = {}, path?: string) {
+async function catalog<State = never>(overrides: Partial<SuperAgentOptions<State>> = {}, path?: string) {
   let receive!: AgentReceive;
   const replies: ReturnReply[] = [];
   const plan = vi.fn(() => ({ goal: "List books", steps: ["Select by color"] }));
-  const agent = defineSuperAgent({
+  const agent = defineSuperAgent<State>({
     name: "books", source: { kind: "catalog", instanceId: "demo", principalId: "reader",
       selfActorId: "assistant", revision: "r1", start(fn) { receive = fn; } },
     readPolicy: policy, plan, execute: job => job.input, verify: (job, text) => job.input === text,
@@ -126,6 +127,107 @@ describe("Super Agent", () => {
       expect(h.generic).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
+
+  it("keeps live ask(prompt) available without a checkpoint", async () => {
+    const h = await catalog({ execute: (_, { ask }) => ask("Color?") });
+    try {
+      await h.worker.connect();
+      await h.receive(message);
+      await waitUntil(() => h.replies.length === 1);
+      await h.receive(correction);
+      await waitUntil(() => h.replies.length === 2);
+      expect(h.replies[1]).toMatchObject({ kind: "result_ready", inputVersion: 2, conclusion: "red" });
+    } finally { await h.close(); }
+  });
+
+  it.each(["resume", "missing", "changed", "obsolete", "invalid", "revoked", "unconfirmed", "lost owner", "changed scope"])
+    ("reconciles a confirmed question on a fresh Worker and Router (%s)", async mode => {
+      const tmp = createTempDbPath();
+      type State = { prefix: string };
+      const resume = vi.fn((job: { input: string }, state: State) => state.prefix + job.input);
+      const execute = vi.fn<SuperAgentOptions<State>["execute"]>(async (_, { ask }) =>
+        "book:" + await ask("Color?", { prefix: "book:" }));
+      let owner = true;
+      const options: SuperAgentOptions<State>["continuation"] = {
+        revision: "catalog-v1", resume,
+        parse(raw) {
+          if ((raw as State)?.prefix !== "book:") throw new Error();
+          return raw as State;
+        },
+      };
+      const base = { execute, continuation: options, verify: (job: { input: string }, report: string) => report === "book:" + job.input };
+      try {
+        const first = await catalog<State>({ ...base, ...(mode === "unconfirmed" && { deliver: () => "unknown" as const }) }, tmp.dbPath);
+        let id: string, attemptId: string, pending: string;
+        try {
+          await first.worker.connect();
+          id = (await first.receive(message)).taskId!;
+          await waitUntil(() => mode === "unconfirmed" ? first.store.returns!.pending()[0]?.state === "unknown" :
+            first.replies.length === 1 && first.store.returns!.pending().length === 0);
+          attemptId = first.store.getTask(id)!.activeAttemptId!;
+          pending = first.store.getTask(id)!.pendingInputRequestJson!;
+          expect(JSON.stringify(first.replies)).not.toContain("book:");
+        } finally { await first.close(); }
+
+        if (mode === "missing" || mode === "changed" || mode === "changed scope") {
+          const db = new Database(tmp.dbPath);
+          try {
+            if (mode === "changed scope") db.prepare("UPDATE tasks SET auth_scope_json = '{}' WHERE task_id = ?").run(id);
+            else {
+              const request = JSON.parse(pending);
+              const row = db.prepare("SELECT payload_json FROM messages WHERE message_id = ?").pluck().get(request.requestMessageId);
+              const payload = JSON.parse(row as string);
+              if (mode === "missing") delete payload.agentCheckpoint;
+              else payload.agentCheckpoint.json = JSON.stringify({ prefix: "book:", extra: true });
+              db.prepare("UPDATE messages SET payload_json = ? WHERE message_id = ?").run(JSON.stringify(payload), request.requestMessageId);
+            }
+          } finally { db.close(); }
+        }
+
+        const second = await catalog<State>({ ...base, continuation: { ...options,
+          ...(mode === "obsolete" && { revision: "catalog-v2" }),
+          ...(mode === "invalid" && { parse() { throw new Error("Unsupported data"); } }),
+        }, readPolicy: q => mode === "revoked" ? { ...grant, revoked: true } :
+          q.taskId && !owner ? grant : policy(q) }, tmp.dbPath);
+        try {
+          const task = () => second.store.getTask(id)!;
+          if (mode === "resume") {
+            // The user may leave the Worker offline past the reconcile deadline.
+            second.store.updateAttempt(attemptId, { updatedAt: "2020-01-01T00:00:00Z" });
+            await second.router.tickSupervisor();
+            expect(task().status).toBe("NEEDS_RECONCILE");
+          }
+          await second.worker.connect();
+          const restored = mode === "resume" || mode === "lost owner";
+          await waitUntil(() => task().status === (restored ? "WAITING_INPUT" : "UNKNOWN"));
+          expect(task().pendingInputRequestJson).toBe(pending);
+          expect(task().activeAttemptId).toBe(attemptId);
+          expect(second.replies).toHaveLength(0);
+          expect(resume).not.toHaveBeenCalled();
+          owner = mode !== "lost owner";
+          if (mode === "resume") {
+            expect((await second.receive(message)).disposition).toBe("duplicate");
+            expect((await second.receive({ ...correction, conversationRef: "other" })).disposition).toBe("withheld");
+            await Promise.all([second.receive(correction), second.receive(correction)]);
+            await waitUntil(() => second.replies.length === 1);
+            expect(second.replies[0]).toMatchObject({ taskId: id, attemptId, inputVersion: 2,
+              conversationRef: message.conversationRef, kind: "result_ready", conclusion: "book:red" });
+            expect(task().status).toBe("COMPLETED");
+            expect(resume).toHaveBeenCalledOnce();
+          } else {
+            expect((await second.receive(correction)).disposition).not.toBe("accepted_follow_up");
+            expect(task().inputVersion).toBe(1);
+            expect(resume).not.toHaveBeenCalled();
+          }
+          await second.router.flushPendingNotifications();
+          expect(second.replies).toHaveLength(mode === "resume" ? 1 : 0);
+          expect(second.generic).not.toHaveBeenCalled();
+          expect(second.plan).not.toHaveBeenCalled();
+          expect(execute).toHaveBeenCalledOnce();
+          expect(second.store.listAttemptsByTask(id)).toHaveLength(1);
+        } finally { await second.close(); }
+      } finally { tmp.cleanup(); }
+    });
 
   it.each([true, false])("rechecks the pinned report contract at Worker handoff (grant still live %s)", async live => {
     const event = { source: "books", kind: "report", eventId: "local-7", occurredAt: message.occurredAt, payload: { color: "blue" } };

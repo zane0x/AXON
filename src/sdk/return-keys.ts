@@ -39,7 +39,7 @@ export function scopedKey(origin: Scope, key: string): string {
 
 // Receipt comparisons must survive a JSON round trip without dropping a
 // field, running an accessor, collapsing a sparse array or coercing a value.
-function plain(value: unknown, depth = 0, budget = { left: 65_536 }): void {
+export function plain(value: unknown, depth = 0, budget = { left: 65_536 }): void {
   if (--budget.left < 0 || depth > 128) throw new Error();
   if (value === null || typeof value === "boolean" || (typeof value === "string" && !/[\ud800-\udfff]/u.test(value)) ||
       (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0))) return;

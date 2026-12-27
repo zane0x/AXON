@@ -25,9 +25,10 @@ desk < list
 desk > Which color?
 shelf < red
 shelf > Clay
-Router restarted. Same Worker, same request.
+Fresh Router and Worker. One question still waiting after 1600 ms.
 desk < blue
 desk > Rivers, Sky
+One catalog read, one resume.
 Verified v2 on the original attempt. Replay produced no extra reply.
 ```
 
@@ -88,7 +89,8 @@ await worker.connect();
   Awaiting `ask` keeps the same execution alive through a Router restart while the
   Worker stays up. A correction during computation aborts the outdated calculation
   and evaluates the new input on that attempt. Honor the signal. The adapter has
-  four live slots and does not restore a lost Worker process or confirm cancellation.
+  four live slots. It cannot confirm cancellation. To survive Worker replacement
+  at a question, opt into the data continuation below.
 - **Independent proof** runs in the Router. `verify(job, report, signal)` must
   check the actual artifact against trusted data and the current input and return
   literal `true`. The Worker cannot assert success. Failed proof leaves the result
@@ -109,6 +111,50 @@ await worker.connect();
 A duplicate cannot authorize work. An unknown delivery stays reserved until a
 definitive receipt resolves it. Only `not_sent` permits retry. A rejected or
 stale result cannot generate a verified reply.
+
+## Leave a confirmed question overnight
+
+The [catalog Worker](../examples/catalog-worker.mjs) needs no local state.
+Keep the Router SQLite database, the same authenticated source, policy revision,
+agent definition and dedicated Worker ID. Configure both processes identically.
+For example, inside `defineSuperAgent<{ rows: string[][] }>` supply these hooks
+with the same validated domain functions as the catalog host.
+
+```ts
+async execute(job, { ask }) {
+  const rows = readCatalog();
+  const color = await ask("Which color?", { rows });
+  return report(rows, color);
+},
+continuation: {
+  revision: "catalog-v1",
+  parse: validateSnapshot,
+  resume(job, { rows }, { signal }) {
+    signal.throwIfAborted();
+    return report(rows, job.input);
+  },
+},
+```
+
+- Use one clarification on the initial dispatched input. Pass plain JSON of
+  at most 8192 UTF-8 bytes. The synchronous, pure `parse` must return equivalent
+  data or throw. Change `revision` when the format or resume semantics change.
+  SQLite stores this data with the original request message. Authorized task
+  inspectors can read it. Keep credentials and transport addresses out.
+- A live Worker continues its original promise. On replacement the existing
+  reconciliation query restores only the wait. The Router checks the exact
+  processed question, sent receipt, version, assignment, origin, subscription,
+  read-only scope and current policy including the open owner `workBinding`.
+  Wait for `WAITING_INPUT` on the same attempt before answering via the original
+  source. The Router checks again at answer handoff. Only then does a fresh
+  Worker call `resume` with the next input version. Verification and the
+  original private receipt path still govern delivery.
+- The guarantee starts after confirmed question delivery and covers replacement
+  while waiting. Lost proof or authority blocks continuation. A missing execution
+  without a valid checkpoint becomes `UNKNOWN` and needs investigation. There is
+  no recovery of arbitrary computation or automatic replay after accepting the
+  answer. Use an idempotent transport for external effects. The default
+  `ask(prompt)` without `continuation` still requires a live Worker.
 
 ## Existing exact commands
 

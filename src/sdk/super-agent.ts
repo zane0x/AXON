@@ -52,21 +52,31 @@ export interface AgentJob extends AgentPlan {
   readonly taskId: string;
 }
 
-export interface AgentExecution {
+export interface AgentContinuation<State> {
+  /** Change on incompatible checkpoint or resume semantics. */
+  readonly revision: string;
+  /** Pure synchronous validator. Throw on malformed or obsolete data. */
+  parse(raw: unknown): State;
+  /** Runs only after replacement and an authorized answer. job.input is the answer. */
+  resume(job: AgentJob, state: State, control: Pick<AgentExecution, "attemptId" | "signal">): string | Promise<string>;
+}
+
+export interface AgentExecution<State = never> {
   readonly attemptId: string;
   readonly signal: AbortSignal;
   /** Wait for the next authorized correction on this execution. */
-  ask(prompt: string): Promise<string>;
+  ask(prompt: string, ...args: [State] extends [never] ? [] : [state: State]): Promise<string>;
 }
 
-export interface SuperAgentOptions extends Pick<ReturnChannel, "authorize" | "deliver" | "receipt"> {
+export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "authorize" | "deliver" | "receipt"> {
   readonly name: string;
   readonly source: AgentSource;
   /** Synchronous authoritative snapshot, also checked at Router handoff. */
   readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
   readonly assessor?: SuperAgentAssessor;
   plan(request: { text: string; summary: string; scope: string }): AgentPlan;
-  execute(job: AgentJob, execution: AgentExecution): string | Promise<string>;
+  readonly continuation?: AgentContinuation<State>;
+  execute(job: AgentJob, execution: AgentExecution<State>): string | Promise<string>;
   verify(job: AgentJob, artifact: string, signal?: AbortSignal): boolean | Promise<boolean>;
 }
 
@@ -91,6 +101,7 @@ export interface AgentAdapter {
     { taskId: string; context: Record<string, unknown> } | undefined): void | Promise<void>;
   relation(event: InboundEvent): string;
   current(context: Record<string, unknown>): boolean;
+  permitsResume(packet: TaskPacket, revision: string, conversationRef: string): boolean;
   plan(event: InboundEvent): TaskPlan;
   amend(ctx: WorkPluginContext, event: InboundEvent): WorkPluginEventProposal;
 }
@@ -103,6 +114,7 @@ const routeSchema = z.object({
   localWorkKey: token, taskId: token.optional(),
 }).strict();
 const stateSchema = z.object({
+  continuationRevision: token.optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
 }).strict();
 type Route = z.infer<typeof routeSchema>;
@@ -121,9 +133,9 @@ function compose(work: WorkPlugin, channel: ReturnChannel, worker: SuperAgent["w
 }
 
 /** A single authenticated source and its private read-only execution domain. */
-export function defineSuperAgent(options: SuperAgentOptions): SuperAgent;
+export function defineSuperAgent<State = never>(options: SuperAgentOptions<State>): SuperAgent;
 export function defineSuperAgent(options: SuperAgentCommands): SuperAgent;
-export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands): SuperAgent {
+export function defineSuperAgent<State>(options: SuperAgentOptions<State> | SuperAgentCommands): SuperAgent {
   if ("commands" in options) {
     if (!options.work.recheckAttemptAuthorization || typeof options.execute !== "function") {
       throw new Error("Commands require an executor and a current domain pre-start check");
@@ -143,6 +155,10 @@ export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands
   const verify = options.verify.bind(options);
   const execute = options.execute.bind(options);
   const start = source.start.bind(source);
+  const opt = options.continuation;
+  const continuation = opt && {
+    revision: token.parse(opt.revision), parse: opt.parse.bind(opt), resume: opt.resume.bind(opt),
+  };
 
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
@@ -167,7 +183,8 @@ export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands
     createInitialPlan() { throw new Error("Private agent source required"); },
     recheckAttemptAuthorization(ctx) {
       const state = stateSchema.parse(ctx.context.agent);
-      return state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
+      return state.continuationRevision === continuation?.revision &&
+        state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
         isDeepStrictEqual(ctx.authScope, scopeFor(state.route.scope)) && current(state.route)
         ? { decision: "allow" } : { decision: "deny" };
     },
@@ -186,6 +203,16 @@ export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands
     work: Object.freeze(work),
     relation: event => routeSchema.parse(event.payload.route).relationKey,
     current: context => current(stateSchema.parse(context.agent).route),
+    permitsResume(packet, revision, conversationRef) {
+      if (!continuation || revision !== continuation.revision) return false;
+      const state = stateSchema.parse(packet.context.agent);
+      const { route } = state;
+      const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: route.localWorkKey });
+      return state.continuationRevision === revision && route.threadKey === keys.threadKey &&
+        route.relationKey === keys.relationKey && state.version === packet.inputVersion &&
+        packet.goal === state.plan.goal && isDeepStrictEqual(packet.authScope, scopeFor(route.scope)) &&
+        current(route) && current({ ...route, taskId: packet.taskId }, packet.taskId);
+    },
     plan(event) {
       const route = routeSchema.parse(event.payload.route);
       if (event.kind !== "super_agent.request" || !current(route)) throw new Error("No current mandate");
@@ -193,9 +220,11 @@ export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands
       const proposal = planSchema.parse(plan({ text, summary: route.summary, scope: route.scope }));
       return {
         title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
-        requiredResources: [name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true },
+        requiredResources: [name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true,
+          ...(continuation && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
-        context: { agent: { route, plan: proposal, request: text, input: text, version: 1 } },
+        context: { agent: { route, plan: proposal, request: text, input: text, version: 1,
+          ...(continuation && { continuationRevision: continuation.revision }) } },
       };
     },
     amend(ctx, event) {
@@ -270,5 +299,7 @@ export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands
   };
   return compose(work, Object.freeze(channel), connection =>
     createAgentWorker(connection, name, true, (packet, control) => execute(
-      agentJob(name, packet.taskId, packet.inputVersion, packet.context), control)));
+      agentJob(name, packet.taskId, packet.inputVersion, packet.context), control),
+      continuation && { ...continuation, resume: (packet, state, control) => continuation.resume(
+        agentJob(name, packet.taskId, packet.inputVersion, packet.context), state, control) }));
 }

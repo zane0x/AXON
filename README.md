@@ -93,8 +93,8 @@ Every guarantee below is implemented in [`RouterService`](./src/core/router/rout
 ## Run one Super Agent
 
 After building, run `node examples/run-super-agent.mjs`. One catalog request waits
-for clarification while another finishes. The Router restarts, then the original
-Worker processes the correction and returns an independently checked report.
+for clarification while another finishes. Both processes restart. A fresh Worker
+continues the same attempt after a delayed answer and returns an independently checked report.
 See the [short host](examples/super-agent.mjs) and [SDK guide](docs/super-agent.md).
 
 ## 60-Second Quickstart

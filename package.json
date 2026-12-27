@@ -51,6 +51,7 @@
     "examples/sample-panic-event.json",
     "examples/super-agent.mjs",
     "examples/run-super-agent.mjs",
+    "examples/catalog-worker.mjs",
     "docs/super-agent.md",
     "examples/observe-progress.mjs",
     "README.md",

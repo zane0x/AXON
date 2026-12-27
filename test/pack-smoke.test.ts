@@ -119,6 +119,21 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
             deliver: () => "unknown",
           });
         }
+        export function durable(source: AgentSource, readPolicy: SuperAgentOptions["readPolicy"]) {
+          return defineSuperAgent<{ next: string }>({
+            name: "books", source, readPolicy,
+            plan: ({ text }) => ({ goal: text, steps: ["read"] }),
+            execute: (_, { ask }) => ask("Color?", { next: "filter" }),
+            continuation: { revision: "v1",
+              parse(value) {
+                if (!value || typeof value !== "object" || !("next" in value) || typeof value.next !== "string") throw Error();
+                return { next: value.next };
+              },
+              resume: (job, state, { signal }) => !signal.aborted && state.next === "filter" ? job.input : "",
+            },
+            verify: (job, result) => job.input === result, authorize: () => true, deliver: () => "sent",
+          });
+        }
         import { deriveReturnEventId } from "axon/sdk";
         import { defineReturnCommands, type ReturnChannel, type WorkPlugin, type ReturnCommand,
           type ReturnRoutingReceipt } from "axon/sdk";
@@ -180,6 +195,8 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           cwd: consumerDir, env: { ...process.env, EXTRA_BOOK: extra }, encoding: "utf8", timeout: 20_000,
         });
         expect(transcript).toContain("desk > " + (extra === "yes" ? "Lakes, Rivers, Sky" : "Rivers, Sky"));
+        expect(transcript).toContain("Fresh Router and Worker. One question still waiting after 1600 ms.");
+        expect(transcript).toContain("One catalog read, one resume.");
         expect(transcript).toContain("Verified v2 on the original attempt");
       }
 

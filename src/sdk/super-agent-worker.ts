@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { TaskPacket } from "../protocol/index.js";
+import { isDeepStrictEqual } from "node:util";
+import { plain } from "./return-keys.js";
+import type { AgentCheckpoint, TaskPacket } from "../protocol/index.js";
 import { WorkerClient, type WorkerAdapter, type WorkerExecutionCallbacks } from "../worker-sdk/index.js";
 import type { AgentConnection, AgentExecution } from "./super-agent.js";
 
@@ -7,7 +9,22 @@ interface Execution {
   packet: TaskPacket;
   callbacks: WorkerExecutionCallbacks;
   controller: AbortController;
+  initialVersion: number;
   waiting?: { id: string; resume(text: string): void };
+}
+
+// Bind the exact data and work to the immutable request ID in the sent receipt.
+// A checksum detects mismatched state. Only the trusted Router can authorize it.
+export function waitId(workerId: string, packet: TaskPacket, prompt: string, checkpoint: AgentCheckpoint) {
+  const { taskId, attemptId, inputVersion, context } = packet;
+  const value = [workerId, taskId, attemptId, inputVersion, context.agent, prompt, checkpoint.revision, checkpoint.json];
+  return "agent-wait:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+interface Continuation<State> {
+  revision: string;
+  parse(raw: unknown): State;
+  resume(packet: TaskPacket, state: State, control: Pick<AgentExecution, "attemptId" | "signal">): string | Promise<string>;
 }
 
 export function textArtifact(taskId: string, version: number, text: string) {
@@ -18,31 +35,49 @@ export function textArtifact(taskId: string, version: number, text: string) {
 
 /** Only live continuations are held here. WorkerClient owns retransmission, result
  * identity and deduplication. SQLite remains the authority on routed work. */
-export function createAgentWorker(connection: AgentConnection, name: string, allowUpdates: boolean,
-    execute: (packet: TaskPacket, control: AgentExecution) => string | Promise<string>): WorkerClient {
+export function createAgentWorker<State = never>(connection: AgentConnection, name: string, allowUpdates: boolean,
+    execute: (packet: TaskPacket, control: AgentExecution<State>) => string | Promise<string>,
+    continuation?: Continuation<State>): WorkerClient {
+  function decode(json: string): State {
+    if (!continuation || Buffer.byteLength(json) > 8192) throw new Error("Invalid checkpoint");
+    const raw: unknown = JSON.parse(json);
+    plain(raw);
+    const state = continuation.parse(structuredClone(raw));
+    if (!isDeepStrictEqual(state, raw)) throw new Error("Checkpoint must round trip");
+    return state;
+  }
   const active = new Map<string, Execution>();
   const summary = ({ packet, waiting }: Execution) => ({
     attemptId: packet.attemptId, executionHandle: packet.attemptId, inputVersion: packet.inputVersion,
     state: waiting ? "waiting" as const : "running" as const,
   });
 
-  async function run(job: Execution) {
+  async function run(job: Execution, restored?: { state: State }) {
     const { packet, controller } = job;
     const { attemptId } = packet;
     const { signal } = controller;
     try {
       if (signal.aborted) return;
-      const text = await execute(structuredClone(packet), {
-        attemptId, signal,
-        ask(prompt) {
-          if (signal.aborted || job.waiting || !prompt.trim()) throw new Error("Invalid clarification");
-          const id = randomUUID();
-          return new Promise<string>((resume, reject) => {
-            job.waiting = { id, resume };
-            void job.callbacks.requestInput({ kind: "clarification", requestId: id, prompt }).catch(reject);
-          });
-        },
-      });
+      const ask: AgentExecution<State>["ask"] = (prompt, ...args) => {
+        if (signal.aborted || job.waiting || !prompt.trim()) throw new Error("Invalid clarification");
+        let agentCheckpoint: AgentCheckpoint | undefined;
+        if (continuation) {
+          if (packet.inputVersion !== job.initialVersion) throw new Error("One checkpoint per initial assignment");
+          const [state] = args;
+          plain(state);
+          const json = JSON.stringify(state);
+          decode(json);
+          agentCheckpoint = { revision: continuation.revision, json };
+        } else if (args.length) throw new Error("No continuation configured");
+        const id = agentCheckpoint ? waitId(connection.workerId, packet, prompt, agentCheckpoint) : randomUUID();
+        return new Promise<string>((resume, reject) => {
+          job.waiting = { id, resume };
+          void job.callbacks.requestInput({ kind: "clarification", requestId: id, prompt, agentCheckpoint }).catch(reject);
+        });
+      };
+      const text = restored
+        ? await continuation!.resume(structuredClone(packet), restored.state, { attemptId, signal })
+        : await execute(structuredClone(packet), { attemptId, signal, ask });
       if (signal.aborted) return;
       if (job.waiting || typeof text !== "string" || !text.trim()) throw new Error("Missing report");
       // The report itself is the immutable text deliverable, not a claim of verification.
@@ -55,8 +90,8 @@ export function createAgentWorker(connection: AgentConnection, name: string, all
     }
   }
 
-  function start(packet: TaskPacket, callbacks: WorkerExecutionCallbacks) {
-    const job = { packet, callbacks, controller: new AbortController() };
+  function start(packet: TaskPacket, callbacks: WorkerExecutionCallbacks, initialVersion = packet.inputVersion) {
+    const job = { packet, callbacks, initialVersion, controller: new AbortController() };
     active.set(packet.attemptId, job);
     // Let WorkerClient enqueue acceptance (or a processed update) first.
     setImmediate(() => void run(job));
@@ -64,11 +99,12 @@ export function createAgentWorker(connection: AgentConnection, name: string, all
 
   const adapter: WorkerAdapter = {
     capabilities: { runtime: "axon.super-agent", resources: [name, ...(connection.resources ?? [])],
-      supportsAppendInput: allowUpdates, supportsQuery: true, supportsCancel: false, supportsResume: false,
+      supportsAppendInput: allowUpdates, supportsQuery: true, supportsCancel: false, supportsResume: !!continuation,
       maxConcurrency: 4, inputAckGranularity: "processed" },
     listActiveExecutions: () => Array.from(active.values(), summary),
     async startAttempt(packet, callbacks) {
       if (packet.childWriteLease || packet.capabilityGrants || packet.monetaryReservation ||
+          (allowUpdates && (packet.context.agent as { continuationRevision?: string } | undefined)?.continuationRevision !== continuation?.revision) ||
           !packet.taskId.startsWith("tsk_ret_") || active.has(packet.attemptId)) {
         return { accepted: false, preExecutionRejected: true };
       }
@@ -77,8 +113,23 @@ export function createAgentWorker(connection: AgentConnection, name: string, all
     },
     async queryAttempt(id, handle) {
       const job = active.get(id);
-      return job && (!handle || handle === id) ? { found: true, querySupported: true, ...summary(job) }
+      return job && (!handle || handle === id) ? { found: true, querySupported: true, ...summary(job),
+        ...(continuation && job.waiting && { lastCheckpointId: job.waiting.id }) }
         : { found: false, querySupported: true };
+    },
+    restoreWaiting({ packet, requestId, prompt, checkpoint }, callbacks) {
+      const saved = packet.context.agent as { route?: { name?: string }; continuationRevision?: string } | undefined;
+      if (!continuation || checkpoint.revision !== continuation.revision || saved?.continuationRevision !== checkpoint.revision ||
+          saved.route?.name !== name || !packet.taskId.startsWith("tsk_ret_") || packet.authScope.mode !== "read_only" ||
+          packet.childWriteLease || packet.capabilityGrants || packet.monetaryReservation || active.has(packet.attemptId) ||
+          waitId(connection.workerId, packet, prompt, checkpoint) !== requestId) return false;
+      try {
+        const state = decode(checkpoint.json);
+        const job: Execution = { packet: structuredClone(packet), initialVersion: packet.inputVersion, callbacks, controller: new AbortController(),
+          waiting: { id: requestId, resume: () => void run(job, { state }) } };
+        active.set(packet.attemptId, job);
+        return true;
+      } catch { return false; }
     },
     async attachAttempt(ref, callbacks) {
       const job = active.get(ref.attemptId);
@@ -88,7 +139,7 @@ export function createAgentWorker(connection: AgentConnection, name: string, all
       const job = active.get(update.attemptId);
       if (!allowUpdates || !job || update.taskId !== job.packet.taskId || !update.substantive ||
           update.inputVersion !== job.packet.inputVersion + 1 ||
-          (update.inReplyToRequestId && job.waiting?.id !== update.inReplyToRequestId)) {
+          ((update.inReplyToRequestId || (continuation && job.waiting)) && job.waiting?.id !== update.inReplyToRequestId)) {
         return { stage: "rejected" };
       }
       const state = job.packet.context.agent as { version: number; input: string } | undefined;
@@ -103,7 +154,7 @@ export function createAgentWorker(connection: AgentConnection, name: string, all
         // A correction during computation supersedes only the old computation.
         // Never let its late result acquire the new input version.
         job.controller.abort();
-        start(job.packet, job.callbacks);
+        start(job.packet, job.callbacks, job.initialVersion);
       }
       return { stage: "processed" };
     },

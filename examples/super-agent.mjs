@@ -20,6 +20,9 @@ const source = {
 const books = [["blue", "Rivers"], ["red", "Clay"], ["blue", "Sky"]];
 if (process.env.EXTRA_BOOK === "yes") books.push(["blue", "Lakes"]);
 
+const report = (rows, color) => rows.filter(([tag]) => tag === color)
+  .map(([, title]) => title).sort().join(", ") || "None";
+
 export default defineSuperAgent({
   name: "catalog-reader", source,
   readPolicy(q) {
@@ -34,14 +37,25 @@ export default defineSuperAgent({
     const steps = text === "list" ? ["ask color"] : [];
     return { goal: "List titles in " + scope, steps: [...steps, "filter by color", "sort titles"] };
   },
-  async execute({ input, steps }, { ask }) {
-    let color = input, titles = [];
-    for (const step of steps) {
-      if (step === "ask color" && color === "list") color = await ask("Which color?");
-      if (step === "filter by color") titles = books.filter(([tag]) => tag === color).map(([, title]) => title);
-      if (step === "sort titles") titles.sort();
-    }
-    return titles.join(", ") || "None";
+  async execute({ input, steps, taskId }, { ask }) {
+    const rows = books.map(row => [...row]);
+    process.send?.({ stage: "read", taskId });
+    const color = input === "list" && steps.includes("ask color") ? await ask("Which color?", { rows }) : input;
+    return report(rows, color);
+  },
+  continuation: {
+    revision: "catalog-v1",
+    parse(data) {
+      if (!Array.isArray(data?.rows) || !data.rows.every(row =>
+        Array.isArray(row) && row.length === 2 && row.every(cell => typeof cell === "string"))) {
+        throw new Error("Invalid catalog snapshot");
+      }
+      return data;
+    },
+    resume({ input, taskId }, { rows }) {
+      process.send?.({ stage: "resume", taskId });
+      return report(rows, input);
+    },
   },
   verify({ input, scope }, report) {
     // Independently reconstruct the exact ordered answer in the Router.

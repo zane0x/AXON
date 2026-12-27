@@ -1,5 +1,7 @@
 import type {
   ActiveExecutionSummary,
+  AgentCheckpoint,
+  AttemptQueryMessage,
   AttemptResultPayload,
   DeliveredResultReceipt,
   EvidenceRef,
@@ -54,6 +56,7 @@ export interface WorkerExecutionCallbacks {
     kind: "clarification" | "permission" | "decision";
     prompt: string;
     options?: string[];
+    agentCheckpoint?: AgentCheckpoint;
   }): Promise<void>;
   deliverResult(result: AttemptResultPayload): Promise<void>;
   /** Adapter attests execution ended, but no semantic result could be established. */
@@ -186,6 +189,8 @@ export interface WorkerAdapter {
     ref: WorkerAttemptRef,
     callbacks: WorkerExecutionCallbacks,
   ): void | Promise<void>;
+  /** Reattach a confirmed read-only question only. Never start or replay work here. */
+  restoreWaiting?(wait: NonNullable<AttemptQueryMessage["agentWait"]>, callbacks: WorkerExecutionCallbacks): boolean;
   appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,
