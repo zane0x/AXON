@@ -82,7 +82,8 @@ export function privateDay(store: Store, channel: ReturnChannel, agent: AgentAda
         !access.admitted(taskId) || !ownsHistory(store, taskId, owner)) return;
     const task = store.getTask(taskId)!;
     const context = JSON.parse(task.contextJson), state = stateSchema.parse(context.agent);
-    if (state.route.localWorkKey !== id || !policy.canRead(context, taskId, task.status === "COMPLETED")) return;
+    const terminal = task.status === "COMPLETED" || task.status === "FAILED" || task.status === "VERIFYING";
+    if (state.route.localWorkKey !== id || !policy.canRead(context, taskId, terminal)) return;
 
     const result = task.status === "COMPLETED" ? access.report(conversationRef, taskId) : undefined;
     if (task.status === "COMPLETED" && !result) return;
@@ -129,7 +130,7 @@ export function privateDay(store: Store, channel: ReturnChannel, agent: AgentAda
     }
     const facts = dayFacts(store, task, evidence);
     if (!facts) return;
-    const title = progressLabel({ title: state.planVersion ? state.route.summary : task.title });
+    const title = progressLabel({ title: state.planVersion ? state.route.summary : state.plan.goal });
     return { id, target, detail: { ...facts, title } };
   }
 

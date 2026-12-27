@@ -9,6 +9,7 @@ Needs you
 • Find a book — Your reply is needed
 Blocked or waiting
 • Review returns — Prior execution unconfirmed
+• Gym hours — Execution failed. No verified result
 • Check locker — Verification failed. Work stopped
 • Courier pickup — No compatible worker online
 Observed progress
@@ -25,6 +26,7 @@ remove the `node_modules/axon/` prefix.
 
 ```sh
 node node_modules/axon/examples/run-day.mjs
+node node_modules/axon/examples/run-history.mjs
 node node_modules/axon/examples/run-wait.mjs --overview
 node node_modules/axon/examples/run-assistant.mjs --overview
 ```
@@ -38,6 +40,37 @@ An incorrect locker number stays private even after restart.
 The [subscription example](../examples/run-wait.mjs) waits for four outside
 publications. None calls for a reader decision. The [assistant starter](assistant.md)
 checks both catalog and revision requests using the same private inbox.
+
+## Stopped work
+
+The [history example](../examples/run-history.mjs) uses the installed CLI
+and `axon/sdk`. From a built checkout pass the CLI path explicitly with
+`node examples/run-history.mjs dist/cli/index.js`. Four requests arrive
+before the Worker connects. A reader runs out of turns, a read throws,
+one candidate fails independent verification and one report reaches the
+reader. The example restarts both processes, repeats the checks while a
+different room has work in progress and then revokes the first room's access.
+
+With `overview: true`, keep the complete original message in the private
+source. During its intake lifetime, `await inbox.lookup(original)` and an
+exact redelivery can still confirm `duplicate` and `routed` for a stopped
+job. Keep the receipt and all its keys inside the source. This confirms
+admission only. It grants no correction, continuation or retry. Use the
+authorized overview and detail for the outcome and `inbox.report` for a
+verified result. Active observation can legitimately return `null`.
+
+| Reason | Evidence |
+| --- | --- |
+| `execution_failed` | The task and its accepted attempt failed with no verified output. A processed failure after acceptance of the current input adds a `failed` event. |
+| `verification_failed` | A verifier rejected the candidate. The candidate stays private. |
+| `retry_pending` | An explicit retry reopened the task. A new execution is unconfirmed. |
+| `unknown` | Evidence is incomplete. No failure is inferred from diagnostic text. |
+
+Current membership, source, policy, room, expiry, input version and
+ownership still apply. A withdrawal blocks the original receipt. Overview
+and detail also check conversation and per-item transport permissions.
+Only a verified report can add a conclusion or a delivery state. Reading
+history never sends a warning or repeats the request.
 
 ## Add a private overview
 

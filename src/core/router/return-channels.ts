@@ -12,7 +12,8 @@ import { scanEvidence } from "./agent-scan.js";
 import { readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
 import { privateActions, type CancelPrivate } from "./agent-withdrawal.js";
-import { routerBinding } from "./agent-ownership.js";
+import { ownsHistory, routerBinding } from "./agent-ownership.js";
+import { failed, rejected, retryPending } from "./agent-day-facts.js";
 import { completeOriginals, original, runningAssignment } from "./agent-originals.js";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentReportRequest, AgentReport } from "../../sdk/agent-attention.js";
@@ -411,7 +412,17 @@ export class ReturnHost {
           (c.agent!.memoryBytes ? posted.kind !== "answer" : posted.summary !== message.text) || route.taskId !== task.taskId ||
           route.localWorkKey !== answer.root || route.answer !== message.inReplyTo ||
           !c.agent!.canRead(context, task.taskId, true)) throw new Error();
-    } else if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId, false, true)) throw new Error();
+    } else if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId, false, true)) {
+      // Receipt lookup is private to the original source. A retained route
+      // can prove admission without granting an open work binding.
+      const prior = this.outbox.inbox?.read(source, message.id);
+      const last = this.store.listAttemptsByTask(task.taskId).at(-1);
+      if (!c.agent!.day || prior?.state !== "routed" || prior.taskId !== proof.taskId || !last ||
+          this.outbox.rootEventId(task.taskId) !== eventId || c.agent!.day.room(message.conversationRef) !== prior.policyRevision ||
+          (!failed(task, last) && !rejected(task, last) && !retryPending(task, last)) ||
+          !ownsHistory(this.store, task.taskId, origin) ||
+          !c.agent!.day.canRead(JSON.parse(task.contextJson), task.taskId, task.status !== "OPEN")) throw new Error();
+    }
     return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
   }
 

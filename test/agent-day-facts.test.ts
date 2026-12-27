@@ -49,6 +49,45 @@ it("distinguishes queued answers and submitted appends from a processed receipt 
   expect(JSON.stringify(dayFacts(store, task, {}))).not.toMatch(/private|worker-clock/);
 });
 
+it("requires a processed failure after acceptance of this exact version and keeps conflicting evidence unresolved", () => {
+  const { store, task, attempt, add } = active();
+  task.activeAttemptId = null;
+  task.status = attempt.status = "FAILED";
+  attempt.acceptedInputVersion = task.inputVersion;
+  attempt.error = "private limit";
+  const outcome = () => dayFacts(store, task, {});
+  const status = { kind: "failed", error: "private failure", summary: "private details" };
+  add("inbound", "attempt.status", "before", status);
+  add("inbound", "message.ack", "ack", { targetMessageId: "append", stage: "processed", inputVersion: 2 });
+  add("inbound", "attempt.status", "foreign", { ...status, executionHandle: "another" });
+  add("inbound", "attempt.status", "wrong-worker", status).workerId = "another";
+  const last = add("inbound", "attempt.status", "after", status);
+  last.deliveryState = "rejected";
+  expect(outcome()?.reason).toBe("unknown");
+  last.deliveryState = "processed";
+  expect(outcome()?.reason).toBe("execution_failed");
+  expect(outcome()?.timeline.at(-1)).toEqual({ kind: "failed", version: 2, at: last.createdAt });
+  expect(JSON.stringify(outcome())).not.toMatch(/private|worker-clock/);
+  attempt.resultJson = "{}";
+  expect(outcome()?.reason).toBe("unknown");
+  attempt.resultJson = null;
+  attempt.acceptedInputVersion = 1;
+  expect(outcome()?.reason).toBe("unknown");
+});
+
+it("follows the current active attempt even with an earlier failure and a retry marker", () => {
+  const { store, task, attempt, add } = active();
+  const previous = { ...attempt, attemptId: "first", status: "FAILED" as const };
+  store.listAttemptsByTask = () => [previous, attempt];
+  task.contextJson = JSON.stringify({ dispatchGeneration: 1, retriedAt: task.createdAt, dispatchBlocked: false });
+  add("inbound", "attempt.status", "old", { kind: "failed", attemptId: previous.attemptId }).attemptId = previous.attemptId;
+  const current = dayFacts(store, task, { progress: "advancing", units: 1 });
+  expect(current?.reason).toBe("advancing");
+  expect(current?.timeline.some(e => e.kind === "failed")).toBe(false);
+  task.activeAttemptId = previous.attemptId;
+  expect(dayFacts(store, task, {})).toBeUndefined();
+});
+
 it("gives stopping and recovery precedence over an earlier question or progress sample", () => {
   const { store, task, attempt } = active();
   task.status = "WAITING_INPUT";

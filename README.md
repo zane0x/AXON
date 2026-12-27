@@ -100,6 +100,10 @@ Run `node examples/run-day.mjs` to ask [what needs my reply?](docs/day.md)
 See a stopped verification, an interrupted scan and a verified result held
 for later, all from the reader's private conversation.
 
+Run `node examples/run-history.mjs dist/cli/index.js` to [inspect four private requests](docs/day.md#stopped-work).
+After a restart, the original reader can still distinguish two execution
+failures, a rejected candidate and one delivered report.
+
 Run `node examples/run-alerts.mjs` to [confirm one private availability alert](docs/alerts.md).
 The library reports a change while the reader is busy. After restart, the
 Router checks consent again and confirms delivery without a second send.

@@ -15,17 +15,44 @@ interface Evidence {
   units?: number;
 }
 
+// A failed assignment is evidence about one attempt. Only the task can
+// establish whether that attempt is still the terminal outcome.
+function failedAttempt(task: TaskRecord, attempt: AttemptRecord) {
+  return attempt.status === "FAILED" && attempt.taskId === task.taskId && attempt.phase === task.phase &&
+    attempt.executionHandle === attempt.attemptId && attempt.dispatchedInputVersion === task.inputVersion &&
+    attempt.acceptedInputVersion === task.inputVersion && attempt.resultJson === null && attempt.verificationJson === null;
+}
+
+export function failed(task: TaskRecord, attempt: AttemptRecord) {
+  return task.status === "FAILED" && task.activeAttemptId === null && task.pendingInputRequestJson === null &&
+    failedAttempt(task, attempt);
+}
+
 // A rejected result leaves the task in VERIFYING with no active execution.
 // Its report and the verifier's reasons are never reader-facing evidence.
-export function rejected(task: TaskRecord, attempt: AttemptRecord): boolean {
+function rejectedAttempt(task: TaskRecord, attempt: AttemptRecord): boolean {
   try {
-    return task.status === "VERIFYING" && task.activeAttemptId === null && !task.pendingInputRequestJson &&
-      attempt.taskId === task.taskId && attempt.phase === task.phase && attempt.status === "COMPLETED" &&
+    return attempt.taskId === task.taskId && attempt.phase === task.phase && attempt.status === "COMPLETED" &&
       attempt.executionHandle === attempt.attemptId && attempt.dispatchedInputVersion === task.inputVersion &&
       attempt.acceptedInputVersion === task.inputVersion && !!attempt.resultJson && !!attempt.verificationJson &&
       JSON.parse(attempt.verificationJson).status === "rejected" &&
       AttemptResultPayloadSchema.parse(JSON.parse(attempt.resultJson)).inputVersion === task.inputVersion;
   } catch { return false; }
+}
+
+export function rejected(task: TaskRecord, attempt: AttemptRecord) {
+  return task.status === "VERIFYING" && task.activeAttemptId === null && !task.pendingInputRequestJson &&
+    rejectedAttempt(task, attempt);
+}
+
+// retryTask records this generation before scheduling. It proves only a
+// request for another execution, even when a compatible Worker is online.
+export function retryPending(task: TaskRecord, attempt: AttemptRecord) {
+  if (task.status !== "OPEN" || task.activeAttemptId !== null || task.pendingInputRequestJson !== null ||
+      !(failedAttempt(task, attempt) || rejectedAttempt(task, attempt))) return false;
+  const { dispatchGeneration, retriedAt, dispatchBlocked } = JSON.parse(task.contextJson);
+  return Number.isSafeInteger(dispatchGeneration) && dispatchGeneration > 0 && dispatchBlocked === false &&
+    typeof retriedAt === "string" && Date.parse(retriedAt) >= Date.parse(attempt.updatedAt);
 }
 
 type Add = (kind: AgentWorkEvent["kind"], at?: string, version?: number) => void;
@@ -41,6 +68,7 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
   add("attempt", attempt.createdAt, packet.inputVersion);
   if (attempt.executionHandle !== attemptId) return;
   let assignment, append, accepted = false, processed = false, waiting = false;
+  let failedAt: string | undefined;
   for (const row of store.listMessagesByTask(taskId)) {
     if (row.taskId !== taskId || row.attemptId !== attemptId || row.workerId !== workerId ||
         row.deliveryState !== "processed" || !["attempt.assign", "attempt.accept", "attempt.append_input",
@@ -69,8 +97,16 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
     if (m.type === "attempt.status" && m.kind === "progress") {
       waiting = m.checkpointId === attempt.lastCheckpointId && m.checkpointId === "agent:input-unavailable:v" + inputVersion;
     }
+    // Never parse a reason from error, summary or notification text. An
+    // earlier version's failure cannot establish the fate of a later input.
+    if (accepted && (packet.inputVersion === inputVersion || processed) && row.direction === "inbound" &&
+        m.type === "attempt.status" && (m.kind === "failed" || m.kind === "aborted") &&
+        (m.inputVersion === undefined || m.inputVersion === inputVersion) &&
+        (m.executionHandle === undefined || m.executionHandle === attemptId) && !m.decodeFailureReceipt) {
+      failedAt ??= row.createdAt;
+    }
   }
-  return waiting;
+  return { waiting, failedAt };
 }
 
 /** Only for a freshly authorized owner. Question and report require their own live proofs. */
@@ -95,13 +131,19 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
   add("requested", eventTime(store.returns?.rootEventId(taskId)), 1);
   add("admitted", task.createdAt, 1);
   if (inputVersion > 1) add("input", eventTime(store.returns?.inputAt?.(taskId, inputVersion)?.eventId));
-  const waiting = attempt && receipts(store, task, attempt, add);
+  const history = attempt && receipts(store, task, attempt, add);
   const facts = (reason: AgentOverviewItem["reason"], group: AgentOverviewItem["group"] = "blocked") => {
     if (timeline.every(event => event.at)) timeline.sort((a, b) => a.at!.localeCompare(b.at!));
     return { group, reason, timeline };
   };
 
   if (stop || attempt?.status === "CANCEL_REQUESTED") return facts("stop_pending");
+  if (attempt && retryPending(task, attempt)) return facts("retry_pending");
+  if (status === "FAILED") {
+    if (!attempt || !failed(task, attempt) || !history?.failedAt || report) return facts("unknown");
+    add("failed", history.failedAt);
+    return facts("execution_failed");
+  }
   if (attempt && (rejected(task, attempt) || (status === "COMPLETED" && report))) {
     const kind = status === "COMPLETED" ? "verified" : "rejected";
     const notice = store.getNotificationByIdempotencyKey(`result:${attempt.attemptId}:${kind}:v${inputVersion}`);
@@ -127,7 +169,7 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
     return facts(!dependency || !link ? "unknown" : link === "inactive" ? "unlinked" : dependency);
   }
   if (pendingAnswer(store, attempt)) return facts("input_queued");
-  if (waiting) return facts("waiting");
+  if (history?.waiting) return facts("waiting");
   const group = progress === "advancing" || progress === "unchanged" ? "work" : "blocked";
   return { ...facts(progress ?? "unknown", group), ...(units !== undefined && { units }) };
 }

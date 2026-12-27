@@ -8,7 +8,7 @@ import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
 import { completeOriginals, original } from "./agent-originals.js";
 import { returnTarget } from "./agent-reports.js";
 import { currentReply } from "./return-reply.js";
-import { rejected } from "./agent-day-facts.js";
+import { failed, rejected, retryPending } from "./agent-day-facts.js";
 import { privateTask, sameOrigin, scopedKey } from "./return-intake.js";
 
 type Owner = Pick<ReturnOrigin, "source" | "principalId" | "revision"> & { agentPlugin: string };
@@ -39,6 +39,8 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previ
   // Only the read-only projection can inspect a stopped or ambiguous execution.
   // Keep all the same assignment, original, owner and packet checks.
   if (history) {
+    if (failed(task, attempt) || retryPending(task, attempt)) return !store.returns?.digests?.report(taskId) &&
+      !store.listNotificationsByTask(taskId).some(n => n.kind === "result_ready");
     if (rejected(task, attempt)) return true;
     if (status === "OPEN" && !activeAttemptId && !pendingInputRequestJson && attempt.status === "FAILED") return true;
     if (activeAttemptId === attempt.attemptId && !attempt.resultJson && !attempt.verificationJson &&

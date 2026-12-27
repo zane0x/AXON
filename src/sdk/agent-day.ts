@@ -1,7 +1,7 @@
 import type { SuperAgentPrincipal } from "./super-agent-intake.js";
 
 export type AgentLanguage = "en" | "zh-CN";
-export type AgentWorkReason = "answer" | "stop_pending" | "verification_failed" | "reconciling" |
+export type AgentWorkReason = "answer" | "stop_pending" | "execution_failed" | "retry_pending" | "verification_failed" | "reconciling" |
   "admission_pending" | "not_admitted" | "observation" | "unlinked" | "capacity" | "no_worker" |
   "input_queued" | "disconnected" | "waiting" | "idle" | "unknown" | "unchanged" | "stalled" |
   "advancing" | "verified";
@@ -18,7 +18,7 @@ export interface AgentOverviewItem {
 
 export interface AgentWorkEvent {
   readonly kind: "requested" | "admitted" | "attempt" | "input" | "accepted" | "verified" |
-    "delivered" | "rejected" | "question";
+    "delivered" | "failed" | "rejected" | "question";
   readonly at?: string;
   readonly version?: number;
 }
@@ -49,6 +49,8 @@ export type AgentOverview = { readonly state: "unavailable" } | {
 const reasons: Record<AgentWorkReason, [string, string]> = {
   answer: ["Your reply is needed", "请回答已收到的问题"],
   stop_pending: ["Stop unconfirmed", "尚未确认停止"],
+  execution_failed: ["Execution failed. No verified result", "执行失败，没有已核验的结果"],
+  retry_pending: ["Retry requested. New execution unconfirmed", "已请求重试，尚未确认新的执行"],
   verification_failed: ["Verification failed. Work stopped", "核验未通过，工作已停止"],
   reconciling: ["Prior execution unconfirmed", "执行情况待确认"],
   admission_pending: ["Admission unconfirmed", "尚未确认是否受理"],

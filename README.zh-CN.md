@@ -98,6 +98,9 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 运行 `node examples/run-day.mjs`，从[私聊概览](docs/day.md)了解哪些问题需要你回答、
 哪些工作因核验失败而停止、哪些结果已核验但暂缓投递。概览、进度和摘要标题均支持简体中文。
 
+运行 `node examples/run-history.mjs dist/cli/index.js`，体验[重启后查阅四份私聊请求](docs/day.md#stopped-work)。
+原读者可以查到全部四份受理回执，区分两次执行失败、一次核验拒绝和一份已送达的报告。
+
 运行 `node examples/run-alerts.mjs`，体验[由读者确认的一次性到馆提醒](docs/alerts.md)。
 读者忙碌时，Router 核验图书可借状态并暂缓投递。重启后再次检查授权，回执丢失时查证送达状态，避免重发。
 

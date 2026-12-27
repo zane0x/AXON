@@ -11,7 +11,7 @@ const desk = { conversationRef: "desk", principal };
 const rejected = "Never disclose the unverified locker";
 const report = (job: AgentJob) => "Verified shelf for " + job.input;
 
-function fixture() {
+function fixture(overview = true) {
   const tmp = createTempDbPath();
   let close: (() => Promise<void>) | undefined, ms = Date.parse("2026-01-01T00:00:00Z");
   onTestFinished(async () => { await close?.(); tmp.cleanup(); });
@@ -37,7 +37,8 @@ function fixture() {
     await close?.();
     let receive!: AgentReceive, inbox!: AgentInbox;
     const host = defineSuperAgentHost({
-      name: "catalog", ownership: "router", execution: { revision: "v1", continuation: "v1" }, memory: {}, overview: true,
+      name: "catalog", ownership: "router", execution: { revision: "v1", continuation: "v1" }, memory: {},
+      ...(overview && { overview: true }),
       source: { kind: "library", instanceId: "shop", principalId: "reader", selfActorId: "bot", eventSource: label,
         revision: "s1", start(fn, access) { receive = fn; inbox = access!; } },
       durableIntake: { ttlMs: 600_000, isMember: () => gate.member },
@@ -82,7 +83,14 @@ function fixture() {
     const records = () => store.listTasks().map(task => ({ task, attempts: store.listAttemptsByTask(task.taskId),
       notifications: store.listNotificationsByTask(task.taskId), artifacts: store.listArtifactsByTask(task.taskId),
       messages: store.listMessagesByTask(task.taskId).map(m => m.messageId) }));
-    return { submit, receive, store, flush, inbox, page, detail, records };
+    const fail = async (original: AgentMessage) => {
+      execute.mockImplementationOnce(() => { throw Error("private-worker diagnostic and link"); });
+      const { taskId } = await receive(original);
+      expect(taskId).toBeTruthy();
+      await waitUntil(() => store.getTask(taskId!)?.status === "FAILED");
+      return taskId!;
+    };
+    return { submit, fail, receive, store, router, flush, inbox, page, detail, records };
   }
   return { boot, dbPath: tmp.dbPath, message, conversations, replies, digests, gate, hidden, authorize, allowConversation,
     propose, planner, execute, resume, verify, advance(delay: number) { ms += delay; } };
@@ -93,6 +101,128 @@ const empty = { state: "empty", items: [] };
 const privateData = /private-(?:worker|policy|source|tool)|tsk_ret_|cursor-value|Never disclose|Hidden|Other room/;
 
 describe("the reader's private day", () => {
+  it("keeps the exact admission across two distinct stops without granting progress, replies or reports", async () => {
+    const h = fixture(), s = await h.boot();
+    const original = h.message("one", "Library"), other = h.message("two", "Failed");
+    const failed = await s.fail(original);
+    const failedAt = s.store.listAttemptsByTask(failed)[0].updatedAt;
+    const rejected = (await s.receive(other)).taskId!;
+    await waitUntil(() => !!s.store.listAttemptsByTask(rejected)[0]?.verificationJson);
+    await s.flush();
+    const inspect = async (source: typeof s) => {
+      const before = source.records();
+      const view = await source.page();
+      expect(view.items.map(i => i.reason)).toEqual(["verification_failed", "execution_failed"]);
+      const [rejection, failure] = await Promise.all(view.items.map(i => source.detail(i.ref)));
+      expect(rejection?.timeline.at(-1)?.kind).toBe("rejected");
+      expect(failure?.timeline.map(e => e.kind)).toEqual(["requested", "admitted", "attempt", "accepted", "failed"]);
+      expect(failure?.timeline.at(-1)).toEqual({ kind: "failed", at: failedAt, version: 1 });
+      for (const detail of [rejection, failure]) {
+        expect(detail).toMatchObject({ group: "blocked" });
+        expect(Object.keys(detail!).sort()).toEqual(["group", "reason", "ref", "timeline", "title"]);
+      }
+      expect(JSON.stringify([view, rejection, failure])).not.toMatch(privateData);
+      for (const [input, taskId] of [[original, failed], [other, rejected]] as const) {
+        const expected = { stage: "routed", disposition: "duplicate", reason: "already_routed", taskId };
+        expect(await source.inbox.lookup(input)).toEqual(expected);
+        expect(await source.receive(input)).toEqual(expected);
+        expect(source.inbox.observe(input)).toBeNull();
+        expect(await source.inbox.report({ ...desk, taskId })).toBeUndefined();
+      }
+      expect(source.records()).toEqual(before);
+      return view.items[1].ref;
+    };
+    const ref = await inspect(s);
+    const restarted = await h.boot(false);
+    expect(await restarted.detail(ref)).toBeUndefined();
+    await inspect(restarted);
+    const correction = { ...h.message("change", "More"), kind: "correction" as const, replyTo: original.id };
+    expect((await restarted.receive(correction)).taskId).toBeUndefined();
+    expect(restarted.store.listTasks()).toHaveLength(2);
+    expect(h.propose).toHaveBeenCalledTimes(2);
+    expect(h.execute).toHaveBeenCalledTimes(2);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect([...h.replies, ...h.digests, ...h.conversations]).toEqual([]);
+  });
+
+  it("checks the original and live authority again before disclosing a stopped assignment", async () => {
+    const h = fixture(), s = await h.boot();
+    const input = h.message("one", "Library");
+    const taskId = await s.fail(input);
+    const [item] = (await s.page()).items;
+    for (const change of [{ text: "Different" }, { conversationRef: "elsewhere" },
+      { occurredAt: h.message("later").occurredAt }, { principal: { ...principal, actorId: "other" } }]) {
+      expect((await s.inbox.lookup({ ...input, ...change })).taskId).toBeUndefined();
+    }
+    for (const change of [{ enabled: false }, { authorized: false }, { member: false }, { revoked: true },
+      { revision: "another" }, { scopes: ["archive"] }]) {
+      const saved = { ...h.gate };
+      Object.assign(h.gate, change);
+      expect((await s.inbox.lookup(input)).taskId).toBeUndefined();
+      expect(await s.detail(item.ref)).toBeUndefined();
+      Object.assign(h.gate, saved);
+    }
+    h.hidden.add(taskId);
+    expect(await s.page()).toEqual(empty);
+    expect(await s.detail(item.ref)).toBeUndefined();
+    h.hidden.clear();
+    expect((await s.inbox.lookup(input)).taskId).toBe(taskId);
+    h.advance(600_000);
+    expect(await s.page()).toEqual(empty);
+    expect((await s.inbox.lookup(input)).taskId).toBeUndefined();
+    expect(h.execute).toHaveBeenCalledOnce();
+  });
+
+  it("retains admission with an uncertain outcome and hides mismatched assignment versions", async () => {
+    const h = fixture(), s = await h.boot();
+    const input = h.message("one");
+    const id = await s.fail(input);
+    const [item] = (await s.page()).items;
+    const status = s.store.listMessagesByTask(id).find(row => row.msgType === "attempt.status" &&
+      JSON.parse(row.payloadJson).kind === "failed")!;
+    s.store.updateMessageDelivery(status.messageId, "rejected", "private-worker error", status.updatedAt);
+    const unresolved = await s.detail(item.ref);
+    expect(unresolved?.reason).toBe("unknown");
+    expect(unresolved?.timeline.some(e => e.kind === "failed")).toBe(false);
+    expect(await s.inbox.lookup(input)).toMatchObject({ stage: "routed", taskId: id });
+    const [attempt] = s.store.listAttemptsByTask(id);
+    s.store.updateAttempt(attempt.attemptId, { acceptedInputVersion: 0 });
+    expect(await s.page()).toEqual(empty);
+    expect(await s.detail(item.ref)).toBeUndefined();
+    expect((await s.inbox.lookup(input)).taskId).toBeUndefined();
+    expect(h.execute).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the default inbox unchanged without the opt-in", async () => {
+    const h = fixture(false), s = await h.boot();
+    const input = h.message("one");
+    await s.fail(input);
+    expect(s.inbox.overview).toBeUndefined();
+    expect((await s.inbox.lookup(input)).taskId).toBeUndefined();
+    expect((await s.receive(input)).taskId).toBeUndefined();
+    expect(h.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(["execution_failed", "verification_failed"])("distinguishes an explicit retry after %s from a new execution", async reason => {
+    const h = fixture(), s = await h.boot();
+    const input = h.message("one", reason === "execution_failed" ? "One" : "Failed");
+    const id = reason === "execution_failed" ? await s.fail(input) : (await s.receive(input)).taskId!;
+    if (reason === "verification_failed") await waitUntil(() => !!s.store.listAttemptsByTask(id)[0]?.verificationJson);
+    const restarted = await h.boot(false);
+    const [item] = (await restarted.page()).items;
+    expect(item.reason).toBe(reason);
+    expect(restarted.router.retryTask(id, { reason: "private-worker retry" }).dispatchedAttemptId).toBeNull();
+    const before = restarted.records();
+    const detail = await restarted.detail(item.ref);
+    expect(detail?.reason).toBe("retry_pending");
+    expect(detail?.timeline.some(e => e.kind === "failed" || e.kind === "rejected")).toBe(false);
+    expect(JSON.stringify(detail)).not.toMatch(privateData);
+    expect(await restarted.inbox.lookup(input)).toMatchObject({ taskId: id, stage: "routed" });
+    expect(restarted.inbox.observe(input)).toBeNull();
+    expect(restarted.records()).toEqual(before);
+    expect(h.execute).toHaveBeenCalledOnce();
+  });
+
   it("separates responsibility from blockers and held reports without sending or changing work", async () => {
     const h = fixture(), s = await h.boot();
     expect(await s.page()).toEqual(empty);
