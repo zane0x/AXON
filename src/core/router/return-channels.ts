@@ -1,3 +1,5 @@
+import { PrivateAlerts } from "./agent-alerts.js";
+import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
 import { parked, waitingFor } from "./agent-observation-wait.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
@@ -15,7 +17,7 @@ import type { SuperAgentScopedKeys } from "../../sdk/super-agent-intake.js";
 import { AgentDigests, readReceipt } from "./agent-digests.js";
 import { reportRequest, returnTarget, verifiedReport } from "./agent-reports.js";
 import type { InboundEvent, ReturnChannel, ReturnEmit, ReturnIdentity, ReturnIntake, ReturnRoutingReceipt,
-  TaskPlan, WorkPlugin } from "../../sdk/index.js";
+  ReturnTarget, TaskPlan, WorkPlugin } from "../../sdk/index.js";
 import { agentAdapter, type AgentChannel, type AgentAdapter } from "../../sdk/super-agent.js";
 import { commandAdapter, type CommandAdapter, type CommandChannel } from "../../sdk/return-commands.js";
 import { deriveReturnEventId, plain, prepareReturnEvent, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
@@ -27,7 +29,7 @@ import { agentProgress, describeProgress } from "./agent-progress.js";
 import { currentReply } from "./return-reply.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
 
-type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; agent?: AgentAdapter };
+type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; agent?: AgentAdapter; alerts?: PrivateAlerts };
 const unknown = (): ReturnRoutingReceipt => ({ routingStatus: "UNKNOWN" });
 type Inspection = Exclude<ReturnRoutingReceipt, { routingStatus: "UNKNOWN" }> | "pending" | undefined;
 
@@ -127,6 +129,17 @@ export class ReturnHost {
         Object.freeze(intake);
         if (c.agent) {
           if (c.agent.boundedReceipts && !this.digests) throw new Error();
+          const rules = this.outbox.digests?.alerts;
+          if (c.agent.alerts) {
+            if (!rules || !c.agent.attention) throw Error("Missing private alert store");
+            c.alerts = new PrivateAlerts(rules, c.source, c.agent.alerts, c.agent.attention, {
+              now: this.now, active: target => this.active(c) && (!target || this.configured(target)),
+              authorize: c.authorize, flush: () => this.flush(),
+              occupied: (id, ref) => !!this.outbox.inbox?.read(c.source, id) || !!this.outbox.inbox?.controls?.read(c.source, id) ||
+                !!this.store.getEventById(deriveReturnEventId(c, c.agent!.eventId(id, ref))),
+              evidence: (target, digestId) => this.alertEvidence(c, target, digestId),
+            });
+          }
           await c.agent.start(intake, (ref, relation) => {
             if (!this.active(c)) return;
             const origin = { ...c, conversationRef: token.parse(ref) };
@@ -137,6 +150,12 @@ export class ReturnHost {
               "DISPATCHING", "NEEDS_RECONCILE"].includes(task.status)) return;
             return { taskId: id, context: JSON.parse(task.contextJson) };
           }, {
+            // Previously consumed IDs remain reserved even after removing the opt-in.
+            alertAction: c.alerts || rules?.hasActions(c.source) ? id => !!rules?.action(c.source, id) : undefined,
+            alerts: c.alerts && Object.freeze({
+              respond: (input: AgentAlertAction) => track(c.alerts!.respond(input)),
+              publish: (event: AgentAlertEvent) => track(c.alerts!.publish(event)),
+            }),
             control: c.agent.withdrawal ? privateActions(this.store, c, c.agent, {
               now: this.now, active: () => this.active(c), admitted: id => this.admitted(id),
               progress: ref => this.progress(c, ref), cancel: this.cancelPrivate,
@@ -441,6 +460,22 @@ export class ReturnHost {
     } catch { return; }
   }
 
+  private alertEvidence(c: Pinned, target: ReturnTarget, digestId?: string) {
+    if (!this.active(c) || !sameOrigin({ ...c, conversationRef: target.conversationRef }, target)) return;
+    const record = digestId ? this.digests?.selected(digestId, target.deliveryId) :
+      this.outbox.digests?.report(target.taskId);
+    if (!record || record.state !== (digestId ? "sent" : "ready")) return;
+    const result = this.currentResult(record.row, digestId ? "sent" : "pending");
+    if (!result || !isDeepStrictEqual(target, result.target)) return;
+    const task = this.store.getTask(target.taskId)!;
+    const { route } = stateSchema.parse(JSON.parse(task.contextJson).agent);
+    const entry = this.outbox.inbox?.read(c.source, route.localWorkKey);
+    if (entry?.state !== "routed" || entry.taskId !== task.taskId || route.isBot) return;
+    const binding = createHash("sha256").update(JSON.stringify([route, result, entry.expiresAt])).digest("hex");
+    return { scope: route.scope, binding, expiresAt: entry.expiresAt,
+      conclusion: result.conclusion, updatedAt: record.updatedAt };
+  }
+
   private delivered({ deliveryId, digestId }: ReportRef) {
     if (digestId !== undefined) return this.digests?.selected(digestId, deliveryId);
     const taskId = this.outbox.sentReportTask?.(deliveryId);
@@ -524,8 +559,9 @@ export class ReturnHost {
       this.busy.set(id, send);
       work.push(send);
     }
+    for (const c of this.channels.values()) if (c.alerts && !groups.has(c)) groups.set(c, []);
     for (const [channel, rows] of groups) {
-      const send = this.digests!.flush(rows, channel.agent!.attention!);
+      const send = this.digests!.flush(rows, channel.agent!.attention!, channel.alerts);
       this.intake.add(send);
       void send.then(() => this.intake.delete(send), () => this.intake.delete(send));
       work.push(send);

@@ -86,6 +86,8 @@ export function sourceHost(options: AgentSourceHostOptions,
   if ("source" in options || options.ownership !== "router" || !options.memory ||
       !Array.isArray(options.sources) || options.sources.length < 2) throw Error("Expected private sources and memory");
   // A reused single-source surface can carry extra fields even in typed callers.
+  const hasAlerts = (value: object) => "alerts" in value && value.alerts !== undefined;
+  if (hasAlerts(options) || options.sources.some(hasAlerts)) throw Error("Alerts require a single private source");
   const hasAttention = (value: object) => "attention" in value && value.attention !== undefined;
   if (hasAttention(options) || options.sources.some(hasAttention)) {
     throw Error("Multi-source hosts do not support attention. Use a single-source host for digest delivery.");

@@ -1,3 +1,4 @@
+import { pinAlerts, type AgentAlerts } from "./agent-alerts.js";
 import { sourceHost, type AgentSourceHostOptions, type ObservationPort } from "./agent-sources.js";
 import { hostProgress, type AgentHostProgress, type AgentExecutionProgress } from "./agent-scan.js";
 import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-memory.js";
@@ -143,6 +144,8 @@ export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
     "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
   /** Optional explicit revisions of this private reader's verified deliveries. */
   readonly successor?: AgentSuccessor;
+  /** One explicit change alert per delivered item. Single private source only. */
+  readonly alerts?: AgentAlerts;
   readonly progress?: AgentHostProgress;
   /** Without a synchronous plan, the Worker must provide a planner. */
   readonly execution: { readonly revision: string; readonly continuation?: string };
@@ -162,6 +165,8 @@ export interface SuperAgent extends SuperAgentHost {
 export const agentAdapter = Symbol("super agent");
 export type AgentChannel = ReturnChannel & { [agentAdapter]: AgentAdapter };
 export interface AgentAdapter {
+  alerts?: AgentAlerts;
+  eventId(localEventId: string, localThreadId: string): string;
   observer?: ObservationPort;
   observerGrant?(thread: string, scope: string, occurredAt: string): string | undefined;
   work: WorkPlugin;
@@ -270,6 +275,10 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   if (options.withdrawal && (!conversation || !local)) throw new Error("Withdrawal requires a Router-owned conversation");
   const classifyReply = options.withdrawal?.classifyReply.bind(options.withdrawal);
   const attention = options.attention && pinAttention(options.attention);
+  if (options.alerts !== undefined && (!local || !execution || !memory || !attention || surface)) {
+    throw Error("Alerts require split Router ownership, memory and single-source attention");
+  }
+  const alerts = options.alerts !== undefined ? pinAlerts(options.alerts) : undefined;
   const plan = options.plan?.bind(options);
   const planner = !plan;
   const preflight = options.preflight?.bind(options);
@@ -380,6 +389,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   };
 
   const adapter: AgentAdapter = {
+    alerts,
+    eventId: (localEventId, localThreadId) =>
+      deriveSuperAgentScopedKeys({ source: identity, localEventId, localThreadId }).eventId,
     observerGrant(thread, scope, occurredAt) {
       if (!surface || !owner?.active() || !durable?.member(thread, occurredAt, owner.now())) return;
       const { threadKey } = deriveSuperAgentScopedKeys({ source: identity, localThreadId: thread, localEventId: "observation" });
@@ -495,6 +507,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           };
           // Recheck the shared source ID after asynchronous assessment. Only
           // a consumed choice may submit its originally held words as input.
+          if (ports.alertAction?.(trigger.localEventId)) throw new Error();
           const control = ports.store?.controls?.read(eventSource, trigger.localEventId);
           if (control && (!control.confirmed || !control.consumed || control.taskId !== target?.taskId ||
               control.input.kind !== "request" || control.input.inReplyTo !== route.answer ||
@@ -604,6 +617,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
         try {
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+          if (token.safeParse(input.id).success && ports.alertAction?.(input.id)) return denied;
           if (input.kind === "revise") return approve && inbox ? inbox.revise(input, lookup) : denied;
           if (classifyReply || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
             if (!classifyReply || !ports.control) return denied;
@@ -634,6 +648,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         } catch { return false; }
       };
       const access: AgentInbox = {
+        ...(alerts && { alerts: ports.alerts }),
         ...(surface && { subscribe: subscription(false), unsubscribe: subscription(true) }),
         lookup: message => routeInput(message, true),
         report: ports.report,

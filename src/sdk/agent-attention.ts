@@ -1,3 +1,4 @@
+import type { AgentAlertInbox, AgentAlertOffer } from "./agent-alerts.js";
 import { optionFields } from "./return-keys.js";
 import type { AgentConversation, AgentConversationReply } from "./agent-conversation.js";
 import type { ReturnIdentity, ReturnReceipt, ReturnReply, ReturnTarget } from "./return-channel.js";
@@ -19,6 +20,10 @@ export interface AgentDigest extends ReturnIdentity {
   readonly conversationRef: string;
   readonly deliveryId: string;
   readonly summary: string;
+  /** Trusted button metadata on an ordinary verified digest. */
+  readonly offers?: readonly AgentAlertOffer[];
+  /** A short, independently verified notice. No selectable result items. */
+  readonly reminder?: true;
   /** Original receipt handles. Use inbox.report with an authenticated principal. */
   readonly items: readonly ReturnTarget[];
 }
@@ -91,6 +96,7 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  readonly alerts?: AgentAlertInbox;
   /** Trusted source controls. Only the original authenticated request can select work. */
   subscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;
   unsubscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;

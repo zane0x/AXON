@@ -1,3 +1,6 @@
+import type { PrivateAlerts } from "./agent-alerts.js";
+import type { AlertRow } from "../store/agent-alerts.js";
+import type { AgentAlertOffer } from "../../sdk/agent-alerts.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
@@ -39,8 +42,8 @@ export async function readReceipt(receipt: () => ReturnReceipt | Promise<ReturnR
   } finally { clearTimeout(timer); }
 }
 
-function digestKey(items: readonly ReturnTarget[], summary: string) {
-  return "digest:" + createHash("sha256").update(JSON.stringify([items, summary])).digest("hex");
+function digestKey(items: readonly ReturnTarget[], summary: string, offers?: readonly AgentAlertOffer[]) {
+  return "digest:" + createHash("sha256").update(JSON.stringify([items, summary, ...(offers?.length ? [offers] : [])])).digest("hex");
 }
 
 function decision(policy: AgentAttention, target: ReturnTarget) {
@@ -60,11 +63,11 @@ export class AgentDigests {
     const selected = members.find(m => m.row.deliveryId === deliveryId);
     if (!selected?.summary || members.some(m => m.digestId !== digestId || m.summary !== selected.summary ||
         m.updatedAt !== selected.updatedAt || m.checks !== selected.checks) ||
-        digestKey(members.map(m => returnTarget(m.row)), selected.summary) !== digestId) return;
+        digestKey(members.map(m => returnTarget(m.row)), selected.summary, this.store.alerts?.offers(digestId)) !== digestId) return;
     return selected;
   }
 
-  async flush(rows: PendingReturn[], policy: AgentAttention) {
+  async flush(rows: PendingReturn[], policy: AgentAttention, alerts?: PrivateAlerts) {
     const groups = new Map<string, PendingReturn[]>();
     for (const row of rows) {
       if (row.kind !== "result_ready") continue;
@@ -72,19 +75,32 @@ export class AgentDigests {
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(row);
     }
+    const notices = new Map<string, AlertRow[]>();
+    for (const row of alerts?.pending() ?? []) {
+      const { source, principalId, revision, conversationRef } = row.rule.target;
+      const key = JSON.stringify([source, principalId, revision, conversationRef]);
+      if (!groups.has(key)) groups.set(key, []);
+      if (!notices.has(key)) notices.set(key, []);
+      notices.get(key)!.push(row);
+    }
     const work: Promise<void>[] = [];
     for (const [key, members] of groups) {
       if (this.busy.has(key)) continue;
       this.busy.add(key);
       // Reserve the conversation before invoking any adapter. A callback
       // can itself flush without waiting on its own in-flight operation.
-      work.push(Promise.resolve().then(() => this.process(members, policy))
+      work.push(Promise.resolve().then(async () => {
+        if (members.length) await this.process(members, policy, alerts);
+        for (const notice of notices.get(key) ?? []) {
+          try { await alerts!.send(notice); } catch { /* A reserved effect stays unknown. */ }
+        }
+      })
         .finally(() => this.busy.delete(key)));
     }
     await Promise.allSettled(work);
   }
 
-  private async process(rows: PendingReturn[], policy: AgentAttention) {
+  private async process(rows: PendingReturn[], policy: AgentAttention, alerts?: PrivateAlerts) {
     const ready: StoredReport[] = [];
     const uncertain = new Map<string, StoredReport[]>();
     const now = this.now();
@@ -104,13 +120,13 @@ export class AgentDigests {
         else if (choice === "interrupt") ready.push(member);
       }
     }
-    const work = Array.from(uncertain.values(), batch => this.send(batch, policy));
+    const work = Array.from(uncertain.values(), batch => this.send(batch, policy, alerts));
     const due = (m: StoredReport) => Date.parse(now) - Date.parse(m.row.createdAt!) >= policy.windowMs;
-    if (ready.some(due)) work.push(this.send(ready, policy));
+    if (ready.some(due)) work.push(this.send(ready, policy, alerts));
     await Promise.allSettled(work);
   }
 
-  private async send(batch: StoredReport[], policy: AgentAttention) {
+  private async send(batch: StoredReport[], policy: AgentAttention, alerts?: PrivateAlerts) {
     const probe = batch[0].state === "unknown";
     const grants = await Promise.all(batch.map(async ({ row }) => {
       try {
@@ -134,10 +150,15 @@ export class AgentDigests {
     const summary = probe ? members[0].summary! : summarize(results, policy.maxChars);
     // Include every original handle and the exact preview in the delivery
     // identity. A partial or changed group cannot query or settle a receipt.
-    const deliveryId = digestKey(items, summary);
+    const drafts = !probe && alerts ? items.flatMap(item => alerts.draft(item) ?? []) : undefined;
+    const offers = probe ? this.store.alerts?.offers(members[0].digestId!) : drafts?.map(d => d.offer);
+    if (drafts && members.some((m, i) => !isDeepStrictEqual(this.current(m.row), results[i]) ||
+        decision(policy, items[i]) !== "interrupt")) return;
+    const deliveryId = digestKey(items, summary, offers);
     if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;
-    const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId, items, summary });
-    const reserved = this.store.change(members, "unknown", this.now(), digest);
+    const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId, items, summary,
+      ...(offers?.length && { offers: Object.freeze(offers) }) });
+    const reserved = this.store.change(members, "unknown", this.now(), digest, drafts);
     const outcome = probe ? await readReceipt(() => policy.receipt!(digest)) : await policy.deliver(digest);
     if (outcome === "sent") this.store.change(reserved, "sent", this.now(), digest);
     if (outcome === "not_sent") this.store.change(reserved, "ready", this.now());

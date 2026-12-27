@@ -1,0 +1,126 @@
+import type Database from "better-sqlite3";
+import type { AgentAlertAction, AgentAlertEvent, AgentAlertOffer, AgentAlertProposal, AgentAlertValue } from "../../sdk/agent-alerts.js";
+import type { ReturnTarget } from "../../sdk/return-channel.js";
+
+export interface AlertRule {
+  target: ReturnTarget;
+  scope: string;
+  binding: string;
+  policy: string;
+  ttlMs: number;
+  feed: string;
+  proposal: AgentAlertProposal;
+  expiresAt: string;
+  nonce: string;
+}
+
+export interface AlertDraft {
+  offer: AgentAlertOffer;
+  rule: AlertRule;
+}
+
+export interface AlertRow extends AlertDraft {
+  digestId: string;
+  state: "offered" | "active" | "checking" | "ready" | "unknown" | "sent" | "closed";
+  generation: number;
+  revision: number;
+  value: AgentAlertValue;
+  confirmation?: AgentAlertAction;
+  confirmedAt?: string;
+  observedAt?: string;
+  change?: AgentAlertEvent;
+  checkedAt?: string;
+  noticeId?: string;
+  reservation?: number;
+  checks: number;
+  updatedAt: string;
+}
+
+// One rule per original receipt. Only verified, undelivered notices and
+// ambiguous sends take part in a flush. Never scan dormant assignments.
+export class SqliteAgentAlerts {
+  constructor(private readonly db: Database.Database) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_alerts (
+        offer_id TEXT PRIMARY KEY, item TEXT NOT NULL UNIQUE REFERENCES return_receipts(notification_id) ON DELETE CASCADE,
+        digest_id TEXT NOT NULL, source TEXT NOT NULL, feed TEXT NOT NULL, subject TEXT NOT NULL,
+        state TEXT NOT NULL, generation INTEGER NOT NULL, body TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS agent_alert_group ON agent_alerts(digest_id);
+      CREATE INDEX IF NOT EXISTS agent_alert_feed ON agent_alerts(source,feed,subject) WHERE state NOT IN ('closed','sent');
+      CREATE INDEX IF NOT EXISTS agent_alert_pending ON agent_alerts(source) WHERE state IN ('ready','unknown');
+      CREATE TABLE IF NOT EXISTS agent_alert_seen (
+        source TEXT NOT NULL, feed TEXT NOT NULL, event TEXT NOT NULL, proof TEXT, PRIMARY KEY(source,feed,event)
+      ) WITHOUT ROWID;
+    `);
+  }
+
+  // Run in the same transaction as the digest transport reservation.
+  offer(draft: AlertDraft, digestId: string, now: string) {
+    const { offer, rule } = draft;
+    const { revision, value, key } = rule.proposal;
+    const row: AlertRow = { ...draft, digestId, state: "offered", generation: 0, revision, value, checks: 0, updatedAt: now };
+    this.db.prepare(`INSERT INTO agent_alerts (offer_id,item,digest_id,source,feed,subject,state,generation,body)
+      VALUES (?,?,?,?,?,?,'offered',0,?)`).run(offer.offerId, offer.item, digestId, rule.target.source, rule.feed, key, JSON.stringify(row));
+  }
+
+  notSent(digestId: string) {
+    // Even an expired offer must release its item if the original digest
+    // provably never arrived. It could never have been confirmed.
+    this.db.prepare("DELETE FROM agent_alerts WHERE digest_id = ?").run(digestId);
+  }
+
+  private rows(where: string, ...params: string[]): AlertRow[] {
+    const data = this.db.prepare("SELECT offer_id, state, generation, body FROM agent_alerts WHERE " + where + " ORDER BY rowid")
+      .all(...params) as { offer_id: string; state: string; generation: number; body: string }[];
+    return data.flatMap(record => {
+      try {
+        const row: AlertRow = JSON.parse(record.body);
+        if (row.offer.offerId === record.offer_id && row.rule.target && row.state === record.state &&
+            row.generation === record.generation) return [row];
+      } catch { /* Corrupt rules cannot authorize a delivery or block other results. */ }
+      return [];
+    });
+  }
+
+  offers(digest: string) {
+    return this.rows("digest_id = ?", digest).map(row => Object.freeze(row.offer));
+  }
+
+  read(id: string): AlertRow | undefined {
+    return this.rows("offer_id = ?", id)[0];
+  }
+
+  pending(source: string) {
+    return this.rows("source = ? AND state IN ('ready','unknown')", source);
+  }
+
+  linked(source: string, feed: string, key: string) {
+    return this.rows("source = ? AND feed = ? AND subject = ? AND state NOT IN ('closed','sent')", source, feed, key);
+  }
+
+  // The empty feed is reserved for authenticated source actions.
+  claim(source: string, feed: string, id: string, proof?: string) {
+    return this.db.prepare("INSERT OR IGNORE INTO agent_alert_seen VALUES (?,?,?,?)").run(source, feed, id, proof ?? null).changes === 1;
+  }
+
+  action(source: string, id: string) {
+    return this.db.prepare("SELECT proof FROM agent_alert_seen WHERE source = ? AND feed = '' AND event = ?")
+      .pluck().get(source, id) as string | undefined;
+  }
+
+  hasActions(source: string) {
+    return !!this.db.prepare("SELECT 1 FROM agent_alert_seen WHERE source = ? AND feed = '' LIMIT 1").get(source);
+  }
+
+  transaction<T>(work: () => T) { return this.db.transaction(work).immediate(); }
+
+  update(row: AlertRow, patch: Partial<AlertRow>): AlertRow {
+    const next = { ...row, ...patch, generation: row.generation + 1 };
+    const result = this.db.prepare(`UPDATE agent_alerts SET state = ?, generation = ?, body = ?
+      WHERE offer_id = ? AND generation = ? AND state = ?`).run(next.state, next.generation, JSON.stringify(next),
+        row.offer.offerId, row.generation, row.state);
+    if (!result.changes) throw Error("Stale alert");
+    return next;
+  }
+}

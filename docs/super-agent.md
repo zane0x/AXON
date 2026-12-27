@@ -431,6 +431,10 @@ agent definition when reopening work.
 
 ### Choose which results interrupt
 
+For a reader who explicitly requests one later notice, see
+[a private availability alert](alerts.md). It uses the same attention
+policy and transport, including a hold across Router replacement.
+
 `attention.decide(target)` is a synchronous, repeatable policy over individually
 verified results. Each result requires current ownership, including v1.
 Supply `workBinding` unless using Router ownership. The Router checks it again after asynchronous

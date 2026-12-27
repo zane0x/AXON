@@ -1,3 +1,4 @@
+import { SqliteAgentAlerts, type AlertDraft } from "./agent-alerts.js";
 import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 import type { AgentDigest } from "../../sdk/agent-attention.js";
@@ -13,10 +14,11 @@ export interface StoredReport {
 }
 
 export interface AgentDigestStore {
+  readonly alerts?: SqliteAgentAlerts;
   report(taskId: string): StoredReport | undefined;
   sentMembers(digestId: string): StoredReport[];
   reserveProbe(row: PendingReturn, now: string): boolean;
-  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest): StoredReport[];
+  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest, drafts?: AlertDraft[]): StoredReport[];
 }
 
 // An unknown effect is never retried by age. Only space out read-only
@@ -38,6 +40,7 @@ type ReportRow = Omit<PendingReturn, "state"> & {
 // Membership and uncertain transport calls belong to the existing private
 // receipts. No second queue, copied result artifacts or public notifications.
 export class SqliteAgentDigests implements AgentDigestStore {
+  readonly alerts: SqliteAgentAlerts;
   constructor(private readonly db: Database.Database) {
     db.transaction(() => {
       if (!db.prepare("SELECT 1 FROM pragma_table_info('return_receipts') WHERE name = 'digest_id'").get()) {
@@ -50,6 +53,7 @@ export class SqliteAgentDigests implements AgentDigestStore {
       }
       db.exec("CREATE INDEX IF NOT EXISTS idx_return_digest ON return_receipts(digest_id) WHERE digest_id IS NOT NULL");
     })();
+    this.alerts = new SqliteAgentAlerts(db);
   }
 
   private readonly reports = `SELECT o.source, o.principal_id AS principalId, o.revision,
@@ -102,19 +106,23 @@ export class SqliteAgentDigests implements AgentDigestStore {
 
   // Each reservation, receipt probe and settlement advances every generation
   // together. A stale member rolls back the whole group before transport.
-  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest) {
+  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest, drafts?: AlertDraft[]) {
     const status = state === "sent" ? "sent" : state === "silent" || state === "available" ? "suppressed" : "return_pending";
     const update = this.db.prepare(`UPDATE return_receipts SET state = ?, generation = generation + 1,
       digest_id = ?, digest_summary = ?, digest_checks = ? WHERE notification_id = ?`);
     const notice = this.db.prepare("UPDATE notifications SET status = ?, updated_at = ? WHERE notification_id = ?");
-    return this.db.transaction(() => members.map(member => {
-      const { row } = member;
-      if (!isDeepStrictEqual(this.report(row.taskId), member)) throw new Error("Stale digest receipt");
-      const checks = member.state === "unknown" && state === "unknown" ? member.checks + 1 :
-        state === "sent" ? member.checks : 0;
-      update.run(state, digest?.deliveryId ?? null, digest?.summary ?? null, checks, row.deliveryId);
-      notice.run(status, now, row.deliveryId);
-      return this.report(row.taskId)!;
-    })).immediate();
+    return this.db.transaction(() => {
+      if (state === "ready" && members[0]?.digestId) this.alerts.notSent(members[0].digestId);
+      if (drafts && digest) for (const draft of drafts) this.alerts.offer(draft, digest.deliveryId, now);
+      return members.map(member => {
+        const { row } = member;
+        if (!isDeepStrictEqual(this.report(row.taskId), member)) throw new Error("Stale digest receipt");
+        const checks = member.state === "unknown" && state === "unknown" ? member.checks + 1 :
+          state === "sent" ? member.checks : 0;
+        update.run(state, digest?.deliveryId ?? null, digest?.summary ?? null, checks, row.deliveryId);
+        notice.run(status, now, row.deliveryId);
+        return this.report(row.taskId)!;
+      });
+    }).immediate();
   }
 }

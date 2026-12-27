@@ -26,6 +26,8 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  alerts?: AgentInbox["alerts"];
+  alertAction?(id: string): boolean;
   subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
   publish?(event: InboundEvent): Promise<void>;
   previous(ref: string, report: ReportRef, count?: number): PreviousReport | undefined;
