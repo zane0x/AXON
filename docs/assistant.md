@@ -11,6 +11,11 @@ node node_modules/axon/examples/run-assistant.mjs
 
 From a checkout, run `pnpm build` and then `node examples/run-assistant.mjs`.
 
+Add `--overview` to see the reader ask **What needs me?** in both domains.
+The [private overview](day.md) distinguishes the question from a held result.
+It also shows the failed verification after a Worker reads the wrong snapshot.
+The driver checks this through the reader's inbox without an administrative API.
+
 1. Say hello and ask for books. The conversation asks for a topic before
    delegation. The Worker reads the catalog and asks which branch.
 2. Ask how many books are in the catalog. AXON verifies **4** while the

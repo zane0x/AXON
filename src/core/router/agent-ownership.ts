@@ -7,19 +7,20 @@ import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
 import { completeOriginals, original } from "./agent-originals.js";
 import { returnTarget } from "./agent-reports.js";
 import { currentReply } from "./return-reply.js";
+import { rejected } from "./agent-day-facts.js";
 import { privateTask, sameOrigin, scopedKey } from "./return-intake.js";
 
 type Owner = Pick<ReturnOrigin, "source" | "principalId" | "revision"> & { agentPlugin: string };
 
 // Only the original assignment can continue, including a reconnect of that
 // exact attempt. A queued append may be newer than the last acknowledged one.
-function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previous: unknown): boolean {
+function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previous: unknown, history: boolean): boolean {
   const { taskId, activeAttemptId, inputVersion, status, pendingInputRequestJson } = task;
   const attempts = store.listAttemptsByTask(taskId);
-  if (status === "OPEN") return !attempts.length && !activeAttemptId && !pendingInputRequestJson;
+  if (status === "OPEN" && !attempts.length) return !activeAttemptId && !pendingInputRequestJson;
   const [attempt] = attempts;
   if (attempts.length !== 1 || attempt.taskId !== taskId || attempt.phase !== task.phase ||
-      attempt.status !== status || attempt.dispatchedInputVersion !== inputVersion || attempt.error ||
+      (!history && (attempt.status !== status || attempt.error)) || attempt.dispatchedInputVersion !== inputVersion ||
       !Number.isSafeInteger(attempt.acceptedInputVersion) || attempt.acceptedInputVersion > inputVersion) return false;
   const packet = TaskPacketSchema.strict().parse(JSON.parse(attempt.packetJson));
   if (packet.taskId !== taskId || packet.attemptId !== attempt.attemptId || packet.phase !== task.phase ||
@@ -34,6 +35,16 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previ
     (item: { inputVersion: number }) => item.inputVersion <= packet.inputVersion);
   if (!isDeepStrictEqual((packet.context.agent as { observations?: unknown }).observations,
       facts?.length ? facts : undefined)) return false;
+  // Only the read-only projection can inspect a stopped or ambiguous execution.
+  // Keep all the same assignment, original, owner and packet checks.
+  if (history) {
+    if (rejected(task, attempt)) return true;
+    if (status === "OPEN" && !activeAttemptId && !pendingInputRequestJson && attempt.status === "FAILED") return true;
+    if (activeAttemptId === attempt.attemptId && !attempt.resultJson && !attempt.verificationJson &&
+        (attempt.status === "CANCEL_REQUESTED" || (status === "UNKNOWN" && attempt.status === "UNKNOWN") ||
+        (status === "NEEDS_RECONCILE" && attempt.status === "NEEDS_RECONCILE"))) return true;
+  }
+  if (attempt.status !== status || attempt.error) return false;
   if (status === "COMPLETED") {
     const report = store.returns?.digests?.report(taskId);
     if (!report || activeAttemptId || pendingInputRequestJson || attempt.executionHandle !== attempt.attemptId ||
@@ -61,11 +72,21 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previ
 // admission and membership. This local fact never overrides a host denial.
 export function routerBinding(store: Store, taskId: string, expected: Owner,
     allowCompleted = false): SuperAgentExistingWorkRef | undefined {
+  return binding(store, taskId, expected, allowCompleted, false);
+}
+
+/** Historical ownership is never an execution or delivery grant. */
+export function ownsHistory(store: Store, taskId: string, expected: Owner): boolean {
+  return !!binding(store, taskId, expected, true, true);
+}
+
+function binding(store: Store, taskId: string, expected: Owner, allowCompleted: boolean, history: boolean) {
   try {
     return store.transaction((): SuperAgentExistingWorkRef | undefined => {
       const returns = store.returns;
       const eventId = returns?.rootEventId(taskId);
-      if (!returns || !eventId || !privateTask(taskId) || returns.inbox?.controls?.withdrawn(taskId)) return;
+      const stop = returns?.inbox?.controls?.withdrawn(taskId);
+      if (!returns || !eventId || !privateTask(taskId) || (stop && (!history || !stop.cancelId))) return;
       const task = store.getTask(taskId), event = store.getEventById(eventId);
       const origin = returns.origin(eventId), owner = returns.destination(taskId);
       const { source, principalId, revision, agentPlugin } = expected;
@@ -75,7 +96,7 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
           origin.agentPlugin !== agentPlugin || owner?.agentPlugin !== agentPlugin || !sameOrigin(origin, owner) ||
           !event || event.source !== source || event.eventId !== eventId || event.taskId !== taskId ||
           event.kind !== "super_agent.request" || event.routingStatus !== "ROUTED" || event.groupKey || task.groupKey ||
-          !event.subscriptionKey || !returns.uncontested?.(taskId, event.subscriptionKey) ||
+          !event.subscriptionKey || !returns.uncontested?.(taskId, event.subscriptionKey, stop?.cancelId) ||
           store.listSubscriptionsByTask(taskId).length !== 2) return;
 
       const context = JSON.parse(task.contextJson);
@@ -91,6 +112,10 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
           !isDeepStrictEqual(JSON.parse(task.authScopeJson), { mode: "read_only", allowedResources: [route.scope],
             allowedActions: [], forbiddenActions: [] })) return;
       const entry = returns.inbox?.read(source, route.localWorkKey);
+      if (stop && (stop.taskId !== taskId || stop.root !== route.localWorkKey || stop.revision !== revision ||
+          stop.policyRevision !== route.policyRevision || stop.input.kind !== "withdraw" ||
+          stop.inputVersion !== task.inputVersion || stop.input.conversationRef !== origin.conversationRef ||
+          stop.input.principal.actorId !== principalId || !stop.input.principal.verified || stop.input.principal.isBot)) return;
       if (!entry || entry.name !== agentPlugin || entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
           (entry.state === "submitting" ? entry.taskId !== undefined : entry.state !== "routed" || entry.taskId !== taskId)) return;
       const { message, identity } = entry;
@@ -118,7 +143,7 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
           store.continuation?.getContinuationPolicy(taskId) || store.eventTriage?.getCycleByTaskId(taskId) ||
           store.monetaryBudget?.getLatestAuthorization(taskId) || store.capabilityGrants?.list(taskId).length ||
           agent.repair || context.reworkPlan || store.getTaskReworkBinding(taskId) || store.getTaskReworkPolicy(taskId) ||
-          !consistentAttempt(store, task, route, agent.previous)) return;
+          !consistentAttempt(store, task, route, agent.previous, history)) return;
       if (agent.memory && (route.surface ? !completeOriginals(store, task) :
           original(store, task, 1).input !== agent.request || original(store, task, task.inputVersion).input !== agent.input)) return;
       return { taskId, localWorkKey: message.id, status: terminal ? "terminal" : "open", ownedByPrincipal: true,

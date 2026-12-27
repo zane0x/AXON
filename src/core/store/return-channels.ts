@@ -32,7 +32,7 @@ export interface ReturnStore {
   pending(): PendingReturn[];
   indexInput?(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string): void;
   inputAt?(taskId: string, version: number): { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
-  uncontested?(taskId: string, subscriptionKey: string): boolean;
+  uncontested?(taskId: string, subscriptionKey: string, privateStop?: string): boolean;
   activeAgentTaskIds?(origin: ReturnOrigin): string[];
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
@@ -155,7 +155,7 @@ export class SqliteReturns implements ReturnStore {
 
   // Reject ambiguous routing even if the usual newest match is correct.
   // Cancellation and an assignment to another worker both end local proof.
-  uncontested(taskId: string, subscriptionKey: string) {
+  uncontested(taskId: string, subscriptionKey: string, privateStop?: string) {
     const exact = this.db.prepare(`SELECT task_id FROM subscriptions
       WHERE match_type = ? AND match_key = ? AND active = 1 LIMIT 2`);
     for (const [type, key] of [["task_id", taskId], ["event_key", subscriptionKey]]) {
@@ -163,7 +163,7 @@ export class SqliteReturns implements ReturnStore {
       if (rows.length !== 1 || rows[0].task_id !== taskId) return false;
     }
     return !this.db.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND direction = 'outbound'
-        AND msg_type = 'attempt.cancel' LIMIT 1`).get(taskId) &&
+        AND msg_type = 'attempt.cancel' AND message_id IS NOT ? LIMIT 1`).get(taskId, privateStop ?? null) &&
       !this.db.prepare(`SELECT 1 FROM attempts a WHERE a.task_id = ? AND NOT EXISTS (
         SELECT 1 FROM messages m WHERE m.task_id = a.task_id AND m.attempt_id = a.attempt_id
           AND m.direction = 'outbound' AND m.msg_type = 'attempt.assign'

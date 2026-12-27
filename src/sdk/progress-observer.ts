@@ -97,7 +97,7 @@ async function bounded<T>(read: Read<T>, ms: number): Promise<T | null> {
 
 type Limits = Pick<ProgressObserverOptions, "scope" | "taskId" | "intervalMs" | "heartbeatMaxAgeMs">;
 
-function compare(d: ProgressDetail, now: number, opts: Limits, previous?: ProgressCheckpoint): ProgressObservation {
+export function compare(d: ProgressDetail, now: number, opts: Limits, previous?: ProgressCheckpoint): ProgressObservation {
   const { task, attempt, observedAtMs, units } = d;
   const base = unknown("reachable");
   if (["CANCELLED", "COMPLETED", "FAILED", "VERIFYING", "OPEN", "DISPATCHING"].includes(task.status)) {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { AgentLanguage } from "./agent-day.js";
 import type { ReturnIdentity, ReturnReceipt } from "./return-channel.js";
 import { plain, token } from "./return-keys.js";
 import type { AgentMessage } from "./super-agent.js";
@@ -18,6 +19,7 @@ export const conversationProposal = z.union([
   z.object({ kind: z.literal("reply"), key }).strict(),
   z.object({ kind: z.literal("reply"), answer: line }).strict(),
   z.object({ kind: z.literal("clarify"), key }).strict(),
+  z.object({ kind: z.literal("overview") }).strict(),
   z.object({ kind: z.literal("progress"), position: z.number().int().min(1).max(20).optional() }).strict(),
   z.object({ kind: z.literal("delegate"), scope: z.string().min(1).max(128), summary: z.string().trim().min(1).max(256) }).strict(),
 ]);
@@ -36,6 +38,7 @@ export interface AgentConversationReply extends AgentConversationTarget {
 }
 
 export interface AgentConversation {
+  readonly language?: AgentLanguage;
   /** Rotate when replacing the provider or changing the meaning of reply keys. */
   readonly name: string;
   readonly replies: Readonly<Record<string, string>>;
@@ -71,6 +74,7 @@ function catalog(input: Readonly<Record<string, string>>) {
 
 export function pinConversation(input: AgentConversation): AgentConversation {
   return Object.freeze({
+    language: z.enum(["en", "zh-CN"]).optional().parse(input.language),
     name: token.parse(input.name), replies: catalog(input.replies), questions: catalog(input.questions),
     propose: input.propose.bind(input), checkAnswer: input.checkAnswer?.bind(input),
     reconcile: input.reconcile?.bind(input),

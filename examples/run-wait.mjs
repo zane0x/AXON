@@ -18,7 +18,7 @@ let router;
 /** @type {Child | undefined} */
 let worker;
 /** @typedef {{event:string, text?:string, kind?:string, ok?:boolean, version?:number,
- * waitingFor?:string, attemptId?:string, pendingInput?:boolean}} Observation */
+ * waitingFor?:string, attemptId?:string, pendingInput?:boolean, view?:import("axon/sdk").AgentOverview}} Observation */
 /** @type {Observation[]} */
 const events = [];
 /** @param {Observation} message */
@@ -108,6 +108,14 @@ try {
   await connect();
   await wait("park", 4);
   for (const message of checks) await checkWait(message, "observation");
+  const { view } = await call({ op: "overview", message: checks[0] }, "overview");
+  assert.ok(view?.state === "ready");
+  assert.equal(view.items.length, 4);
+  assert.ok(view.items.every(item => item.group === "blocked" && item.reason === "observation"));
+  if (process.argv.includes("--overview")) {
+    const { describeAgentOverview } = await import("axon/sdk");
+    console.log(describeAgentOverview(view));
+  }
   assert.equal(all("delivery").length, 0);
   console.log("4 subscribed waits, no human questions.");
 

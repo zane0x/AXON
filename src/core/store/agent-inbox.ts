@@ -51,6 +51,7 @@ export interface AgentInboxStore {
   read(source: string, id: string): InboxEntry | undefined;
   successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
+  work?(source: string, revision: string, principal: string, room: string, now: number): string[];
   insert(input: InboxInput): InboxEntry;
   advance(entry: InboxEntry, progress: InboxProgress): InboxEntry;
 }
@@ -103,6 +104,14 @@ export class SqliteAgentInbox implements AgentInboxStore {
   pending(source: string): string[] {
     return this.db.prepare(`SELECT local_id FROM agent_inbox
       WHERE source = ? AND state NOT IN ('routed', 'closed') ORDER BY rowid`).pluck().all(source) as string[];
+  }
+
+  // Filter by authenticated scope before loading any task or message.
+  work(source: string, revision: string, principal: string, room: string, now: number) {
+    return this.db.prepare(`SELECT local_id FROM agent_inbox WHERE source = ? AND state IN ('routed','submitting')
+      AND json_extract(input_json,'$.revision') = ? AND json_extract(input_json,'$.message.principal.actorId') = ?
+      AND json_extract(input_json,'$.message.conversationRef') = ? AND json_extract(input_json,'$.expiresAt') > ?
+      ORDER BY rowid DESC`).pluck().all(source, revision, principal, room, now) as string[];
   }
 
   insert(input: InboxInput): InboxEntry {

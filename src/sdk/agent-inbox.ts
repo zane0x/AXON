@@ -22,6 +22,7 @@ export interface DurableInboxConfig {
   assessor?: SuperAgentAssessor;
   now(): string;
   conversation?: AgentConversation;
+  day?: AgentPorts["day"];
   progress: AgentPorts["progress"];
   describe: AgentPorts["describe"];
   successor?: ReturnType<typeof successorAdmission>;

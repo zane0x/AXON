@@ -28,7 +28,7 @@ export function deliver(reply) {
 
 /** @template T @typedef {T extends object ? Omit<T, "principal" | "conversationRef"> : never} Local */
 /** @typedef {Local<import("axon/sdk").AgentMessage | import("axon/sdk").AgentAction>} Input */
-/** @typedef {{active:boolean} | {busy:boolean} | {report:string} |
+/** @typedef {{active:boolean} | {busy:boolean} | {report:string} | {overview:true} |
  * {message:Input, lookup?:boolean, guest?:boolean}} Command */
 /** @type {import("axon/sdk").AgentSource} */
 export const source = {
@@ -40,6 +40,10 @@ export const source = {
       if ("busy" in command) { busy = command.busy; return; }
       const actorId = "guest" in command && command.guest ? "guest" : reader;
       const identity = { principal: { actorId, verified: true }, conversationRef: desk };
+      if ("overview" in command) {
+        process.send?.({ event: "overview", view: await inbox.overview?.(identity) });
+        return;
+      }
       if ("report" in command) {
         const report = await inbox.report({ ...identity, taskId: command.report });
         process.send?.({ event: "report", report });

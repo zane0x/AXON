@@ -19,7 +19,7 @@ export interface AgentProgressItem {
 
 // Pending input alone is not a visible reference. Require the original
 // exchange, the exact confirmed receipt and a still-live clarification.
-function questionFor(store: Store, origin: ReturnOrigin, task: TaskRecord) {
+export function questionFor(store: Store, origin: ReturnOrigin, task: TaskRecord) {
   const { taskId, activeAttemptId: attemptId, inputVersion, phase } = task;
   if (!attemptId || !task.pendingInputRequestJson) return;
   const attempts = store.listAttemptsByTask(taskId);
@@ -80,20 +80,28 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
   } catch { return; }
 }
 
-export function progressLabel(item: AgentProgressItem) {
+export function progressLabel(item: Pick<AgentProgressItem, "title">) {
   // Keep labels on a single line without transport markup or bidi controls.
   const [line] = item.title.split(/[\r\n\v\f\u0085\u2028\u2029]/u, 1);
   const chars = Array.from(line.replace(/[\s\p{Cc}\p{Cf}*_`~\\<>[\]&#|@]+/gu, " ").trim() || "Task");
   return chars.length > 64 ? chars.slice(0, 63).join("") + "…" : chars.join("");
 }
 
-export function describeProgress(items: readonly AgentProgressItem[]): { kind: "progress" | "choose"; text: string } {
-  if (!items.length) return { kind: "progress", text: "No active tasks in this conversation." };
+export function describeProgress(items: readonly AgentProgressItem[], language?: "en" | "zh-CN"): { kind: "progress" | "choose"; text: string } {
+  const zh = language === "zh-CN";
+  if (!items.length) return { kind: "progress", text: zh ? "本次对话中没有进行中的任务。" : "No active tasks in this conversation." };
   if (items.length > 1) {
     const choices = items.map((item, index) => (index + 1) + ". " + progressLabel(item));
-    return { kind: "choose", text: ["Which task do you mean? Reply with its number.", ...choices].join("\n") };
+    return { kind: "choose", text: [zh ? "要查看哪项任务？请回复编号。" : "Which task do you mean? Reply with its number.", ...choices].join("\n") };
   }
   const [item] = items;
+  if (zh) {
+    const labels: Record<string, string> = { WAITING_OBSERVATION: "等待外部信息", WAITING_CAPACITY: "等待空闲执行资源",
+      WAITING_INPUT: item.question ? "等你回答" : "等待中", NEEDS_RECONCILE: "待确认", OPEN: "待执行",
+      DISPATCHING: "正在分派", RUNNING: "执行中", VERIFYING: "核验中" };
+    return { kind: "progress", text: progressLabel(item) + " · " + (labels[item.status] ?? "状态待确认") +
+      (item.question ? "\n" + item.question.prompt : "") };
+  }
   const state = item.status === "WAITING_OBSERVATION" ? "waiting for a subscribed observation" :
     item.status === "WAITING_CAPACITY" ? "waiting for execution capacity" :
     item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :

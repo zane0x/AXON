@@ -688,7 +688,10 @@ export class RouterService {
           return { cancelId: result.cancelMsg.messageId, send: () => {
             this.trySendOutbound(result.workerId, result.cancelMsg);
           } };
-        }, this.serverInstanceId);
+        }, this.serverInstanceId, {
+          intervalMs: this.progressStallTimeoutMs, heartbeatMaxAgeMs: this.heartbeatTimeoutMs,
+          noWorker: task => !this.store.listWorkers().some(w => w.online && this.workerMatchesTaskRequirements(w, task)),
+        });
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };

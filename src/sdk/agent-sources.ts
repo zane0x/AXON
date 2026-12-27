@@ -25,7 +25,7 @@ export interface AgentObservationSource {
 }
 
 export interface AgentSurface extends Pick<SuperAgentHostOptions, "source" | "readPolicy" | "authorize" | "deliver" |
-    "receipt" | "assessor" | "conversation" | "withdrawal"> {
+    "receipt" | "assessor" | "conversation" | "withdrawal" | "overview"> {
   readonly durableIntake: NonNullable<SuperAgentHostOptions["durableIntake"]>;
 }
 
@@ -108,7 +108,7 @@ export function sourceHost(options: AgentSourceHostOptions,
     if (labels.has(label) || !durableIntake) throw Error("Duplicate or incomplete private source");
     labels.add(label);
     const surface = createHash("sha256").update(JSON.stringify(["axon.surface.v1", label])).digest("hex");
-    const host = configure({ source, name, execution, ownership, memory, plan: plan?.bind(options), verify, preflight,
+    const host = configure({ source, name, execution, ownership, memory, overview: item.overview, plan: plan?.bind(options), verify, preflight,
       readPolicy: item.readPolicy.bind(item), authorize: item.authorize.bind(item), deliver: item.deliver.bind(item),
       receipt: item.receipt?.bind(item), conversation, withdrawal, assessor, durableIntake }, surface);
     const channel = host.channels[0] as AgentChannel;

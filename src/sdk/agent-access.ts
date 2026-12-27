@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox, AgentReport } from "./agent-attention.js";
+import type { AgentOverview, AgentOverviewRequest } from "./agent-day.js";
 import type { AgentSubscription } from "./agent-sources.js";
 import type { AgentPrevious } from "./agent-planning.js";
 import type { ReturnTarget } from "./return-channel.js";
@@ -26,6 +27,10 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  day?: Required<Pick<AgentInbox, "overview" | "detail">> & {
+    prepare(input: AgentOverviewRequest, deliveryId: string): Promise<() => AgentOverview>;
+    visible(ref: string, items: AgentProgressItem[]): Promise<AgentProgressItem[]>;
+  };
   alerts?: AgentInbox["alerts"];
   alertAction?(id: string): boolean;
   subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
@@ -47,6 +52,7 @@ export interface AgentPorts {
 
 export function pinAttention(input: AgentAttention): AgentAttention {
   return Object.freeze({
+    language: z.enum(["en", "zh-CN"]).optional().parse(input.language),
     windowMs: z.number().int().min(0).max(60_000).parse(input.windowMs),
     maxChars: z.number().int().min(64).max(4000).parse(input.maxChars),
     decide: input.decide.bind(input), deliver: input.deliver.bind(input), receipt: input.receipt?.bind(input),

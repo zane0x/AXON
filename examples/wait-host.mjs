@@ -6,7 +6,7 @@ if (!reader || process.env.CHECKLIST_WORKER) throw Error("Router-only checklist 
 const threads = new Set(["atlas", "birch", "cloud", "dune", "ember"]);
 const room = "desk";
 
-/** @typedef {{op:"request"|"observe"|"drop"|"revoke", message:Pick<import("axon/sdk").AgentMessage,
+/** @typedef {{op:"request"|"observe"|"drop"|"revoke"|"overview", message:Pick<import("axon/sdk").AgentMessage,
  * "id"|"text"|"occurredAt">, thread?:string}} Command */
 /** @param {"chat"|"feed"} name @returns {import("axon/sdk").AgentSurface} */
 function surface(name) {
@@ -14,6 +14,7 @@ function surface(name) {
   const member = ({ principalId, conversationRef }) => principalId === reader && !!conversationRef &&
     (name === "chat" ? conversationRef === room : threads.has(conversationRef));
   return {
+    overview: true,
     source: {
       kind: "library", instanceId: name, eventSource: name, revision: "v1", principalId: reader, selfActorId: "assistant",
       start(receive, inbox) {
@@ -24,6 +25,10 @@ function surface(name) {
         process.on("message", async (/** @type {Command} */ command) => {
           if (!command.message) return;
           const { op, message, thread } = command;
+          if (op === "overview") {
+            const view = await inbox.overview?.({ principal, conversationRef });
+            return process.send?.({ event: "overview", view });
+          }
           if (op === "revoke" && thread) {
             return process.send?.({ event: "revoked", ok: threads.delete(thread) });
           }

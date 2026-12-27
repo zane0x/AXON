@@ -40,6 +40,7 @@ function fixture() {
     await close?.();
     let inbox!: AgentInbox, receive!: AgentReceive, emit!: (event: InboundEvent) => Promise<void>;
     const surface = (eventSource: string): AgentSurface => ({
+      overview: true,
       source: { eventSource, kind: "library", instanceId: eventSource, principalId: "reader", selfActorId: "bot",
         revision: "s1", start(fn, access) { if (eventSource === "chat") { receive = fn; inbox = access!; } } },
       durableIntake: { ttlMs: 120_000, isMember: () => eventSource === "chat" || flags.member },
@@ -128,6 +129,21 @@ function fixture() {
 }
 
 describe("private observation checkpoints", () => {
+  it("distinguishes an authorized wait, missing permission and a durable unlink in the reader overview", async () => {
+    const h = fixture(), s = await h.start();
+    const query = { principal, conversationRef: s.message.conversationRef };
+    expect(await s.inbox.overview!(query)).toMatchObject({ items: [{ reason: "observation", group: "blocked" }] });
+    h.flags.authorized = false;
+    expect(await s.inbox.overview!(query)).toMatchObject({ items: [{ reason: "unknown" }] });
+    expect(s.inbox.unsubscribe!(s.message, link)).toBe(true);
+    h.flags.authorized = true;
+    const next = await h.boot();
+    expect(next.inbox.subscribe!(s.message, link)).toBe(false);
+    expect(await next.inbox.overview!(query)).toMatchObject({ items: [{ reason: "unlinked", group: "blocked" }] });
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(h.replies).toHaveLength(0);
+  });
+
   it("restores the plan and same attempt, without a question or a second execution", async () => {
     const h = fixture(), { id, message, attemptId, store } = await h.start();
     expect(store.listNotificationsByTask(id)).toEqual([]);

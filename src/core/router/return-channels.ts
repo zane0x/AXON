@@ -1,4 +1,5 @@
 import { PrivateAlerts } from "./agent-alerts.js";
+import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
 import { parked, waitingFor } from "./agent-observation-wait.js";
 import { ObservationLinks } from "./agent-observations.js";
@@ -69,7 +70,8 @@ export class ReturnHost {
       private readonly ingest: (event: InboundEvent, origin: ReturnOrigin) => Promise<{ duplicate: boolean }>,
       private readonly pluginFor: (name: string) => WorkPlugin | undefined,
       private readonly now: () => string, private readonly followUps: VerificationFollowUps,
-      private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string) {
+      private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string,
+      private readonly health: DayHealth) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
     this.observations = new ObservationLinks(store, now, source => {
@@ -150,6 +152,12 @@ export class ReturnHost {
               "DISPATCHING", "NEEDS_RECONCILE"].includes(task.status)) return;
             return { taskId: id, context: JSON.parse(task.contextJson) };
           }, {
+            day: c.agent.day && privateDay(this.store, c, c.agent, this.health, {
+              now: this.now, track, active: () => this.active(c), admitted: id => this.admitted(id),
+              observe: message => this.observe(c, message),
+              linked: (origin, taskId, state) => this.observations.permits(origin, taskId, state, true),
+              report: (ref, taskId) => this.readReport(c, ref, taskId, false, true),
+            }),
             // Previously consumed IDs remain reserved even after removing the opt-in.
             alertAction: c.alerts || rules?.hasActions(c.source) ? id => !!rules?.action(c.source, id) : undefined,
             alerts: c.alerts && Object.freeze({
@@ -515,20 +523,26 @@ export class ReturnHost {
       expiresAt: entry.expiresAt, sentAt: record.updatedAt, previous, fingerprint };
   }
 
+  private readReport(c: Pinned, conversationRef: string, taskId: string, bot: boolean, checkDelivery = false) {
+    const evidence = this.outbox.digests?.report(taskId);
+    if (!evidence || evidence.state === "silent" || !sameOrigin({ ...c, conversationRef }, evidence.row)) return;
+    const { row, state, digestId, updatedAt } = evidence;
+    const result = this.currentResult(row, state === "sent" ? "sent" : state === "available" ? "suppressed" : "pending");
+    if (!result || JSON.parse(this.store.getTask(taskId)!.contextJson).agent.route.isBot !== bot) return;
+    const decision = c.agent?.attention?.decide(result.target);
+    if (decision === "silent") return;
+    // A readable artifact alone does not attest a group delivery.
+    const unconfirmed = checkDelivery && state === "sent" && (!!c.agent?.attention !== !!digestId ||
+      !isDeepStrictEqual(evidence, this.delivered({ deliveryId: row.deliveryId, digestId })));
+    return { ...result, state: unconfirmed ? "unknown" as const : state, digestId, updatedAt, decision };
+  }
+
   private async report(c: Pinned, input: AgentReportRequest): Promise<AgentReport | undefined> {
     try {
       plain(input);
       const { principal, conversationRef, taskId } = reportRequest.parse(input);
       if (!principal.verified || principal.actorId !== c.principalId || !this.active(c)) return;
-      const read = () => {
-        const evidence = this.outbox.digests?.report(taskId);
-        if (!evidence || evidence.state === "silent" || !sameOrigin({ ...c, conversationRef }, evidence.row)) return;
-        const { row, state, digestId } = evidence;
-        const result = this.currentResult(row, state === "sent" ? "sent" : state === "available" ? "suppressed" : "pending");
-        if (!result || JSON.parse(this.store.getTask(taskId)!.contextJson).agent.route.isBot !== !!principal.isBot) return;
-        if (c.agent?.attention?.decide(result.target) === "silent") return;
-        return { ...result, state, digestId };
-      };
+      const read = () => this.readReport(c, conversationRef, taskId, !!principal.isBot);
       const first = read();
       if (!first || await c.authorize(first.target) !== true) return;
       const latest = read();

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { describeAgentOverview, type AgentOverview } from "./agent-day.js";
 import type { AgentProgressItem } from "../core/router/agent-progress.js";
 import type { InboxEntry } from "../core/store/agent-inbox.js";
 import { probeDue } from "../core/store/agent-digests.js";
@@ -82,21 +83,32 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
       refs.consumedBy(address(entry).scope, entry.message.inReplyTo)?.id === entry.id;
   }
 
-  function render(entry: InboxEntry, proposal: ReplyProposal) {
+  function prepareDay(entry: InboxEntry) {
+    const { principal, conversationRef } = entry.message;
+    return config.day?.prepare({ principal, conversationRef }, address(entry).deliveryId);
+  }
+
+  function render(entry: InboxEntry, proposal: ReplyProposal, day?: () => AgentOverview, allowed?: AgentProgressItem[]) {
     const { scope, deliveryId } = address(entry);
     const { conversationRef } = entry.message;
     let result: { kind: "reply" | "clarify" | "progress" | "choose"; text: string };
     let hashes: string[];
-    if (proposal.kind === "progress") {
+    if (proposal.kind === "overview") {
+      const view = day?.();
+      if (!view || view.state === "unavailable") throw Error("Overview unavailable");
+      result = { kind: "progress", text: describeAgentOverview(view, provider.language) };
+      hashes = [digest([scope, "overview", result.text])];
+    } else if (proposal.kind === "progress") {
       let items = progress(conversationRef);
       if (!items) throw new Error("Incomplete work scope");
+      if (config.day) items = items.filter(item => allowed?.some(a => isDeepStrictEqual(item, a)));
       const slots = link(entry.message, entry.policyRevision)?.slots;
       if (slots) {
         if (!proposal.position) throw new Error("Missing selection");
         items = items.filter(item => slot(scope, item) === slots[proposal.position! - 1]);
         if (items.length !== 1) throw new Error("Stale selection");
       } else if (proposal.position !== undefined) throw new Error("Unbound selection");
-      result = describe(items);
+      result = describe(items, provider.language);
       hashes = items.length ? items.map(item => slot(scope, item)) : [digest([scope, "empty"])];
     } else {
       const { kind } = proposal;
@@ -123,21 +135,25 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
       reason: "conversation_sent", stage: "replied", deliveryId };
   }
 
-  async function send(entry: InboxEntry, turn: AgentTurn): Promise<AgentReceipt> {
+  async function send(entry: InboxEntry, turn: AgentTurn, day?: () => AgentOverview, allowed?: AgentProgressItem[]): Promise<AgentReceipt> {
     const { scope, deliveryId } = address(entry);
     const probe = turn.state === "unknown";
     if (probe && (!provider.receipt || !probeDue(turn.checks, turn.updatedAt, now()))) return uncertain();
-    const initial = render(entry, turn.proposal);
+    if (!day && turn.proposal.kind === "overview") day = await prepareDay(entry);
+    const ref = entry.message.conversationRef;
+    if (!allowed && config.day && turn.proposal.kind === "progress") allowed = await config.day.visible(ref, progress(ref) ?? []);
+    const initial = render(entry, turn.proposal, day, allowed);
     if (initial.fingerprint !== turn.fingerprint || !current(entry) ||
-        await runWithTimeout(5000, () => provider.authorize(initial.target), "authorize") !== true ||
+        (!day && await runWithTimeout(5000, () => provider.authorize(initial.target), "authorize") !== true) ||
         !current(entry)) return probe ? uncertain() : withheld();
-    const live = render(entry, turn.proposal);
+    if (config.day && turn.proposal.kind === "progress") allowed = await config.day.visible(ref, progress(ref) ?? []);
+    const live = render(entry, turn.proposal, day, allowed);
     if (!isDeepStrictEqual(initial, live) || !isDeepStrictEqual(live.hashes, turn.hashes)) return withheld();
     const reserved: AgentTurn = { ...turn, state: "unknown", checks: probe ? turn.checks + 1 : 0, updatedAt: now() };
     const held = store.advance(entry, { state: "decided", turn: reserved });
     // Commit uncertainty first. Never repeat an effect on missing proof.
     const outcome = await runWithTimeout(5000, () => {
-      if (!current(held) || render(held, turn.proposal).fingerprint !== turn.fingerprint) return "unknown" as const;
+      if (!current(held) || render(held, turn.proposal, day, allowed).fingerprint !== turn.fingerprint) return "unknown" as const;
       return probe ? provider.receipt!(live.target) :
         provider.deliver(Object.freeze({ ...live.target, text: live.text }));
     }, "conversation transport");
@@ -163,11 +179,12 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
       if (!current(entry)) return withheld();
       if (entry.turn) return await send(entry, entry.turn);
       if (entry.state !== "received" && entry.state !== "assessing") return uncertain();
-      const items = progress(message.conversationRef);
+      let items = progress(message.conversationRef);
+      if (config.day && items?.length) items = await config.day.visible(message.conversationRef, items);
       const policy = check(message);
-      if (!items || !policy || policy.revision !== policyRevision || policy.assessmentEnabled === false) return withheld();
+      if ((!items && !config.day) || !policy || policy.revision !== policyRevision || policy.assessmentEnabled === false) return withheld();
       const view: AgentConversationView = Object.freeze({
-        text: message.text, openCandidateCount: items.length, permittedScopes: Object.freeze([...policy.allowedScopes]),
+        text: message.text, openCandidateCount: items?.length ?? 0, permittedScopes: Object.freeze([...policy.allowedScopes]),
         ...(ref?.clarification && { clarification: ref.clarification }),
         ...(ref?.slots && { selectionCount: ref.slots.length }),
       });
@@ -197,7 +214,8 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
         return store.advance(entry, { state: "decided", proposal: decision });
       }
       let rendered;
-      try { rendered = render(entry, proposal); }
+      const day = proposal.kind === "overview" ? await prepareDay(entry) : undefined;
+      try { rendered = render(entry, proposal, day, items); }
       catch {
         store.advance(entry, { state: "closed", outcome: withheld() });
         return withheld();
@@ -208,7 +226,7 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
         const turn: AgentTurn = { proposal, sequence, hashes, fingerprint, checks: 0, state: "ready", updatedAt: now() };
         return store.advance(entry, { state: "decided", turn });
       });
-      return await send(ready, ready.turn!);
+      return await send(ready, ready.turn!, day, items);
     } catch { return uncertain(); }
   }
   return { prepare, current, next, replied };

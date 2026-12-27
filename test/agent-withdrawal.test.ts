@@ -23,7 +23,7 @@ async function open(options: Partial<SuperAgentOptions> = {}) {
   const execute = vi.fn<SuperAgentOptions["execute"]>(async (_, { ask }) => (await ask("Title?")) + " — 2 books");
   const verify = vi.fn<SuperAgentOptions["verify"]>((job, text) => text === job.input + " — 2 books");
   const agent = defineSuperAgent({
-    name: "reports", ownership: "router", memory: { maxBytes: 4096 },
+    name: "reports", ownership: "router", overview: true, memory: { maxBytes: 4096 },
     source: { kind: "library", instanceId: "shop", principalId: "reader", selfActorId: "assistant", revision: "v1",
       start(fn, access) { receive = fn; inbox = access!; } },
     durableIntake: { ttlMs: 60_000, isMember: () => grant.member },
@@ -223,6 +223,9 @@ describe("private withdrawal and observation through the same source", () => {
       await replacement.connect();
       await waitUntil(() => h.messages(id, "attempt.query_response").some(m => JSON.parse(m.payloadJson).found === false));
       expect((await h.inbox.lookup(stop)).withdrawal).toBe("unknown");
+      expect(await h.inbox.overview!({ principal, conversationRef: "desk" })).toMatchObject({
+        items: [{ reason: "stop_pending", group: "blocked" }],
+      });
       expect(h.store.listAttemptsByTask(id)[0].status).toBe("CANCEL_REQUESTED");
       expect(h.messages(id, "attempt.assign")).toHaveLength(1);
       expect(h.messages(id, "attempt.cancel")).toHaveLength(1);

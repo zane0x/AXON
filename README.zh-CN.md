@@ -95,6 +95,9 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 构建后运行 `node examples/run-assistant.mjs`，体验[私聊助手快速入门](docs/assistant.md)。
 图书目录和修订索引共用同一套双进程配置，支持重启后继续提问，并在读者空闲时合并投递已核验的结果。
 
+运行 `node examples/run-day.mjs`，从[私聊概览](docs/day.md)了解哪些问题需要你回答、
+哪些工作因核验失败而停止、哪些结果已核验但暂缓投递。概览、进度和摘要标题均支持简体中文。
+
 运行 `node examples/run-alerts.mjs`，体验[由读者确认的一次性到馆提醒](docs/alerts.md)。
 读者忙碌时，Router 核验图书可借状态并暂缓投递。重启后再次检查授权，回执丢失时查证送达状态，避免重发。
 

@@ -1,4 +1,5 @@
 import { pinAlerts, type AgentAlerts } from "./agent-alerts.js";
+import type { InboxEntry } from "../core/store/agent-inbox.js";
 import { sourceHost, type AgentSourceHostOptions, type ObservationPort } from "./agent-sources.js";
 import { hostProgress, type AgentHostProgress, type AgentExecutionProgress } from "./agent-scan.js";
 import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-memory.js";
@@ -113,6 +114,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readonly durableIntake?: AgentDurableIntake;
   /** Derive same-owner private work from the Router. Requires durable intake. */
   readonly ownership?: "router";
+  /** Read the authenticated conversation's current responsibilities and results. */
+  readonly overview?: true;
   readonly conversation?: AgentConversation;
   /** Router-owned private conversations only. A classifier cannot authorize a stop. */
   readonly withdrawal?: { classifyReply(text: string, prompt: string): "answer" | "confirm" };
@@ -165,6 +168,12 @@ export interface SuperAgent extends SuperAgentHost {
 export const agentAdapter = Symbol("super agent");
 export type AgentChannel = ReturnChannel & { [agentAdapter]: AgentAdapter };
 export interface AgentAdapter {
+  day?: {
+    authorize: AgentConversation["authorize"];
+    room(ref: string): string | undefined;
+    pending(entry: InboxEntry): boolean;
+    canRead(context: Record<string, unknown>, taskId: string, completed: boolean): boolean;
+  };
   alerts?: AgentAlerts;
   eventId(localEventId: string, localThreadId: string): string;
   observer?: ObservationPort;
@@ -263,6 +272,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
   const conversation = options.conversation && pinConversation(options.conversation);
+  if (options.overview !== undefined && (options.overview !== true || !local || !conversation)) {
+    throw Error("Overview requires a Router-owned private conversation");
+  }
   if (options.successor && (!local || !execution || !conversation || !memory)) {
     throw Error("Successors require a split Router-owned conversation with memory");
   }
@@ -389,6 +401,29 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   };
 
   const adapter: AgentAdapter = {
+    day: options.overview && durable && conversation ? {
+      authorize: conversation.authorize,
+      room(ref) {
+        const time = owner?.now();
+        if (!time || !owner?.active() || principalId === selfActorId || !durable.member(ref, time, time)) return;
+        const { threadKey } = deriveSuperAgentScopedKeys({ source: identity, localThreadId: ref, localEventId: "overview" });
+        const grant = PolicySnapshotSchema.parse(readPolicy({ stage: "pre_effect", triggerKind: "direct_request",
+          sourceKind: kind, sourceInstanceId: instanceId, sourceLabel: eventSource, principalId, conversationRef: ref, threadKey }));
+        if (grant.sourceEnabled && !grant.revoked && grant.principalAuthorized && grant.allowedScopes.length) return grant.revision;
+      },
+      pending(entry) {
+        const p = entry.proposal;
+        if (entry.contract !== contract || entry.name !== name || entry.revision !== revision || entry.successor ||
+            !isDeepStrictEqual(entry.identity, identity) || entry.message.id !== entry.id ||
+            entry.conversation !== conversation.name || p?.decision !== "accept" || entry.message.inReplyTo) return false;
+        const grant = durable.check(entry.message, owner!.now(), "pre_effect", p.scope);
+        return grant?.revision === entry.policyRevision && grant.allowedScopes.includes(p.scope);
+      },
+      canRead(context, taskId, completed) {
+        const state = stateSchema.parse(context.agent);
+        return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, completed, true);
+      },
+    } : undefined,
     alerts,
     eventId: (localEventId, localThreadId) =>
       deriveSuperAgentScopedKeys({ source: identity, localEventId, localThreadId }).eventId,
@@ -564,7 +599,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const inbox = durable && createDurableInbox({
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
-        conversation, progress: ports.progress, describe: ports.describe,
+        conversation, progress: ports.progress, describe: ports.describe, day: ports.day,
         successor: approve && successorAdmission(ports.previous, authorize, approve),
         check: (message, stage, scope) => ports.active() ? durable.check(message, ports.now(), stage, scope) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
@@ -648,6 +683,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         } catch { return false; }
       };
       const access: AgentInbox = {
+        ...(ports.day && { overview: ports.day.overview, detail: ports.day.detail }),
         ...(alerts && { alerts: ports.alerts }),
         ...(surface && { subscribe: subscription(false), unsubscribe: subscription(true) }),
         lookup: message => routeInput(message, true),

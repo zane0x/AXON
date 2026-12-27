@@ -229,6 +229,7 @@ observations stay silent. Return one strict `AgentConversationProposal`.
 | `{ kind: "reply", answer }` | Require a synchronous, repeatable `conversation.checkAnswer(text, answer)` to return literal `true` using trusted data. Omit this check to disable free text. Reserve it for general answers unrelated to work. |
 | `{ kind: "clarify", key }` | Ask one question from `questions` before admission. |
 | `{ kind: "progress", position? }` | Render current work. Only a quote of a confirmed numbered list permits a one-based position. |
+| `{ kind: "overview" }` | With [private overview](day.md) enabled, show current responsibilities, blockers, measured progress and verified results in this room. |
 | `{ kind: "delegate", scope, summary }` | Recheck the permitted scope and enter the ordinary admission gate. Only the independent verifier can establish success. |
 
 Keep templates and checked answers within 450 characters. Change `name` if
@@ -239,6 +240,11 @@ revision and conversation. It only repeats a live question with a matching
 numbered titles. With an asynchronous planner the label comes from the
 admitted summary, limited to one plain-text line of up to 64 characters.
 Larger sets are withheld. A stale selection cannot slide to a different task.
+
+Set `conversation.language` to `"zh-CN"` for Simplified Chinese progress
+and overview text. Set `attention.language` independently for digest headings.
+Both default to `"en"`. Application titles, prompts and conclusions keep their
+original language.
 
 Use `source.start(receive, inbox)` for the whole exchange. For a quoted reply,
 send a `request` with `inReplyTo` set to the confirmed `deliveryId` from

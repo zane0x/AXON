@@ -28,7 +28,7 @@ const revisions = [
 /** @typedef {import("node:child_process").ChildProcess} Child */
 /** @typedef {import("axon/sdk").AgentReport} Report */
 /** @typedef {{event:string, text?:string, id?:string, buttons?:import("axon/sdk").AgentDigestSelection[],
- * receipt?:import("axon/sdk").AgentReceipt, report?:Report}} Observation */
+ * receipt?:import("axon/sdk").AgentReceipt, report?:Report, view?:import("axon/sdk").AgentOverview}} Observation */
 /** @param {string} name @param {object[]} rows @param {string} list @param {string} count */
 async function run(name, rows, list, count) {
   const domain = domainFor(name), dir = mkdtempSync(join(tmpdir(), "axon-assistant-"));
@@ -38,7 +38,6 @@ async function run(name, rows, list, count) {
   let router;
   /** @type {Child | undefined} */
   let worker;
-  let url = "";
   /** @type {Observation[]} */
   const events = [];
   /** @param {Observation} m */
@@ -74,8 +73,7 @@ async function run(name, rows, list, count) {
     const [line] = await once(createInterface({ input: router.stdout }), "line", { signal });
     const start = JSON.parse(line);
     assert.equal(start.event, "router_started");
-    url = start.url;
-    worker = fork(new URL("./assistant-worker.mjs", import.meta.url), [url], {
+    worker = fork(new URL("./assistant-worker.mjs", import.meta.url), [start.url], {
       cwd: join(dir, "worker"), execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"],
       env: { ...env, PAUSE_ANSWER: "yes" },
     });
@@ -129,6 +127,10 @@ async function run(name, rows, list, count) {
     assert.equal(seen("digest").length, 0);
     console.log(domain.request + " " + domain.clarify + " " + domain.groups[0] + ". " + domain.question);
     console.log("While waiting, verified " + rows.length + " entries. Held until the reader is free.");
+    await send(turn("What needs me?"));
+    const overview = (await wait("progress")).text;
+    assert.ok(overview?.includes("Your reply is needed") && overview.includes("held while busy"));
+    if (process.argv.includes("--overview")) console.log(overview);
 
     await boot();
     assert.ok(router && worker);
@@ -172,14 +174,17 @@ async function run(name, rows, list, count) {
     const forged = await send(turn(domain.overview));
     assert.ok(forged.taskId);
     for (;;) {
-      const response = await fetch(url + "/api/v1/tasks/" + encodeURIComponent(forged.taskId),
-        { signal, headers: { authorization: "Bearer " + env.AXON_TOKEN } });
-      assert.ok(response.ok);
-      const { attempts } = await response.json();
-      if (!attempts[0]?.verificationJson) { await delay(10, undefined, { signal }); continue; }
-      assert.deepEqual(JSON.parse(attempts[0].verificationJson).reasons, ["independent_check_failed"]);
-      break;
+      const next = seen("overview").length + 1;
+      router.send({ overview: true });
+      const { view } = await wait("overview", next);
+      assert.ok(view && view.state !== "unavailable");
+      if (view.items.some(item => item.reason === "verification_failed")) break;
+      await delay(10, undefined, { signal });
     }
+    await send(turn("What needs me?"));
+    const stopped = (await wait("progress", 2)).text;
+    assert.ok(stopped?.includes("Verification failed. Work stopped"));
+    if (process.argv.includes("--overview")) console.log(stopped);
     await stop();
     assert.equal(seen("digest").length, 2);
     assert.equal(seen("result_ready").length, 0);

@@ -22,7 +22,7 @@ function fixture() {
     await close?.();
     let receive!: AgentReceive, inbox!: AgentInbox;
     const host = defineSuperAgentHost({
-      name: "catalog", ownership: "router", execution: { revision: "v1", continuation: "titles" },
+      name: "catalog", ownership: "router", overview: true, execution: { revision: "v1", continuation: "titles" },
       source: { kind: "library", instanceId: "shop", principalId: "reader", selfActorId: "bot", revision: "s1",
         start(fn, access) { receive = fn; inbox = access!; } },
       durableIntake: { ttlMs: 600_000, isMember: () => true },
@@ -72,7 +72,7 @@ function fixture() {
         pendingInput: true, units: null });
       return question;
     };
-    return { store, receive, delivered, submit, ask };
+    return { store, receive, delivered, submit, ask, inbox };
   }
   return { boot, denied, starts, resumes, replies, planner, release, cleaning: () => cleaning };
 }
@@ -106,6 +106,8 @@ describe("private question capacity", () => {
     expect(await first.receive(held)).toMatchObject({ disposition: "accepted_follow_up", taskId: target.taskId });
     expect(first.store.getTask(target.taskId)?.inputVersion).toBe(2);
     expect(first.store.getAttempt(target.attemptId)?.acceptedInputVersion).toBe(1);
+    const query = { principal: held.principal, conversationRef: target.conversationRef };
+    expect(await first.inbox.overview!(query)).toMatchObject({ items: [{ group: "blocked", reason: "input_queued" }] });
     expect(h.resumes).toEqual([]);
 
     const next = await h.boot();
@@ -113,6 +115,7 @@ describe("private question capacity", () => {
       next.store.getTask(target.taskId)?.status === "RUNNING");
     expect(h.resumes).toEqual([]);
     expect(h.replies).toHaveLength(9);
+    expect(await next.inbox.overview!(query)).toMatchObject({ items: [{ reason: "input_queued" }] });
     if (revoked) h.denied.add(target.conversationRef);
     expect(await next.receive(quote(live[0], "Red"))).toMatchObject({ disposition: "accepted_follow_up" });
     expect(await next.delivered(live[0].taskId, "result_ready")).toMatchObject({ conclusion: "live-0:Red" });

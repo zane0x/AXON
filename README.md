@@ -96,6 +96,10 @@ Run `node examples/run-assistant.mjs` after building to try the
 [private assistant quickstart](docs/assistant.md). Switch from books to
 revision history with the same two processes, recovery and quiet delivery.
 
+Run `node examples/run-day.mjs` to ask [what needs my reply?](docs/day.md)
+See a stopped verification, an interrupted scan and a verified result held
+for later, all from the reader's private conversation.
+
 Run `node examples/run-alerts.mjs` to [confirm one private availability alert](docs/alerts.md).
 The library reports a change while the reader is busy. After restart, the
 Router checks consent again and confirms delivery without a second send.

@@ -7,6 +7,8 @@ export interface ReturnIdentity {
 }
 
 export interface ReturnTarget extends ReturnIdentity {
+  /** An authorization-only check before any receipt exists. Never a transport call. */
+  readonly purpose?: "overview";
   readonly conversationRef: string;
   readonly deliveryId: string;
   readonly taskId: string;

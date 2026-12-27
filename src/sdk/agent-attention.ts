@@ -1,4 +1,5 @@
 import type { AgentAlertInbox, AgentAlertOffer } from "./agent-alerts.js";
+import type { AgentDetailRequest, AgentLanguage, AgentOverview, AgentOverviewRequest, AgentWorkDetail } from "./agent-day.js";
 import { optionFields } from "./return-keys.js";
 import type { AgentConversation, AgentConversationReply } from "./agent-conversation.js";
 import type { ReturnIdentity, ReturnReceipt, ReturnReply, ReturnTarget } from "./return-channel.js";
@@ -42,6 +43,7 @@ export function selectDigestItem(digest: AgentDigest, item: ReturnTarget): Agent
 }
 
 export interface AgentAttention {
+  readonly language?: AgentLanguage;
   readonly windowMs: number;
   readonly maxChars: number;
   /** Synchronous and repeatable. Questions and review requests bypass grouping. */
@@ -55,8 +57,8 @@ export type AgentPrivateReply = AgentConversationReply | ReturnReply | AgentDige
 
 export interface AgentPrivateDelivery extends Pick<AgentDurableIntake, "ttlMs" | "isMember"> {
   deliver(reply: AgentPrivateReply): ReturnReceipt | Promise<ReturnReceipt>;
-  readonly conversation: Pick<AgentConversation, "name" | "replies" | "questions" | "propose">;
-  readonly attention: Pick<AgentAttention, "windowMs" | "maxChars" | "decide">;
+  readonly conversation: Pick<AgentConversation, "name" | "replies" | "questions" | "propose" | "language">;
+  readonly attention: Pick<AgentAttention, "windowMs" | "maxChars" | "decide" | "language">;
 }
 
 /** One private destination policy and transport for replies, questions and
@@ -64,8 +66,10 @@ export interface AgentPrivateDelivery extends Pick<AgentDurableIntake, "ttlMs" |
 export function privateAgentDelivery(options: AgentPrivateDelivery) {
   // Do not override a more specific policy or drop a receipt checker.
   if (!optionFields(options, ["ttlMs", "isMember", "deliver", "conversation", "attention"]) ||
-      !optionFields(options.conversation, ["name", "replies", "questions", "propose"]) ||
-      !optionFields(options.attention, ["windowMs", "maxChars", "decide"])) {
+      !optionFields(options.conversation, ["name", "replies", "questions", "propose",
+        ...(Object.hasOwn(options.conversation, "language") ? ["language"] : [])]) ||
+      !optionFields(options.attention, ["windowMs", "maxChars", "decide",
+        ...(Object.hasOwn(options.attention, "language") ? ["language"] : [])])) {
     throw Error("Use separate delivery contracts for additional policies or receipts");
   }
   const { ttlMs, conversation, attention } = options;
@@ -96,6 +100,9 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  /** Authenticated private reads only. No admission or notification effects. */
+  overview?(request: AgentOverviewRequest): Promise<AgentOverview>;
+  detail?(request: AgentDetailRequest): Promise<AgentWorkDetail | undefined>;
   readonly alerts?: AgentAlertInbox;
   /** Trusted source controls. Only the original authenticated request can select work. */
   subscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;

@@ -35,7 +35,7 @@ function fixture() {
     const fenced = vi.fn((id: string) => stopped.has(id) && fault !== "unfenced" &&
       (fault !== "only first fenced" || id === "first"));
     const host = defineSuperAgentHost({
-      name: "catalog", ownership: "router", execution: { revision: "v1" },
+      name: "catalog", ownership: "router", overview: true, execution: { revision: "v1" },
       source: { kind: "library", instanceId: "shop", principalId: "reader", selfActorId: "bot", revision: "s1",
         start(fn, access) { receive = fn; inbox = access!; } },
       durableIntake: { ttlMs: 600_000, isMember: () => true },
@@ -164,18 +164,22 @@ describe("private progress handoff", () => {
     expect(inbox.observe({ ...request, conversationRef: "other" })).toBeNull();
     const first = await sample();
     expect(first).toMatchObject({ activity: "running", transition: "first", state: { units: 1 } });
+    expect(await inbox.overview!(origin)).toMatchObject({ items: [{ units: 1, reason: "unknown" }] });
     advance();
     await waitUntil(() => h.acknowledged.length === 2);
     const repeated = await sample(first.state);
     expect(repeated).toMatchObject({ transition: "unchanged", checkpoint: "same", state: { units: 1 } });
+    expect(await inbox.overview!(origin)).toMatchObject({ items: [{ units: 1, reason: "unchanged" }] });
     advance();
     await waitUntil(() => h.acknowledged.includes(2));
     const advanced = await sample(repeated.state);
     expect(advanced).toMatchObject({ transition: "advanced", checkpoint: "changed", state: { units: 2 } });
+    expect(await inbox.overview!(origin)).toMatchObject({ items: [{ units: 2, reason: "advancing" }] });
     const latest = store.listMessagesByTask(taskId).find(m =>
       m.msgType === "attempt.status" && JSON.parse(m.payloadJson).agentProgress?.units === 2)!;
     store.updateMessageDelivery(latest.messageId, "rejected", null, latest.updatedAt);
     expect(inbox.observe(request)?.units).toBeNull();
+    expect(await inbox.overview!(origin)).toMatchObject({ items: [{ reason: "unknown" }] });
     expect(await sample(advanced.state)).toMatchObject({ router: "reachable", transition: "unknown", state: null });
     expect(h.reads).toEqual(["A", "B"]);
     expect(h.replies).toEqual([]);

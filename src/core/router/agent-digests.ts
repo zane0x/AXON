@@ -20,11 +20,11 @@ function preview(text: string, size: number) {
   return points.length <= size ? points.join("") : points.slice(0, size - 1).join("") + "…";
 }
 
-function summarize(results: Verified[], limit: number) {
+function summarize(results: Verified[], limit: number, language?: AgentAttention["language"]) {
   const total = results.length;
-  const heading = total + (total === 1 ? " verified result" : " verified results");
+  const heading = language === "zh-CN" ? total + " 项结果已核验" : total + (total === 1 ? " verified result" : " verified results");
   const count = Math.min(total, 6, Math.max(1, Math.floor((limit - heading.length - 12) / 30)));
-  const more = count < total ? "\n+" + (total - count) + " more" : "";
+  const more = count < total ? "\n+" + (total - count) + (language === "zh-CN" ? " 项" : " more") : "";
   const width = Math.min(140, Math.floor((limit - heading.length - more.length) / count) - 7);
   return heading + results.slice(0, count).map(({ title, conclusion }, index) => {
     const label = preview(title, Math.floor(width / 3));
@@ -147,7 +147,7 @@ export class AgentDigests {
     if (!members.length || (probe && members.length !== batch.length)) return;
     const { source, principalId, revision, conversationRef } = members[0].row;
     const items = Object.freeze(results.map(r => Object.freeze(r.target)));
-    const summary = probe ? members[0].summary! : summarize(results, policy.maxChars);
+    const summary = probe ? members[0].summary! : summarize(results, policy.maxChars, policy.language);
     // Include every original handle and the exact preview in the delivery
     // identity. A partial or changed group cannot query or settle a receipt.
     const drafts = !probe && alerts ? items.flatMap(item => alerts.draft(item) ?? []) : undefined;
