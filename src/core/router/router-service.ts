@@ -4,7 +4,8 @@ import { indexOriginal } from "./agent-originals.js";
 import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
-import { confirmedWait, durableAgent } from "./agent-wait.js";
+import { advanceScan, offerScan, scanEvidence } from "./agent-scan.js";
+import { confirmedWait, durableAgent, occupiesSlot, pendingAnswer, queuedAnswer, reservedAnswer, suspendedId } from "./agent-wait.js";
 import { withdrawalProbeDue } from "./withdrawal-evidence.js";
 import { ReturnHost } from "./return-channels.js";
 import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
@@ -603,6 +604,7 @@ export class RouterService {
   private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
   private readonly registeredGrantConnections=new Map<string,object>();
+  private readonly scanInstances = new WeakMap<object, string>();
   private readonly registeredNativeConnections=new Map<string,object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
@@ -684,7 +686,7 @@ export class RouterService {
           return { cancelId: result.cancelMsg.messageId, send: () => {
             this.trySendOutbound(result.workerId, result.cancelMsg);
           } };
-        });
+        }, this.serverInstanceId);
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
@@ -737,6 +739,9 @@ export class RouterService {
     if(this.activeConnections.get(workerId)!==connToken)return;
     this.registeredGrantConnections.delete(workerId);
     this.registeredNativeConnections.delete(workerId);
+    this.scanInstances.delete(connToken);
+    if (capabilities.agentInstanceId && capabilities.supportsQuery && capabilities.supportsResume &&
+        capabilities.runtime === "axon.super-agent") this.scanInstances.set(connToken, capabilities.agentInstanceId);
     if(capabilities.supportsCapabilityGrants===true && capabilities.supportsQuery===true)
       this.registeredGrantConnections.set(workerId,connToken);
     if(capabilities.supportsProtectedNativeResultRecovery===true && capabilities.supportsQuery===true)
@@ -1339,7 +1344,8 @@ export class RouterService {
         }
 
         if (outboundToPush && targetWorkerId) {
-          this.trySendOutbound(targetWorkerId, outboundToPush);
+          if (suspendedId((outboundToPush as AttemptAppendInputMessage).inReplyToRequestId)) this.schedulePendingTasks();
+          else this.trySendOutbound(targetWorkerId, outboundToPush);
         }
         if (subOutcome.trigger) {
           await this.evaluateAndApplyTrigger(subOutcome.trigger);
@@ -3729,7 +3735,11 @@ export class RouterService {
             continue;
           }
         }
+        if (row.msgType === "attempt.query" && row.attemptId &&
+            this.store.returns?.inbox?.scans?.get(row.attemptId)?.markerId) continue;
         if (row.msgType === "attempt.append_input" && row.taskId) {
+          // Suspended answers have a single guarded WebSocket handoff.
+          if (suspendedId(safeParseJson<AttemptAppendInputMessage | null>(row.payloadJson, null)?.inReplyToRequestId)) continue;
           if (!this.scopedInputMayExpose(row.messageId, workerId)) continue;
           const slot = this.store.getChildSlot(row.taskId);
           if (slot && !this.childParentIsCurrent(slot)) continue;
@@ -4292,6 +4302,39 @@ export class RouterService {
   ): Promise<RouterMessageAck | RegisterWorkerOutcome> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
+    if (msg.type === "attempt.request_input" && msg.agentCheckpoint?.suspended &&
+        (!registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
+         !suspendedId(msg.requestId) || !privateTask(msg.taskId))) {
+      return { messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
+        stage: "rejected", detail: "Suspension requires the registered private Worker" };
+    }
+    if ((msg.type === "attempt.status" && msg.agentProgress) ||
+        (msg.type === "attempt.query_response" && msg.agentResume)) {
+      // Dedicated synchronous ACK path. A rejected or stale message must
+      // never inherit the generic duplicate acknowledgement.
+      const ack = (stage: RouterMessageAck["stage"]): RouterMessageAck => ({
+        messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId, stage,
+      });
+      const instance = registeredConnection && this.scanInstances.get(registeredConnection);
+      if (!instance || this.activeConnections.get(workerId) !== registeredConnection) return ack("rejected");
+      try {
+        return this.store.transaction(() => {
+          const att = this.store.getAttempt(msg.attemptId);
+          const task = att && this.store.getTask(att.taskId);
+          const worker = this.store.getWorker(workerId);
+          if (!att || !task || att.workerId !== workerId || !worker?.online ||
+              !this.workerMatchesTaskRequirements(worker, task) ||
+              JSON.parse(worker.capabilitiesJson).agentInstanceId !== instance) return ack("rejected");
+          const stage = advanceScan(this.store, this.returnHost, task, att, instance, msg);
+          if (stage !== "processed") return ack(stage);
+          if (this.activeConnections.get(workerId) !== registeredConnection) throw Error("Stale scan connection");
+          this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "processed", null, now);
+          if (msg.type === "attempt.status") this.applyAttemptStatusTx(workerId, msg, now);
+          else this.applyQueryResponseWithoutResultTx(msg, now);
+          return ack(stage);
+        });
+      } catch { return ack("rejected"); }
+    }
     if (!validNativeResultEnvelope(msg)) return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"invalid native result envelope"};
     if ((msg.type==="attempt.status"||msg.type==="attempt.query_response") && msg.decodeFailureReceipt?.nativeReason &&
         (!registeredConnection || this.activeConnections.get(workerId)!==registeredConnection)) {
@@ -4678,6 +4721,12 @@ export class RouterService {
                 targetMessageId: msg.messageId, stage: "rejected", detail };
             }
           } else {
+            const instance = registeredConnection && this.scanInstances.get(registeredConnection);
+            if (instance && msg.accepted && msg.executionHandle === msg.attemptId && privateTask(msg.taskId) &&
+                this.activeConnections.get(workerId) === registeredConnection &&
+                this.store.getAttempt(msg.attemptId)?.status === "DISPATCHING") {
+              this.store.returns?.inbox?.scans?.accept(msg.attemptId, msg.messageId, instance);
+            }
             this.applyAttemptAcceptTx(msg, now);
           }
           break;
@@ -4685,7 +4734,8 @@ export class RouterService {
           this.applyAttemptStatusTx(workerId, msg, now);
           break;
         case "attempt.request_input": {
-          const detail = this.applyRequestInputTx(msg, now);
+          const scan = this.store.returns?.inbox?.scans?.get(msg.attemptId);
+          const detail = scan?.markerId ? "A running scan cannot also wait for an answer" : this.applyRequestInputTx(msg, now);
           if (detail) {
             this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
             return { messageId: newId("msg"), timestamp: now, type: "message.ack",
@@ -5233,7 +5283,7 @@ export class RouterService {
         for (const w of onlineWorkers) {
           altCounts.set(
             w.workerId,
-            this.store.listActiveAttemptsForWorker(w.workerId).length,
+            this.occupied(w.workerId),
           );
         }
         const altWorker = this.findEligibleWorkerForTask(
@@ -5656,6 +5706,21 @@ export class RouterService {
     }
 
     if (durable && owner && att.status !== "CANCEL_REQUESTED") {
+      const queued = pendingAnswer(this.store, att);
+      if (queued) {
+        const wait = confirmedWait(this.store, this.returnHost, owner, att, queued);
+        if (!wait?.checkpoint.suspended || !msg.found || msg.state !== "waiting" ||
+            msg.executionHandle !== att.executionHandle || msg.inputVersion !== att.acceptedInputVersion ||
+            msg.lastCheckpointId !== wait.requestId) {
+          this.markAttemptUnknownTx(att, "No confirmed suspended answer", now);
+          return;
+        }
+        // The Worker reattached the old question. Keep the new version
+        // dispatched but unaccepted until the reserved append is processed.
+        this.store.updateAttempt(att.attemptId, { status: "RUNNING", lastHeartbeatAt: now, updatedAt: now });
+        this.store.updateTask(owner.taskId, { status: "RUNNING", updatedAt: now });
+        return;
+      }
       const waiting = owner.pendingInputRequestJson && confirmedWait(this.store, this.returnHost, owner, att);
       if (!msg.found || ((owner.pendingInputRequestJson || msg.state === "waiting") &&
           (!waiting || msg.state !== "waiting" || msg.executionHandle !== att.executionHandle ||
@@ -6116,6 +6181,18 @@ export class RouterService {
         if (alreadyRecorded.stage === "duplicate" && query?.querySupported && query.found) settleQueryTx();
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
+      }
+      // Bind both sides of async verification to the last confirmed scan.
+      // An obsolete connection cannot submit a result for its successor.
+      if (privateTask(task.taskId) && this.store.returns?.inbox?.scans?.get(att.attemptId)?.markerId) {
+        const live = scanEvidence(this.store, this.returnHost, task, att);
+        if (!live?.marker || !registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
+            this.scanInstances.get(registeredConnection) !== live.head.ownerId ||
+            !isDeepStrictEqual(payload.metadata?.agentPlan, live.marker.plan)) {
+          const detail = "Unconfirmed scan result";
+          this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+          return { ack: ack("rejected", detail) };
+        }
       }
       // An amended Super Agent keeps the live attempt. Reject obsolete wire
       // reports both before verification and on commit, before they can spend
@@ -7111,6 +7188,9 @@ export class RouterService {
       now,
     );
 
+    if (suspendedId(replyToRequestId) && privateTask(task.taskId)) {
+      this.store.updateMessageDelivery(outbound.messageId, "pending", queuedAnswer, now);
+    }
     const nextAttemptStatus: AttemptStatus =
       att.status === "WAITING_INPUT" ? "RUNNING" : att.status;
     this.store.updateAttempt(att.attemptId, {
@@ -9808,8 +9888,14 @@ export class RouterService {
     return { task, choice: { parentInputVersion, selectedKey, readyKeys, preferredKeys, mode, reason } };
   }
 
+  private occupied(workerId: string) {
+    return this.store.listActiveAttemptsForWorker(workerId)
+      .filter(att => occupiesSlot(this.store, att)).length;
+  }
+
   schedulePendingTasks(): AttemptRecord[] {
     const now = this.nowIso();
+    const resumes: Array<{ workerId: string; message: AttemptAppendInputMessage }> = [];
     const unexposed: Array<{ workerId: string; message: AttemptAssignMessage }> = [];
     const dispatched: Array<{
       workerId: string;
@@ -9829,7 +9915,24 @@ export class RouterService {
       this.retireStalePinnedReservationsTx(now);
       this.completeVerifiedParentsTx(now);
       for (const workerId of this.activeConnections.keys()) {
-        for (const row of this.store.listPendingOutboundMessages(workerId)) {
+        const pending = this.store.listPendingOutboundMessages(workerId);
+        for (const row of pending) {
+          if (row.detail === queuedAnswer && row.msgType === "attempt.append_input" && row.attemptId &&
+              !pending.some(q => q.msgType === "attempt.query" && q.attemptId === row.attemptId)) {
+            const att = this.store.getAttempt(row.attemptId);
+            const task = att && this.store.getTask(att.taskId);
+            const worker = this.store.getWorker(workerId);
+            const caps = worker && safeParseJson<WorkerCapabilities | null>(worker.capabilitiesJson, null);
+            const message = att && pendingAnswer(this.store, att);
+            if (att && task && task.status === "RUNNING" && message?.messageId === row.messageId &&
+                worker?.online && caps && this.workerMatchesTaskRequirements(worker, task) &&
+                confirmedWait(this.store, this.returnHost, task, att, message)?.checkpoint.suspended &&
+                this.returnHost?.permitsAppend(message) &&
+                this.occupied(workerId) < caps.maxConcurrency) {
+              this.store.updateMessageDelivery(row.messageId, "pending", reservedAnswer, now);
+              resumes.push({ workerId, message });
+            }
+          }
           if (row.msgType === "attempt.assign" && row.attemptId &&
               this.store.getChildDispatchExposure(row.attemptId) === false &&
               this.store.getAttempt(row.attemptId)?.status === "DISPATCHING") {
@@ -9847,7 +9950,7 @@ export class RouterService {
       for (const w of workers) {
         activeCounts.set(
           w.workerId,
-          this.store.listActiveAttemptsForWorker(w.workerId).length,
+          this.occupied(w.workerId),
         );
       }
 
@@ -10058,6 +10161,7 @@ export class RouterService {
     else if (this.store.monetaryBudget) this.store.monetaryBudget.transaction(reserve);
     else this.store.transaction(reserve);
 
+    for (const item of resumes) this.trySendOutbound(item.workerId, item.message);
     for (const queued of unexposed) this.trySendOutbound(queued.workerId, queued.message);
     for (const item of dispatched) {
       this.trySendOutbound(item.workerId, item.assignMsg);
@@ -10324,16 +10428,22 @@ export class RouterService {
       if ((msg.type !== "attempt.query" && msg.type !== "attempt.append_input") || !privateTask(msg.taskId)) return [msg];
       const task = this.store.getTask(msg.taskId), att = this.store.getAttempt(msg.attemptId);
       if (msg.type === "attempt.query") {
-        const { agentWait: _, ...query } = msg;
+        const { agentWait: _, agentProgress: _progress, ...query } = msg;
         const worker = this.store.getWorker(workerId);
         if (!task || !att || !durableAgent(this.store, task, att) || att.workerId !== workerId ||
             query.executionHandle !== att.executionHandle || !this.isConnectionActive(workerId) ||
             !worker?.online || worker.runtime !== "axon.super-agent" || !this.workerMatchesTaskRequirements(worker, task)) return [query];
         const row = this.store.getMessage(query.messageId);
-        const wait = row?.workerId === workerId && row.direction === "outbound" &&
-          (row.deliveryState === "pending" || row.deliveryState === "sent") &&
-          isDeepStrictEqual(safeParseJson(row.payloadJson, null), query) &&
-          confirmedWait(this.store, this.returnHost, task, att);
+        if (row?.workerId !== workerId || row.direction !== "outbound" || row.taskId !== task.taskId ||
+            row.attemptId !== att.attemptId || row.msgType !== "attempt.query" ||
+            !["pending", "sent"].includes(row.deliveryState) ||
+            !isDeepStrictEqual(safeParseJson(row.payloadJson, null), query)) return [query];
+        const instance = this.scanInstances.get(this.activeConnections.get(workerId)!);
+        if (instance && !task.pendingInputRequestJson) {
+          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance);
+          if (agentProgress) return [{ ...query, agentProgress }];
+        }
+        const wait = confirmedWait(this.store, this.returnHost, task, att, pendingAnswer(this.store, att));
         return wait ? [{ ...query, agentWait: wait }] : [query];
       }
       if (!task) return [];
@@ -10346,6 +10456,11 @@ export class RouterService {
         if (!att || att.workerId !== workerId || task.activeAttemptId !== msg.attemptId ||
             (route?.execution && (!worker || !this.workerMatchesTaskRequirements(worker, task))) ||
             !this.returnHost?.permitsAppend(msg)) return [];
+      }
+      if (suspendedId(msg.inReplyToRequestId)) {
+        const row = this.store.getMessage(msg.messageId);
+        if (row?.deliveryState !== "pending" || row.detail !== reservedAnswer || row.workerId !== workerId ||
+            task.status !== "RUNNING" || !isDeepStrictEqual(safeParseJson(row.payloadJson, null), msg)) return [];
       }
       if (msg.inReplyToRequestId?.startsWith("agent-wait:") &&
           (!task || !att || att.workerId !== workerId || !confirmedWait(this.store, this.returnHost, task, att, msg))) return [];
@@ -11869,7 +11984,7 @@ export class RouterService {
       inputAckGranularity: "received",
       maxConcurrency: 1,
     });
-    const count = activeCounts?.get(worker.workerId) ?? this.store.listActiveAttemptsForWorker(worker.workerId).length;
+    const count = activeCounts?.get(worker.workerId) ?? this.occupied(worker.workerId);
     if (count >= caps.maxConcurrency) {
       return {
         reason: "pinned_worker_busy",

@@ -20,6 +20,7 @@ export interface AgentPorts {
   track<T>(work: Promise<T>): Promise<T>;
   inspect(message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined;
   report: AgentInbox["report"];
+  observe: AgentInbox["observe"];
   progress(conversationRef: string): AgentProgressItem[] | undefined;
   describe: typeof describeProgress;
 }

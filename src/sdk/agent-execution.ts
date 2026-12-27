@@ -1,3 +1,4 @@
+import { workerProgress, type AgentWorkerProgress } from "./agent-scan.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -11,7 +12,7 @@ import type { AgentConnection, SuperAgentOptions } from "./super-agent.js";
 import { createAgentWorker } from "./super-agent-worker.js";
 
 type ExecutionOptions<State> = Pick<SuperAgentOptions<State>,
-  "name" | "planner" | "plannerTimeoutMs" | "continuation" | "execute" | "memory"> & { readonly repair?: boolean };
+  "name" | "planner" | "plannerTimeoutMs" | "continuation" | "execute" | "memory"> & { readonly repair?: boolean; readonly progress?: AgentWorkerProgress };
 
 /** The Worker needs only the execution contract and its local implementations. */
 export interface SuperAgentWorkerOptions<State = never> extends ExecutionOptions<State> {
@@ -30,9 +31,9 @@ export function memoryLimits(memory?: PinnedMemory) {
 
 // This label selects a compatible Worker. Only the Router authorizes work.
 export function executionResource(name: string, scope: string, revision: string, planner: boolean,
-    continuation: string | undefined, budget: ReturnType<typeof memoryLimits>, repair: boolean): string {
+    continuation: string | undefined, budget: ReturnType<typeof memoryLimits>, repair: boolean, progress?: string): string {
   const contract = ["axon.agent.execution.v1", token.parse(name), token.parse(scope), token.parse(revision),
-    planner, token.optional().parse(continuation), budget, repair];
+    planner, token.optional().parse(continuation), budget, repair, ...(progress ? ["scan.v1", progress] : [])];
   return "exec:" + createHash("sha256").update(JSON.stringify(contract)).digest("hex");
 }
 
@@ -57,12 +58,15 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
   const memory = options.memory && pinMemory(options.memory);
   const budget = memoryLimits(memory);
   const scope = split?.scope;
-  const resource = split && executionResource(name, split.scope, split.revision, !!planner, continuation?.revision, budget, repair);
+  if (options.progress && (!split || repair)) throw Error("Progress requires split execution without repair");
+  const progress = options.progress && workerProgress(options.progress);
+  const resource = split && executionResource(name, split.scope, split.revision, !!planner, continuation?.revision, budget, repair, progress?.revision);
 
   function stateFor(packet: TaskPacket) {
     const state = stateSchema.parse(packet.context.agent);
     if (state.route.name !== name || state.route.execution !== resource ||
         (scope !== undefined && state.route.scope !== scope) || !isDeepStrictEqual(state.memory, budget) ||
+        state.progressRevision !== progress?.revision || (progress && state.route.ownership !== "router") ||
         state.continuationRevision !== continuation?.revision || !!state.repair !== repair ||
         !!state.planVersion !== !!planner || (state.planVersion ?? 1) > state.version ||
         state.version !== packet.inputVersion || packet.goal !== state.plan.goal || packet.phase !== "execute" ||
@@ -110,5 +114,5 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
       // when runPlanner has already timed out or lost its race with abort.
       return runPlanner(state.route.withdrawal ? (job, control) => track(() => planner(job, control)) : planner,
         reads ? reads.view(input) : input, signal, timeout);
-    }, memory, { resource, compatible });
+    }, memory, { resource, compatible, progress });
 }

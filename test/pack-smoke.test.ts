@@ -92,23 +92,34 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
+      // The existing external observer fixture also emits progress-catalog.mjs.
+      const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
+        "slots-host", "slots-worker", "run-slots"].map(name => "examples/" + name + ".mjs");
+      fs.mkdirSync(path.join(consumerDir, "examples"));
+      for (const name of demos) {
+        fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
+      }
       execFileSync("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
         "--target", "ES2023", "--module", "NodeNext", "--types", "node",
         "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
-        ...["progress-consumer.mts", "progress-catalog.mts", ...examples].map(f => path.join(consumerDir, f))],
+        ...["progress-consumer.mts", "progress-catalog.mts", ...examples, ...demos].map(f => path.join(consumerDir, f))],
         { cwd: repoRoot, stdio: "inherit" });
       // Each driver has a separate SQLite file and ephemeral port. Overlap
       // independent waits while keeping the per-process and suite deadlines.
       const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
-      const [observation, standard, expanded, rooms, withdrawn] = await Promise.all([
+      const [observation, standard, expanded, rooms, withdrawn, recoveredScan, slots] = await Promise.all([
         run("compiled/progress-consumer.mjs"),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
-        demo("private"), demo("withdraw"),
+        demo("private"), demo("withdraw"), demo("progress"), demo("slots"),
       ]);
       expect(observation.trim()).toBe("external observation ok");
+      expect(recoveredScan).toContain("1 plan, 11 reads, 11 commits, 1 verification, 1 delivery.");
+      expect(recoveredScan).toContain("Changed catalog blocked the old scan.");
+      expect(recoveredScan).toContain("Withdrawal blocked the old scan.");
+      expect(slots).toContain("8 questions, 8 resumes, 9 verified results. Each delivered once.");
       expect(withdrawn).toContain("Queued report stopped before dispatch.");
       expect(withdrawn).toContain("Shelf B stopped. Shelf A still needs a title.");
       expect(withdrawn).toContain("Please Stop This One — 2 books");
@@ -199,10 +210,6 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           },
         };
       `);
-      execFileSync("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
-        "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
-        { cwd: repoRoot, stdio: "pipe" });
-
       // Verify all 3 subpath exports load cleanly under plain Node
       const exportsOut = execFileSync(
         process.execPath,
@@ -222,8 +229,12 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         expect(transcript).toContain("Verified v2 on the original attempt");
       }
 
+      // Declaration checks and the second group of installed demos are independent.
       const [planner, digest, chat, memory] = await Promise.all([
         demo("planner"), demo("digest"), demo("conversation"), demo("memory"),
+        promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
+          "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
+          { cwd: repoRoot }),
       ]);
       expect(planner.trim().split("\n")).toEqual([
         "desk < list the books",

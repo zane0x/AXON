@@ -54,7 +54,7 @@ function cancellation(rows: MessageRecord[], attempt: AttemptRecord, cancelId: s
     if (response.inReplyTo !== outbound.messageId) continue;
     const query = AttemptQueryMessageSchema.strict().parse(JSON.parse(outbound.payloadJson));
     if (outbound.deliveryState !== "processed" || query.messageId !== outbound.messageId || query.timestamp !== outbound.createdAt ||
-        query.taskId !== taskId || query.attemptId !== attemptId || query.agentWait ||
+        query.taskId !== taskId || query.attemptId !== attemptId || query.agentWait || query.agentProgress ||
         query.executionHandle !== attemptId || attempt.executionHandle !== attemptId ||
         response.messageId !== inbound.messageId || response.queryId !== query.queryId ||
         response.attemptId !== attemptId || !response.querySupported || !response.found ||

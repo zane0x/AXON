@@ -1,0 +1,112 @@
+import { isDeepStrictEqual } from "node:util";
+import { AttemptAssignMessageSchema, AttemptQueryMessageSchema, TaskPacketSchema,
+  WorkerToRouterMessageSchema, type AttemptQueryMessage, type AttemptQueryResponseMessage,
+  type AttemptStatusMessage, type AgentProgressMarker } from "../../protocol/index.js";
+import { validateMarker } from "../../sdk/agent-scan.js";
+import type { AttemptRecord, Store, TaskRecord } from "../store/types.js";
+import type { ReturnHost } from "./return-channels.js";
+import { privateTask } from "./return-intake.js";
+
+// Use the Router's pointers into the journal, never a supplied cursor.
+function journal(store: Store, att: AttemptRecord, id: string, type: string, outbound = false) {
+  const row = store.getMessage(id);
+  if (row?.direction !== (outbound ? "outbound" : "inbound") || row.deliveryState !== "processed" ||
+      row.taskId !== att.taskId || row.attemptId !== att.attemptId || row.workerId !== att.workerId ||
+      row.msgType !== type) throw Error("Missing scan evidence");
+  const data = JSON.parse(row.payloadJson);
+  if (data.messageId !== id || data.type !== type) throw Error("Invalid scan evidence");
+  return data;
+}
+
+function assignment(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord) {
+  const { taskId } = task;
+  const { attemptId, workerId } = att;
+  const head = store.returns?.inbox?.scans?.get(attemptId);
+  const origin = store.returns?.destination(taskId);
+  const agent = origin && host?.agent(origin);
+  const domain = agent?.progress;
+  if (!domain || !head || !privateTask(taskId) || att.taskId !== taskId || task.activeAttemptId !== attemptId ||
+      att.executionHandle !== attemptId || task.status !== att.status || task.pendingInputRequestJson ||
+      !["RUNNING", "NEEDS_RECONCILE"].includes(task.status) || att.acceptedInputVersion !== task.inputVersion ||
+      !host?.permitsAgent(taskId) || !agent.current(JSON.parse(task.contextJson), taskId, true)) return;
+  const packet = TaskPacketSchema.strict().parse(JSON.parse(att.packetJson));
+  const accepted = journal(store, att, head.acceptId, "attempt.accept");
+  const assign = AttemptAssignMessageSchema.parse(journal(store, att, accepted.inReplyTo, "attempt.assign", true));
+  if (accepted.accepted !== true || accepted.attemptId !== attemptId || accepted.executionHandle !== attemptId ||
+      accepted.taskId !== taskId || !isDeepStrictEqual(assign.packet, packet) || packet.inputVersion !== task.inputVersion ||
+      !isDeepStrictEqual(packet.context, JSON.parse(task.contextJson))) return;
+  let marker: AgentProgressMarker | undefined;
+  if (head.markerId) {
+    const msg = WorkerToRouterMessageSchema.parse(journal(store, att, head.markerId, "attempt.status"));
+    if (msg.type !== "attempt.status" || !msg.agentProgress || msg.checkpointId !== att.lastCheckpointId ||
+        msg.attemptId !== attemptId || msg.taskId !== taskId) return;
+    marker = msg.agentProgress;
+    validateMarker(domain, workerId, packet, marker);
+    if (head.takeoverId) {
+      const claim = WorkerToRouterMessageSchema.parse(journal(store, att, head.takeoverId, "attempt.query_response"));
+      if (claim.type !== "attempt.query_response" || claim.agentResume?.instanceId !== head.ownerId ||
+          claim.attemptId !== attemptId || claim.inputVersion !== task.inputVersion ||
+          claim.lastCheckpointId !== att.lastCheckpointId) return;
+      const query = AttemptQueryMessageSchema.parse(journal(store, att, claim.inReplyTo, "attempt.query", true));
+      if (query.queryId !== claim.queryId || query.taskId !== taskId || query.attemptId !== attemptId ||
+          query.executionHandle !== attemptId || query.agentProgress || query.agentWait) return;
+    } else if (head.ownerId !== marker.instanceId) return;
+  } else if (att.lastCheckpointId || head.takeoverId) return;
+  return { head, marker, domain, packet, agent };
+}
+
+export function scanEvidence(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord) {
+  try { return assignment(store, host, task, att); } catch { return; }
+}
+
+// Project only onto an exact query, after independent fencing. The response
+// repeats this entire read under the transaction that advances the owner.
+export function offerScan(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord,
+    instance: string): AttemptQueryMessage["agentProgress"] {
+  try {
+    const live = assignment(store, host, task, att);
+    if (!live?.marker || live.head.ownerId === instance || live.marker.instanceId === instance ||
+        live.domain.isFenced(live.head.ownerId) !== true || !host?.permitsAgent(task.taskId) ||
+        !live.agent.current(live.packet.context, task.taskId, true)) return;
+    return { packet: live.packet, marker: live.marker, ownerId: live.head.ownerId };
+  } catch { return; }
+}
+
+// The checked acknowledgement is the only permission to run the prepared
+// replacement. Replaying a response cannot obtain another grant.
+export function advanceScan(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord,
+    instance: string, msg: AttemptStatusMessage | AttemptQueryResponseMessage): "processed" | "duplicate" | "rejected" {
+  const scans = store.returns?.inbox?.scans;
+  if (!scans || !WorkerToRouterMessageSchema.safeParse(msg).success) return "rejected";
+  const prior = store.getMessage(msg.messageId);
+  if (msg.type === "attempt.query_response") {
+    const claim = msg.agentResume;
+    if (prior || claim?.instanceId !== instance || msg.inputVersion !== task.inputVersion ||
+        msg.lastCheckpointId !== att.lastCheckpointId) return "rejected";
+    const row = store.getMessage(msg.inReplyTo);
+    if (row?.workerId !== att.workerId || row.direction !== "outbound" || row.taskId !== task.taskId ||
+        row.attemptId !== att.attemptId || row.msgType !== "attempt.query" ||
+        !["pending", "sent"].includes(row.deliveryState)) return "rejected";
+    const query = AttemptQueryMessageSchema.strict().parse(JSON.parse(row.payloadJson));
+    if (query.queryId !== msg.queryId || query.messageId !== msg.inReplyTo || query.taskId !== task.taskId ||
+        query.attemptId !== att.attemptId || query.executionHandle !== att.attemptId || query.agentWait ||
+        query.agentProgress) return "rejected";
+    const head = scans.get(att.attemptId);
+    if (!head || head.ownerId !== claim.ownerId || !offerScan(store, host, task, att, instance)) return "rejected";
+    return scans.advance(att.attemptId, head, msg.messageId, instance) ? "processed" : "rejected";
+  }
+  const point = msg.agentProgress;
+  if (!point || point.instanceId !== instance || msg.taskId !== task.taskId || att.status !== "RUNNING") return "rejected";
+  const live = assignment(store, host, task, att);
+  if (!live || live.head.ownerId !== instance) return "rejected";
+  if (prior) {
+    return live.head.markerId === msg.messageId && isDeepStrictEqual(JSON.parse(prior.payloadJson), msg)
+      ? "duplicate" : "rejected";
+  }
+  const previous = live.marker;
+  if (previous && (previous.units > point.units || (previous.units === point.units && previous.json !== point.json) ||
+      previous.dataVersion !== point.dataVersion || !isDeepStrictEqual(previous.plan, point.plan))) return "rejected";
+  validateMarker(live.domain, att.workerId, live.packet, point);
+  if (!host?.permitsAgent(task.taskId) || !live.agent.current(live.packet.context, task.taskId, true)) return "rejected";
+  return scans.advance(att.attemptId, live.head, msg.messageId) ? "processed" : "rejected";
+}

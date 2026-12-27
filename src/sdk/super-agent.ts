@@ -1,3 +1,4 @@
+import { hostProgress, type AgentHostProgress, type AgentExecutionProgress } from "./agent-scan.js";
 import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-memory.js";
 import { AgentReads, verificationReader, type VerificationContext } from "./agent-history.js";
 import { isDeepStrictEqual } from "node:util";
@@ -84,8 +85,12 @@ export interface AgentContinuation<State> {
 }
 
 export interface AgentExecution<State = never> {
+  readonly progress?: AgentExecutionProgress;
   readonly attemptId: string;
   readonly signal: AbortSignal;
+  /** End the invocation at a durable question. Let the signal unwind all
+   * the way out of execute. Only offered on split, Router-owned continuations. */
+  suspend?(prompt: string, state: State): never;
   /** Wait for the next authorized correction on this execution. */
   ask(prompt: string, ...args: [State] extends [never] ? [] : [state: State]): Promise<string>;
 }
@@ -127,6 +132,7 @@ export interface SuperAgentCommands extends ReturnCommandOptions {
 export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
 export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
     "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
+  readonly progress?: AgentHostProgress;
   /** Without a synchronous plan, the Worker must provide a planner. */
   readonly execution: { readonly revision: string; readonly continuation?: string };
   readonly memory?: Omit<AgentMemoryOptions, "summarize">;
@@ -150,6 +156,7 @@ export interface AgentAdapter {
   boundedReceipts: boolean;
   memoryBytes?: number;
   routerOwned?: boolean;
+  progress?: AgentHostProgress;
   withdrawal?: {
     conversation: AgentConversation;
     classifyReply(text: string, prompt: string): "answer" | "confirm";
@@ -206,6 +213,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     throw new Error("Router ownership requires durable private intake without automatic repair");
   }
   const local = ownership === "router";
+  if (options.progress && (!local || !execution)) throw Error("Progress requires split, Router-owned private execution");
+  const progress = options.progress && hostProgress(options.progress);
   let owner: AgentPorts | undefined;
   const { kind, instanceId, selfActorId, principalId, revision, eventSource = kind + ":" + instanceId } = source;
   const identity = Object.freeze({ kind, instanceId, selfActorId, eventSource });
@@ -244,7 +253,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   const sourceStart = source.start;
   const start = sourceStart.bind(source);
   const resource = (scope: string) => execution && executionResource(name, scope, execution,
-    planner, continuation, budget, !!followUp);
+    planner, continuation, budget, !!followUp, progress?.revision);
   // Pending private intake also belongs to this registration, even before
   // an assessor has selected a scope or a task exists.
   const contract = local || execution ? JSON.stringify([ownership, resource("*"), ...(classifyReply ? ["withdraw.v1"] : [])]) : undefined;
@@ -276,7 +285,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   }
 
   function configured(state: AgentState) {
-    return isDeepStrictEqual(state.memory, budget) && state.route.name === name && state.continuationRevision === continuation &&
+    return isDeepStrictEqual(state.memory, budget) && state.route.name === name && state.progressRevision === progress?.revision && state.continuationRevision === continuation &&
       !!state.planVersion === !!planner && !!state.repair === !!followUp &&
       (state.planVersion ?? 1) <= state.version;
   }
@@ -352,7 +361,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, false, true);
       },
     } }),
-    work: Object.freeze(work), attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
+    work: Object.freeze(work), progress, attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
       source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
       (source.eventSource ?? source.kind + ":" + source.instanceId) === eventSource && source.start === sourceStart,
@@ -397,11 +406,12 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       return {
         title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
         requiredResources: [resource(route.scope) ?? name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true,
-          ...(continuation && { supportsResume: true }) },
+          ...((continuation || progress) && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
         ...(followUp && { verificationFollowUp: true, reworkPolicy: { affinity: "none", maxReworks: 1 } }),
         context: { agent: { route, plan: proposal, request: text, input: text, version: 1, ...(budget && { memory: budget }),
           ...(planner && { planVersion: 1 }), ...(followUp && { repair: true }),
+          ...(progress && { progressRevision: progress.revision }),
           ...(continuation && { continuationRevision: continuation }) } },
       };
     },
@@ -564,6 +574,14 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const access: AgentInbox = {
         lookup: message => routeInput(message, true),
         report: ports.report,
+        observe: message => {
+          try {
+            if (!local || !ports.active()) return null;
+            plain(message);
+            const input = structuredClone(message);
+            return durable?.check(input, ports.now(), "pre_effect") ? ports.observe(input) : null;
+          } catch { return null; }
+        },
       };
       await start(message => ports.track(receive(message)), Object.freeze(access));
       // Recovery never serializes fresh requests behind an earlier assessment.

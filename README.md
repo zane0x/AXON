@@ -121,6 +121,11 @@ Run `node examples/run-withdraw.mjs` to [withdraw one private request](docs/supe
 After a restart the reader withdraws one report and uses “Please Stop This One”
 as the other report's title. The demo checks what actually stopped.
 
+Run `node examples/run-progress.mjs` to [resume an immutable scan](docs/super-agent.md#resume-an-immutable-scan)
+after two real interruptions. The 11-file catalog uses one plan and 11 work reads.
+Run `node examples/run-slots.mjs` separately to [release a slot at a question](docs/super-agent.md#release-a-slot-at-a-question)
+and preserve a queued answer across restart.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

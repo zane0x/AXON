@@ -15,8 +15,11 @@ export function durableAgent(store: Store, task: TaskRecord, attempt: AttemptRec
   const origin = store.returns?.destination(task.taskId);
   if (origin && !origin.agentPlugin) return false;
   try {
-    return !!(JSON.parse(task.contextJson).agent?.continuationRevision ||
-      JSON.parse(attempt.packetJson).context.agent?.continuationRevision ||
+    const agent = JSON.parse(task.contextJson).agent;
+    const original = JSON.parse(attempt.packetJson).context.agent;
+    return !!(agent?.continuationRevision || original?.continuationRevision ||
+      ((agent?.progressRevision || original?.progressRevision) && !task.pendingInputRequestJson) ||
+      store.returns?.inbox?.scans?.get(attempt.attemptId)?.markerId ||
       JSON.parse(task.pendingInputRequestJson ?? "null")?.requestId?.startsWith("agent-wait:"));
   } catch { return true; }
 }
@@ -25,6 +28,11 @@ export function durableAgent(store: Store, task: TaskRecord, attempt: AttemptRec
 // nor an old query envelope is proof of a current, confirmed waiting point.
 export function confirmedWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord,
     answer?: AttemptAppendInputMessage): AttemptQueryMessage["agentWait"] {
+  return readWait(store, host, task, att, answer, false);
+}
+
+function readWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, att: AttemptRecord,
+    answer: AttemptAppendInputMessage | undefined, capacityOnly: boolean): AttemptQueryMessage["agentWait"] {
   try {
     const { taskId } = task;
     const { attemptId, workerId } = att;
@@ -56,6 +64,9 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
 
     const original = packet.context.agent as Record<string, unknown>;
     const { agent: live, subscriptionEvents = [] } = JSON.parse(task.contextJson);
+    const route = original.route as { ownership?: string; execution?: string };
+    if (checkpoint.suspended && (route.ownership !== "router" || !route.execution || !suspendedId(requestId) ||
+        store.returns?.inbox?.scans?.get(attemptId)?.markerId)) return;
     if (original.memory) {
       const history = (packet.context.subscriptionEvents ?? []) as AgentOriginal[];
       const expected = answer ? appendRecent(history, { kind: "answer", inputVersion: version + 1,
@@ -71,7 +82,8 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
           (answer && subscriptionEvents.at(-1)?.summary !== answer.content)) return;
     }
     if (answer) {
-      if (task.status !== "RUNNING" || task.pendingInputRequestJson || task.inputVersion !== version + 1 ||
+      if ((task.status !== "RUNNING" && !(checkpoint.suspended && task.status === "NEEDS_RECONCILE")) ||
+          task.pendingInputRequestJson || task.inputVersion !== version + 1 ||
           !answer.substantive || answer.inReplyToRequestId !== requestId || answer.inputVersion !== task.inputVersion ||
           !isDeepStrictEqual(live, { ...original, version: version + 1, input: answer.content })) return;
     } else if (!["NEEDS_RECONCILE", "WAITING_INPUT"].includes(task.status) || task.inputVersion !== version ||
@@ -81,6 +93,9 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
     const event = store.getEventById(sent.eventId);
     if (!origin?.agentPlugin || origin.rootTaskId !== taskId || origin.agentPlugin !== task.pluginName ||
         !event || event.taskId !== taskId || event.routingStatus !== "ROUTED" || event.kind !== "super_agent.request") return;
+    // Revocation does not bring a settled callback back to life. This
+    // historical fact can only free capacity, never release an answer.
+    if (capacityOnly) return { packet, requestId, prompt, checkpoint };
     const agent = host?.agent(origin);
     const root = storedReturnEvent(event);
     if (!agent || !host?.permitsAgent(taskId) || root.source !== origin.source || root.rawText !== original.request ||
@@ -89,4 +104,36 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
         !agent.permitsResume(packet, checkpoint.revision, origin.conversationRef)) return;
     return { packet, requestId, prompt, checkpoint };
   } catch { return; }
+}
+
+// An answer to a voluntarily quiescent job is already admitted and versioned.
+// Keep the exact append in the outbox until a slot is durably reserved. An
+// exposed (possibly executed) append is never eligible for this path.
+export const suspendedId = (id?: string) => id?.startsWith("agent-wait:suspended:") === true;
+export const queuedAnswer = "waiting_for_agent_capacity";
+export const reservedAnswer = "reserved_agent_capacity";
+
+export function pendingAnswer(store: Store, att: AttemptRecord) {
+  if (!privateTask(att.taskId) || att.dispatchedInputVersion !== att.acceptedInputVersion + 1) return;
+  const rows = store.listPendingOutboundMessages(att.workerId).filter(m => m.attemptId === att.attemptId &&
+    m.taskId === att.taskId && m.msgType === "attempt.append_input");
+  const [row] = rows;
+  if (rows.length !== 1 || row.deliveryState !== "pending" || row.detail !== queuedAnswer) return;
+  try {
+    const msg: AttemptAppendInputMessage = JSON.parse(row.payloadJson);
+    if (msg.messageId === row.messageId && msg.type === row.msgType && msg.taskId === att.taskId &&
+        msg.attemptId === att.attemptId && msg.inputVersion === att.dispatchedInputVersion &&
+        suspendedId(msg.inReplyToRequestId)) return msg;
+  } catch { return; }
+}
+
+// Capacity is separate from the full reconciliation inventory. In particular,
+// a live ask(), a bare WAITING_INPUT or an unconfirmed question consumes a slot.
+export function occupiesSlot(store: Store, att: AttemptRecord) {
+  if (!privateTask(att.taskId)) return true;
+  const task = store.getTask(att.taskId);
+  if (!task) return true;
+  const answer = pendingAnswer(store, att);
+  if (!answer && !task.pendingInputRequestJson?.includes("agent-wait:suspended:")) return true;
+  return !readWait(store, undefined, task, att, answer, true)?.checkpoint.suspended;
 }

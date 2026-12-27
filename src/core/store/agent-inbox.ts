@@ -1,3 +1,4 @@
+import { SqliteAgentScans } from "./agent-scans.js";
 import { SqliteAgentControls } from "./agent-controls.js";
 import type Database from "better-sqlite3";
 import type { AgentTurn } from "../../sdk/agent-conversation.js";
@@ -42,6 +43,7 @@ export interface AgentReferences {
 }
 
 export interface AgentInboxStore {
+  readonly scans?: SqliteAgentScans;
   readonly controls?: SqliteAgentControls;
   transaction<T>(fn: () => T): T;
   references(now: () => number): AgentReferences;
@@ -54,8 +56,10 @@ export interface AgentInboxStore {
 // The local ID is source-wide, including across adapter revisions. Keep the
 // authenticated input immutable and commit each transition before its effect.
 export class SqliteAgentInbox implements AgentInboxStore {
+  readonly scans: SqliteAgentScans;
   readonly controls: SqliteAgentControls;
   constructor(private readonly db: Database.Database) {
+    this.scans = new SqliteAgentScans(db);
     this.controls = new SqliteAgentControls(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS agent_inbox (

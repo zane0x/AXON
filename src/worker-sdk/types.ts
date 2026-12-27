@@ -1,6 +1,7 @@
 import type {
   ActiveExecutionSummary,
   AgentCheckpoint,
+  AgentProgressMarker,
   AttemptQueryMessage,
   AttemptResultPayload,
   DeliveredResultReceipt,
@@ -35,6 +36,8 @@ export type WorkerAttemptAuthorizationCheckResult =
     };
 
 export interface WorkerExecutionCallbacks {
+  /** Wait for a durable Router receipt for this exact progress marker. */
+  commitAgentProgress?(marker: AgentProgressMarker, signal: AbortSignal): Promise<void>;
   /** One authorized original for this assignment and its current version. */
   readAgentOriginal?(version: number, revision: number, signal: AbortSignal): Promise<WorkerOriginal["original"]>;
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
@@ -196,6 +199,9 @@ export interface WorkerAdapter {
   ): void | Promise<void>;
   /** Reattach a confirmed read-only question only. Never start or replay work here. */
   restoreWaiting?(wait: NonNullable<AttemptQueryMessage["agentWait"]>, callbacks: WorkerExecutionCallbacks): boolean;
+  /** Reserve only. Execute exclusively after finish(true) on the same connection. */
+  prepareProgress?(value: NonNullable<AttemptQueryMessage["agentProgress"]>, callbacks: WorkerExecutionCallbacks):
+    { instanceId: string; finish(approved: boolean): void } | undefined;
   appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,

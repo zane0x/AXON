@@ -47,6 +47,8 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  /** Read the authenticated original request's current progress without resubmitting it. */
+  observe(message: AgentMessage): import("./progress-observer.js").ProgressDetail | null;
   lookup(message: AgentMessage | AgentAction): Promise<AgentReceipt>;
   report(request: AgentReportRequest): Promise<AgentReport | undefined>;
 }

@@ -40,7 +40,7 @@ export const routeSchema = z.object({
 }).strict();
 export const stateSchema = z.object({
   memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
-  continuationRevision: token.optional(), repair: z.literal(true).optional(),
+  progressRevision: token.optional(), continuationRevision: token.optional(), repair: z.literal(true).optional(),
   // Only a change of objective advances the asynchronous planning version.
   planVersion: z.number().int().positive().optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),

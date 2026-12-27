@@ -114,6 +114,10 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-withdraw.mjs`，体验[在私聊中撤回一个请求](docs/super-agent.md#withdraw-one-private-request)。
 重启后，读者撤回其中一份报告，把“Please Stop This One”用作另一份的标题。示例会区分已受理、等待停止和已确认停止。
 
+运行 `node examples/run-progress.mjs`，查看[目录扫描如何从已确认的进度继续](docs/super-agent.md#resume-an-immutable-scan)。
+两次强制结束并替换 Router 和 Worker 后，11 个文件各读取一次，只规划一次。
+单独运行 `node examples/run-slots.mjs`，验证[主动挂起后释放执行槽位](docs/super-agent.md#release-a-slot-at-a-question)，以及满载时回答如何跨重启排队。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

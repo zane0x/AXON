@@ -695,6 +695,112 @@ continuation: {
   answer. Use an idempotent transport for external effects. The default
   `ask(prompt)` without `continuation` still requires a live Worker.
 
+## Resume an immutable scan
+
+Run these independent examples after building, or use the installed paths shown here.
+
+```sh
+node node_modules/axon/examples/run-progress.mjs
+node node_modules/axon/examples/run-slots.mjs
+```
+
+The [scan driver](../examples/run-progress.mjs) kills the Router and Worker
+after the fifth and eighth confirmed file, waits for both exits, and starts
+fresh processes against the same SQLite database. One original private
+request produces one plan, 11 file reads, 11 committed units, one independent
+verification and one delivery. There is no question. Two controls change the
+catalog and withdraw the task. A fresh request still succeeds in each control.
+
+Use separate [host](../examples/progress-host.mjs) and
+[Worker](../examples/progress-worker.mjs) modules with durable intake,
+`ownership: "router"`, matching execution settings and a dedicated Worker ID.
+Choose repeatable, read-only work on one immutable snapshot. Configure
+`progress` at the top level in both modules.
+
+```ts
+// Both sides know the snapshot independently of the saved marker.
+const progress = { revision: "p1", dataVersion: () => catalog.version, validate };
+// Host option
+const hostProgress = { ...progress, isFenced: (id: string) => exited.has(id) };
+// Worker option
+const workerProgress = { ...progress, instanceId: supervisorAssignedId };
+```
+
+- Give each process a unique, never reused `instanceId`. The trusted
+  supervisor must prove that the named process and its work can never run
+  again. The example records actual exits. A lost socket, timeout, missing
+  inventory entry or new registration proves no such thing. Keep the
+  supervisor's evidence independent of Worker output. If it is lost, return
+  false. Keep the same authenticated Worker ID across replacements.
+- Pin an immutable data version covering the whole ordered catalog, including
+  unread entries. Rotate `revision` for incompatible semantics. These labels
+  and the instance ID accept 1–128 ASCII letters, digits or `_.:-`.
+  Both callbacks are synchronous and pure. They receive the checked job
+  and plan without a live memory reader. The [validator](../examples/progress-catalog.mjs)
+  verifies the exact task, input, scope, steps, count, ordered prefix and
+  per-file digests using trusted metadata. A cursor alone proves none of these.
+- In `execute(job, { progress, signal })`, validate and copy
+  `progress.restored` if present. Start with the **next** unit. Honor
+  `signal` and await `progress.commit({ units, state })` before doing more work.
+  Units are positive safe cumulative integers. Repeating the same count
+  requires the same serialized state. Use plain JSON up to 8192 UTF-8 bytes.
+  Each point and the checked plan stay in the Router message journal, visible
+  to authorized operators. Avoid secrets and choose an appropriate frequency.
+- Treat any commit error as a stop. The registered socket waits up to
+  2.5 seconds for a correlated acknowledgement. A lost acknowledgement
+  can leave a valid committed point. Reconciliation reads the last proven
+  point from SQLite. A fresh query prepares a replacement without executing.
+  The Router checks the current owner fence, membership, withdrawal, input,
+  original assignment, plan and catalog again before committing the new owner.
+  Only the matching processed acknowledgement starts execution. Even a crash
+  before that process commits another unit requires fencing the new owner.
+- The same task and attempt continue with the original plan. Uncommitted
+  reads may repeat. The SDK cannot restore a stack, undo external effects,
+  sandbox a Worker or make non-idempotent work safe to retry. Use a trusted
+  Worker, source and supervisor, and independently verify the final artifact.
+  A changed input invalidates this scan. Do not mix committed progress with
+  a question or automatic repair. Missing or incompatible evidence requires
+  investigation. There is no fallback to a new scan.
+
+### Observe from the source
+
+With the exact authenticated original request, use `inbox.observe(request)`
+as the `readDetail` callback of [observeTaskProgress](progress-observer.md).
+Use the same Router's live health response for `readHealth`, the assigned
+scope and the task ID from the original receipt. Carry forward only the
+returned observer state. A repeated marker stays unchanged even when its
+report time advances. A confirmed higher count advances progress. Waiting
+is separate, lost evidence yields unknown, and a new Router starts a new
+observation window. This projection omits the saved state and plan. An
+unauthorized read returns null. See the [loopback test](../test/agent-scan.test.ts).
+
+## Release a slot at a question
+
+The [second driver](../examples/run-slots.mjs) keeps the four-slot limit.
+Four private tasks suspend. A fifth answers immediately. Four ordinary
+`ask()` calls then fill the Worker. The first shelf's answer survives a
+restart in the outbox until a live question finishes and frees a slot.
+
+Use the split private host and Worker with a matching
+[continuation](#leave-a-confirmed-question-overnight). The Worker can
+voluntarily end its initial invocation at one question.
+
+```ts
+if (!control.suspend) throw Error("No durable continuation");
+return control.suspend("Which title?", shelf);
+```
+
+Let the suspension signal unwind through all cleanup. Do not intercept it
+or leave detached work behind. The adapter waits for the callback to settle
+before sending the question. Only a validated suspension with a confirmed
+question receipt releases capacity. The attempt remains in reconciliation.
+A running scan, a pending cleanup and a regular `ask()` still consume slots.
+The authorized answer resumes via `continuation.resume` even on the original
+Worker. An unexposed answer can wait for capacity across restart. Reservation
+and egress require fresh authority. Once a handoff may have been exposed,
+recovery is conservative and may require inspection. There is no automatic
+replay of a possibly executed answer.
+
 ## Existing exact commands
 
 For a dedicated, preauthorized command channel, use the other form of the same entry point.

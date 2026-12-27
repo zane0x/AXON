@@ -1,3 +1,5 @@
+import { scanEvidence } from "./agent-scan.js";
+import type { ProgressDetail } from "../../sdk/progress-observer.js";
 import { privateActions, type CancelPrivate } from "./agent-withdrawal.js";
 import { routerBinding } from "./agent-ownership.js";
 import { completeOriginals, original, runningAssignment } from "./agent-originals.js";
@@ -59,7 +61,7 @@ export class ReturnHost {
       private readonly ingest: (event: InboundEvent, origin: ReturnOrigin) => Promise<{ duplicate: boolean }>,
       private readonly pluginFor: (name: string) => WorkPlugin | undefined,
       private readonly now: () => string, private readonly followUps: VerificationFollowUps,
-      private readonly cancelPrivate: CancelPrivate) {
+      private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
     if (this.outbox.digests) {
@@ -144,6 +146,7 @@ export class ReturnHost {
             }),
             inspect: (message, keys) => this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
+            observe: message => this.observe(c, message),
             progress: ref => this.progress(c, ref), describe: describeProgress,
           });
         } else await c.start(emit, intake);
@@ -251,6 +254,30 @@ export class ReturnHost {
     try {
       return this.store.transaction(() => completeOriginals(this.store, this.readable(taskId, attemptId, version)));
     } catch { return false; }
+  }
+
+  // A narrow projection for observeTaskProgress. No state, plan, original
+  // text or other conversation is exposed through this source capability.
+  private observe(c: Pinned, message: AgentMessage): ProgressDetail | null {
+    return this.store.transaction(() => {
+      const entry = this.outbox.inbox?.read(c.source, message.id);
+      if (!this.active(c) || !c.agent?.routerOwned || entry?.state !== "routed" || !entry.taskId ||
+          !isDeepStrictEqual(entry.message, message)) return null;
+      const row = this.store.getTask(entry.taskId);
+      if (!row || !this.permitsAgent(entry.taskId)) return null;
+      const context = JSON.parse(row.contextJson);
+      if (!c.agent.current(context, row.taskId, true)) return null;
+      const { taskId, activeAttemptId, inputVersion, phase, status } = row;
+      const att = activeAttemptId && this.store.getAttempt(activeAttemptId);
+      const units = att && scanEvidence(this.store, this, row, att)?.marker?.units;
+      if (!this.active(c) || !this.permitsAgent(taskId) || !c.agent.current(context, taskId, true)) return null;
+      return { authorized: true, scope: context.agent.route.scope, serverInstanceId: this.serverInstanceId,
+        observedAtMs: Date.parse(this.now()), task: { taskId, activeAttemptId, inputVersion, phase, status },
+        pendingInput: !!row.pendingInputRequestJson, units: typeof units === "number" ? units : null,
+        attempt: att ? { taskId, attemptId: att.attemptId, acceptedInputVersion: att.acceptedInputVersion,
+          phase: att.phase, status: att.status, lastHeartbeatAt: att.lastHeartbeatAt,
+          lastProgressAt: att.lastProgressAt, lastCheckpointId: att.lastCheckpointId } : null };
+    });
   }
 
   private progress(c: Pinned, conversationRef: string) {
