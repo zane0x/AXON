@@ -13,7 +13,7 @@ type Owner = Pick<ReturnOrigin, "source" | "principalId" | "revision"> & { agent
 
 // Only the original assignment can continue, including a reconnect of that
 // exact attempt. A queued append may be newer than the last acknowledged one.
-function consistentAttempt(store: Store, task: TaskRecord, route: unknown): boolean {
+function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previous: unknown): boolean {
   const { taskId, activeAttemptId, inputVersion, status, pendingInputRequestJson } = task;
   const attempts = store.listAttemptsByTask(taskId);
   if (status === "OPEN") return !attempts.length && !activeAttemptId && !pendingInputRequestJson;
@@ -27,6 +27,7 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown): bool
       !isDeepStrictEqual(packet.authScope, JSON.parse(task.authScopeJson)) ||
       !isDeepStrictEqual(packet.deliverableSpec, JSON.parse(task.deliverableSpecJson)) ||
       !isDeepStrictEqual((packet.context.agent as { route: unknown }).route, route) ||
+      !isDeepStrictEqual((packet.context.agent as { previous?: unknown }).previous, previous) ||
       packet.priorAttempt || packet.childWriteLease || packet.capabilityGrants ||
       packet.monetaryReservation || packet.nativeResultRecovery || packet.requiredDynamicResources) return false;
   if (status === "COMPLETED") {
@@ -113,7 +114,7 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
           store.continuation?.getContinuationPolicy(taskId) || store.eventTriage?.getCycleByTaskId(taskId) ||
           store.monetaryBudget?.getLatestAuthorization(taskId) || store.capabilityGrants?.list(taskId).length ||
           agent.repair || context.reworkPlan || store.getTaskReworkBinding(taskId) || store.getTaskReworkPolicy(taskId) ||
-          !consistentAttempt(store, task, route)) return;
+          !consistentAttempt(store, task, route, agent.previous)) return;
       if (agent.memory && (original(store, task, 1).input !== agent.request ||
           original(store, task, task.inputVersion).input !== agent.input)) return;
       return { taskId, localWorkKey: message.id, status: terminal ? "terminal" : "open", ownedByPrincipal: true,

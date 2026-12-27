@@ -813,6 +813,80 @@ catalog and current permissions. A progress notification alone cannot restore
 computation. Keep [immutable scan recovery](#resume-an-immutable-scan) separate.
 The adapter refuses scan mode and corrective verification passes.
 
+## Revise a delivered report
+
+A reader asks for functions excluding `debug*`, then answers a question
+with `test` to exclude a second prefix. The verified list is
+`forecast, wind`. After both processes restart the reader quotes that
+delivery and asks for just the total. The new report says `2`.
+
+Run the [installed demonstration](../examples/run-successor.mjs) with
+synthetic data and separate copies of the catalog for the Router and Worker.
+
+```sh
+node node_modules/axon/examples/run-successor.mjs
+```
+
+Enable `successor` on a [private host](../examples/successor-host.mjs) with
+`ownership: "router"`, `durableIntake`, `conversation` and a matching split
+[Worker](../examples/successor-worker.mjs). Set `memory: {}` on both so the
+Router can retrieve the original words independently. An application can
+limit carryover to a specific change of goal.
+
+```ts
+import type { AgentReceive, AgentSuccessor, SuperAgentPrincipal } from "axon/sdk";
+
+export const successor: AgentSuccessor = {
+  approve({ text, scope, previous }) {
+    const first = previous[0];
+    return scope === "public" && text === "Same filters, only the total." &&
+      previous.length === 1 && first.inputVersion === 2 &&
+      /^List functions excluding [a-z]+\*\.$/.test(first.history[0].input) &&
+      first.history[1].kind === "answer" && /^[a-z]+$/.test(first.history[1].input);
+  },
+};
+
+export function revise(receive: AgentReceive, action: {
+  principal: SuperAgentPrincipal; conversationRef: string; id: string;
+  occurredAt: string; text: string; deliveryId: string;
+}) {
+  const { deliveryId, ...input } = action;
+  return receive({ ...input, kind: "revise", inReplyTo: deliveryId });
+}
+```
+
+Only the authenticated source can translate an explicit human action into
+`revise`. Obtain `deliveryId` from the transport's confirmed reply binding.
+A task ID, quoted text, observation or ordinary request cannot select an
+earlier report. A `request` quoting a live question still answers it.
+The application needs no task map or saved copy of prior instructions.
+
+The Router checks the exact sent, individually delivered result, verified
+artifact, input versions and live ownership of every link. It checks the
+destination again through `authorize` before calling the synchronous
+`approve` hook. Only literal `true` accepts the revision. The source,
+principal, room, policy revision, read-only scope and original expiration
+remain binding. Rotate the policy revision when changing approval rules.
+Submit unrelated or wider work through ordinary fresh admission.
+
+Each accepted action creates a distinct task starting at input version 1.
+The planner, executor and independent host verifier get `previous` in
+oldest-first order. Each entry contains `inputVersion`, complete `history`
+with versioned request, answer and correction text, and any intake
+`clarification`. Current `request` and `history` belong to the new task.
+The read provider gets the same earlier words in `view.previous`, separate
+from `view.instructions`. Read current evidence and verify the new goal
+independently. Earlier plans, tool results and permissions never carry over.
+
+Each confirmed delivery can start one successor. Replaying the same action
+or calling `inbox.lookup(action)` can recover the routed receipt. A later
+revision must quote the latest verified delivery. Stopping a successor
+leaves the earlier result sealed and its link used. Missing, uncertain,
+grouped or inconsistent evidence blocks carryover. The limit is four prior
+reports, 128 earlier input versions and 8192 UTF-8 bytes of serialized
+history including clarification fields. The working memory limit also
+applies. AXON never drops a constraint to fit.
+
 ## Resume an immutable scan
 
 Run these independent examples after building, or use the installed paths shown here.

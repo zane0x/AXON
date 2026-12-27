@@ -26,6 +26,7 @@ export interface ReturnStore {
   origin(eventId: string): (ReturnOrigin & { rootTaskId?: string }) | undefined;
   destination(taskId: string): ReturnOrigin | undefined;
   rootEventId(taskId: string): string | undefined;
+  sentReportTask?(deliveryId: string): string | undefined;
   pending(): PendingReturn[];
   indexInput?(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string): void;
   inputAt?(taskId: string, version: number): { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
@@ -171,6 +172,13 @@ export class SqliteReturns implements ReturnStore {
         AND o.agent_plugin = ? AND t.status NOT IN ('COMPLETED','FAILED','CANCELLED')
       ORDER BY t.created_at, t.task_id`).pluck().all(origin.source, origin.principalId, origin.revision,
         origin.conversationRef, origin.agentPlugin) as string[];
+  }
+
+  sentReportTask(deliveryId: string) {
+    return this.db.prepare(`SELECT n.task_id FROM notifications n JOIN return_receipts r USING(notification_id)
+      WHERE n.notification_id = ? AND n.kind = 'result_ready' AND n.status = 'sent'
+        AND r.state = 'sent' AND r.generation >= 2 AND r.digest_id IS NULL AND r.digest_summary IS NULL`)
+      .pluck().get(deliveryId) as string | undefined;
   }
 
   pending(): PendingReturn[] {

@@ -102,7 +102,7 @@ export class AgentWorkingMemory {
       recall: AgentMemory["recall"], signal?: AbortSignal): T & { memory: AgentMemory } {
     const { inputVersion: version, taskId, scope, request, clarification } = input;
     const first = version - history.length + 1;
-    const owner = digest([taskId, scope, request, clarification]);
+    const owner = digest([taskId, scope, request, clarification, input.previous]);
     if (this.closed || signal?.aborted || (this.owner && owner !== this.owner) || version < this.latest ||
         !Number.isSafeInteger(version) || !history.length || history.length > historyLimit || first < 1 ||
         history.at(-1)?.input !== input.input || (first === 1 && history[0].input !== request)) {

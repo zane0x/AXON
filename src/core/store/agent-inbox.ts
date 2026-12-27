@@ -21,6 +21,7 @@ interface InboxInput {
   conversation?: string;
   combined?: string;
   clarificationId?: string;
+  successor?: { deliveryId: string; binding: string; scope: string };
 }
 
 interface InboxProgress {
@@ -48,6 +49,7 @@ export interface AgentInboxStore {
   transaction<T>(fn: () => T): T;
   references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
+  successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
   insert(input: InboxInput): InboxEntry;
   advance(entry: InboxEntry, progress: InboxProgress): InboxEntry;
@@ -66,6 +68,10 @@ export class SqliteAgentInbox implements AgentInboxStore {
         source TEXT NOT NULL, local_id TEXT NOT NULL, input_json TEXT NOT NULL,
         state TEXT NOT NULL, generation INTEGER NOT NULL, progress_json TEXT NOT NULL,
         PRIMARY KEY (source, local_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_successors (
+        delivery_id TEXT PRIMARY KEY, source TEXT NOT NULL, local_id TEXT NOT NULL, binding TEXT NOT NULL,
+        UNIQUE (source, local_id), FOREIGN KEY (source, local_id) REFERENCES agent_inbox(source, local_id)
       );
       CREATE INDEX IF NOT EXISTS agent_inbox_pending ON agent_inbox(source)
         WHERE state NOT IN ('routed', 'closed');
@@ -89,6 +95,11 @@ export class SqliteAgentInbox implements AgentInboxStore {
       state: row.state, generation: row.generation };
   }
 
+  successor(deliveryId: string) {
+    return this.db.prepare("SELECT source, local_id AS id, binding FROM agent_successors WHERE delivery_id = ?")
+      .get(deliveryId) as { source: string; id: string; binding: string } | undefined;
+  }
+
   pending(source: string): string[] {
     return this.db.prepare(`SELECT local_id FROM agent_inbox
       WHERE source = ? AND state NOT IN ('routed', 'closed') ORDER BY rowid`).pluck().all(source) as string[];
@@ -99,6 +110,12 @@ export class SqliteAgentInbox implements AgentInboxStore {
     if (this.controls.read(source, id)) throw new Error("Reserved source action");
     this.db.prepare(`INSERT INTO agent_inbox (source, local_id, input_json, state, generation, progress_json)
       VALUES (?, ?, ?, 'received', 0, '{}')`).run(source, id, JSON.stringify(body));
+    // The admission transaction reserves the delivery permanently, even if
+    // the new work subsequently stops. Never edit the original receipt.
+    if (input.successor) {
+      this.db.prepare("INSERT INTO agent_successors (delivery_id, source, local_id, binding) VALUES (?, ?, ?, ?)")
+        .run(input.successor.deliveryId, source, id, input.successor.binding);
+    }
     return { ...input, state: "received", generation: 0 };
   }
 

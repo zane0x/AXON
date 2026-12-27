@@ -130,6 +130,10 @@ Run `node examples/run-reader.mjs` to [connect a provider and read tools](docs/s
 Follow two different citation chains, resume a question after restart and see the
 private host reject incomplete proof. The example uses synthetic notes and a local provider.
 
+Run `node examples/run-successor.mjs` to [revise a delivered report](docs/super-agent.md#revise-a-delivered-report).
+Quote a verified list after restart and get a count using both original filters.
+The example checks replay, withdrawal and the unchanged earlier artifact.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

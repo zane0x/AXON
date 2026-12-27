@@ -4,8 +4,9 @@ import type { AgentPorts } from "./agent-access.js";
 import type { AgentConversation } from "./agent-conversation.js";
 import { conversationTurns } from "./agent-turn.js";
 import type { AgentDurableIntake } from "./agent-attention.js";
-import { plain } from "./return-keys.js";
-import type { AgentMessage, AgentReceipt } from "./super-agent.js";
+import type { successorAdmission } from "./agent-successor.js";
+import { plain, token } from "./return-keys.js";
+import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import { AssessmentProposalSchema, type SuperAgentAssessor, type SuperAgentSourceInstance } from "./super-agent-intake.js";
 
 export interface DurableInboxConfig {
@@ -23,9 +24,10 @@ export interface DurableInboxConfig {
   conversation?: AgentConversation;
   progress: AgentPorts["progress"];
   describe: AgentPorts["describe"];
-  check(message: AgentMessage, stage?: "pre_gate" | "pre_effect"):
+  successor?: ReturnType<typeof successorAdmission>;
+  check(message: AgentMessage, stage?: "pre_gate" | "pre_effect", scope?: string):
     { revision: string; assessmentEnabled?: boolean; allowedScopes: readonly string[] } | undefined;
-  handle(message: AgentMessage, assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean, offset?: number): Promise<AgentReceipt>;
+  handle(message: AgentMessage, assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean, offset?: number, predecessor?: string): Promise<AgentReceipt>;
   /** Only return undefined when neither event key exists. */
   inspect(message: AgentMessage): AgentReceipt | undefined;
 }
@@ -48,6 +50,8 @@ export function createDurableInbox(config: DurableInboxConfig) {
   // supplies a proposal, never a mandate. Both assessment and read-only
   // reconciliation run under the gate's deadline and abort signal.
   async function process(entry: InboxEntry): Promise<AgentReceipt> {
+    if (entry.successor && (!entry.assessor || entry.proposal?.decision !== "accept" ||
+        entry.successor.scope !== entry.proposal.scope)) return denied();
     if (turns && !entry.proposal) {
       const result = await turns.next(entry);
       if ("disposition" in result) return result;
@@ -93,7 +97,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!supplied || !current()) return false;
       entry = store.advance(entry, { state: "submitting", proposal: entry.proposal });
       return true;
-    }, entry.combined ? entry.combined.length - message.text.length - 1 : undefined);
+    }, entry.combined ? entry.combined.length - message.text.length - 1 : undefined, entry.successor?.binding);
     if (!current()) return denied();
     if (entry.state === "submitting") {
       const proof = inspect(effective(entry));
@@ -111,7 +115,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
     return { ...result, stage: "received" };
   }
 
-  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover"): Promise<AgentReceipt> {
+  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", deliveryId?: string): Promise<AgentReceipt> {
     try {
       plain(input);
       const message = structuredClone(input);
@@ -121,6 +125,12 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!policy || message.kind !== "request" || message.principal.actorId !== principalId) return denied();
       const { id } = message;
       let row = store.read(source, id);
+      if (deliveryId !== undefined) {
+        if (!config.successor || !token.safeParse(deliveryId).success || message.inReplyTo ||
+            policy.assessmentEnabled === false) return denied();
+        if (!row && mode === "receive") row = await config.successor(config, message, deliveryId);
+        if (!row || row.successor?.deliveryId !== deliveryId) return denied();
+      } else if (row?.successor) return denied();
       if (row && !isDeepStrictEqual(row.message, message)) {
         return { disposition: "withheld", reason: "conflicting_source_message" };
       }
@@ -187,6 +197,12 @@ export function createDurableInbox(config: DurableInboxConfig) {
   }
 
   return {
+    revise(input: Extract<AgentAction, { kind: "revise" }>, lookup: boolean) {
+      plain(input);
+      const { inReplyTo, ...request } = structuredClone(input);
+      if (!inReplyTo) return denied();
+      return run({ ...request, kind: "request" }, lookup ? "lookup" : "receive", inReplyTo);
+    },
     receive: (message: AgentMessage) => run(message, "receive"),
     lookup: (message: AgentMessage) => run(message, "lookup"),
     async recover() {
@@ -195,7 +211,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       for (let i = 0; i < pending.length; i += 8) {
         await Promise.allSettled(pending.slice(i, i + 8).map(async id => {
           const row = store.read(source, id);
-          if (row?.message.id === id) await run(row.message, "recover");
+          if (row?.message.id === id) await run(row.message, "recover", row.successor?.deliveryId);
         }));
       }
     },

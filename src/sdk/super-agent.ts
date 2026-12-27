@@ -10,6 +10,7 @@ import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
 import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
 import { durableAccess, pinAttention, type AgentPorts } from "./agent-access.js";
 import { pinConversation, type AgentConversation } from "./agent-conversation.js";
+import { predecessor, successorAdmission, type AgentSuccessor } from "./agent-successor.js";
 import { createDurableInbox } from "./agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
 import { plain, token } from "./return-keys.js";
@@ -42,6 +43,7 @@ export interface AgentMessage {
 export type AgentAction = Pick<AgentMessage, "id" | "principal" | "conversationRef" | "occurredAt"> & (
   | { readonly kind: "withdraw"; readonly replyTo: string; readonly inReplyTo?: never }
   | { readonly kind: "withdraw"; readonly inReplyTo: string; readonly replyTo?: never }
+  | { readonly kind: "revise"; readonly inReplyTo: string; readonly text: string; readonly replyTo?: never }
   | { readonly kind: "answer"; readonly inReplyTo: string; readonly replyTo?: never }
 );
 
@@ -111,7 +113,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readonly memory?: AgentMemoryOptions;
   readonly attention?: AgentAttention;
   /** Provide exactly one of the synchronous admission plan or the Worker planner. */
-  plan?(request: { text: string; summary: string; scope: string; clarification?: AgentPlanningInput["clarification"] }): AgentPlan;
+  plan?(request: { text: string; summary: string; scope: string; previous?: AgentPlanningInput["previous"];
+    clarification?: AgentPlanningInput["clarification"] }): AgentPlan;
   readonly planner?: AgentPlanner;
   /** Worker planner deadline, 1–30000 ms, default 5000. */
   readonly plannerTimeoutMs?: number;
@@ -132,6 +135,8 @@ export interface SuperAgentCommands extends ReturnCommandOptions {
 export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
 export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
     "planner" | "plannerTimeoutMs" | "execute" | "continuation" | "memory"> {
+  /** Optional explicit revisions of this private reader's verified deliveries. */
+  readonly successor?: AgentSuccessor;
   readonly progress?: AgentHostProgress;
   /** Without a synchronous plan, the Worker must provide a planner. */
   readonly execution: { readonly revision: string; readonly continuation?: string };
@@ -242,6 +247,15 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
   const conversation = options.conversation && pinConversation(options.conversation);
+  if (options.successor && (!local || !execution || !conversation || !memory)) {
+    throw Error("Successors require a split Router-owned conversation with memory");
+  }
+  const approve = options.successor?.approve.bind(options.successor);
+  const authorize = options.authorize.bind(options);
+  function prior(route: Route, count?: number) {
+    if (!approve || !owner) throw Error("Successors disabled");
+    return predecessor(owner, eventSource, route, count);
+  }
   if (options.withdrawal && (!conversation || !local)) throw new Error("Withdrawal requires a Router-owned conversation");
   const classifyReply = options.withdrawal?.classifyReply.bind(options.withdrawal);
   const attention = options.attention && pinAttention(options.attention);
@@ -265,7 +279,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   function current(route: Route, taskId?: string, allowCompleted = false, receiptOnly = false): boolean {
     if (route.name !== name || route.revision !== revision || route.taskId !== taskId ||
         route.execution !== resource(route.scope) || route.ownership !== ownership || !!route.withdrawal !== !!classifyReply || (local && route.isBot) ||
-        !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
+        (route.predecessor && !approve) || !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
     const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
     const ref = local && owner?.store?.read(eventSource, localWorkKey)?.message.conversationRef;
     const query: SuperAgentPolicyQuery = {
@@ -277,6 +291,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     const grant = PolicySnapshotSchema.parse(receiptOnly ? policyFor(Object.freeze(query)) : policy(query, allowCompleted));
     const b = grant.workBinding;
     return grant.sourceEnabled && !grant.revoked && grant.principalAuthorized &&
+      (!route.predecessor || grant.assessmentEnabled !== false) &&
       (!route.isBot || grant.allowBotActors === true) && grant.revision === policyRevision &&
       grant.allowedScopes.includes(scope) && (!taskId || (receiptOnly && b === undefined) || (b?.taskId === taskId &&
         b.localWorkKey === localWorkKey && (b.status === "open" || (local && allowCompleted && b.status === "terminal")) &&
@@ -374,13 +389,15 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         return route.threadKey === keys.threadKey && route.relationKey === keys.relationKey;
       }
       if (event.kind === "super_agent.correction") return durable.member(ref, event.occurredAt, now);
-      return durable.permits(event, ref, store, now, route, taskId) && current(route);
+      return durable.permits(event, ref, store, now, route, taskId) && current(route) &&
+        (!!taskId || !route.predecessor || !!prior(route));
     },
     matchesRoot(event, context, version, scope, goal) {
       const state = stateSchema.parse(JSON.parse(context).agent);
       return configured(state) && state.version === version && state.request === event.rawText &&
         state.plan.goal === goal && isDeepStrictEqual(state.route, event.payload.route) &&
-        isDeepStrictEqual(JSON.parse(scope), scopeFor(state.route.scope));
+        isDeepStrictEqual(JSON.parse(scope), scopeFor(state.route.scope)) &&
+        (!state.previous || isDeepStrictEqual(state.previous, prior(state.route, state.previous.length)));
     },
     relation: event => routeSchema.parse(event.payload.route).relationKey,
     current: (context, taskId, requireBinding = false, allowCompleted = false) =>
@@ -399,8 +416,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const route = routeSchema.parse(event.payload.route);
       if (event.kind !== "super_agent.request" || !current(route)) throw new Error("No current mandate");
       const text = event.rawText!;
+      const inputs = route.predecessor ? { previous: prior(route) } : {};
       // Route and authorize without waiting for, or taking instructions from, a Worker.
-      const proposal = plan ? planSchema.parse(plan({ text, summary: route.summary, scope: route.scope,
+      const proposal = plan ? planSchema.parse(plan({ text, summary: route.summary, scope: route.scope, ...inputs,
         ...clarifiedWords(text, route.clarificationOffset) })) :
         { goal: "Read-only report", steps: ["Plan and execute within the assigned scope"] };
       return {
@@ -409,7 +427,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           ...((continuation || progress) && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
         ...(followUp && { verificationFollowUp: true, reworkPolicy: { affinity: "none", maxReworks: 1 } }),
-        context: { agent: { route, plan: proposal, request: text, input: text, version: 1, ...(budget && { memory: budget }),
+        context: { agent: { route, ...inputs, plan: proposal, request: text, input: text, version: 1, ...(budget && { memory: budget }),
           ...(planner && { planVersion: 1 }), ...(followUp && { repair: true }),
           ...(progress && { progressRevision: progress.revision }),
           ...(continuation && { continuationRevision: continuation }) } },
@@ -433,7 +451,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       if (local && owner?.active()) throw new Error("Already bound to another Router");
       if (local) owner = ports;
       const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean,
-          link: Pick<Route, "answer" | "clarificationOffset"> = {}) =>
+          link: Pick<Route, "answer" | "clarificationOffset" | "predecessor"> = {}) =>
         createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
           const env = readSuperAgentInboundEnvelope(event)!;
           const target = trigger.attributedWork;
@@ -506,11 +524,12 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
         conversation, progress: ports.progress, describe: ports.describe,
-        check: (message, stage) => ports.active() ? durable.check(message, ports.now(), stage) : undefined,
+        successor: approve && successorAdmission(ports.previous, authorize, approve),
+        check: (message, stage, scope) => ports.active() ? durable.check(message, ports.now(), stage, scope) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
           localThreadId: message.conversationRef, localEventId: message.id })),
-        handle: (message, wrapped, guard, offset) =>
-          handle(message, makeGate(wrapped, guard, offset ? { clarificationOffset: offset } : {})),
+        handle: (message, wrapped, guard, offset, predecessor) =>
+          handle(message, makeGate(wrapped, guard, predecessor ? { predecessor } : offset ? { clarificationOffset: offset } : {})),
       });
       const ordinary = async (message: AgentMessage, checked = false): Promise<AgentReceipt> => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
@@ -557,6 +576,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
         try {
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+          if (input.kind === "revise") return approve && inbox ? inbox.revise(input, lookup) : denied;
           if (classifyReply || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
             if (!classifyReply || !ports.control) return denied;
             plain(input);
@@ -592,7 +612,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   const channel: AgentChannel = {
     source: eventSource, principalId, revision, [agentAdapter]: Object.freeze(adapter),
     start() { throw new Error("Agent requires its paired Router"); }, stop: source.stop?.bind(source),
-    authorize: options.authorize.bind(options), deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
+    authorize, deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
   };
   return host(work, Object.freeze(channel));
 }

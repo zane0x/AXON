@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { AgentRevision } from "./agent-planning.js";
+import { previousSchema, type AgentPrevious, type AgentRevision } from "./agent-planning.js";
 import { plain } from "./return-keys.js";
 import { scopedReasoningBudget, type ScopedReasoningBudget } from "./scoped-reasoning.js";
 
@@ -27,6 +27,8 @@ export interface AgentReadFact {
 export interface AgentReaderView {
   readonly instructions: readonly AgentRevision[];
   readonly clarification?: { readonly request: string; readonly answer: string };
+  /** Approved source words from sealed tasks, oldest first, separate from current instructions. */
+  readonly previous?: readonly AgentPrevious[];
   readonly tools: readonly { readonly name: string; readonly description: string }[];
   readonly facts: readonly AgentReadFact[];
   readonly budget: ScopedReasoningBudget;
@@ -112,6 +114,7 @@ const view = z.object({
   instructions: z.array(z.object({ inputVersion: z.number().int().positive(), input: words(4000),
     kind: z.enum(["request", "correction", "answer"]).optional() }).strict()).min(1).max(128),
   clarification: z.object({ request: words(4000), answer: words(4000) }).strict().optional(),
+  previous: previousSchema.optional(),
   tools: z.array(readerToolSchema).min(1).max(16), facts: z.array(readerFactSchema).max(5),
   budget, canAsk: z.boolean(), question: words(500).optional(),
 }).strict();

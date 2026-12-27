@@ -121,6 +121,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。
 示例用两组合成笔记和本地推理函数展示如何追查不同的引用、重启后续接问题，以及由私有宿主拒绝证据不完整的结果。
 
+运行 `node examples/run-successor.mjs`，体验[引用已交付的报告发起新任务](docs/super-agent.md#revise-a-delivered-report)。
+重启后，读者只需引用已验证的列表并要求总数，两个过滤条件都会保留。示例还会核对重放、撤回和原始报告的完整性。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

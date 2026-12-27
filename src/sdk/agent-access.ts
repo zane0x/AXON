@@ -3,6 +3,8 @@ import { z } from "zod";
 import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
+import type { AgentPrevious } from "./agent-planning.js";
+import type { ReturnTarget } from "./return-channel.js";
 import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, TriggerSchema,
   type SuperAgentExistingWorkRef, type SuperAgentPolicyQuery, type SuperAgentPolicySnapshot, type SuperAgentScopedKeys,
@@ -10,7 +12,18 @@ import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, Trig
 import { deriveReturnEventId, scopedKey, token } from "./return-keys.js";
 import type { InboundEvent } from "./types.js";
 
+export interface PreviousReport {
+  target: ReturnTarget;
+  previous: readonly AgentPrevious[];
+  policyRevision: string;
+  scope: string;
+  expiresAt: number;
+  sentAt: string;
+  fingerprint: string;
+}
+
 export interface AgentPorts {
+  previous(ref: string, deliveryId: string, count?: number): PreviousReport | undefined;
   store?: AgentInboxStore;
   control?(input: AgentAction | AgentMessage, answer?: (held: AgentMessage) => Promise<AgentReceipt>):
     Promise<AgentReceipt | undefined>;
@@ -50,7 +63,7 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
     const age = Date.parse(now) - Date.parse(occurredAt);
     return age >= 0 && age < ttlMs && isMember(Object.freeze({ principalId, conversationRef })) === true;
   }
-  function check(message: AgentMessage, now: string, stage: SuperAgentPolicyQuery["stage"] = "pre_gate") {
+  function check(message: AgentMessage, now: string, stage: SuperAgentPolicyQuery["stage"] = "pre_gate", scope?: string) {
     const parsed = request.safeParse(message);
     if (!parsed.success || (parsed.data.inReplyTo && !conversation)) return;
     const { id, principal, conversationRef, text, occurredAt } = parsed.data;
@@ -61,13 +74,13 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
     const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: id });
     const policy = PolicySnapshotSchema.parse(readPolicy({ stage, sourceKind: identity.kind,
       sourceInstanceId: identity.instanceId, sourceLabel: source, principalId, triggerKind: "direct_request",
-      threadKey: keys.threadKey, ...(privateRoom && { conversationRef }) }));
+      threadKey: keys.threadKey, ...(scope && { scope }), ...(privateRoom && { conversationRef }) }));
     if (policy.sourceEnabled && policy.principalAuthorized && !policy.revoked && policy.allowedScopes.length &&
         (!principal.isBot || policy.allowBotActors)) return policy;
   }
   function permits(event: InboundEvent, conversationRef: string, store: AgentInboxStore | undefined, now: string,
       route: { localWorkKey: string; policyRevision: string; threadKey: string; relationKey: string; scope: string; isBot: boolean;
-        attention?: boolean; clarificationOffset?: number },
+        attention?: boolean; clarificationOffset?: number; predecessor?: string },
       taskId?: string) {
     const entry = store?.read(source, route.localWorkKey);
     if (!entry || !["submitting", "routed"].includes(entry.state) ||
@@ -75,6 +88,9 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
         entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
         !isDeepStrictEqual(entry.identity, identity) || !(entry.expiresAt > Date.parse(now)) ||
         (entry.state === "routed" && entry.taskId !== taskId)) return false;
+    if (entry.successor?.binding !== route.predecessor || (entry.successor &&
+        (entry.successor.scope !== route.scope || entry.message.inReplyTo || !isDeepStrictEqual(
+          store?.successor?.(entry.successor.deliveryId), { source, id: entry.id, binding: route.predecessor })))) return false;
     const m = entry.message;
     if (m.inReplyTo) {
       const first = entry.clarificationId && store?.read(source, entry.clarificationId);

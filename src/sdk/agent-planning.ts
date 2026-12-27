@@ -12,10 +12,40 @@ export interface AgentRevision {
   readonly kind?: "request" | "correction" | "answer";
 }
 
+/** One sealed predecessor's exact originals, with its own version sequence. */
+export interface AgentPrevious {
+  readonly inputVersion: number;
+  readonly history: readonly AgentOriginal[];
+  readonly clarification?: { readonly request: string; readonly answer: string };
+}
+
+const originalText = z.string().min(1).max(4000).refine(s => !!s.trim() && !s.includes("\0"));
+const previousTask = z.object({
+  inputVersion: z.number().int().positive().max(128),
+  history: z.array(z.object({
+    inputVersion: z.number().int().positive(), input: originalText, kind: z.enum(["request", "correction", "answer"]),
+  }).strict().readonly()).min(1).max(128).readonly(),
+  clarification: z.object({ request: originalText, answer: originalText }).strict().readonly().optional(),
+}).strict().refine(({ inputVersion, history, clarification }) =>
+  history.length === inputVersion && history.every((row, i) =>
+    row.inputVersion === i + 1 && (row.kind === "request") === (i === 0)) &&
+  (!clarification || history[0]?.input === clarification.request + "\n" + clarification.answer)).readonly();
+
+// Always retain the complete chain. Never trim earlier constraints to fit.
+export const previousSchema: z.ZodType<readonly AgentPrevious[], z.ZodTypeDef, unknown> = z.preprocess(raw => {
+  try {
+    plain(raw);
+    return Buffer.byteLength(JSON.stringify(raw)) <= 8192 ? raw : null;
+  } catch { return null; }
+}, z.array(previousTask).min(1).max(4).refine(tasks =>
+  tasks.reduce((sum, task) => sum + task.history.length, 0) <= 128).readonly());
+
 export interface AgentPlanningInput extends AgentRevision {
   readonly request: string;
   /** Exact source words when this initial request includes one clarification. */
   readonly clarification?: { readonly request: string; readonly answer: string };
+  /** Approved predecessors, oldest first. The current task starts at version one. */
+  readonly previous?: readonly AgentPrevious[];
   readonly taskId: string;
   readonly scope: string;
   /** Present only with opt-in bounded history. */
@@ -37,14 +67,17 @@ export const routeSchema = z.object({
   answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
   ownership: z.literal("router").optional(), withdrawal: z.literal(true).optional(), execution: token.optional(),
+  predecessor: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 export const stateSchema = z.object({
   memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
+  previous: previousSchema.optional(),
   progressRevision: token.optional(), continuationRevision: token.optional(), repair: z.literal(true).optional(),
   // Only a change of objective advances the asynchronous planning version.
   planVersion: z.number().int().positive().optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
-}).strict();
+}).strict().refine(({ previous, route, memory }) => !!previous === !!route.predecessor &&
+  (!previous || (!!memory && route.ownership === "router" && !!route.execution && route.durable && !route.isBot)));
 export type Route = z.infer<typeof routeSchema>;
 export const scopeFor = (scope: string): AuthScope =>
   ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
@@ -79,8 +112,8 @@ export function clarifiedWords(text: string, offset?: number) {
 // The live Worker extends its private copy only on consecutive append_input.
 // Never reconstruct missing words from the proposal or expose transport fields.
 export function planningInput(taskId: string, inputVersion: number, context: Record<string, unknown>,
-    state: { memory?: unknown; route: { scope: string; clarificationOffset?: number }; request: string; input: string; version: number }): AgentPlanningInput {
-  const { request, input, version, route } = state;
+    state: AgentState): AgentPlanningInput {
+  const { request, input, version, route, previous } = state;
   const updates = context.subscriptionEvents ?? [];
   if (state.memory) {
     if (version !== inputVersion || !Array.isArray(updates) || updates.length > historyLimit ||
@@ -89,7 +122,7 @@ export function planningInput(taskId: string, inputVersion: number, context: Rec
     if (updates.length === version - 1 && updates.length < historyLimit) {
       history.unshift({ inputVersion: 1, input: request, kind: "request" });
     }
-    return { taskId, request, input, inputVersion, scope: route.scope, history,
+    return { taskId, request, input, inputVersion, scope: route.scope, history, ...(previous && { previous }),
       ...clarifiedWords(request, route.clarificationOffset) };
   }
   if (version !== inputVersion || version > historyLimit || !Array.isArray(updates) || updates.length !== version - 1) {

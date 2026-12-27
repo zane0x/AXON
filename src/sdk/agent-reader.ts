@@ -6,7 +6,7 @@ import {
   AgentReaderError, parseReaderProposal, readerFactSchema, readerToolSchema, readerView, safeReaderData, snapshot,
   type AgentReaderView, type AgentReadFact, type AgentReaderErrorCode as Reason,
 } from "./agent-reader-contract.js";
-import type { AgentRevision } from "./agent-planning.js";
+import { previousSchema, type AgentRevision } from "./agent-planning.js";
 import { scopedReasoningBudget } from "./scoped-reasoning.js";
 import type { AgentContinuation, AgentExecution, AgentJob } from "./super-agent.js";
 import { token } from "./return-keys.js";
@@ -177,8 +177,12 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
       return value;
     }
     try {
+      if (job.previous !== undefined) {
+        const previous = checked("unavailable", () => previousSchema.parse(job.previous));
+        domainJob = Object.freeze({ ...job, previous });
+      }
       pinned = current();
-      const { inputVersion, memory, history, clarification } = job;
+      const { inputVersion, memory, history, clarification, previous } = domainJob;
       if (!Number.isSafeInteger(inputVersion) || inputVersion < 1 || inputVersion > 128) stop("limit");
       const missing = inputVersion - history.length;
       if (!history.length || missing < 0 || missing !== (memory?.omittedThrough ?? 0)) stop("unavailable");
@@ -192,7 +196,7 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
 
       // Policy over an earlier restriction must see the same original words
       // as the provider even if the Worker's working view omitted them.
-      domainJob = Object.freeze({ ...job, history: checked("limit", () => snapshot(instructions, 65_536)) });
+      domainJob = Object.freeze({ ...domainJob, history: checked("limit", () => snapshot(instructions, 65_536)) });
       // Only a successful read or a single question continues the loop, so
       // recovery never needs counters supplied by the provider.
       const version = saved?.version ?? inputVersion;
@@ -202,7 +206,7 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
           (instructions.at(-1)?.kind && instructions.at(-1)?.kind !== "answer"))) stop("invalid_checkpoint");
       const identity = digest(["axon.reader.v1", revision, tools, maxReads, maxModelTurns,
         job.taskId, control.attemptId, job.scope, job.goal, job.steps, pinned,
-        clarification, instructions.slice(0, version)]);
+        clarification, instructions.slice(0, version), ...(previous ? [previous] : [])]);
       const binding = (question: string, facts: Facts) => digest([identity, question, facts]);
       if (saved && saved.binding !== binding(saved.question, saved.facts)) stop("invalid_checkpoint");
 
@@ -231,7 +235,7 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
         const budget = scopedReasoningBudget(maxReads, facts.length, maxModelTurns, turn);
         const canAsk = !!control.suspend && !saved && version < 128 &&
           budget.remainingModelTurnsAfterCurrent >= (facts.length ? 1 : 2);
-        const view = readerView({ instructions, ...(clarification && { clarification }), tools, facts,
+        const view = readerView({ instructions, ...(clarification && { clarification }), ...(previous && { previous }), tools, facts,
           budget, canAsk, ...(saved && { question: saved.question }) });
         const action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
         await refresh();
@@ -244,11 +248,11 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
             return control.suspend(action.prompt, point);
           }
           case "finish": {
-            let previous = -1;
+            let lastIndex = -1;
             const evidence = action.evidence.map(ref => {
               const index = facts.findIndex(f => f.ref === ref);
-              if (index <= previous) stop("invalid_evidence");
-              previous = index;
+              if (index <= lastIndex) stop("invalid_evidence");
+              lastIndex = index;
               return facts[index];
             });
             const text = checked("invalid_evidence", () => render(domainJob, action.conclusion, Object.freeze(evidence)));

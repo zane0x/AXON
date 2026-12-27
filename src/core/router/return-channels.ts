@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import type { PreviousReport } from "../../sdk/agent-access.js";
+import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
 import { privateActions, type CancelPrivate } from "./agent-withdrawal.js";
@@ -144,6 +147,7 @@ export class ReturnHost {
               const { source, principalId, revision } = c;
               return routerBinding(this.store, taskId, { source, principalId, revision, agentPlugin: c.agent!.work.name }, allowCompleted);
             }),
+            previous: (ref, deliveryId, count) => this.store.transaction(() => this.previous(c, ref, deliveryId, count)),
             inspect: (message, keys) => this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
             observe: message => this.observe(c, message),
@@ -261,7 +265,7 @@ export class ReturnHost {
   private observe(c: Pinned, message: AgentMessage): ProgressDetail | null {
     return this.store.transaction(() => {
       const entry = this.outbox.inbox?.read(c.source, message.id);
-      if (!this.active(c) || !c.agent?.routerOwned || entry?.state !== "routed" || !entry.taskId ||
+      if (!this.active(c) || !c.agent?.routerOwned || entry?.state !== "routed" || entry.successor || !entry.taskId ||
           !isDeepStrictEqual(entry.message, message)) return null;
       const row = this.store.getTask(entry.taskId);
       if (!row || !this.permitsAgent(entry.taskId)) return null;
@@ -413,6 +417,37 @@ export class ReturnHost {
       if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention, true)) return;
       return verifiedReport(this.store, row, this.followUps, status);
     } catch { return; }
+  }
+
+  // Each nested binding replays admission for one fewer predecessor. Check
+  // the depth before following a link, including on malformed cyclic data.
+  private previous(c: Pinned, conversationRef: string, deliveryId: string, count?: number): PreviousReport | undefined {
+    if (!this.active(c) || !c.agent?.routerOwned || !c.agent.memoryBytes) return;
+    const taskId = this.outbox.sentReportTask?.(deliveryId);
+    if (!taskId) return;
+    const record = this.outbox.digests?.report(taskId);
+    if (!record || record.state !== "sent" || record.digestId || record.row.deliveryId !== deliveryId ||
+        !sameOrigin({ ...c, conversationRef }, record.row)) return;
+    const task = this.store.getTask(taskId);
+    if (!task || task.status !== "COMPLETED" || task.inputVersion > 128) return;
+    const context = JSON.parse(task.contextJson);
+    const state = stateSchema.parse(context.agent);
+    const { route, previous: earlier = [] } = state;
+    if (earlier.length >= 4 || (count !== undefined && count !== earlier.length + 1)) return;
+    const entry = this.outbox.inbox?.read(c.source, route.localWorkKey);
+    // Router ownership requires the live binding, including admission,
+    // withdrawal, exact original inputs, membership and policy at this hop.
+    if (entry?.state !== "routed" || entry.taskId !== taskId || !c.agent.current(context, taskId, true, true)) return;
+    const report = verifiedReport(this.store, record.row, this.followUps, "sent");
+    if (!report || c.agent.attention?.decide(report.target) === "silent") return;
+    const history = Array.from({ length: task.inputVersion }, (_, i) => original(this.store, task, i + 1));
+    const previous = previousSchema.parse([...earlier, { inputVersion: task.inputVersion, history,
+      ...clarifiedWords(state.request, route.clarificationOffset) }]);
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      "axon.agent.previous.v1", report, route, record.updatedAt, entry.expiresAt, previous,
+    ])).digest("hex");
+    return { target: report.target, scope: route.scope, policyRevision: route.policyRevision,
+      expiresAt: entry.expiresAt, sentAt: record.updatedAt, previous, fingerprint };
   }
 
   private async report(c: Pinned, input: AgentReportRequest): Promise<AgentReport | undefined> {
