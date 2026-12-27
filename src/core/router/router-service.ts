@@ -1,7 +1,20 @@
+import { appendRecent, verificationReader, type VerificationContext } from "../../sdk/agent-history.js";
+import type { AgentOriginal } from "../../sdk/agent-memory.js";
+import { indexOriginal } from "./agent-originals.js";
 import crypto from "node:crypto";
+import type { ReturnChannel } from "../../sdk/return-channel.js";
+import type { ReturnOrigin } from "../store/return-channels.js";
+import { advanceScan, awaitingFence, missingProof, offerScan, scanEvidence } from "./agent-scan.js";
+import { readerRevision } from "../../sdk/agent-reader-progress.js";
+import type { ScanHead } from "../store/agent-scans.js";
+import { observationEnvelope, observationOffer, observationReceipt, parked, parkObservation, retireOffer } from "./agent-observation-wait.js";
+import { confirmedWait, durableAgent, occupiesSlot, pendingAnswer, queuedAnswer, reservedAnswer, suspendedId } from "./agent-wait.js";
+import { withdrawalProbeDue } from "./withdrawal-evidence.js";
+import { ReturnHost } from "./return-channels.js";
+import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
+import { privateTask, recordPendingEvent, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
 import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
-  MONETARY_MAX_RECEIPTS_PER_RESERVATION,
   MonetaryAuthorizationReviseRequestSchema,
   MonetaryAuthorizationRevokeRequestSchema,
   MonetarySettlementRequestSchema,
@@ -22,10 +35,11 @@ import {
 import type {
   CapabilityGrantRecord,
   MonetaryAuthorizationRecord,
-  MonetaryConflictRecord,
   MonetaryReservationRecord,
 } from "../store/types.js";
+import { applyMonetaryUsageTx } from "./monetary-settlement.js";
 import {
+  exposedReservation,
   computeMonetaryBudgetSummary,
   parseStrategyMaxSpend,
   toMonetaryAuthorizationView,
@@ -242,6 +256,8 @@ type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
 const childReviewTriggerPrefix = "child_review:";
 const childReviewNoticePrefix = "child_review_notice:";
 const goalRootNoticePrefix = "goal_root_decision_notice:";
+const workerInputSummary = ({ kind, prompt }: Pick<PendingInputRequest, "kind" | "prompt">) =>
+  `Worker requested ${kind}: ${prompt}`;
 const ChildReviewNoticeGuardSchema = z.object({ source: z.string(), snapshot: ChildReviewSnapshotSchema });
 
 const ChildDispatchPreferenceSchema = z.object({
@@ -431,6 +447,7 @@ const ContinuationProposalSchema = z.discriminatedUnion("action", [
 ]);
 
 export interface RouterServiceOptions {
+  returnChannels?: readonly ReturnChannel[];
   scopedGoalInput?: ScopedGoalInputPolicy;
   eventTriage?: EventTriagePolicy;
   store: Store;
@@ -590,6 +607,12 @@ export class RouterService {
   private continuationClockBase: { wallMs: number; monoMs: number };
   private readonly activeConnections = new Map<string, object>();
   private readonly registeredGrantConnections=new Map<string,object>();
+  private readonly observationWorkers = new WeakMap<object, WorkerCapabilities>();
+  private readonly scanWorkers = new WeakMap<object, WorkerCapabilities>();
+  private readonly missingFences = new WeakMap<object, Map<string, { query: AttemptQueryMessage; head: ScanHead }>>();
+  private readonly scanChecks = new WeakMap<object, Map<string, {
+    query: AttemptQueryMessage; ownerId: string; expires: number; projected: boolean;
+  }>>();
   private readonly registeredNativeConnections=new Map<string,object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
@@ -622,6 +645,8 @@ export class RouterService {
   setNativeResultRecoveryConfigured(enabled: boolean): void { this.nativeResultRecoveryConfigured = enabled; }
   private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
   private readonly sendingGuardedNotices = new Set<string>();
+  private readonly returnHost?: ReturnHost;
+  private readonly followUps: VerificationFollowUps;
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -647,6 +672,34 @@ export class RouterService {
     this.workerResultVerificationTimeoutMs = resultTimeout;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
+    this.followUps = new VerificationFollowUps(this.store, this.plugins,
+      task => this.describeReworkBudget(task), () => this.nowIso(), (task, origin, requireBinding) => {
+        const agent = this.returnHost?.agent(origin);
+        return agent?.work.name === task.pluginName && this.returnHost!.permitsAgent(task.taskId) &&
+          agent.current(JSON.parse(task.contextJson), task.taskId, requireBinding);
+      });
+    if (opts.returnChannels !== undefined) {
+      this.returnHost = new ReturnHost(this.store, opts.returnChannels,
+        (event, origin) => this.ingest(event, origin), name => this.plugins.getWorkPlugin(name),
+        () => this.nowIso(), this.followUps, taskId => {
+          const now = this.nowIso();
+          const result = this.requestCancelTx(taskId, "private withdrawal", now);
+          if (result.kind === "cancelled") return { send() {} };
+          // A pre-stop query cannot attest the outcome of this operation.
+          for (const row of this.store.listPendingOutboundMessages(result.workerId)) {
+            if (row.attemptId === result.attemptId && row.msgType === "attempt.query") {
+              this.store.updateMessageDelivery(row.messageId, "rejected", "superseded by withdrawal", now);
+            }
+          }
+          return { cancelId: result.cancelMsg.messageId, send: () => {
+            this.trySendOutbound(result.workerId, result.cancelMsg);
+          } };
+        }, this.serverInstanceId, {
+          intervalMs: this.progressStallTimeoutMs, heartbeatMaxAgeMs: this.heartbeatTimeoutMs,
+          noWorker: task => !this.store.listWorkers().some(w => w.online && this.workerMatchesTaskRequirements(w, task)),
+        }, (id, owner, instance) => this.recheckProgress(id, owner, instance),
+        (taskId, attemptId, version) => this.releaseWaitQuery(taskId, attemptId, version));
+    }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
     // Use a monotonic clock in production: NTP adjustments cannot revive leases.
@@ -698,6 +751,16 @@ export class RouterService {
     if(this.activeConnections.get(workerId)!==connToken)return;
     this.registeredGrantConnections.delete(workerId);
     this.registeredNativeConnections.delete(workerId);
+    this.scanWorkers.delete(connToken);
+    this.missingFences.delete(connToken);
+    this.scanChecks.delete(connToken);
+    this.observationWorkers.delete(connToken);
+    if (capabilities.supportsObservationWait && capabilities.runtime === "axon.super-agent" &&
+        capabilities.supportsResume && capabilities.supportsAppendInput && capabilities.supportsQuery) {
+      this.observationWorkers.set(connToken, structuredClone(capabilities));
+    }
+    if (capabilities.agentInstanceId && capabilities.supportsQuery && capabilities.supportsResume &&
+        capabilities.runtime === "axon.super-agent") this.scanWorkers.set(connToken, structuredClone(capabilities));
     if(capabilities.supportsCapabilityGrants===true && capabilities.supportsQuery===true)
       this.registeredGrantConnections.set(workerId,connToken);
     if(capabilities.supportsProtectedNativeResultRecovery===true && capabilities.supportsQuery===true)
@@ -731,6 +794,11 @@ export class RouterService {
         "WAITING_INPUT",
       ]);
       for (const att of activeAttempts) {
+        const wait = parked(this.store, att);
+        if (wait) {
+          retireOffer(this.store, att, wait, now);
+          continue;
+        }
         if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
         this.store.updateAttempt(att.attemptId, {
           status: "NEEDS_RECONCILE",
@@ -754,6 +822,8 @@ export class RouterService {
 
     for (const evt of pendingEvents) {
       try {
+        const origin = reservedKey(evt.eventId) ? this.store.returns?.origin(evt.eventId) : undefined;
+        if (origin?.commandPlugin || origin?.agentPlugin) continue;
         await this.routeEvent(eventRecordToInbound(evt), now);
       } catch {
         // Leave event PENDING if a plugin transiently fails during boot
@@ -780,6 +850,11 @@ export class RouterService {
       }
       const attempts = this.store.listActiveAttemptsForWorker(workerId);
       for (const att of attempts) {
+        const wait = parked(this.store, att);
+        if (wait) {
+          retireOffer(this.store, att, wait, now);
+          continue;
+        }
         if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
         if (
           att.status === "DISPATCHING" ||
@@ -807,6 +882,33 @@ export class RouterService {
   // ── Event Ingestion (Dedup -> Subscription -> Grouping -> Task) ────────────
 
   async ingestEvent(raw: IngestEventRequest): Promise<IngestEventResult> {
+    if ([raw.eventId, raw.dedupKey, raw.groupKey, raw.subscriptionKey].some(reservedKey)) {
+      throw new Error("Reserved return key");
+    }
+    return this.ingest(raw);
+  }
+
+  async startReturnChannels(): Promise<void> {
+    if (!this.returnHost) return;
+    // Startup recovery runs before transports start. Wait for the selected
+    // channel and its current grants before considering a pending command.
+    const pending = this.store.listPendingEvents().filter(e => reservedKey(e.eventId));
+    await this.returnHost.start();
+    for (const row of pending) {
+      try {
+        const origin = this.store.returns?.origin(row.eventId);
+        if ((origin?.commandPlugin || origin?.agentPlugin) && this.store.getEventById(row.eventId)?.routingStatus === "PENDING") {
+          await this.ingest(storedReturnEvent(row), origin);
+        }
+      } catch { /* Still pending. Only an exact, currently authorized retry can proceed. */ }
+    }
+  }
+
+  stopReturnChannels(): Promise<void> {
+    return this.returnHost?.stop() ?? Promise.resolve();
+  }
+
+  private async ingest(raw: IngestEventRequest, origin?: ReturnOrigin): Promise<IngestEventResult> {
     const flightKeys: string[] = [];
     if (raw.eventId) flightKeys.push(`id:${raw.eventId}`);
     if (raw.dedupKey) flightKeys.push(`dedup:${raw.dedupKey}`);
@@ -815,6 +917,7 @@ export class RouterService {
       const existingFlight = this.inFlightEvents.get(key);
       if (existingFlight) {
         const res = await existingFlight;
+        if (origin && !sameOrigin(origin, this.store.returns?.origin(res.eventId))) throw new Error("Different origin");
         return {
           duplicate: true,
           routingStatus: res.routingStatus,
@@ -826,7 +929,7 @@ export class RouterService {
       }
     }
 
-    const promise = this.ingestEventInternal(raw);
+    const promise = this.ingestEventInternal(raw, origin);
     for (const key of flightKeys) {
       this.inFlightEvents.set(key, promise);
     }
@@ -843,6 +946,7 @@ export class RouterService {
 
   private async ingestEventInternal(
     raw: IngestEventRequest,
+    origin?: ReturnOrigin,
   ): Promise<IngestEventResult> {
     const now = this.nowIso();
     const candidateEvent: InboundEvent = {
@@ -866,6 +970,7 @@ export class RouterService {
       const existing = byId ?? byDedup;
 
       if (existing) {
+        if (origin && !sameOrigin(origin, this.store.returns?.origin(existing.eventId))) throw new Error("Different origin");
         if (existing.routingStatus !== "PENDING") {
           return {
             kind: "duplicate" as const,
@@ -880,20 +985,7 @@ export class RouterService {
         };
       }
 
-      this.store.insertEvent({
-        eventId: candidateEvent.eventId,
-        source: candidateEvent.source,
-        kind: candidateEvent.kind,
-        occurredAt: candidateEvent.occurredAt,
-        dedupKey: candidateEvent.dedupKey ?? null,
-        groupKey: candidateEvent.groupKey ?? null,
-        subscriptionKey: candidateEvent.subscriptionKey ?? null,
-        payloadJson: JSON.stringify(candidateEvent.payload),
-        rawText: candidateEvent.rawText ?? null,
-        taskId: null,
-        routingStatus: "PENDING",
-        createdAt: now,
-      });
+      recordPendingEvent(this.store, candidateEvent, now, origin);
 
       return {
         kind: "route" as const,
@@ -972,6 +1064,23 @@ export class RouterService {
     event: InboundEvent,
     now: string,
   ): Promise<IngestEventResult> {
+    const origin = reservedKey(event.eventId) ? this.store.returns?.origin(event.eventId) : undefined;
+    if (reservedKey(event.eventId) && (!origin || origin.source !== event.source || !this.returnHost?.configured(origin))) {
+      // A recovery without the exact admission principal leaves the event pending.
+      throw new Error("Return origin unavailable");
+    }
+    const compatible = (id: string) => privateTask(id)
+      ? !!origin && sameOrigin(origin, this.store.returns?.destination(id)) : !origin;
+    const command = origin && this.returnHost!.command(event, origin);
+    const agent = origin && this.returnHost!.agent(origin);
+    const observed = !!agent && event.kind === "super_agent.observation";
+    const checkAccess = () => {
+      if (observed && !this.returnHost!.observations.accepts(event, origin!)) throw Error("Inactive subscription");
+      if (agent && !agent.access(event, origin!.conversationRef, this.store.returns?.inbox, this.nowIso())) {
+        throw new Error("Agent intake unavailable");
+      }
+    };
+    checkAccess();
     // Reserved review events are addressed to a native child and never fall through to task admission.
     if (event.kind === "axon.child_review") return this.routeChildReview(event, now);
 
@@ -987,8 +1096,14 @@ export class RouterService {
         ))
       : undefined;
 
+    if (agent && (event.groupKey || !event.subscriptionKey || !origin ||
+        scopedKey(origin, agent.relation(event)) !== event.subscriptionKey ||
+        (event.kind === "super_agent.request" ? !!subscribedTaskId : !subscribedTaskId))) {
+      throw new Error("No exact Super Agent relation");
+    }
+    if (command && subscribedTaskId) throw new Error("Private command requires a new root");
     if (subscribedTaskId) {
-      if (this.store.eventTriage?.getCycleByTaskId(subscribedTaskId)) {
+      if (!compatible(subscribedTaskId) || this.store.eventTriage?.getCycleByTaskId(subscribedTaskId)) {
         const outcome = this.store.transaction(() => {
           const latestEvt = this.store.getEventById(event.eventId);
           if (latestEvt && latestEvt.routingStatus !== "PENDING") {
@@ -1067,10 +1182,15 @@ export class RouterService {
         };
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
-        const proposal = plugin?.onEvent
+        if (agent && (agent.work !== plugin || !this.returnHost!.permitsAgent(task.taskId) ||
+            !this.returnHost!.permitsAnswer(event, origin!, task.taskId))) {
+          throw new Error("Unexpected agent subscription");
+        }
+        const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson) : plugin?.onEvent
           ? await plugin.onEvent(ctx, event)
           : { action: "attach_evidence" as const, summary: event.rawText };
 
+        let parkedInput = false;
         let outboundToPush: RouterToWorkerMessage | null = null;
         let targetWorkerId: string | null = null;
 
@@ -1102,6 +1222,10 @@ export class RouterService {
           }
 
           const freshTask = guard.task;
+          checkAccess();
+          if (agent && (!this.returnHost!.permitsAgent(freshTask.taskId) ||
+              (agent.routerOwned && !agent.current(JSON.parse(freshTask.contextJson), freshTask.taskId)) ||
+              !this.returnHost!.permitsAnswer(event, origin!, freshTask.taskId))) throw new Error("Agent authorization changed");
           if (proposal.action === "ignore") {
             this.store.updateEventRouting(
               event.eventId,
@@ -1114,6 +1238,12 @@ export class RouterService {
               taskId: freshTask.taskId,
               conflict: false,
             };
+          }
+
+          if (agent && origin && latestEvt && proposal.action === "update_input" &&
+              this.returnHost!.deferCorrection(origin, freshTask, latestEvt)) {
+            return { alreadyFinalized: true as const, routingStatus: "PENDING" as const,
+              taskId: null, conflict: false };
           }
 
           this.store.updateEventRouting(
@@ -1129,7 +1259,7 @@ export class RouterService {
           const subEvents = Array.isArray(contextObj.subscriptionEvents)
             ? [...(contextObj.subscriptionEvents as unknown[])]
             : [];
-          subEvents.push({
+          if (!agent?.memoryBytes) subEvents.push({
             eventId: event.eventId,
             kind: event.kind,
             source: event.source,
@@ -1147,22 +1277,57 @@ export class RouterService {
             const nextVersion = substantive
               ? freshTask.inputVersion + 1
               : freshTask.inputVersion;
+            const pending = agent && freshTask.pendingInputRequestJson
+              ? JSON.parse(freshTask.pendingInputRequestJson) as PendingInputRequest : undefined;
+            if (pending && (pending.attemptId !== freshTask.activeAttemptId || pending.kind !== "clarification")) {
+              throw new Error("Not a current clarification");
+            }
+            if (pending) {
+              const attempt = this.store.getAttempt(pending.attemptId);
+              if (!attempt || (durableAgent(this.store, freshTask, attempt) && (freshTask.status !== "WAITING_INPUT" ||
+                  !confirmedWait(this.store, this.returnHost, freshTask, attempt)))) {
+                throw new Error("Unconfirmed agent question");
+              }
+              // Close custody atomically even if another authorized input
+              // won. Only the exact routed event can prove whose words won.
+              const inbox = this.store.returns?.inbox;
+              const held = inbox?.answer?.(attempt.attemptId, freshTask.inputVersion);
+              if (held) inbox!.advance(held, { state: "closed" });
+            }
+            if (agent?.memoryBytes) {
+              const kind = observed ? "observation" : pending ? "answer" : "correction";
+              indexOriginal(this.store, event.eventId, freshTask.taskId, nextVersion, kind);
+              mergedContext.subscriptionEvents = appendRecent(subEvents as AgentOriginal[],
+                { inputVersion: nextVersion, input: event.rawText!, kind }, agent.memoryBytes);
+            }
+            const attempt = agent && freshTask.activeAttemptId && this.store.getAttempt(freshTask.activeAttemptId);
+            const wait = attempt && parked(this.store, attempt);
+            if (wait && attempt) {
+              if (pending || !observationReceipt(this.store, freshTask, attempt, wait)) throw Error("Invalid parked input");
+              retireOffer(this.store, attempt, wait, now);
+              // An observed fact supplies data for the existing plan. A
+              // human correction above has its own new planning version.
+              if (observed && contextObj.agent && mergedContext.agent) {
+                const planVersion = (contextObj.agent as { planVersion?: number }).planVersion;
+                if (planVersion) (mergedContext.agent as { planVersion?: number }).planVersion = planVersion;
+              }
+              this.store.updateAttempt(attempt.attemptId, { dispatchedInputVersion: nextVersion, updatedAt: now });
+              parkedInput = true;
+            }
             this.store.updateTask(freshTask.taskId, {
+              ...(pending && { pendingInputRequestJson: null }),
               inputVersion: nextVersion,
               contextJson: JSON.stringify(mergedContext),
               updatedAt: now,
             });
-            const updatedForOutbound = this.store.getTask(freshTask.taskId)!;
-            const prepared = this.prepareOutboundInputForActiveAttempt(
-              updatedForOutbound,
-              nextVersion,
-              proposal.summary ?? JSON.stringify(event.payload),
-              substantive,
-              undefined,
-              now,
-            );
-            outboundToPush = prepared.outbound;
-            targetWorkerId = prepared.workerId;
+            if (!wait) {
+              const prepared = this.prepareOutboundInputForActiveAttempt(
+                this.store.getTask(freshTask.taskId)!, nextVersion, proposal.summary ?? JSON.stringify(event.payload),
+                substantive, pending?.requestId, now, observed ? event.payload.revision as number : undefined,
+              );
+              outboundToPush = prepared.outbound;
+              targetWorkerId = prepared.workerId;
+            }
           } else {
             this.store.updateTask(freshTask.taskId, {
               contextJson: JSON.stringify(mergedContext),
@@ -1170,7 +1335,9 @@ export class RouterService {
             });
           }
 
-          const trigger = this.enqueueTriggerTx(
+          // Subscribed evidence already has one explicit target. It carries
+          // no policy decision, instruction or authority to start new work.
+          const trigger = observed ? null : this.enqueueTriggerTx(
             freshTask.taskId,
             "external_event",
             `evt_trig:${event.eventId}:${freshTask.taskId}`,
@@ -1218,8 +1385,10 @@ export class RouterService {
           };
         }
 
+        if (parkedInput) this.schedulePendingTasks();
         if (outboundToPush && targetWorkerId) {
-          this.trySendOutbound(targetWorkerId, outboundToPush);
+          if (suspendedId((outboundToPush as AttemptAppendInputMessage).inReplyToRequestId)) this.schedulePendingTasks();
+          else this.trySendOutbound(targetWorkerId, outboundToPush);
         }
         if (subOutcome.trigger) {
           await this.evaluateAndApplyTrigger(subOutcome.trigger);
@@ -1238,9 +1407,10 @@ export class RouterService {
     }
 
     // 2. WorkPlugin match + grouping
-    const plugin = this.plugins.matchWorkPlugin(event);
+    const plugin = agent?.work ?? (command ? (command.matches() ? command.work : undefined) : this.plugins.matchWorkPlugin(event));
     if (!plugin) {
       const outcome = this.store.transaction(() => {
+        command?.check();
         const latestEvt = this.store.getEventById(event.eventId);
         if (latestEvt && latestEvt.routingStatus !== "PENDING") {
           return {
@@ -1266,12 +1436,15 @@ export class RouterService {
       };
     }
 
-    const derivedGroupKey = event.groupKey ?? plugin.deriveGroupKey(event);
+    const group = event.groupKey ?? (command ? command.group() : plugin.deriveGroupKey(event));
+    const derivedGroupKey = origin && !event.groupKey && group ? scopedKey(origin, group) : group;
+    if (!origin && reservedKey(derivedGroupKey)) throw new Error("Reserved return group");
     const matchedGroupedTask = derivedGroupKey
       ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
       : undefined;
+    if (command && matchedGroupedTask) throw new Error("Private command requires a new root");
     const existingGroupedTask =
-      matchedGroupedTask && !this.store.eventTriage?.getCycleByTaskId(matchedGroupedTask.taskId)
+      matchedGroupedTask && compatible(matchedGroupedTask.taskId) && !this.store.eventTriage?.getCycleByTaskId(matchedGroupedTask.taskId)
         ? matchedGroupedTask
         : undefined;
 
@@ -1455,8 +1628,12 @@ export class RouterService {
     }
 
     // 3. Create brand new Task (if createInitialPlan throws, event stays PENDING for safe retry/recovery)
-    const plan = plugin.createInitialPlan(event);
-    const candidateTaskId = newId("tsk");
+    const plan = agent ? agent.plan(event) : command ? command.plan() : plugin.createInitialPlan(event);
+    if (origin && (plan.goalOwner || plan.childPlanLimits || plan.continuation || plan.approvalGate ||
+        plan.monetaryBudget || (plan.requiresVerification ?? plugin.requiresVerification) === false)) {
+      throw new Error("Return channels require an ordinary verified root plan");
+    }
+    const candidateTaskId = newId(origin ? "tsk_ret" : "tsk");
 
     const createOutcome = this.store.transaction(() => {
       const latestEvt = this.store.getEventById(event.eventId);
@@ -1471,7 +1648,9 @@ export class RouterService {
       const concurrentTask = derivedGroupKey
         ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
         : undefined;
+      if (command && concurrentTask) throw new Error("Private command requires a new root");
       if (concurrentTask) {
+        if (!compatible(concurrentTask.taskId)) throw new Error("Different origin");
         const contextObj = safeParseJson<Record<string, unknown>>(
           concurrentTask.contextJson,
           {},
@@ -1503,8 +1682,14 @@ export class RouterService {
         };
       }
 
-      this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now);
+      checkAccess();
+      if (agent && !agent.routerOwned && !agent.current(plan.context, candidateTaskId)) throw new Error("Agent authorization changed");
+      command?.checkPlan(plan);
+      command?.check();
+      this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now, true);
+      if (origin) this.store.returns!.bind(event.eventId, candidateTaskId);
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
+      if (agent?.memoryBytes) indexOriginal(this.store, event.eventId, candidateTaskId, 1, "request");
 
       // Register task_id subscription and optional explicit event subscriptionKey
       this.store.insertSubscription({
@@ -1526,6 +1711,11 @@ export class RouterService {
         });
       }
 
+      // A candidate ID alone proves nothing. Resolve ownership only after
+      // binding the original event and subscriptions, still inside admission.
+      if (agent?.routerOwned && !agent.current(plan.context, candidateTaskId)) {
+        throw new Error("Private work could not be established");
+      }
       const trigger = this.enqueueTriggerTx(
         candidateTaskId,
         "task_created",
@@ -1582,6 +1772,7 @@ export class RouterService {
     plan: TaskPlan,
     groupKey: string | null,
     now: string,
+    ordinaryRoot = false,
   ): void {
     const initialRequiresVerification =
       plan.requiresVerification ?? plugin.requiresVerification ?? true;
@@ -1627,7 +1818,16 @@ export class RouterService {
       if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
       this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
     }
-    if (plan.reworkPolicy !== undefined) {
+    if (plan.verificationFollowUp === true) {
+      const policy = TaskReworkPolicySchema.parse(plan.reworkPolicy);
+      const followUpBinding = this.followUps.binding(this.store.getTask(candidateTaskId)!, policy);
+      if (!ordinaryRoot || !followUpBinding || !initialRequiresVerification || !this.store.notificationIncidents ||
+          plan.goalOwner || plan.continuation || plan.approvalGate || plan.childPlanLimits || plan.monetaryBudget ||
+          (this.nativeResultRecoveryConfigured && plugin.readNativeResult)) {
+        throw new Error("Verification follow-up requires a trusted, bounded read-only root");
+      }
+      this.store.setTaskReworkPolicy(candidateTaskId, { ...policy, followUpBinding });
+    } else if (plan.reworkPolicy !== undefined) {
       this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
     }
     if (plan.goalOwner !== undefined) {
@@ -3472,7 +3672,7 @@ export class RouterService {
         if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
-        if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
+        if (target && (this.followUps.enabled(target.taskId) || this.queuedOwnerRework(target, assign.packet.inputVersion))) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
             !this.canDeliverChildAssignment(row.taskId, assign.packet) ||
             !this.canDeliverPinnedReworkAssignment(msg.workerId, assign.packet) ||
@@ -3572,13 +3772,21 @@ export class RouterService {
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
           if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
-              this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
+              this.followUps.enabled(att.taskId) || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
             continue;
           }
         }
+        if (row.msgType === "attempt.query" && row.attemptId) {
+          if (this.store.returns?.inbox?.scans?.get(row.attemptId)?.markerId) continue;
+          const task = row.taskId && this.store.getTask(row.taskId);
+          if (task && task.activeAttemptId === row.attemptId && this.returnHost?.awaitingQuestionReceipt(task)) continue;
+        }
         if (row.msgType === "attempt.append_input" && row.taskId) {
+          // Suspended answers and observations have a single guarded WebSocket handoff.
+          if (observationOffer(row.messageId)) continue;
+          if (suspendedId(safeParseJson<AttemptAppendInputMessage | null>(row.payloadJson, null)?.inReplyToRequestId)) continue;
           if (!this.scopedInputMayExpose(row.messageId, workerId)) continue;
           const slot = this.store.getChildSlot(row.taskId);
           if (slot && !this.childParentIsCurrent(slot)) continue;
@@ -3647,6 +3855,20 @@ export class RouterService {
       return envelope ? [envelope] : [];
     }));
     return response;
+  }
+
+  getWorkerOriginal(workerId: string, taskId: string, attemptId: string, version: number, revision: number) {
+    return this.store.transaction(() => {
+      this.ensureWorkerAllowed(workerId);
+      const attempt = this.store.getAttempt(attemptId);
+      const worker = this.store.getWorker(workerId), task = this.store.getTask(taskId);
+      if (!this.returnHost || !this.isConnectionActive(workerId) || !worker?.online || !task ||
+          attempt?.workerId !== workerId || attempt.taskId !== taskId ||
+          (JSON.parse(task.contextJson).agent?.route?.execution && !this.workerMatchesTaskRequirements(worker, task))) {
+        throw new RouterConflictError("Original unavailable");
+      }
+      return this.returnHost.original(taskId, attemptId, version, revision);
+    });
   }
 
   private currentAttemptAdviceContext(workerId: string, taskId: string, attemptId: string, inputVersion: number) {
@@ -3895,6 +4117,13 @@ export class RouterService {
       throw new RouterConflictError("assignment changed while authorization was being rechecked");
     }
     if (parsedDecision?.decision === "allow") {
+      if (privateTask(taskId)) {
+        try {
+          if (!this.returnHost?.permitsStart(taskId, after.plugin, after.context.authScope)) {
+            return { ...binding, status: "denied", checkedAt: this.nowIso() };
+          }
+        } catch { return { ...binding, status: "unavailable", checkedAt: this.nowIso() }; }
+      }
       return { ...binding, status: "allowed", checkedAt: this.nowIso() };
     }
     if (parsedDecision?.decision === "deny") {
@@ -3983,6 +4212,13 @@ export class RouterService {
     const outboundToPush: RouterToWorkerMessage[] = [];
 
     for (const att of activeAttempts) {
+      const wait = parked(this.store, att);
+      if (wait) {
+        // A dormant callback belongs to the Router until the reservation
+        // is accepted. A replacement has no live computation to query.
+        if (!opts?.fromHttpSync) retireOffer(this.store, att, wait, now);
+        continue;
+      }
       const grantBearing=!!this.attemptGrantPacket(att);
       const writeLease=!!this.writeLeasePacket(att);
       const pinnedLifecycle=grantBearing || !!this.protectedNativePacket(att) || writeLease;
@@ -4015,7 +4251,14 @@ export class RouterService {
         }
       }
 
-      const reported = activeMap.get(att.attemptId);
+      const withdrawn = privateTask(att.taskId) && this.store.returns?.inbox?.controls?.withdrawn(att.taskId);
+      const reported = withdrawn ? undefined : activeMap.get(att.attemptId);
+      if (!opts?.fromHttpSync && att.status === "NEEDS_RECONCILE" && privateTask(att.taskId)) {
+        const task = this.store.getTask(att.taskId);
+        if (task?.pendingInputRequestJson && durableAgent(this.store, task, att)) {
+          this.store.updateAttempt(att.attemptId, { updatedAt: now });
+        }
+      }
       if(pinnedLifecycle && att.status!=="CANCEL_REQUESTED"){
         this.store.updateAttempt(att.attemptId,{status:"NEEDS_RECONCILE",updatedAt:now});
         const task=this.store.getTask(att.taskId);
@@ -4071,7 +4314,9 @@ export class RouterService {
           reported &&
           (reported.state === "running" || reported.state === "waiting")
         ) {
+          // As with a query response, a live inventory does not withdraw a pending stop.
           const restoredAttemptStatus: AttemptStatus =
+            att.status === "CANCEL_REQUESTED" ? att.status :
             reported.state === "waiting" ? "WAITING_INPUT" : "RUNNING";
           this.store.updateAttempt(att.attemptId, {
             status: restoredAttemptStatus,
@@ -4079,10 +4324,12 @@ export class RouterService {
             lastHeartbeatAt: now,
             updatedAt: now,
           });
-          this.store.updateTask(att.taskId, {
-            status: restoredAttemptStatus,
-            updatedAt: now,
-          });
+          if (restoredAttemptStatus !== "CANCEL_REQUESTED") {
+            this.store.updateTask(att.taskId, {
+              status: restoredAttemptStatus,
+              updatedAt: now,
+            });
+          }
         } else if (
           att.status === "DISPATCHING" ||
           att.status === "NEEDS_RECONCILE"
@@ -4109,6 +4356,71 @@ export class RouterService {
   ): Promise<RouterMessageAck | RegisterWorkerOutcome> {
     this.ensureWorkerAllowed(workerId);
     const now = this.nowIso();
+    if ((msg.type === "attempt.status" && msg.agentObservationWait) ||
+        (msg.type === "message.ack" && observationOffer(msg.targetMessageId))) {
+      return this.observationMessage(workerId, msg, registeredConnection, now);
+    }
+    // No callback is running while a wait is parked, including while the
+    // replacement validates an offer. No ordinary Worker frame can wake it.
+    if ("attemptId" in msg && msg.attemptId && (!("taskId" in msg) || privateTask(msg.taskId))) {
+      const att = this.store.getAttempt(msg.attemptId);
+      if (att && parked(this.store, att) && !this.store.getMessage(msg.messageId)) return {
+        type: "message.ack", messageId: newId("msg"), timestamp: now, targetMessageId: msg.messageId, stage: "rejected",
+      };
+    }
+    if (msg.type === "attempt.request_input" && msg.agentCheckpoint?.suspended &&
+        (!registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
+         !suspendedId(msg.requestId) || !privateTask(msg.taskId))) {
+      return { messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId,
+        stage: "rejected", detail: "Suspension requires the registered private Worker" };
+    }
+    if ((msg.type === "attempt.status" && msg.agentProgress) ||
+        (msg.type === "attempt.query_response" && (msg.agentResume || msg.inReplyTo.startsWith("scan_recheck_")))) {
+      // Dedicated synchronous ACK path. A rejected or stale message must
+      // never inherit the generic duplicate acknowledgement.
+      const ack = (stage: RouterMessageAck["stage"]): RouterMessageAck => ({
+        messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId, stage,
+      });
+      const instance = registeredConnection && this.scanWorkers.get(registeredConnection)?.agentInstanceId;
+      if (!registeredConnection || !instance || this.activeConnections.get(workerId) !== registeredConnection) return ack("rejected");
+      try {
+        return this.store.transaction(() => {
+          const att = this.store.getAttempt(msg.attemptId);
+          const task = att && this.store.getTask(att.taskId);
+          const worker = this.store.getWorker(workerId);
+          if (!att || !task || att.workerId !== workerId || !worker?.online ||
+              !this.workerMatchesTaskRequirements(worker, task) ||
+              JSON.parse(worker.capabilitiesJson).agentInstanceId !== instance) return ack("rejected");
+          const check = msg.type === "attempt.query_response" && this.scanChecks.get(registeredConnection)?.get(att.attemptId);
+          if (check) {
+            if (!msg.agentResume || !check.projected || msg.inReplyTo !== check.query.messageId ||
+                check.expires <= performance.now() || !this.scanCapacity(task, att, registeredConnection) ||
+                att.status !== "UNKNOWN") return ack("rejected");
+            // This one-shot query never enters a replay queue. Journal its bare
+            // envelope only with a successful compare-and-swap of the owner.
+            this.insertOutboundMessageTx(workerId, task.taskId, att.attemptId, check.query, "sent", check.query.timestamp);
+          }
+          const stage = advanceScan(this.store, this.returnHost, task, att, instance, msg, check ? check.ownerId : undefined);
+          if (check) {
+            if (stage !== "processed" || check.expires <= performance.now() ||
+                !this.scanCapacity(task, att, registeredConnection)) throw Error("Stale supervisor check");
+            this.store.updateAttempt(att.attemptId, { error: null });
+          }
+          if (stage !== "processed") return ack(stage);
+          if (this.activeConnections.get(workerId) !== registeredConnection) throw Error("Stale scan connection");
+          this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "processed", null, now);
+          if (msg.type === "attempt.status") this.applyAttemptStatusTx(workerId, msg, now);
+          else this.applyQueryResponseWithoutResultTx(msg, now);
+          return ack(stage);
+        });
+      } catch { return ack("rejected"); }
+      finally {
+        const checks = this.scanChecks.get(registeredConnection);
+        if (msg.type === "attempt.query_response" && checks?.get(msg.attemptId)?.query.messageId === msg.inReplyTo) {
+          checks.delete(msg.attemptId);
+        }
+      }
+    }
     if (!validNativeResultEnvelope(msg)) return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"invalid native result envelope"};
     if ((msg.type==="attempt.status"||msg.type==="attempt.query_response") && msg.decodeFailureReceipt?.nativeReason &&
         (!registeredConnection || this.activeConnections.get(workerId)!==registeredConnection)) {
@@ -4240,6 +4552,8 @@ export class RouterService {
       };
     }
 
+    let reconciledAnswer = false;
+    let observationAttempt: string | undefined;
     const ack = this.store.transaction((): RouterMessageAck => {
       // Re-check inside tx
       const collision=this.store.getMessage(msg.messageId);
@@ -4309,7 +4623,7 @@ export class RouterService {
             detail: "attempt belongs to another worker",
           };
         }
-        const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
+        const grantError=this.privateStopError(att, msg) ?? this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
         if(grantError){
           if(!(msg.type==="attempt.status" && msg.kind==="heartbeat"))
             this.insertInboundMessageTx(workerId,att.taskId,attemptId,msg,"rejected",grantError,now);
@@ -4476,6 +4790,21 @@ export class RouterService {
         if (msg.type === "attempt.query_response") this.closeAttemptQueryTx(workerId,msg,"native result unresolved",now);
         return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"processed"};
       }
+      // Only the original registered Worker can confirm a held projection.
+      // Capture the exact outbound challenge before ordinary processing closes it.
+      let confirming = false;
+      if (taskId && privateTask(taskId) && (msg.type === "attempt.accept" || msg.type === "attempt.query_response") &&
+          this.store.returns?.links?.handoff(msg.attemptId)) {
+        confirming = !!registeredConnection && this.activeConnections.get(workerId) === registeredConnection &&
+          this.confirmsObservation(workerId, taskId, msg);
+        // A late assignment acceptance must never acknowledge an append
+        // already dispatched after a successful reconnect query.
+        if (msg.type === "attempt.accept" && msg.accepted && !confirming) {
+          this.store.updateMessageDelivery(msg.messageId, "rejected", "Not a current observation assignment", now);
+          return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+            targetMessageId: msg.messageId, stage: "rejected" };
+        }
+      }
       const childBefore = scopedAck || (msg.type === "attempt.status" && msg.kind === "heartbeat")
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
@@ -4495,6 +4824,12 @@ export class RouterService {
                 targetMessageId: msg.messageId, stage: "rejected", detail };
             }
           } else {
+            const instance = registeredConnection && this.scanWorkers.get(registeredConnection)?.agentInstanceId;
+            if (instance && msg.accepted && msg.executionHandle === msg.attemptId && privateTask(msg.taskId) &&
+                this.activeConnections.get(workerId) === registeredConnection &&
+                this.store.getAttempt(msg.attemptId)?.status === "DISPATCHING") {
+              this.store.returns?.inbox?.scans?.accept(msg.attemptId, msg.messageId, instance);
+            }
             this.applyAttemptAcceptTx(msg, now);
           }
           break;
@@ -4502,7 +4837,8 @@ export class RouterService {
           this.applyAttemptStatusTx(workerId, msg, now);
           break;
         case "attempt.request_input": {
-          const detail = this.applyRequestInputTx(msg, now);
+          const scan = this.store.returns?.inbox?.scans?.get(msg.attemptId);
+          const detail = scan?.markerId ? "A running scan cannot also wait for an answer" : this.applyRequestInputTx(msg, now);
           if (detail) {
             this.store.updateMessageDelivery(msg.messageId, "rejected", detail, now);
             return { messageId: newId("msg"), timestamp: now, type: "message.ack",
@@ -4514,7 +4850,7 @@ export class RouterService {
           this.applyCancelAckTx(msg, now);
           break;
         case "attempt.query_response":
-          this.applyQueryResponseWithoutResultTx(msg, now);
+          reconciledAnswer = this.applyQueryResponseWithoutResultTx(msg, now, registeredConnection) === true;
           break;
         case "message.ack":
           this.applyWorkerMessageAckTx(workerId, msg, now);
@@ -4523,6 +4859,10 @@ export class RouterService {
 
       if (childBefore && taskId) this.captureChildLifecycleTx(taskId, childBefore, now);
       const postAtt = attemptId ? this.store.getAttempt(attemptId) : undefined;
+      if (confirming && postAtt?.status === "RUNNING" && postAtt.acceptedInputVersion === postAtt.dispatchedInputVersion) {
+        this.store.returns!.links!.confirm(postAtt.attemptId, msg.messageId);
+        observationAttempt = postAtt.attemptId;
+      }
       if (taskId && this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(taskId))) {
         this.syncMonetaryReservationStatesTx(this.monetaryRootTaskId(taskId), now);
       }
@@ -4539,6 +4879,10 @@ export class RouterService {
       };
     });
 
+    if (observationAttempt) await this.returnHost?.observations.drain(observationAttempt);
+    if (reconciledAnswer && msg.type === "attempt.query_response") {
+      this.returnHost?.reconcileAnswer(msg.attemptId, msg.inputVersion!);
+    }
     if (!scopedAck) {
       await this.flushPendingNotifications();
       this.schedulePendingTasks();
@@ -5050,7 +5394,7 @@ export class RouterService {
         for (const w of onlineWorkers) {
           altCounts.set(
             w.workerId,
-            this.store.listActiveAttemptsForWorker(w.workerId).length,
+            this.occupied(w.workerId),
           );
         }
         const altWorker = this.findEligibleWorkerForTask(
@@ -5176,15 +5520,16 @@ export class RouterService {
         break;
       }
       case "waiting": {
+        // Waiting proves liveness, not that the outstanding stop was resolved.
+        const nextStatus = att.status === "CANCEL_REQUESTED" ? att.status : "WAITING_INPUT";
         this.store.updateAttempt(att.attemptId, {
-          status: "WAITING_INPUT",
+          status: nextStatus,
           lastHeartbeatAt: now,
           updatedAt: now,
         });
-        this.store.updateTask(att.taskId, {
-          status: "WAITING_INPUT",
-          updatedAt: now,
-        });
+        if (nextStatus === "WAITING_INPUT") {
+          this.store.updateTask(att.taskId, { status: nextStatus, updatedAt: now });
+        }
         break;
       }
       case "failed":
@@ -5250,7 +5595,7 @@ export class RouterService {
     // already-delivered destination deduplication still use its original key.
     const previous = this.store.getNotificationByIdempotencyKey(idempotencyKey) ??
       (legacy?.taskId === att.taskId && legacy.attemptId === att.attemptId ? legacy : undefined);
-    const summary = `Worker requested ${msg.kind}: ${msg.prompt}`;
+    const summary = workerInputSummary(msg);
     if (previous) {
       const payload = safeParseJson<NotificationPayload | null>(previous.payloadJson, null);
       if (previous.taskId !== att.taskId || previous.attemptId !== att.attemptId ||
@@ -5265,6 +5610,10 @@ export class RouterService {
       // request, overwrite its original correlation ID, or refresh its timestamp.
       return;
     }
+    // Preserve the recorded disposition and replay checks above, but never
+    // install or repair a question while this attempt is stopping.
+    if (att.status === "CANCEL_REQUESTED") return;
+
     // An older binary could have persisted this exact pending question while
     // another task's legacy row masked its notification. A fresh logical retry
     // can repair that missing notice, without changing the pending binding.
@@ -5325,6 +5674,35 @@ export class RouterService {
       },
       now,
     );
+  }
+
+  // After private withdrawal only observations of this exact stop may
+  // advance the attempt. Neither inventory nor an unrelated ACK is proof.
+  private privateStopError(att: AttemptRecord, msg: WorkerToRouterMessage) {
+    if (!privateTask(att.taskId)) return;
+    const stop = this.store.returns?.inbox?.controls?.withdrawn(att.taskId);
+    if (!stop) return;
+    const denied = "private assignment withdrawn";
+    if (att.status !== "CANCEL_REQUESTED" || stop.workerId !== att.workerId ||
+        stop.attemptId !== att.attemptId || !stop.cancelId ||
+        this.store.getTask(att.taskId)?.activeAttemptId !== att.attemptId) return denied;
+    if (msg.type === "attempt.cancel_ack") {
+      const row = this.store.getMessage(msg.inReplyTo);
+      if (msg.inReplyTo === stop.cancelId && msg.taskId === att.taskId && row?.taskId === att.taskId &&
+          row.attemptId === att.attemptId && row.workerId === att.workerId && row.direction === "outbound" &&
+          row.msgType === "attempt.cancel" && ["pending", "sent"].includes(row.deliveryState)) return;
+    }
+    if (msg.type === "attempt.query_response" && !msg.result && !msg.resultMessageId && !msg.decodeFailureReceipt &&
+        this.isCurrentAttemptQuery(att.workerId, msg)) {
+      const rows = this.store.listMessagesByTask(att.taskId);
+      const last = rows.findLastIndex(row => row.attemptId === att.attemptId && row.msgType === "attempt.query" &&
+        row.direction === "outbound" && row.workerId === att.workerId);
+      const cancel = rows.findIndex(row => row.messageId === stop.cancelId);
+      if (cancel >= 0 && last > cancel && rows[last].messageId === msg.inReplyTo &&
+          (!msg.found || (msg.executionHandle === att.attemptId && msg.inputVersion === stop.inputVersion &&
+            att.executionHandle === att.attemptId && JSON.parse(rows[last].payloadJson).executionHandle === att.attemptId))) return;
+    }
+    return denied;
   }
 
   private applyCancelAckTx(msg: AttemptCancelAckMessage, now: string): void {
@@ -5402,9 +5780,13 @@ export class RouterService {
   private applyQueryResponseWithoutResultTx(
     msg: AttemptQueryResponseMessage,
     now: string,
-  ): void {
+    connection?: object,
+  ): true | void {
     const att = this.store.getAttempt(msg.attemptId)!;
     if (!this.isCurrentChildDispatchQuery(att.workerId, msg)) return;
+    const owner = privateTask(att.taskId) && this.store.getTask(att.taskId);
+    const durable = owner && durableAgent(this.store, owner, att);
+    if (durable && !this.isCurrentAttemptQuery(att.workerId, msg)) return;
 
     this.store.updateMessageDelivery(
       msg.inReplyTo,
@@ -5421,6 +5803,11 @@ export class RouterService {
       return;
     }
 
+    // A replacement process can honestly report not_found while the
+    // previous callback is still running. Keep the original stop pending.
+    if (owner && this.store.returns?.inbox?.controls?.withdrawn(att.taskId) &&
+        (!msg.querySupported || !msg.found || msg.state !== "cancelled")) return;
+
     if (!msg.querySupported) {
       this.markAttemptUnknownTx(
         att,
@@ -5428,6 +5815,39 @@ export class RouterService {
         now,
       );
       return;
+    }
+
+    if (durable && owner && att.status !== "CANCEL_REQUESTED") {
+      const queued = pendingAnswer(this.store, att);
+      if (queued) {
+        const wait = confirmedWait(this.store, this.returnHost, owner, att, queued);
+        if (!wait?.checkpoint.suspended || !msg.found || msg.state !== "waiting" ||
+            msg.executionHandle !== att.executionHandle || msg.inputVersion !== att.acceptedInputVersion ||
+            msg.lastCheckpointId !== wait.requestId) {
+          this.markAttemptUnknownTx(att, "No confirmed suspended answer", now);
+          return;
+        }
+        // The Worker reattached the old question. Keep the new version
+        // dispatched but unaccepted until the reserved append is processed.
+        this.store.updateAttempt(att.attemptId, { status: "RUNNING", lastHeartbeatAt: now, updatedAt: now });
+        this.store.updateTask(owner.taskId, { status: "RUNNING", updatedAt: now });
+        return;
+      }
+      const waiting = owner.pendingInputRequestJson && confirmedWait(this.store, this.returnHost, owner, att);
+      if (!msg.found || ((owner.pendingInputRequestJson || msg.state === "waiting") &&
+          (!waiting || msg.state !== "waiting" || msg.executionHandle !== att.executionHandle ||
+           msg.inputVersion !== owner.inputVersion || msg.lastCheckpointId !== waiting.requestId))) {
+        const missing = connection && this.missingFences.get(connection)?.get(att.attemptId);
+        if (!msg.found && missing && missing.query.messageId === msg.inReplyTo &&
+            this.activeConnections.get(att.workerId) === connection && att.status === "NEEDS_RECONCILE" &&
+            isDeepStrictEqual(missing.head, this.store.returns?.inbox?.scans?.get(att.attemptId))) {
+          this.missingFences.get(connection!)!.delete(att.attemptId);
+          const proof = missingProof(missing.head, att.lastCheckpointId, missing.query, msg);
+          this.store.updateMessageDelivery(msg.messageId, "processed", proof, now);
+          this.markAttemptUnknownTx(att, awaitingFence, now);
+        } else this.markAttemptUnknownTx(att, "No confirmed Super Agent continuation", now);
+        return;
+      }
     }
 
     if (!msg.found) {
@@ -5564,6 +5984,12 @@ export class RouterService {
             status: "WAITING_INPUT",
             updatedAt: now,
           });
+          if (durable && owner.pendingInputRequestJson && att.status === "NEEDS_RECONCILE" &&
+              connection && this.activeConnections.get(att.workerId) === connection) {
+            const worker = this.store.getWorker(att.workerId);
+            if (worker?.online && worker.runtime === "axon.super-agent" && this.workerMatchesTaskRequirements(worker, owner))
+              return true;
+          }
         }
         break;
       }
@@ -5854,6 +6280,11 @@ export class RouterService {
       if(this.attemptGrantPacket(att) && (!registeredConnection || !this.isGrantConnectionActive(workerId,registeredConnection))){
         throw new RouterResultVerificationUnavailableError();
       }
+      if (privateTask(att.taskId) && this.store.returns?.inbox?.controls?.withdrawn(att.taskId)) {
+        const detail = "private assignment withdrawn";
+        this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
+      }
       if (this.ownerReworkUnexposed(att)) return { ack: ack("rejected", "owner rework was not handed off") };
       if (this.store.scopedInputs?.quarantined(att.attemptId)) {
         return {ack:ack("rejected","scoped input outcome is unconfirmed; exact accepted input or explicit reconciliation required")};
@@ -5877,6 +6308,30 @@ export class RouterService {
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
+      // Bind both sides of async verification to the last confirmed scan.
+      // An obsolete connection cannot submit a result for its successor.
+      const reader = privateTask(task.taskId) && readerRevision(
+        safeParseJson<{ agent?: { progressRevision?: string } }>(task.contextJson, {})?.agent?.progressRevision);
+      if (reader || (privateTask(task.taskId) && this.store.returns?.inbox?.scans?.get(att.attemptId)?.markerId)) {
+        const live = scanEvidence(this.store, this.returnHost, task, att);
+        if (!live?.marker || !registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
+            this.scanWorkers.get(registeredConnection)?.agentInstanceId !== live.head.ownerId ||
+            (reader && JSON.parse(live.marker.json).report !== crypto.createHash("sha256").update(payload.conclusion).digest("hex")) ||
+            !isDeepStrictEqual(payload.metadata?.agentPlan, live.marker.plan)) {
+          const detail = "Unconfirmed scan result";
+          this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+          return { ack: ack("rejected", detail) };
+        }
+      }
+      // An amended Super Agent keeps the live attempt. Reject obsolete wire
+      // reports both before verification and on commit, before they can spend
+      // that attempt, replace artifacts or trigger a verification follow-up.
+      if (payload.inputVersion !== task.inputVersion && privateTask(task.taskId) &&
+          this.store.returns?.destination(task.taskId)?.agentPlugin) {
+        const detail = "Report does not match the current agent input version";
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
+      }
       const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
       if(grantError){
         this.insertInboundMessageTx(workerId,task.taskId,att.attemptId,msg,"rejected",grantError,now);
@@ -5899,6 +6354,10 @@ export class RouterService {
     const committed = await this.withWorkerResultGate(gateKey, async () => {
       const pre = this.store.transaction(readResultTargetTx);
       if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
+      // A late acknowledgement during independent verification cannot
+      // retroactively authorize a repair for the submitted result.
+      const inputProof = this.followUps.enabled(pre.task.taskId)
+        ? this.followUps.revisions(pre.task, this.store.listAttemptsByTask(pre.task.taskId))?.proof : null;
       const ownerAuthority = this.store.goalOwners?.getBinding(pre.task.taskId)
         ? this.goalReviewAuthorityBinding(pre.task) : undefined;
       const grantSnapshot=this.grantVerificationSnapshot(pre.task,pre.att);
@@ -5911,6 +6370,11 @@ export class RouterService {
         if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
         assertBeforeDeadline();
         const { att, task } = current;
+        const followUp = this.followUps.enabled(task.taskId);
+        // An already obsolete input is classified by the Router before any plugin call.
+        if (followUp && verdict.status !== "stale" && (!verifier || !this.followUps.verificationBound(task))) {
+          throw new RouterResultVerificationUnavailableError();
+        }
         const decision=this.grantVerificationSnapshot(task,att)!==grantSnapshot
           ? {status:"needs_review" as const,summary:"Grant verification snapshot changed",reasons:["capability_grant_snapshot_changed"]}
           : this.grantResultDecision(task,att,payload,verdict,verifier);
@@ -5926,6 +6390,18 @@ export class RouterService {
         const deferred = this.store.goalOwners?.getBinding(task.taskId)?.deferredVerification && decision.status === "needs_review";
         this.captureDeferredGoalTx(task, att.attemptId, decision, ownerAuthority);
         const updatedTask = this.store.getTask(task.taskId)!;
+        if (followUp) {
+          // The verification, budget debit or handoff, and audit commit together.
+          if (decision.status === "rejected" && task.status === "RUNNING" &&
+              att.status === "RUNNING" && task.activeAttemptId === att.attemptId &&
+              pre.task.status === "RUNNING" && pre.att.status === "RUNNING" &&
+              pre.task.activeAttemptId === att.attemptId && task.inputVersion === payload.inputVersion &&
+              pre.task.inputVersion === task.inputVersion && inputProof !== undefined &&
+              (inputProof === null || pre.task.contextJson === task.contextJson)) {
+            this.applyVerificationFollowUpTx(updatedTask, att, now, inputProof);
+          }
+          return { ack: ack("processed"), trigger: null, schedule: slotReleased };
+        }
         const owner = this.store.goalOwners?.getBinding(task.taskId);
         const continuationSource = !owner && this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
           ? this.continuationSource(updatedTask) : null;
@@ -5952,6 +6428,30 @@ export class RouterService {
     if (committed.schedule) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return committed.ack;
+  }
+
+  private applyVerificationFollowUpTx(task: TaskRecord, attempt: AttemptRecord, now: string, inputProof: string | null) {
+    const { taskId, inputVersion } = task;
+    const result = this.followUps.evaluate(task);
+    if (!result || result.revision.proof !== inputProof || result.attemptId !== attempt.attemptId ||
+        this.store.getDecisionByActionKey(result.key)) return;
+    const { choice, key, proof } = result;
+    const repair = choice.action === "rework";
+    const allowed = this.computeAllowedActions(task, attempt);
+    if (!allowed.includes(repair ? "rework" : "notify") || (repair && !allowed.includes("dispatch_phase"))) return;
+    const trigger = this.enqueueTriggerTx(taskId, "worker_result", key, null,
+      { attemptId: attempt.attemptId, inputVersion, verificationStatus: "rejected" }, now, true);
+    if (!trigger) return;
+    const reason = repair ? "verification_rejected" : "rework_budget_exhausted";
+    const receivers = repair || privateTask(taskId) ? undefined : this.plugins.listNotifiers().map(n => n.name);
+    if (repair) this.queueReworkTx(task, choice.instructions, reason, now,
+      { advanceInput: false, reworkInputs: result.revision.inputs, reworkPlan: result.reworkPlan });
+    else this.insertNotificationTx(this.followUps.notice(task, result), now);
+    this.recordDecisionAuditTx({
+      actionKey: key, triggerId: trigger.triggerId, taskId, inputVersion, policyName: task.pluginName,
+      triggerKind: "worker_result", proposedAction: repair ? "rework" : "notify", status: "applied",
+      reason, payloadJson: JSON.stringify({ proof, receivers }), error: null,
+    }, "PROCESSED", null, now);
   }
 
   private async withWorkerResultGate<T>(key: string, process: () => Promise<T>): Promise<T> {
@@ -6041,10 +6541,20 @@ export class RouterService {
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
     const owner = this.store.goalOwners?.getBinding(task.taskId);
     const registered = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+    const boundFollowUp = this.followUps.enabled(task.taskId);
+    if (boundFollowUp && !this.followUps.verificationBound(task)) throw new RouterResultVerificationUnavailableError();
     if (owner && (!registered || registered.principalId !== owner.verifierPrincipalId ||
         registered.revision !== owner.verifierRevision)) {
       return { status: "needs_review", summary: "The bound trusted verifier is unavailable", reasons: ["missing_bound_goal_verifier"] };
     }
+    const origin = privateTask(task.taskId) ? this.store.returns?.destination(task.taskId) : undefined;
+    if (privateTask(task.taskId) && (!origin || !plugin ||
+        (origin.agentPlugin && this.returnHost?.agent(origin)?.work !== plugin))) {
+      throw new RouterResultVerificationUnavailableError();
+    }
+    const unauthorized = () => origin?.agentPlugin && !this.returnHost?.permitsAgent(task.taskId);
+    const denied = { status: "rejected" as const, summary: "Report not verified", reasons: ["not_authorized"] };
+    if (unauthorized()) return denied;
     if (!plugin && this.store.getChildSlot(task.taskId)) {
       return {
         status: "needs_review",
@@ -6072,7 +6582,22 @@ export class RouterService {
     const ctx = this.buildWorkPluginContext(task);
     if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
       return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
-    const decision = await plugin.verifyResult(ctx, grantGuard ? structuredClone(result) : result, task.inputVersion, signal);
+    const memory = origin?.agentPlugin && this.returnHost?.agent(origin)?.memoryBytes;
+    const unavailable = { status: "needs_review" as const, summary: "Original input unavailable",
+      reasons: ["original_input_unavailable"] };
+    const { taskId, activeAttemptId, inputVersion } = task;
+    // A missing reader yields review inside the paired plugin. Still finish
+    // the normal verifier registration checks for a repair-enabled task.
+    if (memory && activeAttemptId && this.returnHost!.complete(taskId, activeAttemptId, inputVersion)) {
+      (ctx as VerificationContext)[verificationReader] = async revision =>
+        this.returnHost!.original(taskId, activeAttemptId, inputVersion, revision);
+    }
+    let decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
+    if (unauthorized()) return denied;
+    if (memory && (!activeAttemptId || !this.returnHost!.complete(taskId, activeAttemptId, inputVersion))) decision = unavailable;
+    if (boundFollowUp && (!this.followUps.verificationBound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
+      throw new RouterResultVerificationUnavailableError();
+    }
     if (owner && this.plugins.getTrustedVerifierPrincipal(plugin) !== registered) {
       return { status: "needs_review", summary: "The bound verification registration changed", reasons: ["stale_goal_verifier"] };
     }
@@ -6108,7 +6633,7 @@ export class RouterService {
   ): string {
     const eventId = `result:${attemptId}:${status}:v${inputVersion}`;
     // An already emitted canonical outcome is not retroactively journaled after enabling capture.
-    if (this.recordMachineResults && status !== "stale" && inputVersion === task.inputVersion &&
+    if (this.recordMachineResults && !privateTask(task.taskId) && status !== "stale" && inputVersion === task.inputVersion &&
         !this.store.getNotificationByIdempotencyKey(eventId)) {
       const taskId = task.taskId;
       // Never export the protected owner path or results within its delegated tree.
@@ -6578,6 +7103,9 @@ export class RouterService {
       }
       this.assertNotClosedEventTriageTask(taskId);
 
+      if (privateTask(taskId) && this.store.returns?.destination(taskId)?.agentPlugin) {
+        throw new RouterConflictError("Use the original authenticated agent channel");
+      }
       if (this.attemptGrantPacket(task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined))
         throw new RouterConflictError("cannot change input of active grant-bearing attempt");
       if (this.nativeReviewPending(task) && !req.substantive) throw new RouterConflictError("native result requires protected recovery");
@@ -6721,6 +7249,7 @@ export class RouterService {
     substantive: boolean,
     replyToRequestId: string | undefined,
     now: string,
+    observationRevision?: number,
   ): {
     inputVersion: number;
     outbound: AttemptAppendInputMessage | null;
@@ -6778,6 +7307,7 @@ export class RouterService {
       content,
       substantive,
       inReplyToRequestId: replyToRequestId,
+      ...(observationRevision !== undefined && { observationRevision }),
     };
 
     this.insertOutboundMessageTx(
@@ -6789,6 +7319,9 @@ export class RouterService {
       now,
     );
 
+    if (suspendedId(replyToRequestId) && privateTask(task.taskId)) {
+      this.store.updateMessageDelivery(outbound.messageId, "pending", queuedAnswer, now);
+    }
     const nextAttemptStatus: AttemptStatus =
       att.status === "WAITING_INPUT" ? "RUNNING" : att.status;
     this.store.updateAttempt(att.attemptId, {
@@ -6811,54 +7344,59 @@ export class RouterService {
     };
   }
 
+  private requestCancelTx(taskId: string, reason: string, now: string) {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new RouterNotFoundError(`task '${taskId}' not found`);
+    }
+    if (!task.activeAttemptId) {
+      this.store.deleteTaskReworkBinding(taskId);
+      this.store.updateTask(taskId, {
+        status: "CANCELLED",
+        updatedAt: now,
+      });
+      return { kind: "cancelled" as const };
+    }
+    const att = this.store.getAttempt(task.activeAttemptId)!;
+    const wait = parked(this.store, att);
+    if (wait && observationReceipt(this.store, task, att, wait)) {
+      retireOffer(this.store, att, wait, now);
+      this.store.updateAttempt(att.attemptId, { status: "CANCELLED", updatedAt: now });
+      this.store.updateTask(taskId, { status: "CANCELLED", activeAttemptId: null, updatedAt: now });
+      return { kind: "cancelled" as const };
+    }
+    this.store.updateAttempt(att.attemptId, {
+      status: "CANCEL_REQUESTED",
+      updatedAt: now,
+    });
+    const cancelMsg: AttemptCancelMessage = {
+      messageId: newId("msg"),
+      timestamp: now,
+      type: "attempt.cancel",
+      taskId,
+      attemptId: att.attemptId,
+      reason,
+    };
+    this.insertOutboundMessageTx(
+      att.workerId,
+      taskId,
+      att.attemptId,
+      cancelMsg,
+      "pending",
+      now,
+    );
+    return {
+      kind: "cancel_requested" as const,
+      attemptId: att.attemptId,
+      workerId: att.workerId,
+      cancelMsg,
+    };
+  }
+
   requestCancel(taskId: string, reason: string): CancelTaskResult {
     const now = this.nowIso();
 
-    const txOut = this.store.transaction(() => {
-      const task = this.store.getTask(taskId);
-      if (!task) {
-        throw new RouterNotFoundError(`task '${taskId}' not found`);
-      }
-
-      if (!task.activeAttemptId) {
-        this.store.deleteTaskReworkBinding(taskId);
-        this.store.updateTask(taskId, {
-          status: "CANCELLED",
-          updatedAt: now,
-        });
-        return { kind: "cancelled" as const };
-      }
-
-      const att = this.store.getAttempt(task.activeAttemptId)!;
-      this.store.updateAttempt(att.attemptId, {
-        status: "CANCEL_REQUESTED",
-        updatedAt: now,
-      });
-
-      const cancelMsg: AttemptCancelMessage = {
-        messageId: newId("msg"),
-        timestamp: now,
-        type: "attempt.cancel",
-        taskId,
-        attemptId: att.attemptId,
-        reason,
-      };
-      this.insertOutboundMessageTx(
-        att.workerId,
-        taskId,
-        att.attemptId,
-        cancelMsg,
-        "pending",
-        now,
-      );
-
-      return {
-        kind: "cancel_requested" as const,
-        attemptId: att.attemptId,
-        workerId: att.workerId,
-        cancelMsg,
-      };
-    });
+    const txOut = this.store.transaction(() => this.requestCancelTx(taskId, reason, now));
 
     if (txOut.kind === "cancelled") {
       return { taskId, status: "cancelled" };
@@ -8424,7 +8962,7 @@ export class RouterService {
         parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
         limits: levelLimits, source: levelSource,
       });
-      const parentPolicy = this.store.getTaskReworkPolicy(parentTask.taskId);
+      const parentPolicy = this.publicReworkPolicy(parentTask.taskId);
       const levelNodes: CreatedNode[] = [];
       for (const child of nodes) {
         const taskId = newId("tsk");
@@ -8849,8 +9387,31 @@ export class RouterService {
     }
   }
 
+  // Avoid exposing a queued private assignment after access or the execution
+  // contract changes, including HTTP catch-up and a replacement Worker.
+  private agentDispatchAllowed(task: TaskRecord, packet?: TaskPacket): boolean {
+    if (!privateTask(task.taskId)) return true;
+    try {
+      const { taskId } = task;
+      const context = JSON.parse(task.contextJson);
+      const route = context.agent?.route;
+      if (!route?.execution && !route?.ownership) return true;
+      const origin = this.store.returns?.destination(taskId);
+      const agent = origin && this.returnHost?.agent(origin);
+      if (!agent || !this.returnHost!.permitsAgent(taskId) || !agent.current(context, taskId) ||
+          !isDeepStrictEqual(JSON.parse(task.requiredResourcesJson), [route.execution ?? agent.work.name])) return false;
+      if (!packet) return true;
+      const attempt = this.store.getAttempt(packet.attemptId);
+      const worker = attempt && this.store.getWorker(attempt.workerId);
+      return task.status === "DISPATCHING" && task.activeAttemptId === packet.attemptId &&
+        task.inputVersion === packet.inputVersion && !!worker && this.workerMatchesTaskRequirements(worker, task) &&
+        isDeepStrictEqual(packet.context, context) && isDeepStrictEqual(JSON.parse(attempt.packetJson), packet);
+    } catch { return false; }
+  }
+
   private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
     const task = this.store.getTask(taskId);
+    if (task && packet && (!this.followUps.canDispatch(task, packet) || !this.agentDispatchAllowed(task, packet))) return false;
     if(packet){
       const att=this.store.getAttempt(packet.attemptId);
       if (packet.childWriteLease || this.writeLeasePacket(att)) {
@@ -9465,8 +10026,161 @@ export class RouterService {
     return { task, choice: { parentInputVersion, selectedKey, readyKeys, preferredKeys, mode, reason } };
   }
 
+  private confirmsObservation(workerId: string, taskId: string, msg: AttemptAcceptMessage | AttemptQueryResponseMessage) {
+    const task = this.store.getTask(taskId), worker = this.store.getWorker(workerId);
+    const att = this.store.getAttempt(msg.attemptId);
+    if (!att || !task || task.activeAttemptId !== att.attemptId || msg.executionHandle !== att.attemptId ||
+        !worker?.online || worker.runtime !== "axon.super-agent" || !this.workerMatchesTaskRequirements(worker, task)) return false;
+    if (msg.type === "attempt.query_response") return msg.querySupported && msg.found && msg.state === "running" &&
+      msg.inputVersion === task.inputVersion && this.isCurrentAttemptQuery(workerId, msg);
+    const row = this.store.getMessage(msg.inReplyTo);
+    const assign = row && safeParseJson<AttemptAssignMessage | null>(row.payloadJson, null);
+    return msg.accepted && !msg.rejectionCode && !msg.preExecutionRejected && msg.taskId === taskId &&
+      row?.direction === "outbound" && row.workerId === workerId && row.taskId === taskId &&
+      row.attemptId === att.attemptId && row.msgType === "attempt.assign" && row.deliveryState === "sent" &&
+      assign?.type === "attempt.assign" && assign.messageId === msg.inReplyTo && assign.packet.inputVersion === task.inputVersion &&
+      isDeepStrictEqual(assign.packet, safeParseJson(att.packetJson, null));
+  }
+
+  private observationCapacity(workerId: string, task?: TaskRecord) {
+    const token = this.activeConnections.get(workerId);
+    const caps = token && this.observationWorkers.get(token);
+    const worker = this.store.getWorker(workerId);
+    if (!caps || !worker?.online || !isDeepStrictEqual(safeParseJson(worker.capabilitiesJson, null), caps) ||
+        (task && !this.workerMatchesTaskRequirements(worker, task))) return 0;
+    return caps.maxConcurrency;
+  }
+
+  private reserveObservations(workerId: string,
+      resumes: { workerId: string; message: AttemptAppendInputMessage }[], now: string) {
+    if (!this.returnHost || !this.observationCapacity(workerId)) return;
+    for (const att of this.store.listActiveAttemptsForWorker(workerId)) {
+      const wait = parked(this.store, att);
+      if (!wait || wait.offer || att.dispatchedInputVersion <= wait.version) continue;
+      const task = this.store.getTask(att.taskId);
+      if (!task || this.occupied(workerId) >= this.observationCapacity(workerId, task)) continue;
+      const envelope = observationEnvelope(this.store, this.returnHost, task, att, wait,
+        newId("observation_resume"), now);
+      if (!envelope) continue;
+      // Never store a replayable resume command. Generate its private view
+      // again on the registered socket and again on Worker acceptance.
+      const { agentObservationResume: _, ...message } = envelope;
+      this.insertOutboundMessageTx(workerId, task.taskId, att.attemptId, message, "pending", now);
+      this.store.returns!.links!.advance(att.attemptId, wait, message.messageId);
+      resumes.push({ workerId, message });
+    }
+  }
+
+  private currentOffer(workerId: string, messageId: string, delivery: "pending" | "sent") {
+    const row = this.store.getMessage(messageId);
+    if (!this.returnHost || !row?.attemptId || row.workerId !== workerId || row.direction !== "outbound" ||
+        row.msgType !== "attempt.append_input" || row.deliveryState !== delivery) return;
+    const att = this.store.getAttempt(row.attemptId);
+    const wait = att && parked(this.store, att);
+    const task = att && this.store.getTask(att.taskId);
+    if (!att || !wait || wait.offer !== messageId || !task || row.taskId !== task.taskId ||
+        att.workerId !== workerId) return;
+    const capacity = this.observationCapacity(workerId, task);
+    if (!capacity || this.occupied(workerId) > capacity) return;
+    const offer = observationEnvelope(this.store, this.returnHost, task, att, wait, messageId, row.createdAt);
+    if (!offer) return;
+    const { agentObservationResume: _, ...expected } = offer;
+    if (isDeepStrictEqual(safeParseJson(row.payloadJson, null), expected)) return offer;
+  }
+
+  private observationMessage(workerId: string, msg: AttemptStatusMessage | WorkerMessageAck,
+      connection: object | undefined, now: string): RouterMessageAck {
+    const ack = (stage: RouterMessageAck["stage"]): RouterMessageAck => ({
+      type: "message.ack", messageId: newId("msg"), timestamp: now, stage, targetMessageId: msg.messageId,
+    });
+    if (!connection || this.activeConnections.get(workerId) !== connection || !this.returnHost) return ack("rejected");
+    try {
+      const stage = this.store.transaction((): RouterMessageAck["stage"] => {
+        const prior = this.store.getMessage(msg.messageId);
+        if (prior) return msg.type === "attempt.status" && prior.direction === "inbound" &&
+          prior.workerId === workerId && prior.deliveryState === "processed" &&
+          isDeepStrictEqual(safeParseJson(prior.payloadJson, null), msg) ? "duplicate" : "rejected";
+        const att = msg.attemptId && this.store.getAttempt(msg.attemptId);
+        const task = att && this.store.getTask(att.taskId);
+        if (!att || !task || att.workerId !== workerId || !this.observationCapacity(workerId, task)) return "rejected";
+        if (msg.type === "attempt.status") {
+          if (!parkObservation(this.store, this.returnHost!, task, att, msg)) return "rejected";
+          this.applyAttemptStatusTx(workerId, msg, now);
+        } else {
+          const wait = parked(this.store, att);
+          if (!wait || wait.offer !== msg.targetMessageId || msg.inputVersion !== task.inputVersion) return "rejected";
+          if (msg.stage !== "processed" || !this.currentOffer(workerId, msg.targetMessageId, "sent")) {
+            this.store.updateMessageDelivery(msg.targetMessageId, "rejected", "Unconfirmed observation continuation", now);
+            return "rejected";
+          }
+          this.store.returns!.links!.advance(att.attemptId, wait, msg.targetMessageId, true);
+          this.store.updateMessageDelivery(msg.targetMessageId, "processed", null, now);
+          this.store.updateAttempt(att.attemptId, { acceptedInputVersion: task.inputVersion, lastHeartbeatAt: now,
+            lastProgressAt: now, lastCheckpointId: null, updatedAt: now });
+        }
+        if (this.activeConnections.get(workerId) !== connection) throw Error("Worker connection changed");
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "processed", null, now);
+        return "processed";
+      });
+      if (msg.type === "attempt.status" && stage === "processed") this.schedulePendingTasks();
+      return ack(stage);
+    } catch { return ack("rejected"); }
+  }
+
+  private scanCapacity(task: TaskRecord, att: AttemptRecord, connection: object) {
+    const caps = this.scanWorkers.get(connection);
+    const worker = this.store.getWorker(att.workerId);
+    return !!caps && !!worker?.online && this.activeConnections.get(att.workerId) === connection &&
+      isDeepStrictEqual(safeParseJson(worker.capabilitiesJson, null), caps) &&
+      this.workerMatchesTaskRequirements(worker, task) && this.occupied(att.workerId, att.attemptId) < caps.maxConcurrency;
+  }
+
+  private recheckProgress(id: string, ownerId: string, instanceId: string): boolean {
+    const task = this.store.getTask(id);
+    const att = task?.activeAttemptId && this.store.getAttempt(task.activeAttemptId);
+    if (!task || !att || task.status !== "UNKNOWN" || att.status !== "UNKNOWN" || att.error !== awaitingFence) return false;
+    const connection = this.activeConnections.get(att.workerId);
+    if (!connection || this.scanWorkers.get(connection)?.agentInstanceId !== instanceId ||
+        !this.scanCapacity(task, att, connection) || !this.transport) return false;
+    let checks = this.scanChecks.get(connection);
+    if (!checks) this.scanChecks.set(connection, checks = new Map());
+    const now = performance.now();
+    for (const [key, check] of checks) if (check.expires <= now) checks.delete(key);
+    if (checks.has(att.attemptId)) return false;
+    const query: AttemptQueryMessage = { type: "attempt.query", queryId: newId("qry"), messageId: newId("scan_recheck"),
+      taskId: id, attemptId: att.attemptId, executionHandle: att.attemptId, timestamp: this.nowIso() };
+    const check = { query, ownerId, expires: now + 2500, projected: false };
+    checks.set(att.attemptId, check);
+    let sent = false;
+    try {
+      sent = this.transport.send(att.workerId, query) && check.projected;
+      return sent;
+    } finally {
+      if (!sent) checks.delete(att.attemptId);
+    }
+  }
+
+  private occupied(workerId: string, except?: string) {
+    const connection = this.activeConnections.get(workerId);
+    const instance = connection && this.scanWorkers.get(connection)?.agentInstanceId;
+    return this.store.listActiveAttemptsForWorker(workerId).filter(att => {
+      if (att.attemptId === except) return false;
+      // A replacement has no computation for this scan. Count only the short
+      // preparation handshake, never an indefinite reservation for UNKNOWN.
+      if (connection && instance && att.status === "UNKNOWN" && att.error === awaitingFence && privateTask(att.taskId)) {
+        const head = this.store.returns?.inbox?.scans?.get(att.attemptId);
+        if (head?.markerId && head.ownerId !== instance) {
+          const check = this.scanChecks.get(connection)?.get(att.attemptId);
+          return !!check && check.expires > performance.now();
+        }
+      }
+      return occupiesSlot(this.store, att);
+    }).length;
+  }
+
   schedulePendingTasks(): AttemptRecord[] {
     const now = this.nowIso();
+    const resumes: Array<{ workerId: string; message: AttemptAppendInputMessage }> = [];
     const unexposed: Array<{ workerId: string; message: AttemptAssignMessage }> = [];
     const dispatched: Array<{
       workerId: string;
@@ -9486,7 +10200,25 @@ export class RouterService {
       this.retireStalePinnedReservationsTx(now);
       this.completeVerifiedParentsTx(now);
       for (const workerId of this.activeConnections.keys()) {
-        for (const row of this.store.listPendingOutboundMessages(workerId)) {
+        this.reserveObservations(workerId, resumes, now);
+        const pending = this.store.listPendingOutboundMessages(workerId);
+        for (const row of pending) {
+          if (row.detail === queuedAnswer && row.msgType === "attempt.append_input" && row.attemptId &&
+              !pending.some(q => q.msgType === "attempt.query" && q.attemptId === row.attemptId)) {
+            const att = this.store.getAttempt(row.attemptId);
+            const task = att && this.store.getTask(att.taskId);
+            const worker = this.store.getWorker(workerId);
+            const caps = worker && safeParseJson<WorkerCapabilities | null>(worker.capabilitiesJson, null);
+            const message = att && pendingAnswer(this.store, att);
+            if (att && task && task.status === "RUNNING" && message?.messageId === row.messageId &&
+                worker?.online && caps && this.workerMatchesTaskRequirements(worker, task) &&
+                confirmedWait(this.store, this.returnHost, task, att, message)?.checkpoint.suspended &&
+                this.returnHost?.permitsAppend(message) &&
+                this.occupied(workerId) < caps.maxConcurrency) {
+              this.store.updateMessageDelivery(row.messageId, "pending", reservedAnswer, now);
+              resumes.push({ workerId, message });
+            }
+          }
           if (row.msgType === "attempt.assign" && row.attemptId &&
               this.store.getChildDispatchExposure(row.attemptId) === false &&
               this.store.getAttempt(row.attemptId)?.status === "DISPATCHING") {
@@ -9504,7 +10236,7 @@ export class RouterService {
       for (const w of workers) {
         activeCounts.set(
           w.workerId,
-          this.store.listActiveAttemptsForWorker(w.workerId).length,
+          this.occupied(w.workerId),
         );
       }
 
@@ -9514,6 +10246,7 @@ export class RouterService {
         const pick = group && this.rankNextChild(group);
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
+        if (!this.followUps.canDispatch(task) || !this.agentDispatchAllowed(task)) continue;
         const grants=this.capabilityRecords(task.taskId,task.inputVersion);
         if(grants.length && (!this.grantExecutionGates(task) || grants.some(r=>r.binding ||
             r.grant.request.phase!==task.phase) || !this.allGrantPoliciesCurrent(task,grants))) continue;
@@ -9539,9 +10272,16 @@ export class RouterService {
         const binding = this.store.getTaskReworkBinding(task.taskId);
         if (binding?.mode === "pinned" && this.pinnedReworkBlocked(task, binding)) continue;
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
+        let eligibleWorkers = grantWorkers;
+        if (this.followUps.enabled(task.taskId)) {
+          const verifier = this.plugins.getWorkPlugin(task.pluginName);
+          const principal = verifier && this.plugins.getTrustedVerifierPrincipal(verifier);
+          if (!principal) continue;
+          eligibleWorkers = grantWorkers.filter(w => w.workerId !== principal.principalId);
+        }
         const chosen = this.findEligibleWorkerForTask(
           task,
-          grantWorkers,
+          eligibleWorkers,
           activeCounts,
           excludedWorkers,
         );
@@ -9707,6 +10447,11 @@ export class RouterService {
     else if (this.store.monetaryBudget) this.store.monetaryBudget.transaction(reserve);
     else this.store.transaction(reserve);
 
+    for (const item of resumes) {
+      if (!this.trySendOutbound(item.workerId, item.message) && observationOffer(item.message.messageId)) {
+        this.store.updateMessageDelivery(item.message.messageId, "rejected", "Observation handoff unavailable", now);
+      }
+    }
     for (const queued of unexposed) this.trySendOutbound(queued.workerId, queued.message);
     for (const item of dispatched) {
       this.trySendOutbound(item.workerId, item.assignMsg);
@@ -9770,12 +10515,27 @@ export class RouterService {
       retiredDynamicReservation = this.retireStaleDynamicReservationsTx(now);
       retiredPinnedReservation = this.retireStalePinnedReservationsTx(now);
       this.syncMonetaryReservationStatesTx(undefined, now);
+      // Reuse the supervisor and its reliable query protocol. A slow
+      // cooperative cleanup can settle after the first cancellation ACK.
+      const controls = this.store.returns?.inbox?.controls;
+      if (controls) for (const att of this.store.listAttemptsByStatuses(["CANCEL_REQUESTED"])) {
+        if (!privateTask(att.taskId) || !this.isConnectionActive(att.workerId)) continue;
+        const proof = controls.withdrawn(att.taskId);
+        if (!proof?.cancelId || att.attemptId !== proof.attemptId || att.executionHandle !== att.attemptId ||
+            att.workerId !== proof.workerId || this.store.getTask(att.taskId)?.activeAttemptId !== att.attemptId) continue;
+        if (!withdrawalProbeDue(this.store, proof, now)) continue;
+        const msg: AttemptQueryMessage = { type: "attempt.query", messageId: newId("msg"), queryId: newId("qry"),
+          taskId: att.taskId, attemptId: att.attemptId, executionHandle: att.attemptId, timestamp: now };
+        this.insertOutboundMessageTx(att.workerId, att.taskId, att.attemptId, msg, "pending", now);
+        queriesToSend.push({ workerId: att.workerId, msg });
+      }
       const active = this.store.listAttemptsByStatuses([
         "DISPATCHING",
         "RUNNING",
       ]);
       for (const att of active) {
         if (att.status === "DISPATCHING" && this.store.getChildDispatchExposure(att.attemptId) === false) continue;
+        if (parked(this.store, att)) continue;
         const hbRef = Date.parse(att.lastHeartbeatAt ?? att.updatedAt);
         if (nowMs - hbRef > this.heartbeatTimeoutMs) {
           const worker = this.store.getWorker(att.workerId);
@@ -9847,6 +10607,11 @@ export class RouterService {
       for (const att of reconciling) {
         const recRef = Date.parse(att.updatedAt);
         if (nowMs - recRef > this.reconcileTimeoutMs) {
+          // An offline human wait has no running computation to time out.
+          // Check the complete receipt and live mandate on actual reconnect.
+          const task = privateTask(att.taskId) && this.store.getTask(att.taskId);
+          if (task && task.pendingInputRequestJson && durableAgent(this.store, task, att) &&
+              (!this.isConnectionActive(att.workerId) || this.returnHost?.awaitingQuestionReceipt(task))) continue;
           this.markAttemptUnknownTx(
             att,
             `reconcile timed out after ${this.reconcileTimeoutMs}ms without confirmation`,
@@ -9948,6 +10713,72 @@ export class RouterService {
    */
   withProtectedDispatchEgress<T>(messages: readonly RouterToWorkerMessage[], workerId:string,
     send: (current: readonly RouterToWorkerMessage[])=>T): T {
+    // Project recovery data only onto a live, exact query. Never cache it in
+    // the outbox. Both WebSocket and HTTP catch-up pass this boundary.
+    messages = messages.flatMap<RouterToWorkerMessage>(msg => {
+      if ((msg.type !== "attempt.query" && msg.type !== "attempt.append_input") || !privateTask(msg.taskId)) return [msg];
+      const task = this.store.getTask(msg.taskId), att = this.store.getAttempt(msg.attemptId);
+      if (msg.type === "attempt.query") {
+        const { agentWait: _, agentProgress: _progress, ...query } = msg;
+        const connection = this.activeConnections.get(workerId);
+        const instance = connection && this.scanWorkers.get(connection)?.agentInstanceId;
+        if (query.messageId.startsWith("scan_recheck_")) {
+          const check = connection && this.scanChecks.get(connection)?.get(query.attemptId);
+          if (!connection || !check || !instance || !task || !att || att.workerId !== workerId || check.query !== msg ||
+              check.projected || check.expires <= performance.now() || !this.scanCapacity(task, att, connection)) return [];
+          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance, { ownerId: check.ownerId });
+          if (!agentProgress || check.expires <= performance.now() || !this.scanCapacity(task, att, connection)) return [];
+          check.projected = true;
+          return [{ ...query, agentProgress }];
+        }
+        const worker = this.store.getWorker(workerId);
+        if (!task || !att || !durableAgent(this.store, task, att) || att.workerId !== workerId ||
+            query.executionHandle !== att.executionHandle || !this.isConnectionActive(workerId) ||
+            !worker?.online || worker.runtime !== "axon.super-agent" || !this.workerMatchesTaskRequirements(worker, task)) return [query];
+        const row = this.store.getMessage(query.messageId);
+        if (row?.workerId !== workerId || row.direction !== "outbound" || row.taskId !== task.taskId ||
+            row.attemptId !== att.attemptId || row.msgType !== "attempt.query" ||
+            !["pending", "sent"].includes(row.deliveryState) ||
+            !isDeepStrictEqual(safeParseJson(row.payloadJson, null), query)) return [query];
+        if (connection && instance && !task.pendingInputRequestJson) {
+          this.missingFences.get(connection)?.delete(att.attemptId);
+          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance, { missing: head => {
+            const pending = this.missingFences.get(connection) ?? new Map();
+            pending.set(att.attemptId, { query, head });
+            this.missingFences.set(connection, pending);
+          } });
+          if (agentProgress) return [{ ...query, agentProgress }];
+        }
+        const wait = confirmedWait(this.store, this.returnHost, task, att, pendingAnswer(this.store, att));
+        // An unadorned query could turn a valid suspended wait into UNKNOWN.
+        // Leave the same durable query pending until delivery is confirmed.
+        if (!wait && this.returnHost?.awaitingQuestionReceipt(task)) return [];
+        return wait ? [{ ...query, agentWait: wait }] : [query];
+      }
+      if (observationOffer(msg.messageId)) {
+        const envelope = this.currentOffer(workerId, msg.messageId, "pending");
+        return envelope ? [envelope] : [];
+      }
+      if (msg.agentObservationResume || !task || (att && parked(this.store, att))) return [];
+      const context = safeParseJson<{ agent?: { memory?: unknown; route?: { ownership?: string; execution?: string } } } | null>(
+        task.contextJson, null);
+      if (!context) return [];
+      const route = context.agent?.route;
+      if (context.agent?.memory || route?.ownership || route?.execution) {
+        const worker = this.store.getWorker(workerId);
+        if (!att || att.workerId !== workerId || task.activeAttemptId !== msg.attemptId ||
+            (route?.execution && (!worker || !this.workerMatchesTaskRequirements(worker, task))) ||
+            !this.returnHost?.permitsAppend(msg)) return [];
+      }
+      if (suspendedId(msg.inReplyToRequestId)) {
+        const row = this.store.getMessage(msg.messageId);
+        if (row?.deliveryState !== "pending" || row.detail !== reservedAnswer || row.workerId !== workerId ||
+            task.status !== "RUNNING" || !isDeepStrictEqual(safeParseJson(row.payloadJson, null), msg)) return [];
+      }
+      if (msg.inReplyToRequestId?.startsWith("agent-wait:") &&
+          (!task || !att || att.workerId !== workerId || !confirmedWait(this.store, this.returnHost, task, att, msg))) return [];
+      return [msg];
+    });
     const gate=this.store.dispatchRecovery;
     const protectedAssign=(msg:RouterToWorkerMessage):msg is AttemptAssignMessage =>
       msg.type==="attempt.assign" && this.protectedDispatchAssignment(msg);
@@ -10012,6 +10843,21 @@ export class RouterService {
       for(const msg of claimed)this.grantEgress.add(msg.messageId);
       try{return send(final);} finally {for(const msg of claimed)this.grantEgress.delete(msg.messageId);}
     });
+  }
+
+  private releaseWaitQuery(taskId: string, attemptId: string, version: number) {
+    const task = this.store.getTask(taskId), att = this.store.getAttempt(attemptId);
+    if (task?.status !== "NEEDS_RECONCILE" || task.inputVersion !== version || task.activeAttemptId !== attemptId ||
+        !att || !this.isConnectionActive(att.workerId) ||
+        !confirmedWait(this.store, this.returnHost, task, att)?.checkpoint.suspended) return;
+    const row = this.store.listPendingOutboundMessages(att.workerId).find(m => m.taskId === taskId &&
+      m.attemptId === attemptId && m.msgType === "attempt.query" && m.deliveryState === "pending");
+    if (!row) return;
+    const query = safeParseJson<AttemptQueryMessage | null>(row.payloadJson, null);
+    if (query?.type !== "attempt.query" || query.messageId !== row.messageId || query.taskId !== taskId ||
+        query.attemptId !== attemptId || query.executionHandle !== att.executionHandle) return;
+    this.store.updateAttempt(attemptId, { updatedAt: this.nowIso() });
+    this.trySendOutbound(att.workerId, query);
   }
 
   private trySendOutbound(
@@ -10167,7 +11013,11 @@ export class RouterService {
         } }
       : payload;
     const task = this.store.notificationIncidents && this.plugins.hasNotificationPolicies() &&
-      payload.kind !== "needs_input" && payload.kind !== "result_ready" ? this.store.getTask(payload.taskId) : undefined;
+      payload.kind !== "needs_input" && payload.kind !== "result_ready" && payload.kind !== "review_required"
+        ? this.store.getTask(payload.taskId) : undefined;
+    const diagnostic = (payload.kind === "result_ready" && payload.details?.verificationStatus !== "verified" ||
+      payload.kind === "anomaly" && payload.details?.verificationStatus === "rejected" && !task) &&
+      this.followUps.enabled(payload.taskId);
     this.store.insertNotification({
       notificationId: newId("ntf"),
       ...(task ? { binding: { inputVersion: task.inputVersion, phase: task.phase } } : {}),
@@ -10177,10 +11027,38 @@ export class RouterService {
       kind: payload.kind,
       summary: payload.summary,
       payloadJson: JSON.stringify(notification),
-      status: "pending",
+      status: diagnostic ? "suppressed" : "pending",
       createdAt: now,
       updatedAt: now,
     });
+  }
+
+  private workerInputDeliverability(row: NotificationRecord, payload: NotificationPayload): "send" | "hold" | "expired" {
+    const task = this.store.getTask(row.taskId);
+    const attempt = row.attemptId && this.store.getAttempt(row.attemptId);
+    if (!task || !attempt || attempt.taskId !== task.taskId || task.activeAttemptId !== attempt.attemptId ||
+        this.isTerminalTaskStatus(task.status) || ["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) ||
+        task.pendingInputRequestJson === null) return "expired";
+
+    const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
+    if (!pending) return "hold";
+    if (payload.idempotencyKey !== row.idempotencyKey || payload.kind !== row.kind ||
+        payload.taskId !== task.taskId || payload.attemptId !== attempt.attemptId ||
+        pending.attemptId !== attempt.attemptId || pending.requestId !== payload.details?.requestId ||
+        payload.summary !== workerInputSummary(pending) ||
+        !isDeepStrictEqual(payload.details?.options, pending.options)) return "expired";
+
+    const slot = this.store.getChildSlot(task.taskId);
+    if (!!slot !== row.idempotencyKey.startsWith("child_input:")) return "expired";
+    if (slot && (!this.childParentIsCurrent(slot) || payload.details?.parentTaskId !== slot.parentTaskId ||
+        payload.details.parentInputVersion !== slot.parentInputVersion || payload.details.childKey !== slot.childKey ||
+        payload.details.inputVersion !== task.inputVersion)) return "expired";
+
+    // Recovery and cancellation can leave the question intact while the outcome
+    // is unresolved. Root progress can also leave a live question on a running attempt.
+    if ((slot && task.status !== "WAITING_INPUT") || !["RUNNING", "WAITING_INPUT"].includes(task.status) ||
+        !["RUNNING", "WAITING_INPUT"].includes(attempt.status)) return "hold";
+    return "send";
   }
 
   async flushPendingNotifications(): Promise<void> {
@@ -10191,9 +11069,15 @@ export class RouterService {
       prepareNotificationAttention(this.store, this.plugins, this.nowIso(), this.sendingGuardedNotices);
       pending = this.store.listPendingNotifications();
     }
-    if (pending.length === 0) return;
-    const notifiers = this.plugins.listNotifiers();
+    const notifiers = pending.length ? this.plugins.listNotifiers() : [];
     for (const row of pending) {
+      if (row.kind === "review_required") {
+        if (this.sendingGuardedNotices.has(row.notificationId)) continue;
+        this.sendingGuardedNotices.add(row.notificationId);
+        try { await this.followUps.send(row); }
+        finally { this.sendingGuardedNotices.delete(row.notificationId); }
+        continue;
+      }
       if (row.idempotencyKey.startsWith(goalRootNoticePrefix)) {
         await this.flushGoalRootDecisionNotice(row);
         continue;
@@ -10201,14 +11085,17 @@ export class RouterService {
       if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
-      // A concurrently arriving request or replay can flush this same row
-      // while a notifier awaits. Guard worker questions without changing their
-      // retry policy (or the existing semantics for other generic notices).
       const workerInput = row.kind === "needs_input" && (
         row.idempotencyKey.startsWith("needs_input_v2:") ||
         row.idempotencyKey.startsWith("needs_input:") ||
         row.idempotencyKey.startsWith("child_input:"));
-      const guarded = childReview || !!payload.attention || workerInput;
+      // Policy notices and results awaiting review can also be result_ready.
+      const verifiedResult = row.kind === "result_ready" && row.attemptId !== null &&
+        payload.details?.verificationStatus === "verified" &&
+        row.idempotencyKey === `result:${row.attemptId}:verified:v${payload.details.inputVersion}`;
+      const guarded = childReview || !!payload.attention || workerInput || verifiedResult;
+      // Skip active sends without joining a reentrant callback. A later row in
+      // this snapshot may already have been sent while an earlier one awaited.
       if (guarded && (this.sendingGuardedNotices.has(row.notificationId) ||
           this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
       if (guarded) this.sendingGuardedNotices.add(row.notificationId);
@@ -10217,7 +11104,10 @@ export class RouterService {
           this.store.updateNotificationStatus(row.notificationId, "failed", this.nowIso());
           continue;
         }
-        const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        const deliverability = () => workerInput
+          ? this.workerInputDeliverability(row, payload)
+          : attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        const eligibility = deliverability();
         if (eligibility !== "send") {
           if (eligibility === "expired") this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
           continue;
@@ -10230,20 +11120,24 @@ export class RouterService {
         const recipients = payload.attention && payload.attention.stage !== "escalated" ? payload.details?.deliveredTo : undefined;
         for (const n of notifiers) {
           if (delivered.includes(n.name) || (Array.isArray(recipients) && !recipients.includes(n.name))) continue;
-          // A prior notifier may have awaited while the child changed or permission was revoked.
+          // A prior notifier may have awaited while a question was answered or permission was revoked.
           if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
             stale = true;
             break;
           }
-          const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+          const eligibility = deliverability();
           if (eligibility !== "send") {
+            if (workerInput && eligibility === "expired") {
+              this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
+            }
             anyFailed = true;
             break;
           }
           try {
             const invoke = this.plugins.getGenericNotifierInvoker(n);
             if (!invoke) { anyFailed = true; continue; }
-            await invoke(payload);
+            // Keep the stored question used for subsequent checks isolated from notifier edits.
+            await invoke(workerInput ? structuredClone(payload) : payload);
             receipts?.markDelivered(row.notificationId, n.name);
           } catch {
             anyFailed = true;
@@ -10259,6 +11153,7 @@ export class RouterService {
         if (guarded) this.sendingGuardedNotices.delete(row.notificationId);
       }
     }
+    if (this.returnHost) await this.returnHost.flush();
   }
 
   private currentGoalRootDecisionNotifier(root: TaskRecord) {
@@ -11108,8 +12003,15 @@ export class RouterService {
     };
   }
 
+  private publicReworkPolicy(taskId: string): TaskReworkPolicy | undefined {
+    const stored = this.store.getTaskReworkPolicy(taskId);
+    if (!stored) return;
+    const { followUpBinding, ...policy } = stored;
+    return policy;
+  }
+
   describeTaskRework(taskId: string) {
-    const policy = this.store.getTaskReworkPolicy(taskId);
+    const policy = this.publicReworkPolicy(taskId);
     const binding = this.store.getTaskReworkBinding(taskId);
     const rebinds = this.store.listTaskReworkRebinds(taskId);
     const task = this.store.getTask(taskId);
@@ -11410,7 +12312,7 @@ export class RouterService {
       inputAckGranularity: "received",
       maxConcurrency: 1,
     });
-    const count = activeCounts?.get(worker.workerId) ?? this.store.listActiveAttemptsForWorker(worker.workerId).length;
+    const count = activeCounts?.get(worker.workerId) ?? this.occupied(worker.workerId);
     if (count >= caps.maxConcurrency) {
       return {
         reason: "pinned_worker_busy",
@@ -11625,11 +12527,12 @@ export class RouterService {
     summary: string | null,
     payload: Record<string, unknown>,
     now: string,
-    childReview = false,
+    explicitPolicy = false,
   ): TaskTriggerRecord | null {
+    if (!explicitPolicy && this.followUps.enabled(taskId)) return null;
     const continuationTrigger = kind === "worker_result" && !this.store.getChildSlot(taskId) &&
       this.continuationConfig(taskId) !== undefined;
-    if (!childReview && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
+    if (!explicitPolicy && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
         (this.store.getChildSlot(taskId) && !this.isPlanningNode(taskId)))) {
       return null;
     }
@@ -12408,7 +13311,8 @@ export class RouterService {
   private queueReworkTx(
     task: TaskRecord, instructions: string, reason: string, now: string,
     opts: { strategy?: ContinuationProgressRecord; prior?: AttemptRecord; advanceInput: boolean; ownerCaseId?: string;
-      review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
+      reworkPlan?: Record<string, unknown>;
+      reworkInputs?: ReworkInput[]; review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
   ): void {
     const context = safeParseJson<Record<string, unknown>>(task.contextJson, {});
     const history = Array.isArray(context.reworkHistory) ? [...context.reworkHistory] : [];
@@ -12417,6 +13321,8 @@ export class RouterService {
     const inputVersion = task.inputVersion + (opts.advanceInput ? 1 : 0);
     this.store.updateTask(task.taskId, {
       contextJson: JSON.stringify({ ...context, reworkInstructions: instructions, reworkHistory: history,
+        ...(opts.reworkInputs ? { reworkInputs: opts.reworkInputs } : {}),
+        ...(opts.reworkPlan ? { reworkPlan: opts.reworkPlan } : {}),
         ...(opts.review ? { childReviewRework: opts.review } : {}) }),
       ...(opts.advanceInput ? { inputVersion } : {}), status: "OPEN", updatedAt: now,
     });
@@ -13980,6 +14886,10 @@ export class RouterService {
         }
 
         case "dispatch_children": {
+          if (privateTask(freshTask.taskId)) {
+            rejectPayload("unsupported_return_plan", "private roots do not dispatch children");
+            return { outcome: "done" as const, needSchedule: false };
+          }
           if (trigger.kind === "worker_result" &&
               safeParseJson<{inputVersion?: number}>(trigger.payloadJson, {}).inputVersion !== freshTask.inputVersion) {
             rejectPayload("stale_child_plan_trigger", "worker result does not belong to the current parent input");
@@ -14613,36 +15523,9 @@ export class RouterService {
     const headroom = this.monetaryUnblockedHeadroom(reservations, auth.capAmount);
     if (headroom < auth.continuationCallMaxSpend) return { blocked: "monetary_budget_exhausted" };
     const reservationId = newId("mres");
-    const record: MonetaryReservationRecord = {
-      reservationId,
-      rootTaskId,
-      taskId,
-      operationKind,
-      operationId: triggerId,
-      requestSha256: monetarySha256({ operationKind, operationId: triggerId, inputVersion, maxAmount: auth.continuationCallMaxSpend }),
-      inputVersion,
-      authorizationId: auth.authorizationId,
-      authorizationVersion: auth.version,
-      costUnit: auth.costUnit,
-      reservedAmount: auth.continuationCallMaxSpend,
-      status: "reserved",
-      exposed: true,
-      reservedAt: now,
-      expiresAt: auth.expiresAt,
-      actualAmount: null,
-      overrunAmount: null,
-      providerReceiptId: null,
-      receiptSha256: null,
-      meteredAt: null,
-      settledAt: null,
-      provisionalAmount: null,
-      provisionalReceiptId: null,
-      provisionalMeteredAt: null,
-      lateAfterExpiry: false,
-      lateAfterRevocation: false,
-      pendingReason: null,
-      updatedAt: now,
-    };
+    const record = exposedReservation(auth, reservationId, taskId, operationKind, triggerId,
+      inputVersion, auth.continuationCallMaxSpend, now,
+      monetarySha256({ operationKind, operationId: triggerId, inputVersion, maxAmount: auth.continuationCallMaxSpend }));
     store.insertReservation(record);
     const nextReservations = [...reservations, record];
     const summary = computeMonetaryBudgetSummary(auth, nextReservations, store.listConflicts(rootTaskId), [], now);
@@ -15068,518 +15951,8 @@ export class RouterService {
     if (!auth || auth.authorizationId !== res.authorizationId || auth.costUnit !== res.costUnit) {
       throw new RouterConflictError("monetary_authorization_missing: pinned historical authorization unavailable");
     }
-    const latestAuth = store.getLatestAuthorization(rootTaskId);
-    const nowMs = this.monetaryNow(rootTaskId, true);
-
-    const recordConflict = (
-      kind: MonetaryConflictRecord["kind"],
-      detail: string,
-      providerReceiptId: string | null,
-      receiptSha256: string | null,
-      incoming?: { actualAmount: number; costUnit: string; meteredAt: string },
-    ) => {
-      const existing = store.listConflicts(rootTaskId).find(
-        (c) =>
-          c.reservationId === res.reservationId &&
-          c.kind === kind &&
-          (receiptSha256 !== null ? c.receiptSha256 === receiptSha256 : c.receiptSha256 === null && c.detail === detail),
-      );
-      if (existing) {
-        return toMonetaryConflictSummary(existing);
-      }
-      const conflict: MonetaryConflictRecord = {
-        conflictId: newId("mconf"),
-        rootTaskId,
-        reservationId: res.reservationId,
-        kind,
-        providerReceiptId,
-        receiptSha256,
-        incomingAmount: incoming?.actualAmount ?? null,
-        incomingCostUnit: incoming?.costUnit ?? null,
-        incomingMeteredAt: incoming?.meteredAt ?? null,
-        detail,
-        recordedAt: now,
-        resolved: false,
-      };
-      store.insertConflict(conflict);
-      return toMonetaryConflictSummary(conflict);
-    };
-
-    if (verification.status === "indeterminate") {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, verification.reason ?? "indeterminate_usage", now);
-      }
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "indeterminate",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        schedule: false,
-      };
-    }
-
-    if (verification.status === "rejected") {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, "receipt_rejected", now);
-      }
-      const conflict = recordConflict("conflicting_receipt", verification.reason, null, null);
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    const receiptSha256 = monetarySha256({
-      providerReceiptId: verification.providerReceiptId,
-      costUnit: verification.costUnit,
-      actualAmount: verification.actualAmount,
-      meteredAt: verification.meteredAt,
-      final: verification.final,
-    });
-
-    const incomingEvidence = {
-      actualAmount: verification.actualAmount,
-      costUnit: verification.costUnit,
-      meteredAt: verification.meteredAt,
-    };
-
-    if ((requestCostUnit && requestCostUnit !== res.costUnit) || verification.costUnit !== res.costUnit) {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, "monetary_currency_mismatch", now);
-      }
-      const conflict = recordConflict(
-        "currency_mismatch",
-        `expected ${res.costUnit}, received ${verification.costUnit}`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    if (res.operationKind === "worker_attempt" && !res.exposed) {
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        res.status === "cancelled_unexposed"
-          ? "usage receipt reported for unexposed cancelled reservation"
-          : "usage receipt reported for provably unexposed worker reservation",
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(res),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    const knownById = store.getReceiptEvidence(res.reservationId, verification.providerReceiptId, verification.final);
-    if (knownById) {
-      if (knownById.receiptSha256 === receiptSha256) {
-        return {
-          outcome: verification.final || res.status === "settled" ? "duplicate" : "provisional",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          schedule: false,
-        };
-      }
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, "conflicting_receipt_reuse", now);
-      }
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        `conflicting receipt for providerReceiptId '${verification.providerReceiptId}' (previously verified=${knownById.actualAmount}, incoming=${verification.actualAmount})`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    const otherEvidence = store.findReceiptEvidenceByProviderId(rootTaskId, verification.providerReceiptId);
-    if (otherEvidence && otherEvidence.reservationId !== res.reservationId) {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, "duplicate_provider_receipt", now);
-      }
-      const conflict = recordConflict(
-        "duplicate_receipt",
-        `providerReceiptId '${verification.providerReceiptId}' already recorded for reservation '${otherEvidence.reservationId}'`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    if (verification.final === false) {
-      if (res.status === "settled") {
-        const conflict = recordConflict(
-          "conflicting_receipt",
-          "provisional receipt received for already settled reservation",
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-        return {
-          outcome: "conflict",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          conflict,
-          schedule: false,
-        };
-      }
-      if (
-        res.provisionalAmount !== null &&
-        res.provisionalAmount === verification.actualAmount &&
-        res.provisionalReceiptId === verification.providerReceiptId &&
-        res.provisionalMeteredAt === verification.meteredAt
-      ) {
-        return {
-          outcome: "provisional",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          schedule: false,
-        };
-      }
-      if (
-        res.provisionalReceiptId !== null &&
-        res.provisionalReceiptId === verification.providerReceiptId
-      ) {
-        const conflict = recordConflict(
-          "conflicting_receipt",
-          `conflicting provisional receipt for providerReceiptId '${verification.providerReceiptId}'`,
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-        return {
-          outcome: "conflict",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          conflict,
-          schedule: false,
-        };
-      }
-      if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
-        const conflict = recordConflict(
-          "conflicting_receipt",
-          `provisional usage regression: incoming ${verification.actualAmount} is lower than previously verified ${res.provisionalAmount}`,
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-        return {
-          outcome: "conflict",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          conflict,
-          schedule: false,
-        };
-      }
-      if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
-        if (res.status === "reserved") {
-          store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
-        }
-        const conflict = recordConflict(
-          "conflicting_receipt",
-          `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-        const updated = store.getReservation(res.reservationId)!;
-        return {
-          outcome: "conflict",
-          reservation: toMonetaryReservationReceipt(updated),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          conflict,
-          schedule: false,
-        };
-      }
-      const recorded = store.recordProvisionalUsage(res.reservationId, {
-        provisionalAmount: verification.actualAmount,
-        provisionalReceiptId: verification.providerReceiptId,
-        provisionalMeteredAt: verification.meteredAt,
-        updatedAt: now,
-      });
-      if (!recorded) {
-        const current = store.getReservation(res.reservationId) ?? res;
-        const conflict = recordConflict(
-          "conflicting_receipt",
-          `provisional usage regression: incoming ${verification.actualAmount} could not advance verified provisional ${current.provisionalAmount ?? "none"}`,
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-        return {
-          outcome: "conflict",
-          reservation: toMonetaryReservationReceipt(current),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          conflict,
-          schedule: false,
-        };
-      }
-      store.insertReceiptEvidence({
-        reservationId: res.reservationId,
-        rootTaskId,
-        providerReceiptId: verification.providerReceiptId,
-        isFinal: false,
-        receiptSha256,
-        actualAmount: verification.actualAmount,
-        costUnit: verification.costUnit,
-        meteredAt: verification.meteredAt,
-        recordedAt: now,
-      });
-      let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
-      if (verification.actualAmount > res.reservedAmount) {
-        conflict = recordConflict(
-          "overrun",
-          `provisional overrun: reported ${verification.actualAmount} exceeded reservation ${res.reservedAmount}`,
-          verification.providerReceiptId,
-          receiptSha256,
-          incomingEvidence,
-        );
-      }
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "provisional",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        ...(conflict ? { conflict } : {}),
-        schedule: false,
-      };
-    }
-
-    if (res.status !== "settled") {
-      if (res.operationKind === "worker_attempt") {
-        const att = this.store.getAttempt(res.operationId);
-        if (!att || !FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES.has(att.status)) {
-          const conflict = recordConflict(
-            "conflicting_receipt",
-            `final receipt received while worker_attempt is in non-settleable state ${att?.status ?? "missing"}`,
-            verification.providerReceiptId,
-            receiptSha256,
-            incomingEvidence,
-          );
-          return {
-            outcome: "conflict",
-            reservation: toMonetaryReservationReceipt(res),
-            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-            conflict,
-            schedule: false,
-          };
-        }
-      } else if (res.operationKind === "continuation_call") {
-        const call = this.store.continuation?.getContinuationCall(res.operationId);
-        if (!call || !FINAL_SETTLEABLE_CONTINUATION_CALL_STATES.has(call.state)) {
-          const conflict = recordConflict(
-            "conflicting_receipt",
-            `final receipt received while continuation_call is in non-settleable state ${call?.state ?? "missing"}`,
-            verification.providerReceiptId,
-            receiptSha256,
-            incomingEvidence,
-          );
-          return {
-            outcome: "conflict",
-            reservation: toMonetaryReservationReceipt(res),
-            summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-            conflict,
-            schedule: false,
-          };
-        }
-      }
-    }
-
-    if (res.status === "settled") {
-      if (res.receiptSha256 === receiptSha256 && res.providerReceiptId === verification.providerReceiptId) {
-        return {
-          outcome: "duplicate",
-          reservation: toMonetaryReservationReceipt(res),
-          summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-          schedule: false,
-        };
-      }
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        `conflicting receipt for already settled reservation (original=${res.actualAmount}, incoming=${verification.actualAmount})`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(res),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    const otherSettled = store.findSettledByProviderReceipt(rootTaskId, verification.providerReceiptId);
-    if (otherSettled && otherSettled.reservationId !== res.reservationId) {
-      store.markReservationReconcilePending(res.reservationId, "duplicate_provider_receipt", now);
-      const conflict = recordConflict(
-        "duplicate_receipt",
-        `providerReceiptId '${verification.providerReceiptId}' already settled reservation '${otherSettled.reservationId}'`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    if (res.provisionalAmount !== null && verification.actualAmount < res.provisionalAmount) {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(
-          res.reservationId,
-          "conflicting_final_usage_below_provisional",
-          now,
-        );
-      }
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        `final usage regression: final ${verification.actualAmount} is lower than previously verified provisional ${res.provisionalAmount}`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    if (store.countReceiptEvidence(res.reservationId) >= MONETARY_MAX_RECEIPTS_PER_RESERVATION) {
-      if (res.status === "reserved") {
-        store.markReservationReconcilePending(res.reservationId, "monetary_receipt_capacity_exceeded", now);
-      }
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        `monetary receipt evidence capacity exceeded (max=${MONETARY_MAX_RECEIPTS_PER_RESERVATION})`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId)!;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-
-    const overrunAmount = Math.max(0, verification.actualAmount - res.reservedAmount);
-    const lateAfterExpiry = nowMs >= Date.parse(res.expiresAt);
-    const lateAfterRevocation = auth.status === "revoked" || latestAuth?.status === "revoked";
-
-    const settledOk = store.settleReservation(res.reservationId, {
-      actualAmount: verification.actualAmount,
-      overrunAmount,
-      providerReceiptId: verification.providerReceiptId,
-      receiptSha256,
-      meteredAt: verification.meteredAt,
-      settledAt: now,
-      lateAfterExpiry,
-      lateAfterRevocation,
-    });
-    if (!settledOk) {
-      const current = store.getReservation(res.reservationId) ?? res;
-      if (current.status === "reserved") {
-        store.markReservationReconcilePending(
-          current.reservationId,
-          "conflicting_final_usage_below_provisional",
-          now,
-        );
-      }
-      const conflict = recordConflict(
-        "conflicting_receipt",
-        `final usage regression: final ${verification.actualAmount} could not settle below verified provisional ${current.provisionalAmount ?? "none"}`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-      const updated = store.getReservation(res.reservationId) ?? current;
-      return {
-        outcome: "conflict",
-        reservation: toMonetaryReservationReceipt(updated),
-        summary: this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!,
-        conflict,
-        schedule: false,
-      };
-    }
-    store.insertReceiptEvidence({
-      reservationId: res.reservationId,
-      rootTaskId,
-      providerReceiptId: verification.providerReceiptId,
-      isFinal: true,
-      receiptSha256,
-      actualAmount: verification.actualAmount,
-      costUnit: verification.costUnit,
-      meteredAt: verification.meteredAt,
-      recordedAt: now,
-    });
-
-    let conflict: ReturnType<typeof toMonetaryConflictSummary> | undefined;
-    if (overrunAmount > 0) {
-      conflict = recordConflict(
-        "overrun",
-        `provider overrun: actual ${verification.actualAmount} exceeded reservation ${res.reservedAmount} by ${overrunAmount}`,
-        verification.providerReceiptId,
-        receiptSha256,
-        incomingEvidence,
-      );
-    }
-
-    const updated = store.getReservation(res.reservationId)!;
-    const summary = this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!;
-    return {
-      outcome: overrunAmount > 0 ? "settled_overrun" : "settled",
-      reservation: toMonetaryReservationReceipt(updated),
-      summary,
-      ...(conflict ? { conflict } : {}),
-      schedule: overrunAmount === 0 && summary.blockers.length === 0,
-    };
+    return applyMonetaryUsageTx(this.store, auth, res, verification, requestCostUnit,
+      now, this.monetaryNow(rootTaskId, true), () => this.buildMonetaryBudgetSummaryTx(rootTaskId, true)!);
   }
 
   async settleMonetaryReservation(
@@ -15885,19 +16258,6 @@ export class RouterService {
     return publicOutcome;
   }
 }
-
-const FINAL_SETTLEABLE_WORKER_ATTEMPT_STATUSES = new Set<AttemptStatus>([
-  "COMPLETED",
-  "FAILED",
-  "CANCELLED",
-  "UNKNOWN",
-  "NEEDS_RECONCILE",
-]);
-const FINAL_SETTLEABLE_CONTINUATION_CALL_STATES = new Set<ContinuationCallRecord["state"]>([
-  "returned",
-  "reconcile_pending",
-  "rejected",
-]);
 
 function eventRecordToInbound(rec: EventRecord): InboundEvent {
   return {

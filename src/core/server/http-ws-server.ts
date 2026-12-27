@@ -181,6 +181,7 @@ export class HttpWsServer {
       this.server!.listen(this.requestedPort, this.host);
     });
 
+    await this.router.startReturnChannels();
     if (this.supervisorIntervalMs > 0) {
       this.supervisorTimer = setInterval(() => {
         void this.router.tickSupervisor();
@@ -192,6 +193,7 @@ export class HttpWsServer {
   }
 
   async stop(): Promise<void> {
+    const drained = this.router.stopReturnChannels().then(() => true, () => false);
     if (this.supervisorTimer) {
       clearInterval(this.supervisorTimer);
       this.supervisorTimer = null;
@@ -221,6 +223,7 @@ export class HttpWsServer {
       });
       this.server = null;
     }
+    if (!await drained) throw new Error("Return channel shutdown failed");
   }
 
   getAddressInfo(): ServerAddressInfo {
@@ -673,6 +676,29 @@ export class HttpWsServer {
           sendJson(res, status, { error: status === 403 ? "worker not allowed" :
             status === 404 ? "assignment not found" :
             status === 409 ? "assignment is no longer current or executable" : "advice unavailable" });
+        }
+        return;
+      }
+
+      const originalMatch = /^\/api\/v1\/workers\/([^/]+)\/tasks\/([^/]+)\/attempts\/([^/]+)\/original$/.exec(url.pathname);
+      if (method === "GET" && originalMatch) {
+        res.setHeader("Cache-Control", "no-store");
+        const q = url.searchParams;
+        const inputVersion = Number(q.get("inputVersion")), revision = Number(q.get("revision"));
+        const requestId = q.get("requestId");
+        if ([...q].length !== 3 || !requestId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId) ||
+            !Number.isSafeInteger(inputVersion) || !Number.isSafeInteger(revision) ||
+            revision < 1 || revision > inputVersion || q.get("revision") !== String(revision) ||
+            q.get("inputVersion") !== String(inputVersion)) {
+          sendJson(res, 400, { error: "Invalid original input query" });
+          return;
+        }
+        try {
+          const [workerId, taskId, attemptId] = originalMatch.slice(1).map(decodeURIComponent);
+          const original = this.router.getWorkerOriginal(workerId, taskId, attemptId, inputVersion, revision);
+          sendJson(res, 200, { workerId, taskId, attemptId, inputVersion, requestId, original });
+        } catch {
+          sendJson(res, 409, { error: "Original input unavailable" });
         }
         return;
       }

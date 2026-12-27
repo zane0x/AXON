@@ -95,6 +95,19 @@ export interface ScopedReasoningBudget {
   readonly canRead: boolean;
 }
 
+/** Project the host's validated counters before entering the current proposal round. */
+export function scopedReasoningBudget(maxReads: number, readsUsed: number, maxModelTurns: number,
+    modelTurnsUsed: number, usedLegacyTool = false): ScopedReasoningBudget {
+  const remainingReads = Math.max(0, maxReads - readsUsed);
+  const remainingModelTurns = maxModelTurns - modelTurnsUsed;
+  const remainingModelTurnsAfterCurrent = remainingModelTurns - 1;
+  return Object.freeze({
+    maxReads, readsUsed, remainingReads, maxModelTurns, modelTurnsUsed,
+    remainingModelTurns, remainingModelTurnsAfterCurrent,
+    canRead: !usedLegacyTool && remainingReads > 0 && remainingModelTurnsAfterCurrent > 0,
+  });
+}
+
 export interface ScopedReasoningGoalSummary {
   readonly goalRef: string;
   readonly title: string;

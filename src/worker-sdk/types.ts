@@ -1,11 +1,16 @@
 import type {
   ActiveExecutionSummary,
+  AgentCheckpoint,
+  AgentProgressMarker,
+  AttemptAppendInputMessage,
+  AttemptQueryMessage,
   AttemptResultPayload,
   DeliveredResultReceipt,
   EvidenceRef,
   ExecutionState,
   RouterToWorkerMessage,
   TaskPacket,
+  WorkerOriginal,
   WorkerAttemptAdviceResponse,
   WorkerAttemptAuthorizationDenyReason,
   WorkerAttemptAuthorizationResponse,
@@ -32,6 +37,13 @@ export type WorkerAttemptAuthorizationCheckResult =
     };
 
 export interface WorkerExecutionCallbacks {
+  /** Stop tracking this execution only after the Router commits the wait. */
+  commitAgentObservationWait?(inputVersion: number, checkpointId: string, checkpoint: AgentCheckpoint,
+    signal: AbortSignal): Promise<boolean>;
+  /** Wait for a durable Router receipt for this exact progress marker. */
+  commitAgentProgress?(marker: AgentProgressMarker, signal: AbortSignal): Promise<void>;
+  /** One authorized original for this assignment and its current version. */
+  readAgentOriginal?(version: number, revision: number, signal: AbortSignal): Promise<WorkerOriginal["original"]>;
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
   readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
   /** On demand, point-in-time read-only recheck before starting the first external operation for this assignment. */
@@ -54,8 +66,11 @@ export interface WorkerExecutionCallbacks {
     kind: "clarification" | "permission" | "decision";
     prompt: string;
     options?: string[];
+    agentCheckpoint?: AgentCheckpoint;
   }): Promise<void>;
-  deliverResult(result: AttemptResultPayload): Promise<void>;
+  /** Optionally stay available for amendments until the Router acknowledges
+   * this submission. Acknowledgement alone says nothing about verification. */
+  deliverResult(result: AttemptResultPayload, options?: { waitForAck?: boolean }): Promise<void>;
   /** Adapter attests execution ended, but no semantic result could be established. */
   reportUnresolvedResult?(receipt: DeliveredResultReceipt): Promise<"queued"|"recorded"|"unavailable">;
   reportFailed(error: string, decodeFailureReceipt?: DeliveredResultReceipt): Promise<void>;
@@ -68,6 +83,8 @@ export interface AppendInputPayload {
   content: string;
   substantive: boolean;
   inReplyToRequestId?: string;
+  /** A subscribed observation is evidence, never an answer or correction. */
+  observationRevision?: number;
   /** Optional on manual/test literals for backward compatibility; always present as a
    * non-writable, non-configurable own property when delivered by `WorkerClient`. */
   readonly deliveryId?: string;
@@ -116,6 +133,7 @@ export interface WorkerAttemptRef {
 
 export interface WorkerActiveAttemptState {
   taskId: string;
+  observationWaitId?: string;
   executionHandle?: string;
   terminal: boolean;
   /** Durable attempt.result messageId per inputVersion, shared across direct delivery and query recovery. */
@@ -186,6 +204,14 @@ export interface WorkerAdapter {
     ref: WorkerAttemptRef,
     callbacks: WorkerExecutionCallbacks,
   ): void | Promise<void>;
+  /** Reattach a confirmed read-only question only. Never start or replay work here. */
+  restoreWaiting?(wait: NonNullable<AttemptQueryMessage["agentWait"]>, callbacks: WorkerExecutionCallbacks): boolean;
+  /** Reserve only. Launch exclusively after the live Router confirms the release. */
+  prepareObservation?(message: AttemptAppendInputMessage, callbacks: WorkerExecutionCallbacks):
+    ((approved: boolean) => void) | undefined;
+  /** Reserve only. Execute exclusively after finish(true) on the same connection. */
+  prepareProgress?(value: NonNullable<AttemptQueryMessage["agentProgress"]>, callbacks: WorkerExecutionCallbacks):
+    { instanceId: string; finish(approved: boolean): void } | undefined;
   appendInput?(payload: AppendInputPayload): Promise<AppendInputResult>;
   queryAttempt?(
     attemptId: string,

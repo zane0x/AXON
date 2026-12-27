@@ -1,9 +1,12 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import { promisify } from "node:util";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { AttemptAssignMessage, AttemptQueryMessage, WorkerSyncResponse } from "../src/protocol/index.js";
 import { waitUntil } from "./helpers.js";
+import { checkPackedSources } from "./packed-sources.js";
 
 function findTarball(dir: string): string {
   const files = fs.readdirSync(dir).filter((f) => f.endsWith(".tgz"));
@@ -13,17 +16,25 @@ function findTarball(dir: string): string {
   return path.join(dir, files[0]);
 }
 
+// Every child must finish before an assertion can unwind the fixture. A
+// failing sibling must not orphan a compiler or a writer to NODE_COMPILE_CACHE.
+async function finishGroup<T extends unknown[]>(jobs: [...T]) {
+  const settled = await Promise.allSettled(jobs);
+  const errors = settled.flatMap(r => r.status === "rejected" ? [r.reason] : []);
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, errors.map(String).join("\n"));
+  return Promise.all(jobs); // Already fulfilled. Retain tuple types.
+}
+
 async function stopProc(child: ChildProcess | null): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
+    const kill = setTimeout(() => child.kill("SIGKILL"), 2000);
+    child.once("close", () => {
+      clearTimeout(kill);
       resolve();
-    }, 2000);
+    });
+    child.kill("SIGTERM");
   });
 }
 
@@ -37,14 +48,15 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
 
     let routerProc: ChildProcess | null = null;
     let workerProc: ChildProcess | null = null;
+    const failures: unknown[] = [];
 
     try {
       const repoRoot = process.cwd();
-      execFileSync("pnpm", ["build"], { cwd: repoRoot, stdio: "pipe" });
+      execFileSync("pnpm", ["build"], { cwd: repoRoot, stdio: "pipe", timeout: 45_000 });
       execFileSync(
         "pnpm",
         ["pack", "--pack-destination", packDir],
-        { cwd: repoRoot, stdio: "pipe" },
+        { cwd: repoRoot, stdio: "pipe", timeout: 45_000 },
       );
 
       const tarball = findTarball(packDir);
@@ -72,7 +84,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       execFileSync(
         "pnpm",
         ["install", "--prod", "--prefer-offline"],
-        { cwd: consumerDir, stdio: "pipe" },
+        { cwd: consumerDir, stdio: "pipe", timeout: 45_000 },
       );
 
       // Verify devDependency tsx is NOT present in production install
@@ -80,10 +92,133 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         false,
       );
 
+      // Share only compiled code between fresh Node processes in this
+      // temporary install. Each CLI still loads the actual installed files.
+      vi.stubEnv("NODE_COMPILE_CACHE", path.join(tmpRoot, "node-cache"));
+
+      // Strictly compile the shipped example and consumer against installed declarations.
+      for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
+      }
+      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs", "memory.mjs",
+        "private-host.mjs", "private-worker.mjs", "withdraw-host.mjs", "withdraw-worker.mjs"];
+      for (const name of examples) {
+        fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
+      }
+      // The existing external observer fixture also emits progress-catalog.mjs.
+      const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
+        "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
+        "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor",
+        "sources-host", "sources-worker", "run-sources", "wait-host", "wait-worker", "run-wait",
+        "selection-host", "selection-worker", "run-selection"].map(name => "examples/" + name + ".mjs");
+      fs.mkdirSync(path.join(consumerDir, "examples"));
+      for (const name of demos) {
+        fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
+      }
+      // Only progress-consumer needs emitted JS. The installed CLI examples
+      // can run directly while TypeScript checks the whole set.
+      const compile = () => promisify(execFile)("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
+        "--target", "ES2023", "--module", "NodeNext", "--types", "node",
+        "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
+        ...["progress-consumer.mts", "progress-catalog.mts", ...examples, ...demos].map(f => path.join(consumerDir, f))],
+        { cwd: repoRoot, timeout: 30_000 });
+      // Each driver has a separate SQLite file and ephemeral port. Overlap
+      // independent waits while keeping the per-process and suite deadlines.
+      const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
+        { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
+      const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
+      const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
+      // Keep the process fan-out bounded on a shared CI runner.
+      const [standard, expanded, observation] = await finishGroup([
+        demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
+        demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
+        compile().then(() => run("compiled/progress-consumer.mjs")),
+        checkPackedSources(consumerDir, axonBin),
+      ]);
+      expect(observation.trim()).toBe("external observation ok");
+      const [rooms, withdrawn, recoveredScan, slots] = await finishGroup([
+        demo("private"), demo("withdraw"), demo("progress"), demo("slots"),
+      ]);
+      expect(recoveredScan).toContain("1 plan, 11 reads, 11 commits, 1 verification, 1 delivery.");
+      expect(recoveredScan).toContain("Changed catalog blocked the old scan.");
+      expect(recoveredScan).toContain("Withdrawal blocked the old scan.");
+      expect(slots).toContain("8 questions, 8 resumes, 9 verified results. Each delivered once.");
+      expect(withdrawn).toContain("Queued report stopped before dispatch.");
+      expect(withdrawn).toContain("Shelf B stopped. Shelf A still needs a title.");
+      expect(withdrawn).toContain("Please Stop This One — 2 books");
+      expect(withdrawn).toContain("2 plans, 2 starts, 1 resume, 1 title, 1 verified delivery.");
+      expect(withdrawn).toContain("Planner stopped before execution.");
+      expect(withdrawn).toContain("Execution ignored abort. Stop still pending.");
+      expect(withdrawn).toContain("Held report withdrawn before digest delivery.");
+      expect(rooms).toContain("Obsolete v0 Worker stayed idle.");
+      expect(rooms).toContain("desk > Which book number (1–2)?");
+      expect(rooms).toContain("shelf > Which book number (1–3)?");
+      expect(rooms).toContain("Revoked room withheld progress and the quoted answer.");
+      expect(rooms).toContain("desk > Sky");
+      expect(rooms).toContain("Two plans, two file reads, one resume and one verified result.");
+
       // Check the installed declarations from a consumer, including callers that
       // forward the four-argument transport result as Promise<boolean> (#173).
       const transportCheck = path.join(consumerDir, "transport.mts");
       fs.writeFileSync(transportCheck, `
+        import { inspectTaskAttention, type TaskAttention } from "axon/sdk";
+        const inspect: (detail: unknown) => TaskAttention = inspectTaskAttention;
+        const result = inspect(null);
+        if (result.state === "question") {
+          const kind: "clarification" | "permission" | "decision" = result.question;
+        }
+        import { defineSuperAgent, type AgentSource, type SuperAgentOptions } from "axon/sdk";
+        export function reader(source: AgentSource, readPolicy: SuperAgentOptions["readPolicy"]) {
+          return defineSuperAgent({
+            name: "books", source, readPolicy,
+            plan: ({ text }) => ({ goal: text, steps: ["read"] }),
+            execute: ({ input }, { ask }) => input || ask("Color?"),
+            verify: (job, artifact) => job.input === artifact,
+            authorize: target => target.principalId === source.principalId,
+            deliver: () => "unknown",
+          });
+        }
+        export function durable(source: AgentSource, readPolicy: SuperAgentOptions["readPolicy"]) {
+          return defineSuperAgent<{ next: string }>({
+            name: "books", source, readPolicy,
+            plan: ({ text }) => ({ goal: text, steps: ["read"] }),
+            execute: (_, { ask }) => ask("Color?", { next: "filter" }),
+            continuation: { revision: "v1",
+              parse(value) {
+                if (!value || typeof value !== "object" || !("next" in value) || typeof value.next !== "string") throw Error();
+                return { next: value.next };
+              },
+              resume: (job, state, { signal }) => !signal.aborted && state.next === "filter" ? job.input : "",
+            },
+            verify: (job, result) => job.input === result, authorize: () => true, deliver: () => "sent",
+          });
+        }
+        import { deriveReturnEventId } from "axon/sdk";
+        import { defineReturnCommands, type ReturnChannel, type WorkPlugin, type ReturnCommand,
+          type ReturnRoutingReceipt } from "axon/sdk";
+        export function install(work: WorkPlugin, channel: ReturnChannel, commands: ReturnCommand[]) {
+          return defineReturnCommands({ work, channel, commands, authorize: (command, taskId) =>
+            command.event.kind === "count" && taskId === undefined });
+        }
+        export const start: ReturnChannel["start"] = async (emit, intake) => {
+          if (!intake) return;
+          const read = async (command: ReturnCommand) => {
+            const { event, conversationRef } = command;
+            const result: ReturnRoutingReceipt = await intake.submit(event, conversationRef);
+            if (result.routingStatus === "ROUTED") {
+              const id: string = result.taskId;
+              // @ts-expect-error The return address is private.
+              result.conversationRef;
+            } else {
+              // @ts-expect-error No binding from transport, ignored or uncertain outcomes.
+              result.taskId;
+            }
+            return intake.lookup(event, conversationRef);
+          };
+        };
+        const routed: string = deriveReturnEventId({ source: "films", principalId: "operator" }, "7");
+        // @ts-expect-error A conversation address is outside the comparison API.
+        deriveReturnEventId({ source: "films", principalId: "operator", conversationRef: "private" }, "7");
         import type { ConversationBinding, ScopedConversationReply, ScopedConversationTransport,
           ScopedDisclosure } from "axon/sdk";
         export async function forward(t: ScopedConversationTransport, b: ConversationBinding,
@@ -98,10 +233,6 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           },
         };
       `);
-      execFileSync("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
-        "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
-        { cwd: repoRoot, stdio: "pipe" });
-
       // Verify all 3 subpath exports load cleanly under plain Node
       const exportsOut = execFileSync(
         process.execPath,
@@ -109,14 +240,134 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "-e",
           "Promise.all([import('axon/protocol'), import('axon/sdk'), import('axon/worker-sdk')]).then(() => console.log('subpaths ok'))",
         ],
-        { cwd: consumerDir, encoding: "utf8" },
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
       );
       expect(exportsOut.trim()).toBe("subpaths ok");
+
+      // The installed host uses the public SDK and its own real CLI process.
+      for (const [extra, transcript] of [["no", standard], ["yes", expanded]]) {
+        expect(transcript).toContain("desk > " + (extra === "yes" ? "Lakes, Rivers, Sky" : "Rivers, Sky"));
+        expect(transcript).toContain("Fresh Router and Worker. One question still waiting after 1600 ms.");
+        expect(transcript).toContain("One catalog read, one resume.");
+        expect(transcript).toContain("Verified v2 on the original attempt");
+      }
+
+      // Declaration checks and the second group of installed demos are independent.
+      const [planner, digest, chat, memory] = await finishGroup([
+        demo("planner"), demo("digest"), demo("conversation"), demo("memory"),
+      ]);
+      const [successor, sources, waits] = await finishGroup([
+        demo("successor"), demo("sources"), demo("wait"),
+        promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
+          "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
+          { cwd: repoRoot, timeout: 30_000 }),
+      ]);
+      expect(waits.trim().split("\n")).toEqual([
+        "4 subscribed waits, no human questions.",
+        "Fifth answer verified before any checklist.",
+        "4 checklists queued. 3 resumed after capacity returned. 1 revoked.",
+        "Pending checklist resumed once after restart.",
+      ]);
+      expect(sources.trim().split("\n")).toEqual([
+        "feed > atlas.1 does not export rainMap.",
+        "chat > atlas.2 exports rainMap.",
+        "2 private replies, 2 verifications, 1 subscribed update.",
+        "Dropped and revoked links stayed inactive.",
+      ]);
+      expect(successor.trim().split("\n")).toEqual([
+        "desk > Which other prefix should I exclude?",
+        "desk > forecast, wind",
+        "desk > 2",
+        "Replay returned the same task. Late revision blocked.",
+        "desk > First or last?",
+        "Stopped revision stayed closed.",
+        "desk > weather",
+        "Original artifact and delivery unchanged.",
+      ]);
+      expect(planner.trim().split("\n")).toEqual([
+        "desk < list the books",
+        "v1 held: List books / list titles",
+        "shelf < list shelf A",
+        "shelf > Rivers",
+        "desk < exclude shelf B in every later format",
+        "Worker reconnected on v2.",
+        "desk < give me only the count",
+        "v3 executed and checked: Count books / exclude shelf B, count",
+        "Late titles ignored. Count 3 rejected. One repair verified count 2.",
+        "desk > 2",
+      ]);
+
+      expect(digest.trim().split("\n").filter(line => !/^\d+\. /.test(line))).toEqual([
+        "A received. B routed while A awaited assessment.",
+        "Router restarted. A routed from the saved assessment.",
+        "Four jobs running. Identical replay reused the original task.",
+        "A > Which book number?",
+        "A < 17",
+        "B > 1 verified result",
+        "A is busy. Three verified reports held.",
+        "A > 3 verified results",
+        "Lost receipt confirmed by lookup. No digest resent.",
+        "Four full reports retrieved. All 799 catalog characters preserved.",
+        "Access revoked. Receipt and report withheld.",
+      ]);
+      expect(digest).toContain("Closing time — The library closes at 18:00.");
+      expect(digest).toContain("Count books — 80");
+      expect(digest).toContain("Find a title — 📘 Book 17");
+      expect(digest).toContain("List books — 📘 Book 01");
+
+      expect(chat).toContain("A > Hello! I can list or count library books.");
+      expect(chat.match(/A > Which topic\?/g)).toHaveLength(1);
+      expect(chat).toContain("Restart confirmed the lost receipt.");
+      expect(chat).toContain("Which task do you mean?");
+      expect(chat.match(/Nature books · execute phase · waiting for input\nWhich shelf for nature books\?/g)).toHaveLength(2);
+      expect(chat).toContain("A < East\nA > Rivers, Sky");
+      expect(chat).toContain("A < West\nA > 1");
+      expect(chat).toContain("Both answers reached the original attempts without another proposal.");
+      expect(chat).toContain("Revoked membership blocked progress and reports.");
+
+      expect(memory).toContain("a separate task recalled its own v2 and returned Sky");
+      expect(memory).toContain("Revocation blocked a second read of v2.");
+      expect(memory).toContain("A delayed brief and later summary failures");
+      expect(memory).toContain("After restart the planner and executor recalled exclusions v2, v19 and v37.");
+      expect(memory).toContain("The fresh Router checked all 38 originals.");
+      const peaks = [...memory.matchAll(/^(\w+) peak UTF-8 JSON bytes (\d+) \/ 16384$/gm)];
+      expect(peaks.map(m => m[1])).toEqual(["planner", "executor", "verifier", "summarizer"]);
+      for (const [, , bytes] of peaks) {
+        expect(Number(bytes)).toBeGreaterThan(0);
+        expect(Number(bytes)).toBeLessThanOrEqual(Math.floor(16384 * 0.95));
+      }
+      expect(memory.match(/^desk > .*$/gm)).toEqual(["desk > 2"]);
+
+      for (const fixture of ["return-consumer.mjs", "return-catalog.mjs", "review-consumer.mjs", "review-catalog.mjs",
+        "updated-consumer.mjs", "updated-catalog.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
+      }
+      const installed = path.join(consumerDir, "node_modules/axon");
+      expect(fs.readFileSync(path.join(installed, "docs/return-commands.md"), "utf8")).toContain("defineReturnCommands");
+      fs.copyFileSync(path.join(installed, "examples/return-commands.mjs"), path.join(consumerDir, "return-commands.mjs"));
+      for (const fixture of ["test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
+      }
+      // One production install. These isolated CLI fixtures use distinct
+      // database names, logs and ephemeral ports. Keep the same time limits.
+      const consumer = async (name: string) => (await promisify(execFile)(process.execPath,
+        [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
+      const [returns, reviews, commands, reader] = await finishGroup([
+        consumer("return"), consumer("review"), consumer("command"), demo("reader"),
+      ]);
+
+      for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
+      }
+      const resultsOut = execFileSync(process.execPath, ["verified-results-installed.mjs"],
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
+      expect(resultsOut.trim()).toBe("verified results ok");
 
       // Exercise the cross-goal read-only SDK through the actually installed package.
       const conversationOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
         import assert from "node:assert/strict";
-        import {ReadOnlyConversationHost,SqliteConversationJournal} from "axon/sdk";
+        import {ReadOnlyConversationHost,SqliteConversationJournal,inspectTaskAttention} from "axon/sdk";
+        assert.deepEqual(inspectTaskAttention(null), {state:"unknown",question:"unknown"});
         const journal = new SqliteConversationJournal("./conversation-smoke.db");
         try {
           const goals = [
@@ -140,7 +391,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(result.code,"pending");
           console.log("cross-goal query ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(conversationOut.trim()).toBe("cross-goal query ok");
 
       // Exercise opt-in ScopedConversationHost exposeFacts through the installed package.
@@ -186,7 +437,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped facts ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(scopedFactsOut.trim()).toBe("scoped facts ok");
 
       // Exercise opt-in topicRetention through the installed package.
@@ -254,7 +505,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(reads, 0);
           console.log("topic continuity ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(topicOut.trim()).toBe("topic continuity ok");
 
       // Exercise opt-in exposeDirect through the installed package.
@@ -290,7 +541,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(reads, 0);
           console.log("scoped direct ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(directOut.trim()).toBe("scoped direct ok");
 
       // Exercise opt-in reasoning through the installed package.
@@ -357,7 +608,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped reasoning ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(reasoningOut.trim()).toBe("scoped reasoning ok");
 
       // Exercise opt-in bounded goal_facts_batch and factCoverage through the installed package.
@@ -439,7 +690,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped batch ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(batchOut.trim()).toBe("scoped batch ok");
 
       // Exercise opt-in requireResolvedSelection through the installed package.
@@ -491,15 +742,25 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.deepEqual(lastTurn, { hasSelection: false, flag: false });
           console.log("scoped resolved ok");
         } finally { j.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(resolvedOut.trim()).toBe("scoped resolved ok");
 
-      const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
+      expect(returns.trim()).toBe("catalog returns ok");
+      expect(reviews.trim()).toBe("catalog reviews ok");
+      expect(commands.trim()).toBe("private commands ok");
+      expect(reader).toContain("Saved list restored. The correction cancelled the unfinished desk read.");
+      expect(reader).toContain("4 completed reads. No progress credit for the cancelled read.");
+      expect(reader).toContain("Verified Herons nesting [list, marsh, seal]");
+      expect(reader).toContain("Verified Terns arriving [list, cove, survey, stamp]");
+      expect(reader).toContain("Unknown tool blocked before any read.");
+      expect(reader).toContain("Verifier rejected the incomplete proof.");
+      expect(reader).toContain("Revocation blocked further reads.");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
-        encoding: "utf8",
+        encoding: "utf8", timeout: 20_000,
       });
       expect(helpOut).toContain("AXON");
+      expect(helpOut).toContain("--source");
 
       const write = (name: string, value: unknown) => {
         fs.writeFileSync(path.join(consumerDir,name+".tmp"),JSON.stringify(value));
@@ -621,7 +882,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "--token",
           "smoke-tok",
         ],
-        { cwd: consumerDir, encoding: "utf8" },
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
       );
       const { taskId } = JSON.parse(sendOut) as { taskId: string };
       expect(taskId).toBeTruthy();
@@ -630,7 +891,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         const listOut = execFileSync(
           axonBin,
           ["task", "list", "--url", routerUrl, "--token", "smoke-tok"],
-          { cwd: consumerDir, encoding: "utf8" },
+          { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
         );
         const parsed = JSON.parse(listOut) as {
           tasks: Array<{ taskId: string; status: string }>;
@@ -648,12 +909,13 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
         expect(res.ok).toBe(true);return res.json();
       };
-      const route="workers/sim-smoke-1", sync=()=>api(route+"/sync",{capabilities});
+      const route="workers/sim-smoke-1", sync=(): Promise<WorkerSyncResponse> => api(route+"/sync",{capabilities});
       const worker = (body:object)=>api(route+"/messages",{messageId:crypto.randomUUID(),timestamp:new Date().toISOString(),...body});
       const admit = async (service:string) => {
         await sync();
         const {taskId}=await api("events",{source:"alertmanager",kind:"panic_alert",payload:{service,panicType:"fixture",topFrame:"report.go:8",requiredResources:[]}});
-        const assign=(await sync()).pendingMessages.find(m=>m.type==="attempt.assign"&&m.packet.taskId===taskId)!;
+        const assign=(await sync()).pendingMessages.find((m): m is AttemptAssignMessage =>
+          m.type==="attempt.assign" && m.packet.taskId===taskId)!;
         expect(assign).toBeDefined();
         const executionHandle="handle-"+service;
         await worker({type:"attempt.accept",taskId,attemptId:assign.packet.attemptId,inReplyTo:assign.messageId,accepted:true,executionHandle});
@@ -696,23 +958,29 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       write("initialized",true);
       await waitUntil(()=>restartedOutput.includes("router_started"),4000);
       routerUrl=JSON.parse(restartedOutput.split("\n").find(l=>l.includes("router_started"))!).url;
-      const reconnect=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      const reconnect: WorkerSyncResponse = await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
       expect(reconnect.pendingMessages.some(m=>m.type==="attempt.append_input")).toBe(false);
       expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"sent"});
-      const query=reconnect.pendingMessages.find(m=>m.type==="attempt.query"&&m.attemptId===inventory.attemptId);
+      const query=reconnect.pendingMessages.find((m): m is AttemptQueryMessage =>
+        m.type==="attempt.query" && m.attemptId===inventory.attemptId)!;
       expect(query).toBeDefined();
       await worker({type:"attempt.query_response",attemptId:inventory.attemptId,queryId:query.queryId,inReplyTo:query.messageId,
         found:true,querySupported:true,state:"running",executionHandle:inventory.executionHandle,inputVersion:1});
-      const resumed=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
-      const resent=resumed.pendingMessages.find(m=>m.type==="attempt.append_input");
+      const resumed: WorkerSyncResponse = await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      const resent=resumed.pendingMessages.find(m=>m.type==="attempt.append_input")!;
       expect(resent).toMatchObject({messageId:sent[1].messageId,attemptId:inventory.attemptId,content:"Keep zero rows"});
       await worker({type:"message.ack",targetMessageId:resent.messageId,attemptId:inventory.attemptId,inputVersion:2,stage:"processed"});
       expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"processed"});
       expect((await api("tasks/"+inventory.taskId)).task.inputVersion).toBe(2);
+    } catch (error) {
+      failures.push(error);
     } finally {
-      await stopProc(workerProc);
-      await stopProc(routerProc);
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      await finishGroup([stopProc(workerProc), stopProc(routerProc)]).catch(error => failures.push(error));
+      vi.unstubAllEnvs();
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+      catch (error) { failures.push(error); }
     }
-  }, 45000);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, failures.map(String).join("\n"));
+  }, 120_000); // Includes production install, consumer type checks and all bounded CLI processes.
 });

@@ -11,6 +11,7 @@ import type {
   EventTriageStore,
 } from "../router/event-triage.js";
 import fs from "node:fs";
+import { SqliteReturns } from "./return-channels.js";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type { ChildStartReceipt, ChildPlanLimits, ContinuationRecovery, TaskContinuationPolicy, TaskReworkPolicy } from "../../sdk/index.js";
@@ -719,6 +720,7 @@ const continuationColumns = `trigger_id AS triggerId, task_id AS taskId, root_ta
 
 export class SqliteStore implements Store {
   private readonly db: Database.Database;
+  readonly returns: SqliteReturns;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -744,6 +746,7 @@ export class SqliteStore implements Store {
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_events_routing_status ON events(routing_status, created_at)",
     );
+    this.returns = new SqliteReturns(this.db);
     const taskCols = this.db
       .prepare("PRAGMA table_info(tasks)")
       .all() as Array<{ name: string }>;
@@ -831,7 +834,7 @@ export class SqliteStore implements Store {
   listPendingEvents(): EventRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM events WHERE routing_status = 'PENDING' ORDER BY created_at ASC",
+        "SELECT * FROM events WHERE routing_status IN ('PENDING', 'RETURN_PENDING') ORDER BY created_at ASC",
       )
       .all() as Record<string, unknown>[];
     return rows.map(mapEvent);
@@ -1876,7 +1879,7 @@ export class SqliteStore implements Store {
   listMessagesByTask(taskId: string): MessageRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC",
+        "SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as Record<string, unknown>[];
     return rows.map(mapMessage);
@@ -2076,7 +2079,7 @@ export class SqliteStore implements Store {
   listPendingNotifications(): NotificationRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM notifications n WHERE n.status = 'pending'
+        `SELECT * FROM notifications n WHERE n.status = 'pending' AND n.task_id NOT GLOB 'tsk_ret_*'
           AND NOT EXISTS (SELECT 1 FROM goal_root_decision_notices g
             WHERE g.notice_key = n.idempotency_key AND g.state <> 'ready')
           ORDER BY n.created_at ASC`,
@@ -2830,7 +2833,7 @@ function mapEvent(row: Record<string, unknown>): EventRecord {
     payloadJson: String(row.payload_json),
     rawText: row.raw_text == null ? null : String(row.raw_text),
     taskId: row.task_id == null ? null : String(row.task_id),
-    routingStatus: String(row.routing_status ?? "ROUTED") as EventRoutingStatus,
+    routingStatus: row.routing_status === "RETURN_PENDING" ? "PENDING" : String(row.routing_status ?? "ROUTED") as EventRoutingStatus,
     createdAt: String(row.created_at),
   };
 }
@@ -2932,7 +2935,7 @@ function mapNotification(row: Record<string, unknown>): NotificationRecord {
     kind: String(row.kind) as NotificationRecord["kind"],
     summary: String(row.summary),
     payloadJson: String(row.payload_json),
-    status: String(row.status) as NotificationStatus,
+    status: row.status === "return_pending" ? "pending" : String(row.status) as NotificationStatus,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

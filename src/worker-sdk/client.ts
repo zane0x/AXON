@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import {
+  AgentProgressMarkerSchema,
+  type AttemptAppendInputMessage,
+  type AttemptQueryMessage,
+  type RouterMessageAck,
   type AttemptResultMessage,
   type AttemptResultPayload,
   type EvidenceRef,
@@ -12,12 +16,14 @@ import {
   type WorkerRegisterMessage,
   WorkerDynamicResourcesMessageSchema,
   type WorkerAttemptAdviceResponse,
+  WorkerOriginalSchema,
   WorkerAttemptAdviceResponseSchema,
   WorkerAttemptAuthorizationResponseSchema,
   authScopeSha256,
   type TaskPacket,
   WorkerSyncResponseSchema,
   type WorkerToRouterMessage,
+  WorkerToRouterMessageSchema,
   type WorkerTrackedAttemptRef,
 } from "../protocol/index.js";
 import {
@@ -68,7 +74,14 @@ export class WorkerClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
 
   private readonly outbox = new Map<string, WorkerToRouterMessage>();
-  private readonly ackWaiters = new Map<string, () => void>();
+  private readonly ackWaiters = new Map<string, Set<() => void>>();
+  private readonly progressAcks = new Map<string, {
+    ws: WebSocket; attemptId: string; settle(ack?: RouterMessageAck): void;
+  }>();
+  private readonly progressQueries = new Map<string, AttemptQueryMessage>();
+  // A negative lookup still fences every delayed assignment. Only the
+  // supervisor's specific progress query may prepare on this live client.
+  private readonly absentScans = new Map<string, string>();
   private readonly seenInbound = new Map<string, WorkerToRouterMessage[]>();
   private readonly inFlightInbound = new Set<string>();
   private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
@@ -308,6 +321,7 @@ export class WorkerClient {
       });
 
       ws.once("close", () => {
+        for (const pending of this.progressAcks.values()) if (pending.ws === ws) pending.settle();
         if (this.ws === ws) {
           this.ws = null;
           this.registered = false;
@@ -394,6 +408,8 @@ export class WorkerClient {
     }
 
     if (msg.type === "message.ack") {
+      const pending = this.progressAcks.get(msg.targetMessageId);
+      if (pending?.ws === ws) pending.settle(msg);
       if (msg.terminalAttempt) {
         this.applyRouterTerminalAttempts([msg.terminalAttempt], { persist: false });
       }
@@ -430,16 +446,14 @@ export class WorkerClient {
       this.persistState();
       for (const id of [msg.targetMessageId, confirmedResultId]) {
         if (!id) continue;
-        const waiter = this.ackWaiters.get(id);
-        if (waiter) {
-          this.ackWaiters.delete(id);
-          waiter();
-        }
+        const waiters = this.ackWaiters.get(id);
+        this.ackWaiters.delete(id);
+        waiters?.forEach(done => done());
       }
       return;
     }
 
-    await this.handleRouterCommand(msg);
+    await this.handleRouterCommand(msg, ws);
   }
 
   private startHeartbeatLoop(intervalMs: number): void {
@@ -449,7 +463,7 @@ export class WorkerClient {
     this.heartbeatTimer = setInterval(() => {
       if (!this.isConnected()) return;
       for (const [attemptId, info] of this.activeAttempts.entries()) {
-        if (info.terminal) continue;
+        if (info.terminal || info.observationWaitId) continue;
         void this.sendEphemeral({
           messageId: genMsgId("hb"),
           timestamp: new Date().toISOString(),
@@ -499,7 +513,13 @@ export class WorkerClient {
 
   private async handleRouterCommand(
     msg: RouterToWorkerMessage,
+    ws?: WebSocket,
   ): Promise<void> {
+    // An HTTP sync copy cannot authorize a launch or consume the later
+    // WebSocket query's identity. Only the originating socket can finish it.
+    const progress = msg.type === "attempt.query" && msg.agentProgress ? msg : undefined;
+    const release = msg.type === "attempt.append_input" && msg.agentObservationResume;
+    if ((progress || release) && (!ws || this.ws !== ws || !this.isConnected() || this.stopped)) return;
     // Deduplicate inbound commands by messageId
     const cached = this.seenInbound.get(msg.messageId);
     if (cached) {
@@ -511,13 +531,30 @@ export class WorkerClient {
     if (this.inFlightInbound.has(msg.messageId)) {
       return;
     }
+    const id = this.extractAttemptId(msg);
+    const recheck = progress?.messageId.startsWith("scan_recheck_") &&
+      this.absentScans.get(progress.attemptId) === progress.taskId;
+    if (id) this.absentScans.delete(id);
+    for (const [attemptId, query] of this.progressQueries) {
+      if (attemptId !== id && !(msg.type === "attempt.assign" && msg.packet.taskId === query.taskId)) continue;
+      this.progressQueries.delete(attemptId);
+      this.abortedAttempts.add(attemptId);
+      for (const pending of this.progressAcks.values()) if (pending.attemptId === attemptId) pending.settle();
+    }
+    if (progress && !this.activeAttempts.has(progress.attemptId) &&
+        (recheck || !this.abortedAttempts.has(progress.attemptId))) {
+      this.progressQueries.set(progress.attemptId, progress);
+    }
+    if (msg.type === "attempt.cancel" || msg.type === "attempt.append_input") {
+      for (const pending of this.progressAcks.values()) if (pending.attemptId === id) pending.settle();
+    }
     this.inFlightInbound.add(msg.messageId);
     if (msg.type === "attempt.cancel") {
       const activeEntry = this.activeAttempts.get(msg.attemptId);
       if (activeEntry && activeEntry.taskId === msg.taskId) {
         activeEntry.cancelRequested = true;
       }
-    } else if (msg.type === "attempt.append_input" && msg.substantive) {
+    } else if (msg.type === "attempt.append_input" && msg.substantive && !release) {
       const activeEntry = this.activeAttempts.get(msg.attemptId);
       if (activeEntry && activeEntry.taskId === msg.taskId && !activeEntry.nativeUnresolvedReceipt) {
         activeEntry.latestKnownInputVersion = Math.max(
@@ -530,12 +567,13 @@ export class WorkerClient {
       const attemptId = this.extractAttemptId(msg);
       if (attemptId) {
         await this.withAttemptLock(attemptId, () =>
-          this.processRouterCommand(msg),
+          this.processRouterCommand(msg, ws),
         );
       } else {
         await this.processRouterCommand(msg);
       }
     } finally {
+      if (progress && this.progressQueries.get(progress.attemptId) === progress) this.progressQueries.delete(progress.attemptId);
       this.inFlightInbound.delete(msg.messageId);
     }
   }
@@ -567,6 +605,7 @@ export class WorkerClient {
 
   private async processRouterCommand(
     msg: RouterToWorkerMessage,
+    ws?: WebSocket,
   ): Promise<void> {
 
     if (msg.type === "attempt.assign") {
@@ -896,6 +935,10 @@ export class WorkerClient {
     }
 
     if (msg.type === "attempt.append_input") {
+      if (msg.agentObservationResume) {
+        if (ws) await this.prepareObservation(msg, ws);
+        return;
+      }
       const entry = this.activeAttempts.get(msg.attemptId);
       if (entry?.nativeUnresolvedReceipt) {
         const ack:WorkerToRouterMessage={messageId:genMsgId("ack"),timestamp:new Date().toISOString(),type:"message.ack",
@@ -944,6 +987,7 @@ export class WorkerClient {
           content: msg.content,
           substantive: msg.substantive,
           inReplyToRequestId: msg.inReplyToRequestId,
+          ...(msg.observationRevision !== undefined && { observationRevision: msg.observationRevision }),
           resultSubmitter,
         } as DeliveredAppendInputPayload;
         Object.defineProperty(payload, "deliveryId", {
@@ -967,6 +1011,7 @@ export class WorkerClient {
           result.stage === "processed")
       ) {
         entry.inputVersion = boundVersion;
+        delete entry.observationWaitId;
         if (
           !entry.cancelRequested &&
           !entry.supersededByAttemptId &&
@@ -1015,7 +1060,7 @@ export class WorkerClient {
       }
 
       const localNative = this.activeAttempts.get(msg.attemptId);
-      const q: QueryAttemptResult = localNative?.nativeUnresolvedReceipt &&
+      let q: QueryAttemptResult = localNative?.nativeUnresolvedReceipt &&
         localNative.taskId === msg.taskId && (!msg.executionHandle || msg.executionHandle === localNative.executionHandle)
         ? {found:true,querySupported:true,state:"completed",executionHandle:localNative.executionHandle,
           inputVersion:localNative.nativeUnresolvedReceipt.inputVersion,decodeFailureReceipt:localNative.nativeUnresolvedReceipt}
@@ -1059,6 +1104,16 @@ export class WorkerClient {
         this.persistState();
         await this.enqueueReliable(resp);
         return;
+      }
+      if (msg.agentProgress && ws && !q.found && q.querySupported && !localNative &&
+          await this.prepareProgress(msg, ws)) return;
+      const wait = msg.agentWait;
+      if (wait && !q.found && q.querySupported && !localNative && !this.abortedAttempts.has(msg.attemptId) &&
+          this.adapter.capabilities.supportsResume && wait.packet.taskId === msg.taskId && wait.packet.attemptId === msg.attemptId &&
+          msg.executionHandle === msg.attemptId &&
+          this.adapter.restoreWaiting?.(wait, this.createCallbacks(msg.taskId, msg.attemptId, undefined, wait.packet.inputVersion))) {
+        q = { found: true, querySupported: true, state: "waiting", executionHandle: msg.executionHandle,
+          inputVersion: wait.packet.inputVersion, lastCheckpointId: wait.requestId };
       }
       if (q.found && q.querySupported) {
         const prev = this.activeAttempts.get(msg.attemptId);
@@ -1110,6 +1165,10 @@ export class WorkerClient {
         !this.activeAttempts.has(msg.attemptId)
       ) {
         // Tombstone attemptId so any delayed/stale attempt.assign for it cannot start a duplicate execution
+        if (ws && !msg.agentProgress && !msg.agentWait && this.adapter.prepareProgress &&
+            msg.executionHandle === msg.attemptId && !this.abortedAttempts.has(msg.attemptId)) {
+          this.absentScans.set(msg.attemptId, msg.taskId);
+        }
         this.abortedAttempts.add(msg.attemptId);
         this.persistState();
       }
@@ -1221,6 +1280,173 @@ export class WorkerClient {
       this.persistState();
       await this.enqueueReliable(cack);
     }
+  }
+
+  // These exchanges are bound to the current socket, never the replay
+  // outbox. An ordinary delivery waiter also fires on a negative ACK.
+  private sendProgress(ws: WebSocket, frame: WorkerToRouterMessage & { attemptId: string },
+      current: () => boolean, signal?: AbortSignal): Promise<boolean> {
+    if (Array.from(this.progressAcks.values()).some(p => p.attemptId === frame.attemptId)) return Promise.resolve(false);
+    const body = JSON.stringify(frame);
+    return new Promise(resolve => {
+      let sent = false;
+      const valid = () => !signal?.aborted && this.ws === ws && this.isConnected() && !this.stopped && current();
+      const stop = () => settle();
+      const timer = setTimeout(stop, 2500);
+      const settle = (ack?: RouterMessageAck) => {
+        if (!this.progressAcks.delete(frame.messageId)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", stop);
+        resolve(sent && !!ack && !ack.terminalAttempt && valid() &&
+          (ack.stage === "processed" || (frame.type === "attempt.status" && ack.stage === "duplicate")));
+      };
+      this.progressAcks.set(frame.messageId, { ws, attemptId: frame.attemptId, settle });
+      signal?.addEventListener("abort", stop, { once: true });
+      void (async () => {
+        if (!valid() || await this.hooks?.onBeforeSend?.(structuredClone(frame)) === false ||
+            !this.progressAcks.has(frame.messageId) || !valid()) return stop();
+        sent = true;
+        ws.send(body, error => { if (error) stop(); });
+      })().catch(stop);
+    });
+  }
+
+  private async prepareObservation(message: AttemptAppendInputMessage, ws: WebSocket) {
+    const { taskId, attemptId, inputVersion, agentObservationResume: release } = message;
+    const prior = this.activeAttempts.get(attemptId);
+    const current = () => this.ws === ws && this.isConnected() && !this.stopped &&
+      this.activeAttempts.get(attemptId) === prior && !this.abortedAttempts.has(attemptId) &&
+      !this.findOutboxResult(attemptId) && !this.findSubmittedResult(attemptId) &&
+      !this.pendingAppendInputVersions.has(attemptId) && (!prior || (prior.taskId === taskId &&
+        prior.observationWaitId === release?.checkpointId && prior.inputVersion === release?.saved.inputVersion &&
+        prior.latestKnownInputVersion === prior.inputVersion && !prior.terminal && !prior.cancelRequested &&
+        !prior.failed && !prior.supersededByAttemptId));
+    let finish;
+    if (release && current() && this.adapter.capabilities.supportsObservationWait) {
+      try {
+        finish = this.adapter.prepareObservation?.(message, this.createCallbacks(taskId, attemptId, undefined, inputVersion));
+      } catch { /* Invalid or incompatible checkpoint. */ }
+    }
+    let approved = false;
+    try {
+      // An old receipt, including an HTTP sync copy, cannot authorize launch.
+      this.seenInbound.set(message.messageId, []);
+      this.persistState();
+      const ack = { messageId: genMsgId("ack"), timestamp: new Date().toISOString(), type: "message.ack" as const,
+        targetMessageId: message.messageId, attemptId, inputVersion };
+      if (!finish) {
+        await this.sendEphemeral({ ...ack, stage: "rejected" }, ws);
+        return;
+      }
+      if (await this.sendProgress(ws, { ...ack, stage: "processed" }, current) && current()) {
+        this.upsertActiveAttempt(attemptId, { taskId, executionHandle: attemptId, inputVersion,
+          latestKnownInputVersion: inputVersion, terminal: false });
+        this.persistState();
+        approved = true;
+      }
+    } finally { finish?.(approved); }
+  }
+
+  private async prepareProgress(query: AttemptQueryMessage, ws: WebSocket): Promise<boolean> {
+    const { taskId, attemptId, agentProgress: value } = query;
+    const current = () => this.progressQueries.get(attemptId) === query && this.ws === ws &&
+      this.isConnected() && !this.stopped && !this.activeAttempts.has(attemptId) &&
+      !this.findOutboxResult(attemptId) && !this.findSubmittedResult(attemptId) &&
+      !this.pendingAppendInputVersions.has(attemptId);
+    if (!value || !current() || !this.adapter.capabilities.supportsResume || !this.adapter.prepareProgress ||
+        query.agentWait || query.executionHandle !== attemptId ||
+        value.packet.taskId !== taskId || value.packet.attemptId !== attemptId ||
+        value.packet.authScope.mode !== "read_only" || value.packet.childWriteLease ||
+        value.packet.capabilityGrants || value.packet.monetaryReservation || value.packet.nativeResultRecovery) return false;
+    const { inputVersion } = value.packet;
+    const checkpointId = "agent-progress:" + value.marker.binding;
+    const { ownerId } = value;
+    let prepared;
+    try {
+      prepared = this.adapter.prepareProgress(value, this.createCallbacks(taskId, attemptId, undefined, inputVersion));
+    } catch { return false; }
+    if (!prepared) return false;
+    let approved = false;
+    try {
+      const response = {
+        type: "attempt.query_response" as const, messageId: genMsgId("qres"), timestamp: new Date().toISOString(),
+        inReplyTo: query.messageId, queryId: query.queryId, attemptId, state: "running" as const,
+        found: true, querySupported: true, executionHandle: attemptId, inputVersion, lastCheckpointId: checkpointId,
+        agentResume: { instanceId: prepared.instanceId, ownerId, checkpointId },
+      };
+      if (!WorkerToRouterMessageSchema.safeParse(response).success) return false;
+      // Never resend this claim. A replayed receipt cannot authorize a new
+      // invocation, including when the Worker state store survives a crash.
+      this.abortedAttempts.add(attemptId);
+      this.seenInbound.set(query.messageId, []);
+      this.persistState();
+      if (await this.sendProgress(ws, response, current) && current()) {
+        this.abortedAttempts.delete(attemptId);
+        this.upsertActiveAttempt(attemptId, { taskId, executionHandle: attemptId,
+          inputVersion, latestKnownInputVersion: inputVersion, terminal: false });
+        this.persistState();
+        approved = true;
+      }
+    } catch { this.abortedAttempts.add(attemptId); }
+    finally {
+      try { await prepared.finish(approved); } catch { /* Never repeat an uncertain invocation. */ }
+    }
+    return true;
+  }
+
+  private waitForAck(id: string, signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+      signal?.throwIfAborted();
+      const waiters = this.ackWaiters.get(id) ?? new Set<() => void>();
+      const done = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        waiters.delete(done);
+        if (!waiters.size) this.ackWaiters.delete(id);
+        reject(new Error("Unconfirmed agent input"));
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      waiters.add(done);
+      this.ackWaiters.set(id, waiters);
+    });
+  }
+
+  private async readAgentOriginal(taskId: string, attemptId: string, version: number, revision: number, parent: AbortSignal) {
+    const ws = this.ws;
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
+    const current = () => {
+      const entry = this.activeAttempts.get(attemptId);
+      if (signal.aborted || !this.isConnected() || this.ws !== ws || this.stopped ||
+          entry?.taskId !== taskId || entry.inputVersion !== version || entry.latestKnownInputVersion !== version ||
+          entry.terminal || entry.cancelRequested || entry.supersededByAttemptId || entry.failed) {
+        throw new Error("Original input unavailable");
+      }
+    };
+    current();
+    // The HTTP read must not overtake acceptance or a processed append on
+    // the WebSocket. Wait for the actual Router receipts, never a timer guess.
+    for (const msg of this.outbox.values()) {
+      if ((msg.type !== "attempt.accept" && msg.type !== "message.ack" && msg.type !== "attempt.query_response") ||
+          msg.attemptId !== attemptId) continue;
+      await this.waitForAck(msg.messageId, signal);
+      current();
+    }
+    const requestId = crypto.randomUUID();
+    const [w, t, a] = [this.workerId, taskId, attemptId].map(encodeURIComponent);
+    const path = "/api/v1/workers/" + w + "/tasks/" + t + "/attempts/" + a + "/original";
+    const response = await fetch(this.routerUrl + path + "?inputVersion=" + version + "&revision=" + revision + "&requestId=" + requestId, {
+      headers: { Authorization: "Bearer " + this.authToken }, redirect: "error", cache: "no-store", signal,
+    });
+    if (!response.ok) throw new Error("Original input unavailable");
+    const data = WorkerOriginalSchema.parse(await response.json());
+    current();
+    if (data.workerId !== this.workerId || data.taskId !== taskId || data.attemptId !== attemptId ||
+        data.inputVersion !== version || data.original.inputVersion !== revision || data.requestId !== requestId) {
+      throw new Error("Mismatched original input");
+    }
+    return data.original;
   }
 
   private async readAttemptAdvice(taskId: string, attemptId: string, inputVersion: number): Promise<WorkerAttemptAdviceResponse | null> {
@@ -1380,6 +1606,44 @@ export class WorkerClient {
     );
     return {
       ...((nativeEnabled || this.activeAttempts.get(attemptId)?.nativeResultRecoveryEnabled) ? {nativeResultRecoveryEnabled:true as const} : {}),
+      readAgentOriginal: (version, revision, signal) => this.readAgentOriginal(taskId, attemptId, version, revision, signal),
+      commitAgentObservationWait: async (inputVersion, checkpointId, checkpoint, signal) => {
+        const ws = this.ws;
+        const entry = this.activeAttempts.get(attemptId);
+        const current = () => !!entry && this.activeAttempts.get(attemptId) === entry && entry.taskId === taskId &&
+          entry.executionHandle === attemptId && entry.inputVersion === inputVersion && entry.latestKnownInputVersion === inputVersion &&
+          !entry.terminal && !entry.cancelRequested && !entry.supersededByAttemptId && !entry.failed &&
+          !this.abortedAttempts.has(attemptId) && !this.pendingAppendInputVersions.has(attemptId) &&
+          !this.findSubmittedResult(attemptId);
+        if (!ws || !entry || !current() || !checkpoint.suspended) return false;
+        entry.observationWaitId = checkpointId;
+        const committed = await this.sendProgress(ws, {
+          type: "attempt.status", messageId: genMsgId("park"), timestamp: new Date().toISOString(),
+          taskId, attemptId, kind: "progress", executionHandle: attemptId, checkpointId,
+          agentObservationWait: { inputVersion, checkpoint: { ...checkpoint, suspended: true } },
+        }, current, signal);
+        if (!committed || !current() || signal.aborted) return false;
+        this.activeAttempts.delete(attemptId);
+        this.persistState();
+        return true;
+      },
+      commitAgentProgress: async (marker, signal) => {
+        const ws = this.ws;
+        const current = () => {
+          const entry = this.activeAttempts.get(attemptId);
+          return !!entry && entry.taskId === taskId && entry.executionHandle === attemptId &&
+            entry.inputVersion === submitterInputVersion && entry.latestKnownInputVersion === submitterInputVersion &&
+            !entry.terminal && !entry.cancelRequested && !entry.supersededByAttemptId && !entry.failed &&
+            !this.abortedAttempts.has(attemptId) && !this.pendingAppendInputVersions.has(attemptId) &&
+            !this.findSubmittedResult(attemptId);
+        };
+        const agentProgress = AgentProgressMarkerSchema.parse(marker);
+        if (!ws || !current() || !await this.sendProgress(ws, {
+          type: "attempt.status", messageId: genMsgId("prog"), timestamp: new Date().toISOString(),
+          taskId, attemptId, kind: "progress", executionHandle: attemptId, agentProgress,
+          checkpointId: "agent-progress:" + agentProgress.binding,
+        }, current, signal) || this.ws !== ws || signal.aborted || !current()) throw new Error("Unconfirmed agent progress");
+      },
       assertNativeOutputBinding: (externalJobId) => {
         const entry=this.activeAttempts.get(attemptId);
         if (!entry?.nativeResultRecoveryEnabled || entry.taskId!==taskId || entry.executionHandle!==externalJobId ||
@@ -1445,9 +1709,10 @@ export class WorkerClient {
           kind: opts.kind,
           prompt: opts.prompt,
           options: opts.options,
+          ...(opts.agentCheckpoint && { agentCheckpoint: opts.agentCheckpoint }),
         });
       },
-      deliverResult: async (result: AttemptResultPayload) => {
+      deliverResult: async (result: AttemptResultPayload, options) => {
         if (this.activeAttempts.get(attemptId)?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
         if (preStartBinding) preStartBinding.invocation.active = false;
         const messageId = this.getOrCreateResultMessageId(
@@ -1474,9 +1739,7 @@ export class WorkerClient {
         ) {
           this.persistState();
           await this.trySendOutboxMsg(existingOutbox);
-          return;
-        }
-        await this.enqueueReliable({
+        } else await this.enqueueReliable({
           messageId,
           timestamp: new Date().toISOString(),
           type: "attempt.result",
@@ -1490,6 +1753,9 @@ export class WorkerClient {
           metadata: result.metadata,
           ...(result.capabilityGrantUses ? {capabilityGrantUses:result.capabilityGrantUses} : {}),
         });
+        if (options?.waitForAck && this.outbox.has(messageId)) {
+          await this.waitForAck(messageId);
+        }
       },
       reportUnresolvedResult: async (raw) => {
         const receipt = DeliveredResultReceiptSchema.parse(raw);
@@ -1877,7 +2143,7 @@ export class WorkerClient {
   private listNonTerminalTrackedAttempts(): WorkerTrackedAttemptRef[] {
     const out: WorkerTrackedAttemptRef[] = [];
     for (const [attemptId, info] of this.activeAttempts.entries()) {
-      if (info.terminal) continue;
+      if (info.terminal || info.observationWaitId) continue;
       out.push({ taskId: info.taskId, attemptId });
     }
     return out;
@@ -2052,14 +2318,12 @@ export class WorkerClient {
     }
   }
 
-  private async sendEphemeral(msg: WorkerToRouterMessage): Promise<void> {
-    if (!this.isConnected() || !this.ws) return;
+  private async sendEphemeral(msg: WorkerToRouterMessage, ws = this.ws): Promise<void> {
+    if (!ws || this.ws !== ws || !this.isConnected()) return;
     if (this.hooks?.onBeforeSend) {
       const allow = await this.hooks.onBeforeSend(msg);
       if (allow === false) return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-    }
+    if (this.ws === ws && this.isConnected()) ws.send(JSON.stringify(msg));
   }
 }

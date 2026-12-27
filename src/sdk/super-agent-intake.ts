@@ -64,7 +64,7 @@ const SourceInstanceSchema = z
   })
   .strict();
 
-const PrincipalSchema = z
+export const PrincipalSchema = z
   .object({
     actorId: boundedIdSchema(ID_MAX_LEN),
     verified: z.boolean(),
@@ -124,7 +124,7 @@ const BoundedContextSchema = z
   })
   .strict();
 
-const TriggerSchema = z
+export const TriggerSchema = z
   .object({
     source: SourceInstanceSchema,
     localEventId: boundedIdSchema(ID_MAX_LEN),
@@ -154,7 +154,7 @@ const ProactiveRulePolicySchema = z
   })
   .strict();
 
-const PolicySnapshotSchema = z
+export const PolicySnapshotSchema = z
   .object({
     revision: boundedIdSchema(ID_MAX_LEN),
     sourceEnabled: z.boolean(),
@@ -168,7 +168,7 @@ const PolicySnapshotSchema = z
   })
   .strict();
 
-const AssessmentProposalSchema = z.discriminatedUnion("decision", [
+export const AssessmentProposalSchema = z.discriminatedUnion("decision", [
   z
     .object({
       decision: z.literal("accept"),
@@ -328,6 +328,8 @@ export interface SuperAgentPolicySnapshot {
 }
 
 export interface SuperAgentPolicyQuery {
+  /** Authenticated local room, only with opt-in Router ownership. */
+  readonly conversationRef?: string;
   readonly stage: "pre_gate" | "pre_effect";
   readonly sourceKind: string;
   readonly sourceInstanceId: string;
@@ -579,7 +581,7 @@ class TimeoutError extends Error {
   }
 }
 
-async function runWithTimeout<T>(
+export async function runWithTimeout<T>(
   timeoutMs: number,
   fn: (signal: AbortSignal) => T | Promise<T>,
   label: string,
@@ -720,7 +722,18 @@ export function readSuperAgentInboundEnvelope(event: InboundEvent): SuperAgentIn
  * delegating task persistence, routing, assignment, and deduplication to AXON's Router.
  */
 export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperAgentIntake {
-  if (!options || typeof options.readPolicy !== "function" || typeof options.submitEvent !== "function") {
+  if (!options || typeof options.submitEvent !== "function") {
+    throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
+  }
+  return createThreadIntake(options, (event, signal) => options.submitEvent(event, signal));
+}
+
+// Package-internal composition. The immutable source trigger travels with its
+// own submission, never in a last-recipient slot or in the assessment view.
+export function createThreadIntake(options: Omit<SuperAgentIntakeOptions, "submitEvent">,
+    submit: (event: InboundEvent, signal: AbortSignal, trigger: SuperAgentTrigger) =>
+      ReturnType<SuperAgentIntakeOptions["submitEvent"]>, privateRoom = false): SuperAgentIntake {
+  if (!options || typeof options.readPolicy !== "function" || typeof submit !== "function") {
     throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
   }
   if (options.resolveWorkBinding !== undefined && typeof options.resolveWorkBinding !== "function") {
@@ -1071,7 +1084,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
   };
 
   const submitDetachedEvent = async (
-    event: InboundEvent,
+    trigger: SuperAgentTrigger, event: InboundEvent,
     baseMeta: {
       eventId: string;
       dedupKey: string;
@@ -1088,7 +1101,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
     ignoredExplanation: string,
   ): Promise<SuperAgentIntakeOutcome> => {
     try {
-      const submission = await options.submitEvent(deepFreezeClone(event), new AbortController().signal);
+      const submission = await submit(deepFreezeClone(event), new AbortController().signal, deepFreezeClone(trigger));
       if (submission === undefined) {
         return makeOutcome({
           disposition: acceptedDisposition,
@@ -1322,6 +1335,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
       }
 
       const policyQueryBase = {
+        ...(privateRoom && { conversationRef: trigger.thread.localThreadId }),
         sourceKind: trigger.source.kind,
         sourceInstanceId: trigger.source.instanceId,
         sourceLabel: keys.sourceLabel,
@@ -1684,7 +1698,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
                 ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
                 payload: { superAgentIntake: envelope },
               };
-              return submitDetachedEvent(
+              return submitDetachedEvent(trigger,
                 event,
                 {
                   eventId: keys.eventId,
@@ -2132,7 +2146,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
           payload: { superAgentIntake: envelope },
         };
 
-        return submitDetachedEvent(
+        return submitDetachedEvent(trigger,
           event,
           {
             eventId: keys.eventId,

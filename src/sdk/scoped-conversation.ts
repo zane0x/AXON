@@ -19,6 +19,7 @@ import {
   renderSynthesisText,
   resolveScopedGoalRef,
   scopedGoalRef,
+  scopedReasoningBudget,
   scopedScopeKey,
   scopedSnapshotRef,
   selectedGoalsGroupHash,
@@ -1867,23 +1868,9 @@ export class ScopedConversationHost {
         }
         const selectedGroupLiveNow =
           previousGroup !== undefined && (usedSelectedGoalsSource !== undefined || isCapturedSelectionLive());
-        let reasoningBudget: ScopedReasoningBudget | undefined;
-        if (this.reasoningExposeBudget) {
-          const readsUsed = reasoningObservations.length;
-          const remainingReads = Math.max(0, this.reasoningMaxReads - readsUsed);
-          const remainingModelTurns = this.rounds - step;
-          const remainingModelTurnsAfterCurrent = remainingModelTurns - 1;
-          reasoningBudget = Object.freeze({
-            maxReads: this.reasoningMaxReads,
-            readsUsed,
-            remainingReads,
-            maxModelTurns: this.rounds,
-            modelTurnsUsed: step,
-            remainingModelTurns,
-            remainingModelTurnsAfterCurrent,
-            canRead: facts.length === 0 && remainingReads > 0 && remainingModelTurnsAfterCurrent > 0,
-          });
-        }
+        const reasoningBudget = this.reasoningExposeBudget
+          ? scopedReasoningBudget(this.reasoningMaxReads, reasoningObservations.length, this.rounds, step, facts.length > 0)
+          : undefined;
         const turn=Object.freeze({
           text,
           hasSelection:previous!==undefined,

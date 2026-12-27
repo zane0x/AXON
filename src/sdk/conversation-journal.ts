@@ -22,24 +22,29 @@ const number = (n: number, min: number, max: number) => {
   return n;
 };
 
-/** Separate SDK journal. Stores opaque hashes, bounded opt-in monotonic turn counters, and
- * host-approved opaque topic references — never raw messages, replies, transcripts, or task facts. */
-export class SqliteConversationJournal implements ConversationJournal {
+type JournalOptions = { ttlMs?: number; capacity?: number; perScope?: number; now?: () => number };
+
+/** Internal storage shared by the standalone SDK and the Router's existing connection. */
+export class ConversationJournalStore implements ConversationJournal {
+  private readonly ownsConnection: boolean;
   private readonly db: Database.Database;
   private readonly ttl: number;
   private readonly capacity: number;
   private readonly perScope: number;
   private readonly now: () => number;
 
-  constructor(file: string, options: { ttlMs?: number; capacity?: number; perScope?: number; now?: () => number } = {}) {
+  constructor(file: string | Database.Database, options: JournalOptions = {}) {
     this.ttl = number(options.ttlMs ?? 86_400_000, 30_000, 604_800_000);
     this.capacity = number(options.capacity ?? 5000, 1, 100_000);
     this.perScope = number(options.perScope ?? Math.min(this.capacity, 100), 1, this.capacity);
     this.now = options.now ?? (() => Date.now());
-    const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
-    this.db = new Sqlite(file, { timeout: 0 });
+    this.ownsConnection = typeof file === "string";
+    if (typeof file === "string") {
+      const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
+      this.db = new Sqlite(file, { timeout: 0 });
+    } else this.db = file;
     try {
-      this.db.pragma("journal_mode = WAL");
+      if (this.ownsConnection) this.db.pragma("journal_mode = WAL");
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS conversation_clock (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -242,7 +247,7 @@ export class SqliteConversationJournal implements ConversationJournal {
             );
         END;
       `);
-    } catch (error) { this.db.close(); throw error; }
+    } catch (error) { this.close(); throw error; }
   }
 
   /** Monotonic persisted clock high-water: wall-clock rollbacks never make claims or topics younger. */
@@ -1248,5 +1253,11 @@ export class SqliteConversationJournal implements ConversationJournal {
     return tx.immediate();
   }
 
-  close(): void { this.db.close(); }
+  close(): void { if (this.ownsConnection) this.db.close(); }
+}
+
+/** Separate SDK journal. Stores opaque hashes, bounded opt-in monotonic turn counters, and
+ * host-approved opaque topic references — never raw messages, replies, transcripts, or task facts. */
+export class SqliteConversationJournal extends ConversationJournalStore {
+  constructor(file: string, options: JournalOptions = {}) { super(file, options); }
 }

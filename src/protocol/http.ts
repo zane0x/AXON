@@ -24,6 +24,19 @@ export const WorkerSyncResponseSchema = z.object({
 });
 export type WorkerSyncResponse = z.infer<typeof WorkerSyncResponseSchema>;
 
+// The Worker requests one revision within its pinned assignment. No task
+// information or routing metadata is included in the domain-facing original.
+export const WorkerOriginalSchema = z.object({
+  workerId: z.string().min(1), taskId: z.string().min(1), attemptId: z.string().min(1),
+  inputVersion: z.number().int().positive(), requestId: z.string().uuid(),
+  original: z.object({
+    inputVersion: z.number().int().positive(), input: z.string().min(1).max(4000),
+    kind: z.enum(["request", "correction", "answer", "observation"]),
+  }).strict().refine(row => row.kind !== "observation" ||
+    (row.inputVersion > 1 && row.input.length <= 1024 && !!row.input.trim() && !row.input.includes("\0"))),
+}).strict();
+export type WorkerOriginal = z.infer<typeof WorkerOriginalSchema>;
+
 export const WorkerAttemptAdviceNotesSchema = z.array(z.string().min(1).max(2_048)).max(16);
 export const WorkerAttemptAdviceResponseSchema = z.object({
   workerId: z.string().min(1),

@@ -154,6 +154,7 @@ export type TaskMonetaryBudgetConfig = z.infer<typeof TaskMonetaryBudgetConfigSc
 export const MonetaryOperationKindSchema = z.enum([
   "worker_attempt",
   "continuation_call",
+  "agent_call",
 ]);
 export type MonetaryOperationKind = z.infer<typeof MonetaryOperationKindSchema>;
 

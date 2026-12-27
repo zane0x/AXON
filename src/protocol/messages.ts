@@ -73,6 +73,36 @@ export const DeliveredResultReceiptSchema = z.object({
 }).strict();
 export type DeliveredResultReceipt = z.infer<typeof DeliveredResultReceiptSchema>;
 
+const planLine = z.string().trim().min(1).max(500);
+export const AgentCheckpointPlanSchema = z.object({
+  goal: planLine, steps: z.array(planLine).min(1).max(12), inputVersion: z.number().int().positive(),
+}).strict();
+
+const progressToken = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+const progressId = z.string().regex(/^agent-progress:[a-f0-9]{64}$/);
+export const AgentProgressMarkerSchema = z.object({
+  revision: progressToken, dataVersion: progressToken, instanceId: progressToken,
+  units: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  json: z.string().min(1).max(8192).refine(s => new TextEncoder().encode(s).length <= 8192),
+  plan: AgentCheckpointPlanSchema.optional(),
+  binding: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type AgentProgressMarker = z.infer<typeof AgentProgressMarkerSchema>;
+
+// Data only. The Router binds it to the original request and confirmed receipt.
+const AgentCheckpointSchema = z.object({
+  suspended: z.literal(true).optional(),
+  revision: z.string().min(1).max(1024),
+  json: z.string().min(1).max(8192),
+  plan: AgentCheckpointPlanSchema.optional(),
+}).strict();
+export type AgentCheckpoint = z.infer<typeof AgentCheckpointSchema>;
+const observationId = z.string().regex(/^agent-observation:[a-f0-9]{64}$/);
+const observationCheckpoint = AgentCheckpointSchema.extend({
+  suspended: z.literal(true),
+  json: z.string().min(1).max(8192).refine(s => new TextEncoder().encode(s).length <= 8192),
+});
+
 export const AttemptStatusMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.status"),
@@ -81,6 +111,10 @@ export const AttemptStatusMessageSchema = z.object({
   kind: AttemptStatusKindSchema,
   summary: z.string().optional(),
   checkpointId: z.string().optional(),
+  agentProgress: AgentProgressMarkerSchema.optional(),
+  agentObservationWait: z.object({
+    inputVersion: z.number().int().positive().safe(), checkpoint: observationCheckpoint,
+  }).strict().optional(),
   evidence: z.array(EvidenceRefSchema).optional(),
   error: z.string().optional(),
   executionHandle: z.string().optional(),
@@ -96,6 +130,7 @@ export const AttemptRequestInputMessageSchema = z.object({
   kind: z.enum(["clarification", "permission", "decision"]),
   prompt: z.string().min(1),
   options: z.array(z.string()).optional(),
+  agentCheckpoint: AgentCheckpointSchema.optional(),
 });
 
 export const AttemptResultMessageSchema = z.object({
@@ -139,6 +174,7 @@ export const AttemptQueryResponseMessageSchema = z.object({
   state: ExecutionStateSchema.optional(),
   inputVersion: z.number().int().positive().optional(),
   lastCheckpointId: z.string().optional(),
+  agentResume: z.object({ instanceId: progressToken, ownerId: progressToken, checkpointId: progressId }).strict().optional(),
   result: AttemptResultPayloadSchema.optional(),
   /**
    * Persistent identity of the terminal result carried in `result`: the
@@ -187,7 +223,19 @@ export const WorkerToRouterMessageSchema = z.preprocess((raw,ctx)=>{
       !validNativeResultEnvelope(raw as z.infer<typeof AttemptStatusMessageSchema>|z.infer<typeof AttemptQueryResponseMessageSchema>))
     ctx.addIssue({code:z.ZodIssueCode.custom,message:"invalid native result envelope"});
   return raw;
-}, WorkerToRouterMessageUnion);
+}, WorkerToRouterMessageUnion).refine(msg => {
+  if (msg.type === "attempt.status" && msg.agentObservationWait) return msg.kind === "progress" &&
+    msg.executionHandle === msg.attemptId && observationId.safeParse(msg.checkpointId).success &&
+    !msg.agentProgress && msg.summary === undefined && !msg.evidence && msg.error === undefined && !msg.decodeFailureReceipt;
+  if (msg.type === "attempt.status" && msg.agentProgress) return msg.kind === "progress" &&
+    msg.executionHandle === msg.attemptId && msg.checkpointId === "agent-progress:" + msg.agentProgress.binding &&
+    msg.summary === undefined && !msg.evidence && msg.error === undefined && !msg.decodeFailureReceipt;
+  if (msg.type === "attempt.query_response" && msg.agentResume) return msg.found && msg.querySupported &&
+    msg.state === "running" && msg.executionHandle === msg.attemptId && !!msg.inputVersion &&
+    msg.agentResume.instanceId !== msg.agentResume.ownerId && msg.lastCheckpointId === msg.agentResume.checkpointId &&
+    !msg.result && !msg.resultMessageId && !msg.decodeFailureReceipt;
+  return true;
+}, "Invalid progress envelope");
 
 /** Native receipt messages are mutually exclusive with free-form output.
  * Keep this predicate at the Router boundary too, for trusted direct callers. */
@@ -251,6 +299,10 @@ export const AttemptAppendInputMessageSchema = z.object({
   content: z.string().min(1),
   substantive: z.boolean(),
   inReplyToRequestId: z.string().optional(),
+  observationRevision: z.number().int().positive().safe().optional(),
+  agentObservationResume: z.object({
+    packet: TaskPacketSchema, saved: TaskPacketSchema, checkpoint: observationCheckpoint, checkpointId: observationId,
+  }).strict().optional(),
 });
 
 export const AttemptCancelMessageSchema = z.object({
@@ -265,6 +317,13 @@ export const AttemptQueryMessageSchema = z.object({
   ...EnvelopeBase,
   type: z.literal("attempt.query"),
   queryId: z.string().min(1),
+  agentProgress: z.object({ packet: TaskPacketSchema, marker: AgentProgressMarkerSchema, ownerId: progressToken }).strict().optional(),
+  agentWait: z.object({
+    packet: TaskPacketSchema,
+    requestId: z.string().min(1),
+    prompt: z.string().min(1),
+    checkpoint: AgentCheckpointSchema,
+  }).strict().optional(),
   taskId: z.string().min(1),
   attemptId: z.string().min(1),
   executionHandle: z.string().optional(),
@@ -294,7 +353,18 @@ export const RouterToWorkerMessageSchema = z.discriminatedUnion("type", [
   AttemptCancelMessageSchema,
   AttemptQueryMessageSchema,
   RouterMessageAckSchema,
-]);
+]).refine(msg => msg.type !== "attempt.query" || !msg.agentProgress ||
+  (!msg.agentWait && msg.executionHandle === msg.attemptId && msg.agentProgress.packet.taskId === msg.taskId &&
+   msg.agentProgress.packet.attemptId === msg.attemptId), "Invalid progress query")
+  .refine(msg => msg.type !== "attempt.append_input" || msg.observationRevision === undefined ||
+    (msg.substantive && msg.inputVersion > 1 && msg.inReplyToRequestId === undefined &&
+     msg.content.length <= 1024 && !!msg.content.trim() && !msg.content.includes("\0")), "Invalid observation")
+  .refine(msg => {
+    if (msg.type !== "attempt.append_input" || !msg.agentObservationResume) return true;
+    const { packet, saved } = msg.agentObservationResume;
+    return !!msg.observationRevision && saved.inputVersion < msg.inputVersion && packet.inputVersion === msg.inputVersion &&
+      [packet, saved].every(p => p.taskId === msg.taskId && p.attemptId === msg.attemptId);
+  }, "Invalid observation resume");
 
 export type WorkerRegisteredMessage = z.infer<
   typeof WorkerRegisteredMessageSchema

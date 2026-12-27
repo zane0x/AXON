@@ -71,7 +71,7 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 | 子路径 | 源码位置 | 职责边界 |
 | :--- | :--- | :--- |
 | `axon/protocol` | [src/protocol/index.ts](./src/protocol/index.ts) | 纯跨进程协议数据契约（Zod 校验与推导类型，含 `TaskPacket`、`WorkerCapabilities`、`AuthScope`、`EvidenceRef`、`ArtifactRef`、双向消息与 HTTP 同步结构）。不含任何 SQLite 记录或调度逻辑。 |
-| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router 进程内扩展接口：`definePlugin`、`SourceAdapter`、`WorkPlugin`、`Notifier`。`WorkerAdapter` 不在此导出。 |
+| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router 插件接口和可选宿主工具，包括[在独立进程中检查任务进展](docs/progress-observer.md)。 |
 | `axon/worker-sdk` | [src/worker-sdk/index.ts](./src/worker-sdk/index.ts) | Worker 侧运行客户端（`WorkerClient`）与 `WorkerAdapter` 接口。本地和远端 Worker 统一经标准协议与 Router 协作。 |
 
 ---
@@ -89,6 +89,79 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 - **取消两阶段确认与版本闸门**：严格区分 `CANCEL_REQUESTED` 与 `CANCELLED`（`cancel_confirmed`）；`inputVersion` 仅在有效实质性输入时递增。
 
 ---
+
+## 运行一个 Super Agent
+
+构建后运行 `node examples/run-assistant.mjs`，体验[私聊助手快速入门](docs/assistant.md)。
+图书目录和修订索引共用同一套双进程配置，支持重启后继续提问，并在读者空闲时合并投递已核验的结果。
+
+运行 `node examples/run-day.mjs`，从[私聊概览](docs/day.md)了解哪些问题需要你回答、
+哪些工作因核验失败而停止、哪些结果已核验但暂缓投递。概览、进度和摘要标题均支持简体中文。
+
+运行 `node examples/run-history.mjs dist/cli/index.js`，体验[重启后查阅四份私聊请求](docs/day.md#stopped-work)。
+原读者可以查到全部四份受理回执，区分两次执行失败、一次核验拒绝和一份已送达的报告。
+
+运行 `node examples/run-alerts.mjs`，体验[由读者确认的一次性到馆提醒](docs/alerts.md)。
+读者忙碌时，Router 核验图书可借状态并暂缓投递。重启后再次检查授权，回执丢失时查证送达状态，避免重发。
+
+构建后运行 `node examples/run-super-agent.mjs`。第一条目录请求等待澄清时，第二条可以先完成。
+Router 和 Worker 一起重启后，新的 Worker 在原执行尝试上接收延迟回答，独立验证器核对报告，再将结果发回原会话。
+参见[宿主示例](examples/super-agent.mjs)和[SDK 指南](docs/super-agent.md)。
+
+运行 `node examples/run-planner.mjs`，可在执行中把书目改成计数。
+Worker 会保留之前排除 B 书架的要求，修正一次错误计数，验证通过后只送达正确答案。
+
+运行 `node examples/run-schedule.mjs dist/cli/index.js`，体验[私聊中连续更正同一任务](docs/super-agent.md#group-private-corrections)。
+六个输入版本都有独立的处理确认，只有首尾两个版本调用规划器，最终核验并送达一次。
+旧规划器尚未返回时，另一项请求仍可独立完成。
+
+运行 `node examples/run-digest.mjs`，模拟接收请求时中断，重启后并行处理四个任务。
+A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
+示例会[取回每份已验证的报告](docs/super-agent.md#return-to-one-digest-after-an-interruption)，并在回执丢失时查证送达状态，避免重复发送。
+
+运行 `node examples/run-conversation.mjs`，在[同一个私聊](docs/super-agent.md#one-private-conversation)中问候、澄清需求、查询两个任务各自在等什么，再分别回答 Worker 的原问题，取得经独立验证的结果。
+
+运行 `node examples/run-memory.mjs`，在 37 次更新中保留三条排除条件。
+[限定工作上下文大小](docs/super-agent.md#recall-original-inputs)后，Router 重启仍能逐条核对原文，再返回正确的数量。
+
+运行 `node examples/run-private.mjs`，体验[分开编写的 Router 和 Worker](docs/super-agent.md#separate-the-router-and-worker)。
+同一位读者在两个私聊中查询不同的目录。替换进程后，一个私聊继续回答原问题，另一个因撤权无法查看进度或回答。Router 负责核对任务归属。
+
+运行 `node examples/run-withdraw.mjs`，体验[在私聊中撤回一个请求](docs/super-agent.md#withdraw-one-private-request)。
+重启后，读者撤回其中一份报告，把“Please Stop This One”用作另一份的标题。示例会区分已受理、等待停止和已确认停止。
+
+运行 `node examples/run-progress.mjs`，查看[目录扫描如何从已确认的进度继续](docs/super-agent.md#resume-an-immutable-scan)。
+两次强制结束并替换 Router 和 Worker 后，11 个文件各读取一次，只规划一次。
+运行 `node examples/run-recovery.mjs`，体验[旧进程退出证明延迟到达后的恢复](docs/super-agent.md#when-supervisor-evidence-arrives-late)。
+等待证明时可以完成另一条请求。宿主明确发出复核信号并通过检查后，原任务从第六个文件继续。
+
+单独运行 `node examples/run-slots.mjs`，验证[主动挂起后释放执行槽位](docs/super-agent.md#release-a-slot-at-a-question)，以及满载时回答如何跨重启排队。
+
+运行 `node examples/run-answers.mjs`，体验[在重启期间回答问题](docs/super-agent.md#answer-during-a-restart)。
+读者在 Worker 重连前引用已送达的问题，回答一次。即使 Router 再次重启，Worker 仍能收到原话，无需重复提问。
+
+运行 `node examples/run-quoted.mjs`，在问题的送达回执返回前引用它作答。
+示例分别演示即时确认、重启后确认、始终无法确认时如何处理这条回答。
+
+运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。
+示例用两组合成笔记和本地推理函数展示如何追查不同的引用、重启后续接问题，以及由私有宿主拒绝证据不完整的结果。
+
+运行 `node examples/run-stalls.mjs`，查看[受监督的只读助手如何恢复](docs/super-agent.md#recover-an-immutable-reader)。
+两个进程都被替换后，只重复中断的第三次读取，沿用原提案和前两条事实。宿主独立核实总缺口为 10，只投递一次。
+
+运行 `node examples/run-successor.mjs`，体验[引用已交付的报告发起新任务](docs/super-agent.md#revise-a-delivered-report)。
+重启后，读者只需引用已验证的列表并要求总数，两个过滤条件都会保留。示例还会核对重放、撤回和原始报告的完整性。
+
+运行 `node examples/run-selection.mjs`，体验[从摘要中选一条结果继续提问](docs/super-agent.md#revise-one-result-in-a-digest)。
+读者从开馆时间摘要里选中西馆，追问闭馆时间。重启后可以单独选择东馆，宿主会分别核验新答案。
+
+运行 `node examples/run-sources.mjs`，体验[订阅另一个来源提供的证据](docs/super-agent.md#subscribe-to-evidence-from-another-source)。
+发布清单送达后，Worker 读取指定版本的导出项。两个私聊使用相同的会话号和消息号，Router 重启后仍会分别核验并回复。
+
+运行 `node examples/run-wait.mjs`，查看[等待外部事实时如何释放执行槽位](docs/super-agent.md#release-a-slot-while-waiting-for-evidence)。
+四个任务跨重启等待发布清单。清单到达前，第五个问题就能得到核验后的答复。执行槽位空出后，已收到清单且仍获授权的任务会继续执行。
+
+运行 `node examples/run-early.mjs`，查看同一条发布信号在分派确认前、重启恢复、清理中和停驻后的处理过程。
 
 ## 60 秒本地体验
 
@@ -130,6 +203,33 @@ pnpm cli task show <taskId> --url http://127.0.0.1:8787 --token dev-secret
 
 AXON 开源主干保持零私有逻辑。接入公司内部环境或个人工作流时，通过以下两类扩展点即可轻松集成：
 
+### 读取 Worker 待答问题和停止状态（`axon/sdk`）
+
+将已获授权的 `GET /api/v1/tasks/:taskId` 响应 JSON 传给同步函数
+`inspectTaskAttention`。它只读取这份快照，返回两个字段，不联网、不写入，也不授予操作权限。
+
+```ts
+import { inspectTaskAttention } from "axon/sdk";
+
+const { state, question } = inspectTaskAttention(detail);
+```
+
+| `state` | `question` | 含义 |
+| --- | --- | --- |
+| `clear` | `none` | 当前执行正在运行，未挂起 Worker 问题。仍可能有其他阻塞。 |
+| `question` | `clarification`、`decision` 或 `permission` | 当前问题与已处理的入站请求匹配。上报进度后问题仍可能待答。 |
+| `stop_pending` | 已核实的类型、`none` 或 `unknown` | 当前执行尚未确认停止。此时不应提示用户继续作答。 |
+| `inactive` | `none` | 任务已进入终态，具体结果需另查。 |
+| `unknown` | `unknown` | 证据缺失、已过期、损坏或相互冲突。请重新读取已获授权的详情再判断。 |
+
+函数会核对当前执行、Worker、阶段、已接受的输入版本和原始请求消息。实质性输入变更后，
+Router 的记录必须能证明变更已在提问前被接受。时间顺序无法判定时，问题类型为 `unknown`。
+同一执行中，同一请求在首条消息入库的毫秒内重发时，旧版 Router 可能用新消息 ID 重新挂起
+已答问题。此时只有匹配的 v2 去重键能确认 Router 会保留原始绑定，否则问题类型为
+`unknown`。函数不会用消息排列顺序推断先后。
+如果运行或等待状态与同一次执行尚未解决的取消记录冲突，结果为 `unknown`。
+仅凭通知无法确认问题。函数不验证快照来源，也不跟踪读取后的变化。
+
 ### 1. Router 侧插件（`axon/sdk`）
 
 在外部包中定义内部事件源、业务工作插件（阶段、只读/受限 `authScope`、证据验收规则）或群消息通知器，启动时通过 `--plugin ./my-plugin.js` 挂载：
@@ -149,6 +249,22 @@ export default definePlugin({
   },
 });
 ```
+
+#### 启动可信事件源
+
+`--plugin` 负责加载并注册模块。只有通过 `--source` 指定注册名后，Router 才会启动对应的事件源。
+本地安装后，可以用空数据库运行包内的[目录查询示例](./examples/catalog-source.mjs)。
+
+```sh
+./node_modules/.bin/axon router start --db ./catalog.db --port 0 \
+  --plugin ./node_modules/axon/examples/catalog-source.mjs --source books
+```
+
+示例先后提交两个事件，事件 ID 不同，订阅键相同。首次请求创建任务，后续回复把输入版本更新到 2。
+按 Ctrl-C 停止后用同一数据库重启，重放不会重复创建任务或追加输入。省略 `--source books` 时事件源保持空闲。
+
+在 `start(emit)` 中逐条等待 `emit(event)` 完成，适配器自行维护平台游标。成功返回也可能表示事件已被忽略或去重，
+不能据此判断 Worker 已完成工作。身份、范围、限额与关停顺序见[事件源接入说明](./docs/ARCHITECTURE.md#running-a-source)。
 
 ### 2. Worker 侧适配器（`axon/worker-sdk`）
 
@@ -222,6 +338,10 @@ await client.connect();
 AXON 基于 [MIT](./LICENSE) 协议开源。
 
 如需启用通知聚合、持久化去重与恢复更新，请参阅[通知决策指南](docs/notification-policy.md)。
+
+如需将 Worker 的当前问题和已验证结果仅发回原会话，请参阅[私有回传通道](docs/return-channels.md)。
+
+如需允许一次纠错，并在仍未通过独立验算时请人复核，请参阅[验证后续处理](docs/verification-follow-up.md)。
 
 已有 Task 的后续受限授权与撤销，见 [Capability Grants](docs/capability-grants.md)（默认关闭；独立授权、验收，原有 scope 与历史记录保持不变）。
 
