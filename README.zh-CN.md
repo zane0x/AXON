@@ -105,6 +105,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 
 运行 `node examples/run-conversation.mjs`，在[同一个私聊](docs/super-agent.md#one-private-conversation)中问候、澄清需求、查询两个任务各自在等什么，再分别回答 Worker 的原问题，取得经独立验证的结果。
 
+运行 `node examples/run-memory.mjs`，在 37 次更新中保留三条排除条件。
+[限定工作上下文大小](docs/super-agent.md#recall-original-inputs)后，Router 重启仍能逐条核对原文，再返回正确的数量。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

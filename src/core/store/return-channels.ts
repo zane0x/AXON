@@ -1,3 +1,4 @@
+import type { AgentOriginal } from "../../sdk/agent-memory.js";
 import { SqliteAgentInbox, type AgentInboxStore } from "./agent-inbox.js";
 import { SqliteAgentDigests, type AgentDigestStore } from "./agent-digests.js";
 import type Database from "better-sqlite3";
@@ -26,6 +27,8 @@ export interface ReturnStore {
   destination(taskId: string): ReturnOrigin | undefined;
   rootEventId(taskId: string): string | undefined;
   pending(): PendingReturn[];
+  indexInput?(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string): void;
+  inputAt?(taskId: string, version: number): { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
   activeAgentTaskIds?(origin: ReturnOrigin): string[];
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
@@ -48,6 +51,11 @@ export class SqliteReturns implements ReturnStore {
         source TEXT NOT NULL, principal_id TEXT NOT NULL,
         revision TEXT NOT NULL, conversation_ref TEXT NOT NULL,
         task_id TEXT UNIQUE REFERENCES tasks(task_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_input_versions (
+        task_id TEXT NOT NULL REFERENCES tasks(task_id), version INTEGER NOT NULL,
+        event_id TEXT NOT NULL UNIQUE REFERENCES return_origins(event_id),
+        kind TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (task_id, version)
       );
       CREATE TABLE IF NOT EXISTS return_receipts (
         notification_id TEXT PRIMARY KEY REFERENCES notifications(notification_id) ON DELETE CASCADE,
@@ -125,6 +133,16 @@ export class SqliteReturns implements ReturnStore {
         AND n.kind = 'needs_input' AND r.question IS NOT NULL AND n.status = 'sent' AND r.state = 'sent' LIMIT 2`)
       .all(taskId, attemptId, version, phase) as { eventId: string; question: string; key: string }[];
     return rows.length === 1 ? rows[0] : undefined;
+  }
+
+  indexInput(taskId: string, version: number, eventId: string, kind: AgentOriginal["kind"], fingerprint: string) {
+    this.db.prepare("INSERT INTO agent_input_versions(task_id, version, event_id, kind, fingerprint) VALUES (?, ?, ?, ?, ?)")
+      .run(taskId, version, eventId, kind, fingerprint);
+  }
+
+  inputAt(taskId: string, version: number) {
+    return this.db.prepare("SELECT event_id AS eventId, kind, fingerprint FROM agent_input_versions WHERE task_id = ? AND version = ?")
+      .get(taskId, version) as { eventId: string; kind: AgentOriginal["kind"]; fingerprint: string } | undefined;
   }
 
   activeAgentTaskIds(origin: ReturnOrigin) {

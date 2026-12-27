@@ -87,7 +87,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
-      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs"];
+      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs", "memory.mjs"];
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
@@ -207,7 +207,9 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         expect(transcript).toContain("Verified v2 on the original attempt");
       }
 
-      const [planner, digest, chat] = await Promise.all([demo("planner"), demo("digest"), demo("conversation")]);
+      const [planner, digest, chat, memory] = await Promise.all([
+        demo("planner"), demo("digest"), demo("conversation"), demo("memory"),
+      ]);
       expect(planner.trim().split("\n")).toEqual([
         "desk < list the books",
         "v1 held: List books / list titles",
@@ -248,6 +250,19 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(chat).toContain("A < West\nA > 1");
       expect(chat).toContain("Both answers reached the original attempts without another proposal.");
       expect(chat).toContain("Revoked membership blocked progress and reports.");
+
+      expect(memory).toContain("a separate task recalled its own v2 and returned Sky");
+      expect(memory).toContain("Revocation blocked a second read of v2.");
+      expect(memory).toContain("A delayed brief and later summary failures");
+      expect(memory).toContain("After restart the planner and executor recalled exclusions v2, v19 and v37.");
+      expect(memory).toContain("The fresh Router checked all 38 originals.");
+      const peaks = [...memory.matchAll(/^(\w+) peak UTF-8 JSON bytes (\d+) \/ 16384$/gm)];
+      expect(peaks.map(m => m[1])).toEqual(["planner", "executor", "verifier", "summarizer"]);
+      for (const [, , bytes] of peaks) {
+        expect(Number(bytes)).toBeGreaterThan(0);
+        expect(Number(bytes)).toBeLessThanOrEqual(Math.floor(16384 * 0.95));
+      }
+      expect(memory.match(/^desk > .*$/gm)).toEqual(["desk > 2"]);
 
       for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));

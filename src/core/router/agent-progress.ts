@@ -59,8 +59,12 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
         if (active.length > 20) return;
       }
       return active.map(task => {
-        const { taskId, title, phase, status, inputVersion, activeAttemptId } = task;
-        const localWorkKey = token.parse(JSON.parse(task.contextJson).agent.route.localWorkKey);
+        const { taskId, phase, status, inputVersion, activeAttemptId } = task;
+        const { route, planVersion } = JSON.parse(task.contextJson).agent;
+        const localWorkKey = token.parse(route.localWorkKey);
+        // Async planners share an admission placeholder. allowed() has checked
+        // this route against the original request and the live owner binding.
+        const title = planVersion === undefined ? task.title : route.summary;
         const attempt = activeAttemptId && store.getAttempt(activeAttemptId);
         if (activeAttemptId && (!attempt || attempt.taskId !== taskId || attempt.phase !== phase)) {
           throw new Error("Unbound active attempt");
@@ -75,7 +79,9 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
 }
 
 function label(item: AgentProgressItem) {
-  const chars = Array.from(item.title.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim());
+  // Keep labels on a single line without transport markup or bidi controls.
+  const [line] = item.title.split(/[\r\n\v\f\u0085\u2028\u2029]/u, 1);
+  const chars = Array.from(line.replace(/[\s\p{Cc}\p{Cf}*_`~\\<>[\]&#|@]+/gu, " ").trim() || "Task");
   return chars.length > 64 ? chars.slice(0, 63).join("") + "…" : chars.join("");
 }
 

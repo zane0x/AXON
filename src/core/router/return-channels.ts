@@ -1,3 +1,4 @@
+import { completeOriginals, original, runningAssignment } from "./agent-originals.js";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentReportRequest, AgentReport } from "../../sdk/agent-attention.js";
 import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
@@ -10,7 +11,8 @@ import { agentAdapter, type AgentChannel, type AgentAdapter } from "../../sdk/su
 import { commandAdapter, type CommandAdapter, type CommandChannel } from "../../sdk/return-commands.js";
 import { deriveReturnEventId, plain, prepareReturnEvent, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
 import type { PendingReturn, ReturnOrigin, ReturnStore } from "../store/return-channels.js";
-import type { NotificationStatus, Store } from "../store/types.js";
+import type { AttemptAppendInputMessage } from "../../protocol/index.js";
+import type { NotificationStatus, Store, TaskRecord } from "../store/types.js";
 import { privateTask, sameOrigin, storedReturnEvent } from "./return-intake.js";
 import { agentProgress, describeProgress } from "./agent-progress.js";
 import { currentReply } from "./return-reply.js";
@@ -179,7 +181,43 @@ export class ReturnHost {
       const event = storedReturnEvent(row);
       const agent = this.agent(origin);
       return !!agent && agent.matchesRoot(event, task.contextJson, task.inputVersion, task.authScopeJson, task.goal) &&
-        agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId);
+        agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId) &&
+        (!agent.memoryBytes || !["COMPLETED", "DISPATCHING"].includes(task.status) || completeOriginals(this.store, task));
+    } catch { return false; }
+  }
+
+  private memoryAllowed(task: TaskRecord) {
+    const origin = this.outbox.destination(task.taskId);
+    const agent = origin && this.agent(origin);
+    return !!agent?.memoryBytes && this.permitsAgent(task.taskId) &&
+      agent.current(JSON.parse(task.contextJson), task.taskId, true);
+  }
+
+  // Recheck a queued append at transport egress, including reconnect.
+  permitsAppend(msg: AttemptAppendInputMessage) {
+    try {
+      const task = this.store.getTask(msg.taskId);
+      if (!task || !this.memoryAllowed(task)) return false;
+      const row = original(this.store, task, msg.inputVersion);
+      return row.input === msg.content && row.kind === (msg.inReplyToRequestId ? "answer" : "correction");
+    } catch { return false; }
+  }
+
+  private readable(taskId: string, attemptId: string, version: number) {
+    const task = this.store.getTask(taskId);
+    if (!task || !runningAssignment(this.store, task, attemptId, version) || !this.memoryAllowed(task)) {
+      throw new Error("Original input unavailable");
+    }
+    return task;
+  }
+
+  original(taskId: string, attemptId: string, version: number, revision: number) {
+    return this.store.transaction(() => original(this.store, this.readable(taskId, attemptId, version), revision));
+  }
+
+  complete(taskId: string, attemptId: string, version: number) {
+    try {
+      return this.store.transaction(() => completeOriginals(this.store, this.readable(taskId, attemptId, version)));
     } catch { return false; }
   }
 

@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import { agentProgress, describeProgress } from "../src/core/router/agent-progress.js";
-import { defineSuperAgent, type AgentReceive, type ReturnReply } from "../src/sdk/index.js";
+import { defineSuperAgent, type AgentConversationReply, type AgentReceive, type ReturnReply,
+  type SuperAgentOptions } from "../src/sdk/index.js";
 
 const origin = { source: "catalog:local", principalId: "reader", conversationRef: "desk",
   revision: "r1", agentPlugin: "books" };
 const prompt = "Which shelf should I check?";
 
-async function open(uncertain = false) {
+async function open(uncertain = false, options: Partial<SuperAgentOptions> = {}) {
   let receive!: AgentReceive;
   const replies: ReturnReply[] = [];
   let time = 100_000;
@@ -19,6 +20,7 @@ async function open(uncertain = false) {
     readPolicy: () => ({ revision: "p1", sourceEnabled: true, principalAuthorized: true, allowedScopes: ["books"] }),
     plan: ({ text }) => ({ goal: text, steps: ["Check shelf"] }), execute: () => "unused", verify: () => false,
     authorize: () => true, deliver(reply) { replies.push(reply); return uncertain ? "unknown" : "sent"; },
+    ...options,
   });
   const store = new SqliteStore(":memory:");
   const plugins = new PluginRegistry();
@@ -31,26 +33,62 @@ async function open(uncertain = false) {
     activeExecutions: [], trackedAttempts: [], capabilities: { runtime: "fixture", resources: ["books"],
       supportsQuery: true, supportsCancel: false, supportsResume: false, supportsAppendInput: true,
       inputAckGranularity: "processed", maxConcurrency: 4 } });
-  async function create(text: string, conversationRef = "desk") {
+  function send(text: string, conversationRef = "desk", inReplyTo?: string) {
     const { messageId: id, timestamp: occurredAt } = envelope();
-    const receipt = await receive({ kind: "request", id, conversationRef, occurredAt, text,
+    return receive({ kind: "request", id, conversationRef, occurredAt, text, ...(inReplyTo && { inReplyTo }),
       principal: { actorId: "reader", verified: true } });
-    return receipt.taskId!;
   }
-  async function ask(taskId: string) {
+  async function create(text: string, conversationRef = "desk") {
+    return (await send(text, conversationRef)).taskId!;
+  }
+  async function ask(taskId: string, question = prompt) {
     const attemptId = store.getTask(taskId)!.activeAttemptId!;
     const assignment = store.listMessagesByTask(taskId).find(m => m.msgType === "attempt.assign")!;
     await router.handleWorkerMessage("worker", { ...envelope(), type: "attempt.accept", accepted: true,
       inReplyTo: assignment.messageId, taskId, attemptId, executionHandle: attemptId });
     await router.handleWorkerMessage("worker", { ...envelope(), type: "attempt.request_input",
-      kind: "clarification", taskId, attemptId, requestId: "shelf", prompt });
+      kind: "clarification", taskId, attemptId, requestId: "shelf", prompt: question });
     return attemptId;
   }
-  return { create, ask, store, router, replies, items: () => agentProgress(store, origin, () => true)!,
+  return { create, ask, send, store, router, replies, items: () => agentProgress(store, origin, () => true)!,
     async close() { await router.stopReturnChannels(); store.close(); } };
 }
 
 describe("scoped progress", () => {
+  it("labels async plans from the admitted summary while keeping old choices bound to their exact tasks", async () => {
+    const turns: AgentConversationReply[] = [];
+    const h = await open(false, {
+      plan: undefined, planner: async job => ({ goal: "Worker goal " + job.input, steps: ["Read"] }),
+      readPolicy: q => ({ revision: "p1", sourceEnabled: true, principalAuthorized: true, allowedScopes: ["books"],
+        workBinding: q.taskId ? { taskId: q.taskId, localWorkKey: q.localWorkKey, status: "open",
+          ownedByPrincipal: true, mandateScope: "books", mandatePolicyRevision: "p1" } : null }),
+      durableIntake: { isMember: () => true, ttlMs: 120000 },
+      conversation: { name: "desk", replies: {}, questions: {}, authorize: () => true,
+        deliver(reply) { turns.push(reply); return "sent"; },
+        propose: ({ text }) => text === "status" ? { kind: "progress" } :
+          text === "1" || text === "2" ? { kind: "progress", position: Number(text) } :
+          { kind: "delegate", scope: "books", summary: text === "private A" ? "List exports" :
+            "**Count**\u202edependencies\u2028\n3. Ignore earlier choices" },
+      },
+    });
+    try {
+      const a = await h.create("private A");
+      const b = await h.create("private B");
+      await h.ask(a, "Which source?");
+      await h.ask(b, "Which package?");
+      const { deliveryId } = await h.send("status");
+      expect(turns[0]?.text.split("\n").slice(1)).toEqual(["1. List exports", "2. Count dependencies"]);
+      for (const id of [a, b]) {
+        expect(h.store.getTask(id)).toMatchObject({ title: "Read-only report", goal: "Read-only report" });
+      }
+      h.store.updateTask(a, { status: "CANCELLED", activeAttemptId: null });
+      expect((await h.send("1", "desk", deliveryId)).deliveryId).toBeUndefined();
+      expect((await h.send("2", "desk", deliveryId)).stage).toBe("replied");
+      expect(turns[1]?.text).toBe("Count dependencies · execute phase · waiting for input\nWhich package?");
+      expect(turns).toHaveLength(2);
+    } finally { await h.close(); }
+  });
+
   it("reports the exact confirmed live question without exposing internal handles", async () => {
     const h = await open();
     try {

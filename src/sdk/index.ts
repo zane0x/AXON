@@ -25,6 +25,7 @@ export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInbou
 export type * from "./agent-attention.js";
 export type { AgentConversation, AgentConversationView, AgentConversationProposal,
   AgentConversationReply, AgentConversationTarget } from "./agent-conversation.js";
+export type { AgentOriginal, AgentBrief, AgentMemory, AgentMemoryOptions, AgentSummaryInput } from "./agent-memory.js";
 export type { AgentRevision, AgentPlanningInput, AgentPlanner } from "./agent-planning.js";
 export type { AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
   AgentExecution, AgentContinuation, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent } from "./super-agent.js";

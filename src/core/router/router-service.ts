@@ -1,3 +1,6 @@
+import { appendRecent, verificationReader, type VerificationContext } from "../../sdk/agent-history.js";
+import type { AgentOriginal } from "../../sdk/agent-memory.js";
+import { indexOriginal } from "./agent-originals.js";
 import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
@@ -1212,7 +1215,7 @@ export class RouterService {
           const subEvents = Array.isArray(contextObj.subscriptionEvents)
             ? [...(contextObj.subscriptionEvents as unknown[])]
             : [];
-          subEvents.push({
+          if (!agent?.memoryBytes) subEvents.push({
             eventId: event.eventId,
             kind: event.kind,
             source: event.source,
@@ -1241,6 +1244,12 @@ export class RouterService {
                   !confirmedWait(this.store, this.returnHost, freshTask, attempt)))) {
                 throw new Error("Unconfirmed agent question");
               }
+            }
+            if (agent?.memoryBytes) {
+              const kind = pending ? "answer" : "correction";
+              indexOriginal(this.store, event.eventId, freshTask.taskId, nextVersion, kind);
+              mergedContext.subscriptionEvents = appendRecent(subEvents as AgentOriginal[],
+                { inputVersion: nextVersion, input: event.rawText!, kind }, agent.memoryBytes);
             }
             this.store.updateTask(freshTask.taskId, {
               ...(pending && { pendingInputRequestJson: null }),
@@ -1616,6 +1625,7 @@ export class RouterService {
       this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now, true);
       if (origin) this.store.returns!.bind(event.eventId, candidateTaskId);
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
+      if (agent?.memoryBytes) indexOriginal(this.store, event.eventId, candidateTaskId, 1, "request");
 
       // Register task_id subscription and optional explicit event subscriptionKey
       this.store.insertSubscription({
@@ -3768,6 +3778,16 @@ export class RouterService {
       return envelope ? [envelope] : [];
     }));
     return response;
+  }
+
+  getWorkerOriginal(workerId: string, taskId: string, attemptId: string, version: number, revision: number) {
+    return this.store.transaction(() => {
+      this.ensureWorkerAllowed(workerId);
+      const attempt = this.store.getAttempt(attemptId);
+      if (!this.returnHost || !this.isConnectionActive(workerId) || !this.store.getWorker(workerId)?.online ||
+          attempt?.workerId !== workerId || attempt.taskId !== taskId) throw new RouterConflictError("Original unavailable");
+      return this.returnHost.original(taskId, attemptId, version, revision);
+    });
   }
 
   private currentAttemptAdviceContext(workerId: string, taskId: string, attemptId: string, inputVersion: number) {
@@ -6292,8 +6312,19 @@ export class RouterService {
     const ctx = this.buildWorkPluginContext(task);
     if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
       return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
-    const decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
+    const memory = origin?.agentPlugin && this.returnHost?.agent(origin)?.memoryBytes;
+    const unavailable = { status: "needs_review" as const, summary: "Original input unavailable",
+      reasons: ["original_input_unavailable"] };
+    const { taskId, activeAttemptId, inputVersion } = task;
+    // A missing reader yields review inside the paired plugin. Still finish
+    // the normal verifier registration checks for a repair-enabled task.
+    if (memory && activeAttemptId && this.returnHost!.complete(taskId, activeAttemptId, inputVersion)) {
+      (ctx as VerificationContext)[verificationReader] = async revision =>
+        this.returnHost!.original(taskId, activeAttemptId, inputVersion, revision);
+    }
+    let decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
     if (unauthorized()) return denied;
+    if (memory && (!activeAttemptId || !this.returnHost!.complete(taskId, activeAttemptId, inputVersion))) decision = unavailable;
     if (boundFollowUp && (!this.followUps.verificationBound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
       throw new RouterResultVerificationUnavailableError();
     }
@@ -10207,6 +10238,9 @@ export class RouterService {
           confirmedWait(this.store, this.returnHost, task, att);
         return wait ? [{ ...query, agentWait: wait }] : [query];
       }
+      if (task && safeParseJson<{ agent?: { memory?: unknown } }>(task.contextJson, {}).agent?.memory &&
+          (!att || att.workerId !== workerId || task.activeAttemptId !== msg.attemptId ||
+            !this.returnHost?.permitsAppend(msg))) return [];
       if (msg.inReplyToRequestId?.startsWith("agent-wait:") &&
           (!task || !att || att.workerId !== workerId || !confirmedWait(this.store, this.returnHost, task, att, msg))) return [];
       return [msg];

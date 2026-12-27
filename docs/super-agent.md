@@ -162,8 +162,9 @@ the provider or the meaning of a key changes. For progress, supply a current
 owner `workBinding` even for v1. The Router filters by source, principal,
 revision and conversation. It only repeats a live question with a matching
 `sent` receipt. Multiple candidates produce a `choose` reply with up to 20
-numbered titles. Larger sets are withheld. A stale selection cannot slide
-to a different task.
+numbered titles. With an asynchronous planner the label comes from the
+admitted summary, limited to one plain-text line of up to 64 characters.
+Larger sets are withheld. A stale selection cannot slide to a different task.
 
 Use `source.start(receive, inbox)` for the whole exchange. For a quoted reply,
 send a `request` with `inReplyTo` set to the confirmed `deliveryId` from
@@ -365,11 +366,11 @@ the verifier. The plan is a proposal. Check the actual text independently
 against the instructions and the domain data.
 
 - `AgentPlanningInput` contains `taskId`, `scope`, the original `request`,
-  latest `input`, current `inputVersion` and `history`. History starts with
+  latest `input`, current `inputVersion` and `history`. By default history starts with
   the exact request at v1 and includes each correction and clarification
   answer as `{ inputVersion, input }`. No sender, address or receipt is exposed.
   `AgentJob` adds the checked `goal` and `steps`. The input snapshots are frozen.
-- Each message is limited to 4000 UTF-16 code units. The maximum history is
+- Each message is limited to 4000 UTF-16 code units. Without `memory` the limit is
   32 versions including the request. An excess update supersedes earlier
   work, with receipt reason `input_history_overflow`. Execution stops with no
   result. Inspect the task and issue a shorter request. Missing history also
@@ -385,6 +386,81 @@ against the instructions and the domain data.
   be cancelled before execution. AXON discards late values but cannot
   interrupt blocking JavaScript or undo external work. Reconnection keeps
   a live Worker. A fresh process can only restore a confirmed wait.
+
+## Recall original inputs
+
+Add `memory: {}` to `defineSuperAgent` on both the Router and the Worker.
+The defaults below work without a summarizer or a model. The optional
+callback illustrates a deterministic extract.
+
+```js
+memory: {
+  maxBytes: 16384,
+  softFraction: 0.6,
+  hardFraction: 0.95,
+  summarize({ history, brief }, signal) {
+    signal.throwIfAborted()
+    const refs = history.filter(row => row.input.startsWith("Exclude "))
+      .map(row => "v" + row.inputVersion)
+    return [brief?.text, ...refs].filter(Boolean).join(" ")
+  }
+}
+```
+
+The frozen `job` keeps the original `request`, latest `input` and an exact
+recent `history` ending at `inputVersion`. Use `job.memory.omittedThrough`
+to locate the last version outside that suffix. Zero means it is complete.
+The optional `job.memory.brief` has advisory `text` and an inclusive
+`fromVersion` to `throughVersion` range. It can cover just part of the
+omitted range. Treat even a plausible reference in its text as a hint.
+Check the actual instructions against the domain data before delivery.
+
+```js
+const { inputVersion, kind, input } = await job.memory.recall(19)
+```
+
+Each call reads one exact admitted event (`request`, `correction` or `answer`).
+The sole argument is an integer from 1 through the pinned version. Use this
+in `planner`, `execute`, replacement `resume`, `preflight` and `verify`. For
+unknown references, read sequentially and retain only the facts needed.
+The verifier gets a fresh view and independent access to the originals.
+It never receives the Worker's summary. Await each read within its run.
+A correction invalidates older readers. A live `ask` returns the new answer
+directly and leaves the original snapshot pinned.
+
+- Supply a current `workBinding` in `readPolicy` whenever a task ID is present,
+  including v1. The Router checks the source, policy, scope, owner, live
+  attempt and version on each read, plus membership and expiry with
+  `durableIntake`. A reader cannot select a task or change a grant.
+- `maxBytes` accepts 1024 through 1048576. Keep
+  `0 < softFraction < hardFraction <= 1`. At the soft threshold or 32 recent
+  entries, the Worker can prepare a brief in the background. Short jobs
+  below both thresholds skip this work. A five-second deadline bounds the
+  wait for an asynchronous callback. Honor its abort signal. A slow,
+  failed or obsolete callback cannot prevent the exact tail from shrinking.
+- The hard limit is `floor(maxBytes * hardFraction)` UTF-8 bytes of JSON
+  per job or summary input, including escaped text, steps and repair
+  instructions. The defaults allow 15564 bytes. Budget individual reads,
+  reports, checkpoint state, transport and any model prompts separately.
+  Mandatory fields including the newest entry must fit unchanged.
+- Missing originals, denied reads or an oversized job block delivery.
+  A Worker can report `agent:input-unavailable:vN` and wait for a fresh
+  authorized correction. Failed proof at verification requires review.
+  SQLite keeps the admitted events and a per-version index. The Worker
+  brief is disposable. Keep the same budget when restarting either side.
+
+Run the [installed demo](../examples/run-memory.mjs) at either capacity.
+
+```sh
+node node_modules/axon/examples/run-memory.mjs
+AXON_DEMO_BYTES=4096 node node_modules/axon/examples/run-memory.mjs
+```
+
+The [catalog reader](../examples/memory.mjs) starts with five books. It
+recalls exclusions at v2, v19 and v37 after 37 updates to the initial
+request. The restarted Router checks all 38 originals and delivers only
+`2` to the requesting desk. The example also measures each callback and
+checks a second reader's result while summarization is delayed.
 
 ## Allow one corrective pass
 

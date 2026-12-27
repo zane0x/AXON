@@ -121,13 +121,17 @@ export class VerificationFollowUps {
   // assignment whose original packet already includes the revised input.
   revisions(task: TaskRecord, attempts: AttemptRecord[]) {
     try {
+      const agent = this.agentOrigin(task);
+      // Memory-backed repairs use the version index. Pin all processed
+      // exchanges in the audit proof without copying their text to a packet.
+      const indexed = !!agent && !!JSON.parse(task.contextJson).agent?.memory;
       const inputs: ReworkInput[] = [], proofs: string[] = [];
       let rows: MessageRecord[] | undefined;
       let version: number | undefined;
       for (const attempt of attempts) {
         const packet: TaskPacket = JSON.parse(attempt.packetJson);
         if (version !== undefined && (packet.inputVersion !== version ||
-            !isDeepStrictEqual(packet.context.reworkInputs, inputs))) return;
+            !isDeepStrictEqual(packet.context.reworkInputs, indexed ? undefined : inputs))) return;
         if (version !== undefined || packet.inputVersion !== attempt.dispatchedInputVersion) {
           if (packet.taskId !== task.taskId || packet.attemptId !== attempt.attemptId ||
               packet.phase !== task.phase || packet.goal !== task.goal || packet.nativeResultRecovery ||
@@ -148,14 +152,13 @@ export class VerificationFollowUps {
         }
         if (inputs.length) version = attempt.dispatchedInputVersion;
       }
-      const agent = this.agentOrigin(task);
       if (!inputs.length && !agent) return { proof: null };
       if (inputs.length && version !== task.inputVersion) return;
       const { reworkInputs, reworkHistory, reworkInstructions, ...context } = JSON.parse(task.contextJson);
       // Pin the admitted mandate even on v1. The plan added on debit is
       // covered separately by the exact rejected result and checked below.
       if (agent) delete context.reworkPlan;
-      return { inputs: inputs.length ? inputs : undefined, proof: digest([proofs, context]) };
+      return { inputs: inputs.length && !indexed ? inputs : undefined, proof: digest([proofs, context]) };
     } catch { return; }
   }
 

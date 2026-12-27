@@ -1,3 +1,6 @@
+import { appendRecent } from "../../sdk/agent-history.js";
+import type { AgentOriginal } from "../../sdk/agent-memory.js";
+import { completeOriginals } from "./agent-originals.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { AttemptRequestInputMessageSchema, TaskPacketSchema,
@@ -53,7 +56,13 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
 
     const original = packet.context.agent as Record<string, unknown>;
     const { agent: live, subscriptionEvents = [] } = JSON.parse(task.contextJson);
-    if (original.planVersion || original.repair) {
+    if (original.memory) {
+      const history = (packet.context.subscriptionEvents ?? []) as AgentOriginal[];
+      const expected = answer ? appendRecent(history, { kind: "answer", inputVersion: version + 1,
+        input: answer.content }, live.memory.maxBytes) : history;
+      if (!isDeepStrictEqual(expected, subscriptionEvents) || !completeOriginals(store, task) ||
+          ((original.planVersion || original.repair) && checkpoint.plan?.inputVersion !== (original.planVersion ?? 1))) return;
+    } else if (original.planVersion || original.repair) {
       // A restored plan and its earlier amendments must still describe this
       // exact assignment. Only the correlated answer may extend its history.
       if (checkpoint.plan?.inputVersion !== (original.planVersion ?? 1) ||

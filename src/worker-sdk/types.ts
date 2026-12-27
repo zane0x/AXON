@@ -8,6 +8,7 @@ import type {
   ExecutionState,
   RouterToWorkerMessage,
   TaskPacket,
+  WorkerOriginal,
   WorkerAttemptAdviceResponse,
   WorkerAttemptAuthorizationDenyReason,
   WorkerAttemptAuthorizationResponse,
@@ -34,6 +35,8 @@ export type WorkerAttemptAuthorizationCheckResult =
     };
 
 export interface WorkerExecutionCallbacks {
+  /** One authorized original for this assignment and its current version. */
+  readAgentOriginal?(version: number, revision: number, signal: AbortSignal): Promise<WorkerOriginal["original"]>;
   /** On demand, for this assignment only. Null means unavailable from Router; does not grant authorization. */
   readAttemptAdvice?(): Promise<WorkerAttemptAdviceResponse | null>;
   /** On demand, point-in-time read-only recheck before starting the first external operation for this assignment. */

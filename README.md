@@ -109,6 +109,10 @@ Run `node examples/run-conversation.mjs` for [one private conversation](docs/sup
 Greet the reader, clarify a request, check what two tasks are waiting for
 and answer each question on its original attempt.
 
+Run `node examples/run-memory.mjs` to keep three exclusions across 37 updates.
+The [bounded working view](docs/super-agent.md#recall-original-inputs)
+lets a fresh Router check the exact words before returning the count.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

@@ -1,3 +1,5 @@
+import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-memory.js";
+import { AgentReads, verificationReader, type VerificationContext } from "./agent-history.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { AuthScope, TaskPacket } from "../protocol/index.js";
@@ -86,6 +88,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readonly assessor?: SuperAgentAssessor;
   readonly durableIntake?: AgentDurableIntake;
   readonly conversation?: AgentConversation;
+  /** Opt in to bounded working views and attempt-scoped original input reads. */
+  readonly memory?: AgentMemoryOptions;
   readonly attention?: AgentAttention;
   /** Provide exactly one of the synchronous admission plan or the Worker planner. */
   plan?(request: { text: string; summary: string; scope: string; clarification?: AgentPlanningInput["clarification"] }): AgentPlan;
@@ -120,6 +124,7 @@ export interface AgentAdapter {
   work: WorkPlugin;
   attention?: AgentAttention;
   boundedReceipts: boolean;
+  memoryBytes?: number;
   sourceCurrent(): boolean;
   access(event: InboundEvent, ref: string, store: AgentPorts["store"], now: string, taskId?: string): boolean;
   start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
@@ -140,6 +145,7 @@ const routeSchema = z.object({
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
 }).strict();
 const stateSchema = z.object({
+  memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
   continuationRevision: token.optional(), repair: z.literal(true).optional(),
   // Only a change of objective advances the asynchronous planning version.
   planVersion: z.number().int().positive().optional(),
@@ -187,6 +193,8 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   const identity = Object.freeze({ kind, instanceId, selfActorId, eventSource });
   [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
   const readPolicy = options.readPolicy.bind(options);
+  const memory = options.memory && pinMemory(options.memory);
+  const budget = memory && { maxBytes: memory.maxBytes, softFraction: memory.softFraction, hardFraction: memory.hardFraction };
   if (options.conversation && (!options.durableIntake || assessor)) {
     throw new Error("Conversation requires durableIntake and supplies its own provider");
   }
@@ -231,13 +239,13 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   }
 
   function configured(state: AgentState) {
-    return state.route.name === name && state.continuationRevision === continuation?.revision &&
+    return isDeepStrictEqual(state.memory, budget) && state.route.name === name && state.continuationRevision === continuation?.revision &&
       !!state.planVersion === !!planner && !!state.repair === !!followUp &&
       (state.planVersion ?? 1) <= state.version;
   }
 
   function permitted(state: AgentState, taskId: string, repair: boolean) {
-    return configured(state) && current(state.route) && ((state.version === 1 && !repair) ||
+    return configured(state) && current(state.route) && ((state.version === 1 && !repair && !memory) ||
       current({ ...state.route, taskId }, taskId));
   }
 
@@ -272,20 +280,35 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         job = agentJob(ctx.taskId, version, ctx.context, state, result.metadata?.agentPlan);
       } catch { return rejected("invalid_report"); }
       if (!authorized()) return rejected("not_authorized");
-      if (preflight) {
-        const complete = await preflight(job, result.conclusion, signal);
+      // Verification receives its own current evidence, never a Worker brief.
+      const reader = (ctx as VerificationContext)[verificationReader];
+      const reads = memory && reader && new AgentReads(new AgentWorkingMemory({ ...memory, summarize: undefined }),
+        version, reader, signal);
+      const unavailable = () => ({ status: "needs_review" as const, summary: "Original input unavailable",
+        reasons: ["original_input_unavailable"] });
+      if (memory && !reads) return unavailable();
+      try {
+        if (reads) job = reads.view(job);
+        if (preflight) {
+          const complete = await preflight(job, result.conclusion, signal);
+          if (reads?.failed) return unavailable();
+          if (!authorized()) return rejected("not_authorized");
+          if (complete !== true) return rejected(complete === false ? "preflight_failed" : "invalid_check");
+        }
+        const ok = await verify(job, result.conclusion, signal);
+        if (reads?.failed) return unavailable();
         if (!authorized()) return rejected("not_authorized");
-        if (complete !== true) return rejected(complete === false ? "preflight_failed" : "invalid_check");
-      }
-      const ok = await verify(job, result.conclusion, signal);
-      if (!authorized()) return rejected("not_authorized");
-      return ok === true ? { status: "verified", summary: "Verified report", reasons: [] } :
-        rejected(ok === false ? "independent_check_failed" : "invalid_check");
+        return ok === true ? { status: "verified", summary: "Verified report", reasons: [] } :
+          rejected(ok === false ? "independent_check_failed" : "invalid_check");
+      } catch (error) {
+        if (reads?.failed) return unavailable();
+        throw error;
+      } finally { reads?.close(); }
     },
   };
 
   const adapter: AgentAdapter = {
-    work: Object.freeze(work), attention, boundedReceipts: !!attention || !!durable,
+    work: Object.freeze(work), attention, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
       source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
       (source.eventSource ?? source.kind + ":" + source.instanceId) === eventSource && source.start === sourceStart,
@@ -333,7 +356,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           ...(continuation && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
         ...(followUp && { verificationFollowUp: true, reworkPolicy: { affinity: "none", maxReworks: 1 } }),
-        context: { agent: { route, plan: proposal, request: text, input: text, version: 1,
+        context: { agent: { route, plan: proposal, request: text, input: text, version: 1, ...(budget && { memory: budget }),
           ...(planner && { planVersion: 1 }), ...(followUp && { repair: true }),
           ...(continuation && { continuationRevision: continuation.revision }) } },
       };
@@ -398,10 +421,10 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
             return { disposition: "withheld", reason: "no_current_work" };
           }
           if (found.context.reworkPlan) return { disposition: "withheld", reason: "repair_in_progress" };
-          if (state.data.version > historyLimit) return { disposition: "withheld", reason: "input_history_overflow" };
+          if (!memory && state.data.version > historyLimit) return { disposition: "withheld", reason: "input_history_overflow" };
           // Commit the first excess version to supersede old work. Neither the
           // Worker nor the verifier may use a truncated history to finish it.
-          overflow = state.data.version === historyLimit;
+          overflow = !memory && state.data.version === historyLimit;
           attributedWork = { taskId: found.taskId, localWorkKey: replyTo,
             mandateScope: state.data.route.scope, mandatePolicyRevision: state.data.route.policyRevision };
         }
@@ -479,18 +502,19 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
     start() { throw new Error("Agent requires its paired Router"); }, stop: source.stop?.bind(source),
     authorize: options.authorize.bind(options), deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
   };
-  function jobFor(packet: TaskPacket, plan?: CheckedPlan) {
+  function jobFor(packet: TaskPacket, plan?: CheckedPlan, reads?: AgentReads) {
     const state = stateSchema.parse(packet.context.agent);
     if (!configured(state)) throw new Error("Incompatible agent");
-    return agentJob(packet.taskId, packet.inputVersion, packet.context, state, plan);
+    const job = agentJob(packet.taskId, packet.inputVersion, packet.context, state, plan);
+    return reads ? reads.view(job) : job;
   }
 
   return compose(work, Object.freeze(channel), connection =>
     createAgentWorker(connection, name, planner ? "planner" : "agent",
-      (packet, control, plan) => execute(jobFor(packet, plan), control),
-      continuation && { ...continuation, resume: (packet, state, control, plan) =>
-        continuation.resume(jobFor(packet, plan), state, control) },
-      async (packet, signal, saved) => {
+      (packet, control, plan, reads) => execute(jobFor(packet, plan, reads), control),
+      continuation && { ...continuation, resume: (packet, state, control, plan, reads) =>
+        continuation.resume(jobFor(packet, plan, reads), state, control) },
+      async (packet, signal, saved, reads) => {
         const { context, taskId, inputVersion } = packet;
         const state = stateSchema.parse(context.agent);
         if (!configured(state) || packet.goal !== state.plan.goal ||
@@ -501,6 +525,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         }
         if (!planner) return { ...state.plan, inputVersion: 1 };
         if (state.planVersion !== inputVersion) throw new Error("Missing clarification plan");
-        return runPlanner(planner, planningInput(taskId, inputVersion, context, state), signal, timeout);
-      }));
+        const input = planningInput(taskId, inputVersion, context, state);
+        return runPlanner(planner, reads ? reads.view(input) : input, signal, timeout);
+      }, memory));
 }

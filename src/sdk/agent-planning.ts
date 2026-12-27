@@ -1,3 +1,4 @@
+import type { AgentMemory, AgentOriginal } from "./agent-memory.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { AgentCheckpointPlanSchema } from "../protocol/index.js";
@@ -7,6 +8,8 @@ import { plain } from "./return-keys.js";
 export interface AgentRevision {
   readonly inputVersion: number;
   readonly input: string;
+  /** Present on exact history entries when bounded memory is enabled. */
+  readonly kind?: "request" | "correction" | "answer";
 }
 
 export interface AgentPlanningInput extends AgentRevision {
@@ -15,7 +18,9 @@ export interface AgentPlanningInput extends AgentRevision {
   readonly clarification?: { readonly request: string; readonly answer: string };
   readonly taskId: string;
   readonly scope: string;
-  /** Original request and every accepted update, in version order. */
+  /** Present only with opt-in bounded history. */
+  readonly memory?: AgentMemory;
+  /** Exact input history in order. With memory this can be a recent suffix. */
   readonly history: readonly AgentRevision[];
 }
 
@@ -41,9 +46,19 @@ export function clarifiedWords(text: string, offset?: number) {
 // The live Worker extends its private copy only on consecutive append_input.
 // Never reconstruct missing words from the proposal or expose transport fields.
 export function planningInput(taskId: string, inputVersion: number, context: Record<string, unknown>,
-    state: { route: { scope: string; clarificationOffset?: number }; request: string; input: string; version: number }): AgentPlanningInput {
+    state: { memory?: unknown; route: { scope: string; clarificationOffset?: number }; request: string; input: string; version: number }): AgentPlanningInput {
   const { request, input, version, route } = state;
   const updates = context.subscriptionEvents ?? [];
+  if (state.memory) {
+    if (version !== inputVersion || !Array.isArray(updates) || updates.length > historyLimit ||
+        updates.length >= version || (version > 1 && !updates.length)) throw new Error("Invalid agent input suffix");
+    const history: AgentOriginal[] = [...updates];
+    if (updates.length === version - 1 && updates.length < historyLimit) {
+      history.unshift({ inputVersion: 1, input: request, kind: "request" });
+    }
+    return { taskId, request, input, inputVersion, scope: route.scope, history,
+      ...clarifiedWords(request, route.clarificationOffset) };
+  }
   if (version !== inputVersion || version > historyLimit || !Array.isArray(updates) || updates.length !== version - 1) {
     throw new Error("Incomplete or excessive agent input history");
   }

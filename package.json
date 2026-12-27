@@ -58,6 +58,8 @@
     "examples/run-digest.mjs",
     "examples/conversation.mjs",
     "examples/run-conversation.mjs",
+    "examples/memory.mjs",
+    "examples/run-memory.mjs",
     "docs/super-agent.md",
     "examples/observe-progress.mjs",
     "README.md",

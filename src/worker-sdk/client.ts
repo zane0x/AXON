@@ -12,6 +12,7 @@ import {
   type WorkerRegisterMessage,
   WorkerDynamicResourcesMessageSchema,
   type WorkerAttemptAdviceResponse,
+  WorkerOriginalSchema,
   WorkerAttemptAdviceResponseSchema,
   WorkerAttemptAuthorizationResponseSchema,
   authScopeSha256,
@@ -68,7 +69,7 @@ export class WorkerClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
 
   private readonly outbox = new Map<string, WorkerToRouterMessage>();
-  private readonly ackWaiters = new Map<string, () => void>();
+  private readonly ackWaiters = new Map<string, Set<() => void>>();
   private readonly seenInbound = new Map<string, WorkerToRouterMessage[]>();
   private readonly inFlightInbound = new Set<string>();
   private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
@@ -430,11 +431,9 @@ export class WorkerClient {
       this.persistState();
       for (const id of [msg.targetMessageId, confirmedResultId]) {
         if (!id) continue;
-        const waiter = this.ackWaiters.get(id);
-        if (waiter) {
-          this.ackWaiters.delete(id);
-          waiter();
-        }
+        const waiters = this.ackWaiters.get(id);
+        this.ackWaiters.delete(id);
+        waiters?.forEach(done => done());
       }
       return;
     }
@@ -1231,6 +1230,61 @@ export class WorkerClient {
     }
   }
 
+  private waitForAck(id: string, signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+      signal?.throwIfAborted();
+      const waiters = this.ackWaiters.get(id) ?? new Set<() => void>();
+      const done = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        waiters.delete(done);
+        if (!waiters.size) this.ackWaiters.delete(id);
+        reject(new Error("Unconfirmed agent input"));
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      waiters.add(done);
+      this.ackWaiters.set(id, waiters);
+    });
+  }
+
+  private async readAgentOriginal(taskId: string, attemptId: string, version: number, revision: number, parent: AbortSignal) {
+    const ws = this.ws;
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
+    const current = () => {
+      const entry = this.activeAttempts.get(attemptId);
+      if (signal.aborted || !this.isConnected() || this.ws !== ws || this.stopped ||
+          entry?.taskId !== taskId || entry.inputVersion !== version || entry.latestKnownInputVersion !== version ||
+          entry.terminal || entry.cancelRequested || entry.supersededByAttemptId || entry.failed) {
+        throw new Error("Original input unavailable");
+      }
+    };
+    current();
+    // The HTTP read must not overtake acceptance or a processed append on
+    // the WebSocket. Wait for the actual Router receipts, never a timer guess.
+    for (const msg of this.outbox.values()) {
+      if ((msg.type !== "attempt.accept" && msg.type !== "message.ack" && msg.type !== "attempt.query_response") ||
+          msg.attemptId !== attemptId) continue;
+      await this.waitForAck(msg.messageId, signal);
+      current();
+    }
+    const requestId = crypto.randomUUID();
+    const [w, t, a] = [this.workerId, taskId, attemptId].map(encodeURIComponent);
+    const path = "/api/v1/workers/" + w + "/tasks/" + t + "/attempts/" + a + "/original";
+    const response = await fetch(this.routerUrl + path + "?inputVersion=" + version + "&revision=" + revision + "&requestId=" + requestId, {
+      headers: { Authorization: "Bearer " + this.authToken }, redirect: "error", cache: "no-store", signal,
+    });
+    if (!response.ok) throw new Error("Original input unavailable");
+    const data = WorkerOriginalSchema.parse(await response.json());
+    current();
+    if (data.workerId !== this.workerId || data.taskId !== taskId || data.attemptId !== attemptId ||
+        data.inputVersion !== version || data.original.inputVersion !== revision || data.requestId !== requestId) {
+      throw new Error("Mismatched original input");
+    }
+    return data.original;
+  }
+
   private async readAttemptAdvice(taskId: string, attemptId: string, inputVersion: number): Promise<WorkerAttemptAdviceResponse | null> {
     const w = encodeURIComponent(this.workerId);
     const t = encodeURIComponent(taskId);
@@ -1388,6 +1442,7 @@ export class WorkerClient {
     );
     return {
       ...((nativeEnabled || this.activeAttempts.get(attemptId)?.nativeResultRecoveryEnabled) ? {nativeResultRecoveryEnabled:true as const} : {}),
+      readAgentOriginal: (version, revision, signal) => this.readAgentOriginal(taskId, attemptId, version, revision, signal),
       assertNativeOutputBinding: (externalJobId) => {
         const entry=this.activeAttempts.get(attemptId);
         if (!entry?.nativeResultRecoveryEnabled || entry.taskId!==taskId || entry.executionHandle!==externalJobId ||
@@ -1498,8 +1553,7 @@ export class WorkerClient {
           ...(result.capabilityGrantUses ? {capabilityGrantUses:result.capabilityGrantUses} : {}),
         });
         if (options?.waitForAck && this.outbox.has(messageId)) {
-          const prior = this.ackWaiters.get(messageId);
-          await new Promise<void>(resolve => this.ackWaiters.set(messageId, () => { prior?.(); resolve(); }));
+          await this.waitForAck(messageId);
         }
       },
       reportUnresolvedResult: async (raw) => {
