@@ -28,7 +28,7 @@ async function stopProc(child: ChildProcess | null): Promise<void> {
 }
 
 describe("Issue #185 packed public consumer E2E", () => {
-  it("runs portable Super Agent intake with real public WorkPlugin, WorkerClient, restart, replay, and policy contrasts", async () => {
+  it("runs portable Super Agent intake with live work binding, scope/bot/dedup gates, Worker acceptedInputVersion, restart, and replay", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "axon-sai-pack-"));
     const packDir = path.join(tmpRoot, "pack");
     const consumerDir = path.join(tmpRoot, "consumer");
@@ -185,6 +185,11 @@ const listTasks = async () => {
   assert.ok(res.ok);
   return (await res.json()).tasks;
 };
+const getTaskDetail = async (taskId) => {
+  const res = await fetch(url + "/api/v1/tasks/" + encodeURIComponent(taskId), { headers: auth });
+  assert.ok(res.ok);
+  return res.json();
+};
 
 const sourceA = { kind: "catalog", instanceId: "catalog-a", selfActorId: "bot-a" };
 const sourceB = { kind: "catalog", instanceId: "catalog-b", selfActorId: "bot-b" };
@@ -193,16 +198,41 @@ const stateFile = path.resolve("./driver-state.json");
 if (mode === "phase1") {
   const seen = new Map();
   let assessorCalls = 0;
+  let allowedScopes = ["catalog.fix"];
+  let allowBotActors = false;
+  let policyRevision = "r1";
+  const bindings = new Map();
+
   const intake = createSuperAgentIntake({
     readPolicy: ({ triggerKind }) => ({
-      revision: "r1",
+      revision: policyRevision,
       sourceEnabled: true,
       principalAuthorized: true,
-      allowedScopes: ["catalog.fix"],
+      allowBotActors,
+      allowedScopes,
       ...(triggerKind === "observation"
-        ? { proactiveRules: { "obs-watch": { ruleId: "obs-watch", mode: "observe" }, "obs-act": { ruleId: "obs-act", mode: "opt_in_action", allowedScopes: ["catalog.fix"] } } }
+        ? {
+            proactiveRules: {
+              "obs-watch": { ruleId: "obs-watch", mode: "observe" },
+              "obs-act": { ruleId: "obs-act", mode: "opt_in_action", allowedScopes: ["catalog.fix"] },
+            },
+          }
         : {}),
     }),
+    resolveWorkBinding: async (query) => {
+      const record = bindings.get(query.relationKey) ?? (query.taskId ? bindings.get(query.taskId) : undefined);
+      if (!record) return null;
+      const detail = await getTaskDetail(record.taskId);
+      const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(detail.task.status);
+      return {
+        taskId: record.taskId,
+        localWorkKey: record.localWorkKey,
+        status: terminal ? "terminal" : "open",
+        ownedByPrincipal: record.principalId === query.principalId,
+        mandateScope: record.scope,
+        mandatePolicyRevision: record.policyRevision,
+      };
+    },
     submitEvent: (event) => postEvent(event),
     assessor: {
       name: "pkg-assessor",
@@ -262,7 +292,6 @@ if (mode === "phase1") {
 
   await client.connect();
   try {
-    // Same local request "7" and local thread "3" on two independent sources
     const a = await intake.handle({
       source: sourceA,
       localEventId: "7",
@@ -286,6 +315,20 @@ if (mode === "phase1") {
     assert.notEqual(a.taskId, b.taskId);
     assert.equal(assessorCalls, 2);
 
+    const recordBinding = (out, localWorkKey) => {
+      const rec = {
+        taskId: out.taskId,
+        localWorkKey,
+        principalId: out.mandate.principalId,
+        scope: out.mandate.scope,
+        policyRevision: out.mandate.policyRevision,
+      };
+      bindings.set(out.relationKey, rec);
+      bindings.set(out.taskId, rec);
+    };
+    recordBinding(a, "7");
+    recordBinding(b, "7");
+
     const waitForAttempt = async (taskId) => {
       const end = Date.now() + 5000;
       while (!seen.has(taskId) && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
@@ -294,7 +337,45 @@ if (mode === "phase1") {
     await waitForAttempt(a.taskId);
     await waitForAttempt(b.taskId);
 
-    // Fast attributed corrections reach each original assignment at v2 (0 assessor calls)
+    // #187 check 1: Empty allowedScopes while principal remains chat-authorized -> denied, stays at v1!
+    allowedScopes = [];
+    const deniedEmpty = await intake.handle({
+      source: sourceA,
+      localEventId: "8-empty",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.500Z",
+      text: "Should be denied empty scope",
+      attributedWork: { localWorkKey: "7" },
+    });
+    assert.equal(deniedEmpty.disposition, "denied");
+    assert.equal(deniedEmpty.reason, "scope_not_authorized");
+
+    // #187 check 2: Scope switched from catalog.fix to summary -> denied, stays at v1!
+    allowedScopes = ["summary"];
+    const deniedDiff = await intake.handle({
+      source: sourceA,
+      localEventId: "8-diff",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.600Z",
+      text: "Should be denied wrong scope",
+      attributedWork: { localWorkKey: "7" },
+    });
+    assert.equal(deniedDiff.disposition, "denied");
+    assert.equal(deniedDiff.reason, "scope_not_authorized");
+
+    const detailBefore = await getTaskDetail(a.taskId);
+    assert.equal(detailBefore.task.inputVersion, 1);
+    assert.equal(detailBefore.attempts[0].acceptedInputVersion, 1);
+    assert.equal(seen.get(a.taskId).inputs.length, 0);
+
+    // #187 check 3: Restore exact scope -> fast correction moves task & acceptedInputVersion to 2 (0 assessor calls)
+    allowedScopes = ["catalog.fix"];
     const corrA = await intake.handle({
       source: sourceA,
       localEventId: "8",
@@ -304,7 +385,7 @@ if (mode === "phase1") {
       correction: true,
       occurredAt: "2026-12-27T07:00:02.000Z",
       text: "Correction A",
-      attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+      attributedWork: { localWorkKey: "7" },
     });
     const corrB = await intake.handle({
       source: sourceB,
@@ -315,7 +396,7 @@ if (mode === "phase1") {
       correction: true,
       occurredAt: "2026-12-27T07:00:03.000Z",
       text: "Correction B",
-      attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+      attributedWork: { localWorkKey: "7" },
     });
     assert.equal(corrA.disposition, "accepted_follow_up");
     assert.equal(corrB.disposition, "accepted_follow_up");
@@ -323,7 +404,6 @@ if (mode === "phase1") {
     assert.equal(corrB.taskId, b.taskId);
     assert.equal(assessorCalls, 2);
 
-    // Wait for both tasks to complete
     const waitCompleted = async (taskId) => {
       const end = Date.now() + 5000;
       while (Date.now() < end) {
@@ -336,11 +416,16 @@ if (mode === "phase1") {
     await waitCompleted(a.taskId);
     await waitCompleted(b.taskId);
 
-    // Verify exact correction delivery to each original attempt
+    const detailA = await getTaskDetail(a.taskId);
+    const detailB = await getTaskDetail(b.taskId);
+    assert.equal(detailA.task.inputVersion, 2);
+    assert.equal(detailA.attempts[0].acceptedInputVersion, 2);
+    assert.equal(detailB.task.inputVersion, 2);
+    assert.equal(detailB.attempts[0].acceptedInputVersion, 2);
     assert.deepEqual(seen.get(a.taskId).inputs, [{ inputVersion: 2, content: "Correction A" }]);
     assert.deepEqual(seen.get(b.taskId).inputs, [{ inputVersion: 2, content: "Correction B" }]);
 
-    // Stale reply to completed task A -> withheld, 0 new tasks
+    // Stale reply to completed task A -> withheld (terminal resolved live)
     const stale = await intake.handle({
       source: sourceA,
       localEventId: "9",
@@ -350,10 +435,37 @@ if (mode === "phase1") {
       correction: true,
       occurredAt: "2026-12-27T07:00:04.000Z",
       text: "Late reply A",
-      attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+      attributedWork: { localWorkKey: "7" },
     });
     assert.equal(stale.disposition, "withheld");
-    assert.equal(stale.reason, "stale_or_ignored_follow_up");
+    assert.equal(stale.reason, "target_terminal");
+
+    // Bot actor withdrawn between pre_gate and pre_effect -> denied
+    const botRevokeIntake = createSuperAgentIntake({
+      readPolicy: ({ stage }) => ({
+        revision: "r1",
+        sourceEnabled: true,
+        principalAuthorized: true,
+        allowBotActors: stage === "pre_gate",
+        allowedScopes: ["catalog.fix"],
+      }),
+      submitEvent: (event) => postEvent(event),
+      assessor: {
+        name: "bot-check",
+        assess: () => ({ decision: "accept", scope: "catalog.fix", summary: "bot work" }),
+      },
+    });
+    const botDenied = await botRevokeIntake.handle({
+      source: sourceA,
+      localEventId: "9b",
+      thread: { localThreadId: "8" },
+      principal: { actorId: "helper-bot", verified: true, isBot: true },
+      kind: "direct_request",
+      occurredAt: "2026-12-27T07:00:04.500Z",
+      text: "bot work",
+    });
+    assert.equal(botDenied.disposition, "denied");
+    assert.equal(botDenied.reason, "bot_actor_revoked");
 
     // Unsolicited & observe-only traffic -> observed, 0 new tasks
     const unsolicited = await intake.handle({
@@ -445,6 +557,52 @@ if (mode === "phase1") {
     assert.equal(slowOut.disposition, "unavailable");
     assert.equal(slowOut.reason, "assessment_timeout");
 
+    // Pre-dedup gate check on concurrent request with same localEventId
+    let releaseFirst;
+    let enteredFirst;
+    const enteredPromise = new Promise((r) => { enteredFirst = r; });
+    const gatePromise = new Promise((r) => { releaseFirst = r; });
+    const dedupIntake = createSuperAgentIntake({
+      readPolicy: ({ principalId }) => ({
+        revision: "r1",
+        sourceEnabled: true,
+        principalAuthorized: principalId === "alice",
+        allowedScopes: ["catalog.fix"],
+      }),
+      submitEvent: (event) => postEvent(event),
+      assessor: {
+        name: "slow-dedup",
+        assess: async () => {
+          enteredFirst();
+          await gatePromise;
+          return { decision: "ignore", reason: "done" };
+        },
+      },
+    });
+    const p1 = dedupIntake.handle({
+      source: sourceA,
+      localEventId: "15",
+      thread: { localThreadId: "12" },
+      principal: { actorId: "alice", verified: true },
+      kind: "direct_request",
+      occurredAt: "2026-12-27T07:00:10.000Z",
+      text: "concurrent",
+    });
+    await enteredPromise;
+    const malloryConcurrent = await dedupIntake.handle({
+      source: sourceA,
+      localEventId: "15",
+      thread: { localThreadId: "12" },
+      principal: { actorId: "mallory", verified: true },
+      kind: "direct_request",
+      occurredAt: "2026-12-27T07:00:10.000Z",
+      text: "concurrent",
+    });
+    assert.equal(malloryConcurrent.disposition, "denied");
+    assert.equal(malloryConcurrent.taskId, undefined);
+    releaseFirst();
+    await p1;
+
     const tasksAfter = await listTasks();
     assert.equal(tasksAfter.length, 3);
     fs.writeFileSync(stateFile, JSON.stringify({ taskA: a.taskId, taskB: b.taskId, taskOptIn: optIn.taskId, taskCount: tasksAfter.length }));
@@ -455,10 +613,10 @@ if (mode === "phase1") {
 } else if (mode === "phase2") {
   const saved = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   const intake = createSuperAgentIntake({
-    readPolicy: () => ({
+    readPolicy: ({ principalId }) => ({
       revision: "r1",
       sourceEnabled: true,
-      principalAuthorized: true,
+      principalAuthorized: principalId === "alice",
       allowedScopes: ["catalog.fix"],
     }),
     submitEvent: (event) => postEvent(event),
@@ -481,10 +639,21 @@ if (mode === "phase1") {
     occurredAt: "2026-12-27T07:00:01.000Z",
     text: "Request 7 from B",
   });
+  const unauthorizedReplay = await intake.handle({
+    source: sourceA,
+    localEventId: "7",
+    thread: { localThreadId: "3" },
+    principal: { actorId: "mallory", verified: true },
+    kind: "direct_request",
+    occurredAt: "2026-12-27T07:00:00.000Z",
+    text: "Request 7 from A",
+  });
   assert.equal(replayA.disposition, "duplicate");
   assert.equal(replayB.disposition, "duplicate");
   assert.equal(replayA.taskId, saved.taskA);
   assert.equal(replayB.taskId, saved.taskB);
+  assert.equal(unauthorizedReplay.disposition, "denied");
+  assert.equal(unauthorizedReplay.taskId, undefined);
   const tasksAfter = await listTasks();
   assert.equal(tasksAfter.length, saved.taskCount);
   console.log("phase2 ok");
@@ -499,7 +668,6 @@ if (mode === "phase1") {
       });
       expect(out1.trim()).toBe("phase1 ok");
 
-      // Restart Router on the same SQLite database and replay identical events
       await stopProc(routerProc);
       const started2 = await startRouter();
       routerProc = started2.proc;

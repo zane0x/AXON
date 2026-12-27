@@ -64,6 +64,7 @@ export const workPlugin = definePlugin({
 
 const intake = createSuperAgentIntake({
   readPolicy: (query) => loadHostPolicy(query),
+  resolveWorkBinding: (query) => loadLiveWorkBinding(query), // optional live binding resolver
   submitEvent: (event) => postToAxonRouter(event),
   assessor: myOptionalAssessor, // bounded, replaceable, strictly validated
 });
@@ -71,17 +72,28 @@ const intake = createSuperAgentIntake({
 
 ## Gate, assessment, and policy revalidation
 
-1. **Deterministic gate (before any assessor call)**:
+1. **Deterministic gate (before deduplication or any assessor call)**:
    - Denies unverified principals (`verified !== true`), self-generated events (`actorId === source.selfActorId`), disabled sources, revoked policy, bot actors unless explicitly enabled (`allowBotActors: true`), and unauthorized direct requests/follow-ups.
    - Records unsolicited observations and rules in `"observe"` mode as `observed` without starting work or invoking assessment. Proactive action requires an explicit `"opt_in_action"` rule with permitted scopes.
-   - Routes explicitly attributed `follow_up` triggers (`attributedWork.taskId` or `attributedWork.localWorkKey`) directly to AXON's subscription path with `assessorCalled: false`.
-   - Withholds or denies terminal, revoked, unowned, and unattributed/ambiguous follow-ups without guessing or creating unintended tasks.
+   - Attributed `follow_up` triggers require **positive live work binding** (`status: "open"`, `ownedByPrincipal: true`, `mandateScope`, `mandatePolicyRevision`) alongside `taskId` or `localWorkKey`. Absence is never positive authorization: incomplete bindings fail closed as `withheld` (`incomplete_work_binding`), stale policy revisions fail closed as `withheld` (`stale_work_binding`), and missing/changed scope fails closed as `denied` (`scope_not_authorized`), even if the principal remains authorized for chat. Valid attributed follow-ups route via `subscriptionKey` with `assessorCalled: false`.
+   - Terminal, revoked, unowned, and unattributed/ambiguous follow-ups are withheld or denied without guessing or creating unintended tasks.
 2. **Bounded replaceable assessment**:
    - Receives a deeply frozen, permitted read-only view (`SuperAgentAssessmentView`).
    - Proposals are parsed with strict Zod schemas rejecting extra fields (`actor`, `thread`, `authority`, `taskId`, `capabilities`, `destination`, `evidence`, etc.), out-of-scope selections, or strength elevation on inferred observations.
    - Timeouts abort the signal and fail closed as `unavailable` (`assessment_timeout`).
-3. **Mandatory post-wait policy revalidation**:
-   - Immediately before issuing a mandate or submitting the detached `InboundEvent`, `readPolicy` is called with `stage: "pre_effect"`. Any revocation, disabled source, revision drift, or withdrawn scope/proactive rule stops submission cleanly.
+3. **Mandatory post-wait policy and binding revalidation (`pre_effect`)**:
+   - Immediately before issuing a mandate or submitting the detached `InboundEvent`, `readPolicy` is called with `stage: "pre_effect"` (and `resolveWorkBinding`, when supplied, is called again for follow-ups).
+   - The trusted host must refresh all live facts at `pre_effect`: `revision`, `sourceEnabled`, `revoked`, `principalAuthorized`, `allowBotActors`, `allowedScopes`, proactive rule `mode` / `allowedScopes` / `maxStrength`, and live work binding (`status`, `ownedByPrincipal`, `mandateScope`, `mandatePolicyRevision`, `taskId`).
+   - Any revocation, disabled source, withdrawn bot eligibility, revision drift, withdrawn scope, tightened proactive strength bound, or changed binding stops submission cleanly.
+
+## Interpreting `duplicate` and delivery outcomes
+
+- **`duplicate` is never an authorization grant.** Every caller runs its own trust, policy, actor, and binding gates *before* entering in-flight deduplication or calling `submitEvent`. Unverified, unauthorized, or bot-revoked callers are denied without leaking another caller's `taskId` or `policyRevision`. Different authorized principals or mismatched payloads sharing the same `localEventId` while in flight return `withheld` (`conflicting_in_flight_event`).
+- **Transport acceptance vs Worker completion.** `disposition: "accepted"` or `"accepted_follow_up"` means durable intake accepted the event (or the void `emit` callback resolved). For a correction, verify actual execution progress by checking the Router task's `inputVersion` and the Worker attempt's `acceptedInputVersion`.
+
+## Migration note for follow-up callers
+
+Older callers passing only `{ localWorkKey }` or `{ taskId }` in `attributedWork` without `status: "open"`, `ownedByPrincipal: true`, `mandateScope`, and `mandatePolicyRevision` (and without `resolveWorkBinding`) now receive `withheld` (`incomplete_work_binding`). Supply either complete positive metadata on `attributedWork` or a trusted `resolveWorkBinding` callback reading live binding state.
 
 ## Host vs AXON guarantees
 

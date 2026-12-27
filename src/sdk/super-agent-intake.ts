@@ -84,6 +84,7 @@ const ExistingWorkRefSchema = z
     taskId: boundedIdSchema(ID_MAX_LEN).optional(),
     localWorkKey: boundedIdSchema(ID_MAX_LEN).optional(),
     status: z.enum(["open", "terminal", "revoked"]).optional(),
+    mandateScope: boundedIdSchema(128).optional(),
     mandatePolicyRevision: boundedIdSchema(ID_MAX_LEN).optional(),
     ownedByPrincipal: z.boolean().optional(),
   })
@@ -241,6 +242,8 @@ const InboundEnvelopeSchema = z
     sourceInstanceId: boundedIdSchema(96),
     summary: z.string().min(1).max(SUMMARY_MAX_LEN),
     mandate: MandateSchema.optional(),
+    admittedScope: boundedIdSchema(128).optional(),
+    admittedPolicyRevision: boundedIdSchema(ID_MAX_LEN).optional(),
     context: BoundedContextSchema.optional(),
   })
   .strict();
@@ -269,6 +272,7 @@ export interface SuperAgentExistingWorkRef {
   readonly taskId?: string;
   readonly localWorkKey?: string;
   readonly status?: "open" | "terminal" | "revoked";
+  readonly mandateScope?: string;
   readonly mandatePolicyRevision?: string;
   readonly ownedByPrincipal?: boolean;
 }
@@ -330,6 +334,20 @@ export interface SuperAgentPolicyQuery {
   readonly triggerKind: SuperAgentTriggerKind;
   readonly threadKey: string;
   readonly ruleId?: string;
+  readonly scope?: string;
+  readonly mandatePolicyRevision?: string;
+}
+
+export interface SuperAgentWorkBindingQuery {
+  readonly stage: "pre_gate" | "pre_effect";
+  readonly sourceKind: string;
+  readonly sourceInstanceId: string;
+  readonly sourceLabel: string;
+  readonly principalId: string;
+  readonly threadKey: string;
+  readonly relationKey: string;
+  readonly taskId?: string;
+  readonly localWorkKey?: string;
 }
 
 export interface SuperAgentMandate {
@@ -395,6 +413,10 @@ export interface SuperAgentIntakeOptions {
     query: SuperAgentPolicyQuery,
     signal: AbortSignal,
   ): SuperAgentPolicySnapshot | Promise<SuperAgentPolicySnapshot>;
+  resolveWorkBinding?(
+    query: SuperAgentWorkBindingQuery,
+    signal: AbortSignal,
+  ): SuperAgentExistingWorkRef | null | Promise<SuperAgentExistingWorkRef | null>;
   submitEvent(
     event: InboundEvent,
     signal: AbortSignal,
@@ -440,11 +462,28 @@ export interface SuperAgentInboundEnvelope {
   readonly sourceInstanceId: string;
   readonly summary: string;
   readonly mandate?: SuperAgentMandate;
+  readonly admittedScope?: string;
+  readonly admittedPolicyRevision?: string;
   readonly context?: SuperAgentBoundedContext;
 }
 
 export interface SuperAgentIntake {
   handle(trigger: SuperAgentTrigger): Promise<SuperAgentIntakeOutcome>;
+}
+
+type ValidatedTrigger = z.infer<typeof TriggerSchema>;
+type ValidatedWorkRef = z.infer<typeof ExistingWorkRefSchema>;
+type PositiveWorkBinding = ValidatedWorkRef & {
+  status: "open";
+  ownedByPrincipal: true;
+  mandateScope: string;
+  mandatePolicyRevision: string;
+};
+
+interface InFlightEntry {
+  promise: Promise<SuperAgentIntakeOutcome>;
+  principalId: string;
+  fingerprint: string;
 }
 
 function sha256Parts(parts: readonly string[]): string {
@@ -551,6 +590,30 @@ async function runWithTimeout<T>(
   }
 }
 
+function computeInFlightFingerprint(
+  trigger: ValidatedTrigger,
+  keys: SuperAgentScopedKeys,
+  relationKey: string,
+  binding?: ValidatedWorkRef,
+): string {
+  return sha256Parts([
+    "axon.super_agent.inflight.v1",
+    keys.eventId,
+    keys.threadKey,
+    relationKey,
+    trigger.kind,
+    trigger.principal.actorId,
+    String(trigger.principal.isBot === true),
+    trigger.occurredAt,
+    trigger.text ?? "",
+    String(trigger.correction === true),
+    trigger.ruleId ?? "",
+    binding?.taskId ?? "",
+    binding?.localWorkKey ?? "",
+    binding?.mandateScope ?? "",
+  ]);
+}
+
 /**
  * Derive stable, collision-resistant, domain-separated keys for a source-scoped trigger.
  * Existing low-level Router keys keep their global semantics; these keys isolate sources
@@ -617,15 +680,21 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
   if (!options || typeof options.readPolicy !== "function" || typeof options.submitEvent !== "function") {
     throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
   }
+  if (options.resolveWorkBinding !== undefined && typeof options.resolveWorkBinding !== "function") {
+    throw new Error("resolveWorkBinding must be a function when provided");
+  }
   const assessmentTimeoutMs = sanitizeTimeoutMs(options.assessmentTimeoutMs, "assessmentTimeoutMs");
   const policyTimeoutMs = sanitizeTimeoutMs(options.policyTimeoutMs, "policyTimeoutMs");
   const nowFn = options.now ?? (() => new Date());
   const assessor = options.assessor;
-  if (assessor !== undefined && (typeof assessor.name !== "string" || !assessor.name.trim() || typeof assessor.assess !== "function")) {
+  if (
+    assessor !== undefined &&
+    (typeof assessor.name !== "string" || !assessor.name.trim() || typeof assessor.assess !== "function")
+  ) {
     throw new Error("assessor must provide a non-empty name and an assess function");
   }
 
-  const inFlight = new Map<string, Promise<SuperAgentIntakeOutcome>>();
+  const inFlight = new Map<string, InFlightEntry>();
 
   const makeOutcome = (outcome: SuperAgentIntakeOutcome): SuperAgentIntakeOutcome =>
     deepFreezeClone(outcome);
@@ -658,6 +727,294 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
             : "Host policy lookup failed; failed closed.",
       };
     }
+  };
+
+  const resolveLiveWorkBinding = async (
+    stage: "pre_gate" | "pre_effect",
+    trigger: ValidatedTrigger,
+    keys: SuperAgentScopedKeys,
+    relationKey: string,
+  ): Promise<
+    | { ok: true; binding: ValidatedWorkRef | undefined }
+    | { ok: false; disposition: "withheld" | "unavailable"; reason: string; explanation: string }
+  > => {
+    const claimed = trigger.attributedWork;
+    if (!options.resolveWorkBinding) {
+      return { ok: true, binding: claimed };
+    }
+    try {
+      const raw = await runWithTimeout(
+        policyTimeoutMs,
+        (signal) =>
+          options.resolveWorkBinding!(
+            deepFreezeClone({
+              stage,
+              sourceKind: trigger.source.kind,
+              sourceInstanceId: trigger.source.instanceId,
+              sourceLabel: keys.sourceLabel,
+              principalId: trigger.principal.actorId,
+              threadKey: keys.threadKey,
+              relationKey,
+              ...(claimed?.taskId ? { taskId: claimed.taskId } : {}),
+              ...(claimed?.localWorkKey ? { localWorkKey: claimed.localWorkKey } : {}),
+            }),
+            signal,
+          ),
+        "work binding resolve",
+      );
+      if (raw === null || raw === undefined) {
+        return {
+          ok: false,
+          disposition: "withheld",
+          reason: "incomplete_work_binding",
+          explanation: "Host resolver did not return a live work binding; follow-up withheld.",
+        };
+      }
+      const parsed = ExistingWorkRefSchema.safeParse(raw);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          disposition: "unavailable",
+          reason: "work_binding_unavailable",
+          explanation: "Host resolver returned an invalid work binding; failed closed.",
+        };
+      }
+      const resolved = parsed.data;
+      if (claimed?.taskId && resolved.taskId && claimed.taskId !== resolved.taskId) {
+        return {
+          ok: false,
+          disposition: "withheld",
+          reason: "work_binding_mismatch",
+          explanation: "Resolved taskId does not match the attributed follow-up target.",
+        };
+      }
+      if (
+        claimed?.localWorkKey &&
+        resolved.localWorkKey &&
+        claimed.localWorkKey !== resolved.localWorkKey
+      ) {
+        return {
+          ok: false,
+          disposition: "withheld",
+          reason: "work_binding_mismatch",
+          explanation: "Resolved localWorkKey does not match the attributed follow-up target.",
+        };
+      }
+      return { ok: true, binding: resolved };
+    } catch (err) {
+      return {
+        ok: false,
+        disposition: "unavailable",
+        reason: err instanceof TimeoutError ? "work_binding_timeout" : "work_binding_unavailable",
+        explanation:
+          err instanceof TimeoutError
+            ? "Host work binding lookup timed out; failed closed."
+            : "Host work binding lookup failed; failed closed.",
+      };
+    }
+  };
+
+  const checkActorAndPolicyGate = (
+    trigger: ValidatedTrigger,
+    policy: SuperAgentPolicySnapshot,
+    stage: "pre_gate" | "pre_effect",
+  ): { ok: true } | { ok: false; disposition: "denied"; reason: string; explanation: string } => {
+    if (policy.revoked === true) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: stage === "pre_effect" ? "policy_revoked_during_assessment" : "policy_revoked",
+        explanation:
+          stage === "pre_effect"
+            ? "Policy was revoked before effect; work was not submitted."
+            : "Policy authorization is revoked.",
+      };
+    }
+    if (!policy.sourceEnabled) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: stage === "pre_effect" ? "source_disabled_during_assessment" : "source_disabled",
+        explanation:
+          stage === "pre_effect"
+            ? "Source instance was disabled before effect; work was not submitted."
+            : "Source instance is currently disabled by policy.",
+      };
+    }
+    if (trigger.principal.isBot === true && policy.allowBotActors !== true) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: stage === "pre_effect" ? "bot_actor_revoked" : "untrusted_bot",
+        explanation:
+          stage === "pre_effect"
+            ? "Bot actor eligibility was withdrawn before effect; work was not submitted."
+            : "Bot-originated triggers are denied unless explicitly enabled by policy.",
+      };
+    }
+    if (trigger.kind !== "observation" && !policy.principalAuthorized) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason:
+          stage === "pre_effect"
+            ? "authorization_revoked_during_assessment"
+            : "unauthorized_principal",
+        explanation:
+          stage === "pre_effect"
+            ? "Principal authorization was revoked before effect; work was not submitted."
+            : "Principal is not authorized for this source.",
+      };
+    }
+    return { ok: true };
+  };
+
+  const evaluateProactivePolicy = (
+    policy: SuperAgentPolicySnapshot,
+    ruleId: string | undefined,
+    stage: "pre_gate" | "pre_effect",
+    chosenScope?: string,
+    chosenStrength?: "explicit" | "inferred",
+  ):
+    | { ok: true; allowedScopes: string[]; maxStrength: "explicit" | "inferred" }
+    | { ok: false; disposition: "observed" | "withheld"; reason: string; explanation: string } => {
+    const rule = ownProactiveRule(policy, ruleId);
+    if (!rule) {
+      return stage === "pre_effect"
+        ? {
+            ok: false,
+            disposition: "withheld",
+            reason: "proactive_rule_revoked_during_assessment",
+            explanation: "Proactive rule is no longer present under current policy; work was not submitted.",
+          }
+        : {
+            ok: false,
+            disposition: "observed",
+            reason: "unsolicited_observation",
+            explanation: "No proactive policy rule covers this observation; recorded without starting work.",
+          };
+    }
+    if (rule.mode !== "opt_in_action") {
+      return stage === "pre_effect"
+        ? {
+            ok: false,
+            disposition: "withheld",
+            reason: "proactive_rule_revoked_during_assessment",
+            explanation: "Proactive rule is no longer opted in for action; work was not submitted.",
+          }
+        : {
+            ok: false,
+            disposition: "observed",
+            reason: "proactive_observe_only",
+            explanation: "Proactive rule is in observe mode; no action or assessment was executed.",
+          };
+    }
+    const allowedSet = new Set(policy.allowedScopes);
+    const allowedScopes = uniqueStrings(
+      rule.allowedScopes ? rule.allowedScopes.filter((s) => allowedSet.has(s)) : policy.allowedScopes,
+    );
+    if (allowedScopes.length === 0) {
+      return {
+        ok: false,
+        disposition: "withheld",
+        reason: stage === "pre_effect" ? "scope_revoked_during_assessment" : "no_permitted_scope",
+        explanation:
+          stage === "pre_effect"
+            ? "Proactive rule no longer permits any scope under current policy."
+            : "Proactive rule has no permitted scope under current policy.",
+      };
+    }
+    const maxStrength = rule.maxStrength ?? "inferred";
+    if (stage === "pre_effect") {
+      if (chosenScope !== undefined && !allowedScopes.includes(chosenScope)) {
+        return {
+          ok: false,
+          disposition: "withheld",
+          reason: "scope_revoked_during_assessment",
+          explanation: "Selected scope is no longer permitted by the proactive rule.",
+        };
+      }
+      if (maxStrength === "inferred" && chosenStrength === "explicit") {
+        return {
+          ok: false,
+          disposition: "withheld",
+          reason: "proactive_strength_revoked_during_assessment",
+          explanation: "Proactive rule strength bound tightened before effect; work was not submitted.",
+        };
+      }
+    }
+    return { ok: true, allowedScopes, maxStrength };
+  };
+
+  const verifyPositiveFollowUpBinding = (
+    binding: ValidatedWorkRef,
+    policy: SuperAgentPolicySnapshot,
+    stage: "pre_gate" | "pre_effect",
+  ):
+    | { ok: true; binding: PositiveWorkBinding }
+    | { ok: false; disposition: "denied" | "withheld"; reason: string; explanation: string } => {
+    if (binding.status === "terminal") {
+      return {
+        ok: false,
+        disposition: "withheld",
+        reason: "target_terminal",
+        explanation: "Referenced work is already terminal; no new work or follow-up was submitted.",
+      };
+    }
+    if (binding.status === "revoked") {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: "mandate_revoked",
+        explanation: "Referenced work mandate has been revoked.",
+      };
+    }
+    if (binding.ownedByPrincipal === false) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: "unowned_follow_up",
+        explanation: "Principal is not authorized to follow up on the referenced work.",
+      };
+    }
+    // Absence is never positive authorization: require explicit live status, ownership,
+    // admitted scope, and admitted policy revision alongside a target identifier.
+    if (
+      (!binding.taskId && !binding.localWorkKey) ||
+      binding.status !== "open" ||
+      binding.ownedByPrincipal !== true ||
+      !binding.mandateScope ||
+      !binding.mandatePolicyRevision
+    ) {
+      return {
+        ok: false,
+        disposition: "withheld",
+        reason: "incomplete_work_binding",
+        explanation:
+          "Follow-up binding lacks positive open status, ownership, admitted scope, or policy revision.",
+      };
+    }
+    if (binding.mandatePolicyRevision !== policy.revision) {
+      return {
+        ok: false,
+        disposition: "withheld",
+        reason: "stale_work_binding",
+        explanation: "Follow-up binding policy revision does not match the current policy revision.",
+      };
+    }
+    if (!policy.allowedScopes.includes(binding.mandateScope)) {
+      return {
+        ok: false,
+        disposition: "denied",
+        reason: stage === "pre_effect" ? "scope_revoked" : "scope_not_authorized",
+        explanation:
+          "Current policy does not authorize the work item's admitted scope; permission for chat or a different scope is insufficient.",
+      };
+    }
+    return {
+      ok: true,
+      binding: binding as PositiveWorkBinding,
+    };
   };
 
   const submitDetachedEvent = async (
@@ -707,7 +1064,8 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
         return makeOutcome({
           disposition: "duplicate",
           reason: "duplicate_event",
-          explanation: "Event was already accepted or processed by AXON; no duplicate work started.",
+          explanation:
+            "Event was already accepted or processed by AXON for this authorized caller; no duplicate work started.",
           eventId: baseMeta.eventId,
           dedupKey: baseMeta.dedupKey,
           threadKey: baseMeta.threadKey,
@@ -764,748 +1122,73 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
     }
   };
 
-  const evaluateTrigger = async (
-    trigger: z.infer<typeof TriggerSchema>,
+  const runWithInFlightGuard = async (
     keys: SuperAgentScopedKeys,
+    trigger: ValidatedTrigger,
+    relationKey: string,
+    policyRevision: string,
+    binding: ValidatedWorkRef | undefined,
+    work: () => Promise<SuperAgentIntakeOutcome>,
   ): Promise<SuperAgentIntakeOutcome> => {
-    const baseIds = {
-      eventId: keys.eventId,
-      dedupKey: keys.dedupKey,
-      threadKey: keys.threadKey,
-      relationKey: keys.relationKey,
-    };
-
-    // 1. Pre-policy deterministic safety checks (zero assessor calls).
-    if (!trigger.principal.verified) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "untrusted_principal",
-        explanation: "Trigger principal was not verified by the source adapter.",
-        ...baseIds,
-        assessorCalled: false,
-      });
-    }
-    if (trigger.principal.actorId === trigger.source.selfActorId) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "self_generated",
-        explanation: "Self-generated events from the source's own actor identity are ignored.",
-        ...baseIds,
-        assessorCalled: false,
-      });
-    }
-
-    // 2. Pre-gate policy read.
-    const policyQueryBase = {
-      sourceKind: trigger.source.kind,
-      sourceInstanceId: trigger.source.instanceId,
-      sourceLabel: keys.sourceLabel,
-      principalId: trigger.principal.actorId,
-      triggerKind: trigger.kind,
-      threadKey: keys.threadKey,
-      ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
-    };
-    const preGate = await readValidatedPolicy({ stage: "pre_gate", ...policyQueryBase });
-    if (!preGate.ok) {
-      return makeOutcome({
-        disposition: "unavailable",
-        reason: preGate.reason,
-        explanation: preGate.explanation,
-        ...baseIds,
-        assessorCalled: false,
-      });
-    }
-    const policyBefore = preGate.policy;
-    if (!policyBefore.sourceEnabled) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "source_disabled",
-        explanation: "Source instance is currently disabled by policy.",
-        ...baseIds,
-        policyRevision: policyBefore.revision,
-        assessorCalled: false,
-      });
-    }
-    if (policyBefore.revoked === true) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "policy_revoked",
-        explanation: "Policy authorization is revoked.",
-        ...baseIds,
-        policyRevision: policyBefore.revision,
-        assessorCalled: false,
-      });
-    }
-    if (trigger.principal.isBot === true && policyBefore.allowBotActors !== true) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "untrusted_bot",
-        explanation: "Bot-originated triggers are denied unless explicitly enabled by policy.",
-        ...baseIds,
-        policyRevision: policyBefore.revision,
-        assessorCalled: false,
-      });
-    }
-
-    // 3. Fast attributed follow-ups & explicit ambiguity/terminal/revoked/unowned handling.
-    if (trigger.kind === "follow_up") {
-      if (!policyBefore.principalAuthorized) {
+    const fingerprint = computeInFlightFingerprint(trigger, keys, relationKey, binding);
+    const existing = inFlight.get(keys.eventId);
+    if (existing) {
+      if (existing.principalId !== trigger.principal.actorId || existing.fingerprint !== fingerprint) {
         return makeOutcome({
-          disposition: "denied",
-          reason: "unauthorized_principal",
-          explanation: "Principal is not authorized to send follow-ups on this source.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-
-      const attr = trigger.attributedWork;
-      if (attr) {
-        if (attr.status === "terminal") {
-          return makeOutcome({
-            disposition: "withheld",
-            reason: "target_terminal",
-            explanation: "Referenced work is already terminal; no new work or follow-up was submitted.",
-            ...baseIds,
-            taskId: attr.taskId ?? null,
-            policyRevision: policyBefore.revision,
-            assessorCalled: false,
-          });
-        }
-        if (attr.status === "revoked") {
-          return makeOutcome({
-            disposition: "denied",
-            reason: "mandate_revoked",
-            explanation: "Referenced work mandate has been revoked.",
-            ...baseIds,
-            taskId: attr.taskId ?? null,
-            policyRevision: policyBefore.revision,
-            assessorCalled: false,
-          });
-        }
-        if (attr.ownedByPrincipal === false) {
-          return makeOutcome({
-            disposition: "denied",
-            reason: "unowned_follow_up",
-            explanation: "Principal is not authorized to follow up on the referenced work.",
-            ...baseIds,
-            taskId: attr.taskId ?? null,
-            policyRevision: policyBefore.revision,
-            assessorCalled: false,
-          });
-        }
-        if (attr.taskId || attr.localWorkKey) {
-          const targetRelationKey = attr.localWorkKey
-            ? deriveRelationKey(trigger.source, trigger.thread.localThreadId, attr.localWorkKey)
-            : keys.relationKey;
-          const subscriptionKey = attr.taskId ?? targetRelationKey;
-          const preEffect = await readValidatedPolicy({ stage: "pre_effect", ...policyQueryBase });
-          if (!preEffect.ok) {
-            return makeOutcome({
-              disposition: "unavailable",
-              reason: preEffect.reason,
-              explanation: preEffect.explanation,
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyBefore.revision,
-              assessorCalled: false,
-            });
-          }
-          const policyAfter = preEffect.policy;
-          if (policyAfter.revoked === true) {
-            return makeOutcome({
-              disposition: "denied",
-              reason: "policy_revoked",
-              explanation: "Policy authorization was revoked before submitting the follow-up.",
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyAfter.revision,
-              assessorCalled: false,
-            });
-          }
-          if (!policyAfter.sourceEnabled) {
-            return makeOutcome({
-              disposition: "denied",
-              reason: "source_disabled",
-              explanation: "Source instance was disabled before submitting the follow-up.",
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyAfter.revision,
-              assessorCalled: false,
-            });
-          }
-          if (!policyAfter.principalAuthorized) {
-            return makeOutcome({
-              disposition: "denied",
-              reason: "authorization_revoked",
-              explanation: "Principal authorization was revoked before submitting the follow-up.",
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyAfter.revision,
-              assessorCalled: false,
-            });
-          }
-          if (policyAfter.revision !== policyBefore.revision) {
-            return makeOutcome({
-              disposition: "withheld",
-              reason: "policy_changed",
-              explanation: "Policy revision changed before submitting the follow-up; withheld for re-evaluation.",
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyAfter.revision,
-              assessorCalled: false,
-            });
-          }
-
-          const isCorrection = trigger.correction === true;
-          const summary = sanitizeSummary(trigger.text, isCorrection ? "correction" : "follow_up");
-          const envelope: SuperAgentInboundEnvelope = {
-            version: 1,
-            action: isCorrection ? "correction" : "follow_up",
-            substantive: isCorrection,
-            threadKey: keys.threadKey,
-            relationKey: targetRelationKey,
-            sourceKind: trigger.source.kind,
-            sourceInstanceId: trigger.source.instanceId,
-            summary,
-            ...(trigger.context ? { context: trigger.context } : {}),
-          };
-          const event: InboundEvent = {
-            eventId: keys.eventId,
-            source: keys.sourceLabel,
-            kind: isCorrection ? "super_agent.correction" : "super_agent.follow_up",
-            occurredAt: trigger.occurredAt,
-            dedupKey: keys.dedupKey,
-            subscriptionKey,
-            ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
-            payload: { superAgentIntake: envelope },
-          };
-          return submitDetachedEvent(
-            event,
-            {
-              eventId: keys.eventId,
-              dedupKey: keys.dedupKey,
-              threadKey: keys.threadKey,
-              relationKey: targetRelationKey,
-              policyRevision: policyAfter.revision,
-              assessorCalled: false,
-            },
-            "accepted_follow_up",
-            isCorrection ? "attributed_correction" : "attributed_follow_up",
-            isCorrection
-              ? "Correction routed directly to the attributed task without invoking assessment."
-              : "Follow-up routed directly to the attributed task without invoking assessment.",
-            "stale_or_ignored_follow_up",
-            "Follow-up was ignored by AXON (for example, target task is already terminal or missing).",
-          );
-        }
-      }
-
-      // Unattributed follow-up: never guess or treat ambient thread as standing authority.
-      const candidates = trigger.threadCandidates ?? [];
-      const openCandidates = candidates.filter(
-        (c) => (c.status ?? "open") === "open" && c.ownedByPrincipal !== false,
-      );
-      const unownedCandidates = candidates.filter((c) => c.ownedByPrincipal === false);
-      const revokedCandidates = candidates.filter((c) => c.status === "revoked");
-      const terminalCandidates = candidates.filter((c) => c.status === "terminal");
-
-      if (openCandidates.length > 1 && assessor && policyBefore.assessmentEnabled !== false) {
-        const view: SuperAgentAssessmentView = {
+          disposition: "withheld",
+          reason: "conflicting_in_flight_event",
+          explanation:
+            "A different principal or payload is already in flight under the same scoped event identity.",
           eventId: keys.eventId,
+          dedupKey: keys.dedupKey,
           threadKey: keys.threadKey,
-          sourceKind: trigger.source.kind,
-          sourceInstanceId: trigger.source.instanceId,
-          triggerKind: "follow_up",
-          occurredAt: trigger.occurredAt,
-          ...(trigger.text !== undefined ? { text: trigger.text } : {}),
-          ...(trigger.context ? { context: trigger.context } : {}),
-          policyRevision: policyBefore.revision,
-          permittedScopes: [],
-          maxStrength: "inferred",
-          openCandidateCount: openCandidates.length,
-          ambiguous: true,
-        };
-        try {
-          const rawProposal = await runWithTimeout(
-            assessmentTimeoutMs,
-            (signal) => assessor.assess(deepFreezeClone(view), signal),
-            `assessor '${assessor.name}'`,
-          );
-          const parsed = AssessmentProposalSchema.safeParse(rawProposal);
-          if (!parsed.success) {
-            return makeOutcome({
-              disposition: "withheld",
-              reason: "invalid_assessment_proposal",
-              explanation: "Assessor returned an invalid proposal or disallowed authority/routing fields.",
-              ...baseIds,
-              policyRevision: policyBefore.revision,
-              assessorCalled: true,
-            });
-          }
-          if (parsed.data.decision === "accept") {
-            return makeOutcome({
-              disposition: "withheld",
-              reason: "invalid_assessment_proposal",
-              explanation: "Assessor cannot bind or start work for an unattributed follow-up.",
-              ...baseIds,
-              policyRevision: policyBefore.revision,
-              assessorCalled: true,
-            });
-          }
-          if (parsed.data.decision === "ignore") {
-            return makeOutcome({
-              disposition: "withheld",
-              reason: "assessor_ignored",
-              explanation: parsed.data.reason,
-              ...baseIds,
-              policyRevision: policyBefore.revision,
-              assessorCalled: true,
-            });
-          }
-          if (parsed.data.decision === "unavailable") {
-            return makeOutcome({
-              disposition: "unavailable",
-              reason: "assessor_unavailable",
-              explanation: parsed.data.reason,
-              ...baseIds,
-              policyRevision: policyBefore.revision,
-              assessorCalled: true,
-            });
-          }
-          return makeOutcome({
-            disposition: "ambiguous",
-            reason: "ambiguous_thread_target",
-            explanation: parsed.data.reason,
-            ...baseIds,
-            policyRevision: policyBefore.revision,
-            assessorCalled: true,
-          });
-        } catch (err) {
-          return makeOutcome({
-            disposition: "unavailable",
-            reason: err instanceof TimeoutError ? "assessment_timeout" : "assessment_failed",
-            explanation:
-              err instanceof TimeoutError
-                ? "Assessment timed out; no task binding was guessed."
-                : "Assessment failed; no task binding was guessed.",
-            ...baseIds,
-            policyRevision: policyBefore.revision,
-            assessorCalled: true,
-          });
-        }
+          relationKey,
+          policyRevision,
+          assessorCalled: false,
+        });
       }
-
-      if (openCandidates.length >= 1) {
+      const res = await existing.promise;
+      if (
+        res.disposition === "accepted" ||
+        res.disposition === "accepted_follow_up" ||
+        res.disposition === "duplicate"
+      ) {
         return makeOutcome({
-          disposition: "ambiguous",
-          reason: "ambiguous_thread_target",
+          disposition: "duplicate",
+          reason: "duplicate_in_flight",
           explanation:
-            "Follow-up lacks explicit work attribution; ambient thread context is not treated as standing authority.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      if (unownedCandidates.length > 0) {
-        return makeOutcome({
-          disposition: "denied",
-          reason: "unowned_follow_up",
-          explanation: "Follow-up matches only work not owned by this principal.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      if (revokedCandidates.length > 0) {
-        return makeOutcome({
-          disposition: "denied",
-          reason: "mandate_revoked",
-          explanation: "Follow-up matches only revoked work.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      if (terminalCandidates.length > 0) {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "target_terminal",
-          explanation: "Follow-up matches only terminal work; no new task was created.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
+            "Identical authorized trigger with the same scoped event identity is already in flight.",
+          eventId: keys.eventId,
+          dedupKey: keys.dedupKey,
+          threadKey: keys.threadKey,
+          relationKey,
+          taskId: res.taskId ?? null,
+          policyRevision: res.policyRevision,
           assessorCalled: false,
         });
       }
       return makeOutcome({
-        disposition: "ambiguous",
-        reason: "ambiguous_thread_target",
-        explanation: "Follow-up has no explicit target work attribution; withheld without creating a new task.",
-        ...baseIds,
-        policyRevision: policyBefore.revision,
-        assessorCalled: false,
-      });
-    }
-
-    // 4. Gate direct requests vs proactive observations.
-    let permittedScopes: string[];
-    let maxStrength: "explicit" | "inferred";
-    if (trigger.kind === "observation") {
-      const rule = ownProactiveRule(policyBefore, trigger.ruleId);
-      if (!rule) {
-        return makeOutcome({
-          disposition: "observed",
-          reason: "unsolicited_observation",
-          explanation: "No proactive policy rule covers this observation; recorded without starting work.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      if (rule.mode !== "opt_in_action") {
-        return makeOutcome({
-          disposition: "observed",
-          reason: "proactive_observe_only",
-          explanation: "Proactive rule is in observe mode; no action or assessment was executed.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      const allowedSet = new Set(policyBefore.allowedScopes);
-      permittedScopes = uniqueStrings(
-        rule.allowedScopes ? rule.allowedScopes.filter((s) => allowedSet.has(s)) : policyBefore.allowedScopes,
-      );
-      if (permittedScopes.length === 0) {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "no_permitted_scope",
-          explanation: "Proactive rule has no permitted scope under current policy.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      maxStrength = rule.maxStrength ?? "inferred";
-    } else {
-      if (!policyBefore.principalAuthorized) {
-        return makeOutcome({
-          disposition: "denied",
-          reason: "unauthorized_principal",
-          explanation: "Principal is not authorized to originate work on this source.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      permittedScopes = uniqueStrings(policyBefore.allowedScopes);
-      if (permittedScopes.length === 0) {
-        return makeOutcome({
-          disposition: "denied",
-          reason: "no_permitted_scope",
-          explanation: "Policy grants no permitted scopes for this request.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      maxStrength = "explicit";
-    }
-
-    // 5. Optional bounded, replaceable assessment (never allowed to alter actor/thread/authority/binding/destination).
-    let assessorCalled = false;
-    let chosenScope: string;
-    let chosenStrength: "explicit" | "inferred";
-    let chosenSummary: string;
-
-    if (assessor && policyBefore.assessmentEnabled !== false) {
-      assessorCalled = true;
-      const openCandidateCount = (trigger.threadCandidates ?? []).filter(
-        (c) => (c.status ?? "open") === "open",
-      ).length;
-      const view: SuperAgentAssessmentView = {
-        eventId: keys.eventId,
-        threadKey: keys.threadKey,
-        sourceKind: trigger.source.kind,
-        sourceInstanceId: trigger.source.instanceId,
-        triggerKind: trigger.kind,
-        occurredAt: trigger.occurredAt,
-        ...(trigger.text !== undefined ? { text: trigger.text } : {}),
-        ...(trigger.context ? { context: trigger.context } : {}),
-        policyRevision: policyBefore.revision,
-        permittedScopes,
-        maxStrength,
-        ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
-        openCandidateCount,
-        ambiguous: false,
-      };
-      let proposal: SuperAgentAssessmentProposal;
-      try {
-        const raw = await runWithTimeout(
-          assessmentTimeoutMs,
-          (signal) => assessor.assess(deepFreezeClone(view), signal),
-          `assessor '${assessor.name}'`,
-        );
-        const parsed = AssessmentProposalSchema.safeParse(raw);
-        if (!parsed.success) {
-          return makeOutcome({
-            disposition: "withheld",
-            reason: "invalid_assessment_proposal",
-            explanation:
-              "Assessor returned an invalid proposal or attempted to supply forbidden authority/routing fields.",
-            ...baseIds,
-            policyRevision: policyBefore.revision,
-            assessorCalled,
-          });
-        }
-        proposal = parsed.data;
-      } catch (err) {
-        return makeOutcome({
-          disposition: "unavailable",
-          reason: err instanceof TimeoutError ? "assessment_timeout" : "assessment_failed",
-          explanation:
-            err instanceof TimeoutError
-              ? "Assessment timed out; no work was admitted."
-              : "Assessment failed; no work was admitted.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-
-      if (proposal.decision === "ignore") {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "assessor_ignored",
-          explanation: proposal.reason,
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-      if (proposal.decision === "clarify") {
-        return makeOutcome({
-          disposition: "ambiguous",
-          reason: "assessor_clarify",
-          explanation: proposal.reason,
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-      if (proposal.decision === "unavailable") {
-        return makeOutcome({
-          disposition: "unavailable",
-          reason: "assessor_unavailable",
-          explanation: proposal.reason,
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-      if (!permittedScopes.includes(proposal.scope)) {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "proposal_scope_not_permitted",
-          explanation: "Assessor proposed a scope outside the permitted policy scopes.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-      const proposedStrength = proposal.strength ?? maxStrength;
-      if (maxStrength === "inferred" && proposedStrength === "explicit") {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "proposal_strength_exceeds_policy",
-          explanation: "Assessor attempted to elevate an inferred observation mandate to explicit.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled,
-        });
-      }
-      chosenScope = proposal.scope;
-      chosenStrength = proposedStrength;
-      chosenSummary = sanitizeSummary(proposal.summary, "super-agent request");
-    } else {
-      if (permittedScopes.length !== 1) {
-        return makeOutcome({
-          disposition: "ambiguous",
-          reason: "scope_requires_assessment",
-          explanation:
-            "Multiple permitted scopes exist and no assessor is enabled to select a single scope.",
-          ...baseIds,
-          policyRevision: policyBefore.revision,
-          assessorCalled: false,
-        });
-      }
-      chosenScope = permittedScopes[0];
-      chosenStrength = maxStrength;
-      chosenSummary = sanitizeSummary(trigger.text, trigger.ruleId ?? "super-agent request");
-    }
-
-    // 6. Mandatory post-wait policy revalidation before issuing mandate or submitting work.
-    const preEffect = await readValidatedPolicy({ stage: "pre_effect", ...policyQueryBase });
-    if (!preEffect.ok) {
-      return makeOutcome({
-        disposition: "unavailable",
-        reason: preEffect.reason,
-        explanation: preEffect.explanation,
-        ...baseIds,
-        policyRevision: policyBefore.revision,
-        assessorCalled,
-      });
-    }
-    const policyAfter = preEffect.policy;
-    if (policyAfter.revoked === true) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "policy_revoked_during_assessment",
-        explanation: "Policy was revoked before effect; work was not submitted.",
-        ...baseIds,
-        policyRevision: policyAfter.revision,
-        assessorCalled,
-      });
-    }
-    if (!policyAfter.sourceEnabled) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "source_disabled_during_assessment",
-        explanation: "Source instance was disabled before effect; work was not submitted.",
-        ...baseIds,
-        policyRevision: policyAfter.revision,
-        assessorCalled,
-      });
-    }
-    if (policyAfter.revision !== policyBefore.revision) {
-      return makeOutcome({
-        disposition: "withheld",
-        reason: "policy_changed_during_assessment",
-        explanation: "Policy revision changed during assessment; result withheld for fresh evaluation.",
-        ...baseIds,
-        policyRevision: policyAfter.revision,
-        assessorCalled,
-      });
-    }
-    if (trigger.kind === "direct_request" && !policyAfter.principalAuthorized) {
-      return makeOutcome({
-        disposition: "denied",
-        reason: "authorization_revoked_during_assessment",
-        explanation: "Principal authorization was revoked during assessment; work was not submitted.",
-        ...baseIds,
-        policyRevision: policyAfter.revision,
-        assessorCalled,
-      });
-    }
-    if (!policyAfter.allowedScopes.includes(chosenScope)) {
-      return makeOutcome({
-        disposition: "withheld",
-        reason: "scope_revoked_during_assessment",
-        explanation: "Selected scope is no longer allowed by current policy.",
-        ...baseIds,
-        policyRevision: policyAfter.revision,
-        assessorCalled,
-      });
-    }
-    if (trigger.kind === "observation") {
-      const ruleAfter = ownProactiveRule(policyAfter, trigger.ruleId);
-      if (!ruleAfter || ruleAfter.mode !== "opt_in_action") {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "proactive_rule_revoked_during_assessment",
-          explanation: "Proactive rule is no longer opted in for action; work was not submitted.",
-          ...baseIds,
-          policyRevision: policyAfter.revision,
-          assessorCalled,
-        });
-      }
-      if (ruleAfter.allowedScopes && !ruleAfter.allowedScopes.includes(chosenScope)) {
-        return makeOutcome({
-          disposition: "withheld",
-          reason: "scope_revoked_during_assessment",
-          explanation: "Selected scope is no longer permitted by the proactive rule.",
-          ...baseIds,
-          policyRevision: policyAfter.revision,
-          assessorCalled,
-        });
-      }
-    }
-
-    // 7. Mint immutable deterministic Mandate and submit detached event to AXON Router.
-    const issuedAt = nowFn().toISOString();
-    const mandate: SuperAgentMandate = Object.freeze({
-      mandateId: `mnd_${sha256Parts([
-        "axon.super_agent.mandate.v1",
-        keys.eventId,
-        policyAfter.revision,
-        chosenScope,
-        chosenStrength,
-        trigger.principal.actorId,
-      ]).slice(0, 32)}`,
-      policyRevision: policyAfter.revision,
-      scope: chosenScope,
-      strength: chosenStrength,
-      sourceKind: trigger.source.kind,
-      sourceInstanceId: trigger.source.instanceId,
-      principalId: trigger.principal.actorId,
-      triggerKind: trigger.kind,
-      ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
-      issuedAt,
-    });
-
-    const envelope: SuperAgentInboundEnvelope = {
-      version: 1,
-      action: "start_work",
-      substantive: true,
-      threadKey: keys.threadKey,
-      relationKey: keys.relationKey,
-      sourceKind: trigger.source.kind,
-      sourceInstanceId: trigger.source.instanceId,
-      summary: chosenSummary,
-      mandate,
-      ...(trigger.context ? { context: trigger.context } : {}),
-    };
-    const event: InboundEvent = {
-      eventId: keys.eventId,
-      source: keys.sourceLabel,
-      kind: trigger.kind === "observation" ? "super_agent.observation" : "super_agent.request",
-      occurredAt: trigger.occurredAt,
-      dedupKey: keys.dedupKey,
-      subscriptionKey: keys.relationKey,
-      ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
-      payload: { superAgentIntake: envelope },
-    };
-
-    return submitDetachedEvent(
-      event,
-      {
+        disposition: res.disposition,
+        reason: res.reason,
+        explanation: res.explanation,
         eventId: keys.eventId,
         dedupKey: keys.dedupKey,
         threadKey: keys.threadKey,
-        relationKey: keys.relationKey,
-        policyRevision: policyAfter.revision,
-        mandate,
-        assessorCalled,
-      },
-      "accepted",
-      trigger.kind === "observation" ? "proactive_opt_in_accepted" : "direct_request_accepted",
-      trigger.kind === "observation"
-        ? "Opt-in proactive observation passed policy gate, assessment, and revalidation."
-        : "Authorized direct request passed policy gate, assessment, and revalidation.",
-      "router_ignored",
-      "AXON Router ignored the submitted event; no task was created.",
-    );
+        relationKey,
+        policyRevision: res.policyRevision,
+        assessorCalled: false,
+      });
+    }
+
+    const promise = work();
+    inFlight.set(keys.eventId, { promise, principalId: trigger.principal.actorId, fingerprint });
+    try {
+      return await promise;
+    } finally {
+      if (inFlight.get(keys.eventId)?.promise === promise) {
+        inFlight.delete(keys.eventId);
+      }
+    }
   };
 
   return Object.freeze({
@@ -1537,32 +1220,728 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
         });
       }
 
-      const existing = inFlight.get(keys.eventId);
-      if (existing) {
-        const res = await existing;
+      const baseIds = {
+        eventId: keys.eventId,
+        dedupKey: keys.dedupKey,
+        threadKey: keys.threadKey,
+        relationKey: keys.relationKey,
+      };
+
+      // 1. Pre-policy deterministic safety checks (ALWAYS before dedup or assessment).
+      if (!trigger.principal.verified) {
         return makeOutcome({
-          disposition: "duplicate",
-          reason: "duplicate_in_flight",
-          explanation: "Concurrent trigger with the same scoped event identity is already in flight.",
-          eventId: keys.eventId,
-          dedupKey: keys.dedupKey,
-          threadKey: keys.threadKey,
-          relationKey: keys.relationKey,
-          taskId: res.taskId ?? null,
-          policyRevision: res.policyRevision,
+          disposition: "denied",
+          reason: "untrusted_principal",
+          explanation: "Trigger principal was not verified by the source adapter.",
+          ...baseIds,
+          assessorCalled: false,
+        });
+      }
+      if (trigger.principal.actorId === trigger.source.selfActorId) {
+        return makeOutcome({
+          disposition: "denied",
+          reason: "self_generated",
+          explanation: "Self-generated events from the source's own actor identity are ignored.",
+          ...baseIds,
           assessorCalled: false,
         });
       }
 
-      const promise = evaluateTrigger(trigger, keys);
-      inFlight.set(keys.eventId, promise);
-      try {
-        return await promise;
-      } finally {
-        if (inFlight.get(keys.eventId) === promise) {
-          inFlight.delete(keys.eventId);
+      const policyQueryBase = {
+        sourceKind: trigger.source.kind,
+        sourceInstanceId: trigger.source.instanceId,
+        sourceLabel: keys.sourceLabel,
+        principalId: trigger.principal.actorId,
+        triggerKind: trigger.kind,
+        threadKey: keys.threadKey,
+        ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
+      };
+
+      // 2. For attributed follow-ups, resolve live binding before pre_gate policy check so
+      //    readPolicy receives the exact admitted scope and policy revision.
+      let resolvedBefore: ValidatedWorkRef | undefined;
+      let targetRelationKey = keys.relationKey;
+      if (trigger.kind === "follow_up" && (trigger.attributedWork || options.resolveWorkBinding)) {
+        const res = await resolveLiveWorkBinding("pre_gate", trigger, keys, keys.relationKey);
+        if (!res.ok) {
+          return makeOutcome({
+            disposition: res.disposition,
+            reason: res.reason,
+            explanation: res.explanation,
+            ...baseIds,
+            assessorCalled: false,
+          });
+        }
+        resolvedBefore = res.binding;
+        if (resolvedBefore?.localWorkKey) {
+          targetRelationKey = deriveRelationKey(
+            trigger.source,
+            trigger.thread.localThreadId,
+            resolvedBefore.localWorkKey,
+          );
         }
       }
+
+      const preGate = await readValidatedPolicy({
+        stage: "pre_gate",
+        ...policyQueryBase,
+        ...(resolvedBefore?.mandateScope ? { scope: resolvedBefore.mandateScope } : {}),
+        ...(resolvedBefore?.mandatePolicyRevision
+          ? { mandatePolicyRevision: resolvedBefore.mandatePolicyRevision }
+          : {}),
+      });
+      if (!preGate.ok) {
+        return makeOutcome({
+          disposition: "unavailable",
+          reason: preGate.reason,
+          explanation: preGate.explanation,
+          eventId: keys.eventId,
+          dedupKey: keys.dedupKey,
+          threadKey: keys.threadKey,
+          relationKey: targetRelationKey,
+          assessorCalled: false,
+        });
+      }
+      const policyBefore = preGate.policy;
+      const actorGate = checkActorAndPolicyGate(trigger, policyBefore, "pre_gate");
+      if (!actorGate.ok) {
+        return makeOutcome({
+          disposition: actorGate.disposition,
+          reason: actorGate.reason,
+          explanation: actorGate.explanation,
+          eventId: keys.eventId,
+          dedupKey: keys.dedupKey,
+          threadKey: keys.threadKey,
+          relationKey: targetRelationKey,
+          policyRevision: policyBefore.revision,
+          assessorCalled: false,
+        });
+      }
+
+      // 3. Follow-up handling: positive live binding + scope + revision checks at BOTH boundaries.
+      if (trigger.kind === "follow_up") {
+        if (resolvedBefore) {
+          const checkBefore = verifyPositiveFollowUpBinding(resolvedBefore, policyBefore, "pre_gate");
+          if (!checkBefore.ok) {
+            return makeOutcome({
+              disposition: checkBefore.disposition,
+              reason: checkBefore.reason,
+              explanation: checkBefore.explanation,
+              eventId: keys.eventId,
+              dedupKey: keys.dedupKey,
+              threadKey: keys.threadKey,
+              relationKey: targetRelationKey,
+              policyRevision: policyBefore.revision,
+              ...(resolvedBefore.taskId ? { taskId: resolvedBefore.taskId } : {}),
+              assessorCalled: false,
+            });
+          }
+          const bindingBefore = checkBefore.binding;
+
+          return runWithInFlightGuard(
+            keys,
+            trigger,
+            targetRelationKey,
+            policyBefore.revision,
+            bindingBefore,
+            async () => {
+              const liveAfter = await resolveLiveWorkBinding(
+                "pre_effect",
+                trigger,
+                keys,
+                targetRelationKey,
+              );
+              if (!liveAfter.ok) {
+                return makeOutcome({
+                  disposition: liveAfter.disposition,
+                  reason: liveAfter.reason,
+                  explanation: liveAfter.explanation,
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: false,
+                });
+              }
+              const bindingAfterRaw = liveAfter.binding!;
+              const preEffect = await readValidatedPolicy({
+                stage: "pre_effect",
+                ...policyQueryBase,
+                ...(bindingAfterRaw.mandateScope ? { scope: bindingAfterRaw.mandateScope } : {}),
+                ...(bindingAfterRaw.mandatePolicyRevision
+                  ? { mandatePolicyRevision: bindingAfterRaw.mandatePolicyRevision }
+                  : {}),
+              });
+              if (!preEffect.ok) {
+                return makeOutcome({
+                  disposition: "unavailable",
+                  reason: preEffect.reason,
+                  explanation: preEffect.explanation,
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: false,
+                });
+              }
+              const policyAfter = preEffect.policy;
+              const actorAfter = checkActorAndPolicyGate(trigger, policyAfter, "pre_effect");
+              if (!actorAfter.ok) {
+                return makeOutcome({
+                  disposition: actorAfter.disposition,
+                  reason: actorAfter.reason,
+                  explanation: actorAfter.explanation,
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+              if (policyAfter.revision !== policyBefore.revision) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "policy_changed",
+                  explanation: "Policy revision changed before submitting the follow-up; withheld for re-evaluation.",
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+              const checkAfter = verifyPositiveFollowUpBinding(bindingAfterRaw, policyAfter, "pre_effect");
+              if (!checkAfter.ok) {
+                return makeOutcome({
+                  disposition: checkAfter.disposition,
+                  reason: checkAfter.reason,
+                  explanation: checkAfter.explanation,
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+              const bindingAfter = checkAfter.binding;
+              if (
+                bindingAfter.taskId !== bindingBefore.taskId ||
+                bindingAfter.localWorkKey !== bindingBefore.localWorkKey ||
+                bindingAfter.mandateScope !== bindingBefore.mandateScope ||
+                bindingAfter.mandatePolicyRevision !== bindingBefore.mandatePolicyRevision
+              ) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "work_binding_changed",
+                  explanation: "Live work binding changed before effect; follow-up withheld.",
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+
+              const subscriptionKey = bindingAfter.taskId ?? targetRelationKey;
+              const isCorrection = trigger.correction === true;
+              const summary = sanitizeSummary(trigger.text, isCorrection ? "correction" : "follow_up");
+              const envelope: SuperAgentInboundEnvelope = {
+                version: 1,
+                action: isCorrection ? "correction" : "follow_up",
+                substantive: isCorrection,
+                threadKey: keys.threadKey,
+                relationKey: targetRelationKey,
+                sourceKind: trigger.source.kind,
+                sourceInstanceId: trigger.source.instanceId,
+                summary,
+                admittedScope: bindingAfter.mandateScope,
+                admittedPolicyRevision: bindingAfter.mandatePolicyRevision,
+                ...(trigger.context ? { context: trigger.context } : {}),
+              };
+              const event: InboundEvent = {
+                eventId: keys.eventId,
+                source: keys.sourceLabel,
+                kind: isCorrection ? "super_agent.correction" : "super_agent.follow_up",
+                occurredAt: trigger.occurredAt,
+                dedupKey: keys.dedupKey,
+                subscriptionKey,
+                ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
+                payload: { superAgentIntake: envelope },
+              };
+              return submitDetachedEvent(
+                event,
+                {
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                },
+                "accepted_follow_up",
+                isCorrection ? "attributed_correction" : "attributed_follow_up",
+                isCorrection
+                  ? "Correction routed directly to the attributed task without invoking assessment."
+                  : "Follow-up routed directly to the attributed task without invoking assessment.",
+                "stale_or_ignored_follow_up",
+                "Follow-up was ignored by AXON (for example, target task is already terminal or missing).",
+              );
+            },
+          );
+        }
+
+        // Unattributed follow-up: never guess or treat ambient thread as standing authority.
+        const candidates = trigger.threadCandidates ?? [];
+        const openCandidates = candidates.filter(
+          (c) => (c.status ?? "open") === "open" && c.ownedByPrincipal !== false,
+        );
+        const unownedCandidates = candidates.filter((c) => c.ownedByPrincipal === false);
+        const revokedCandidates = candidates.filter((c) => c.status === "revoked");
+        const terminalCandidates = candidates.filter((c) => c.status === "terminal");
+
+        if (openCandidates.length > 1 && assessor && policyBefore.assessmentEnabled !== false) {
+          return runWithInFlightGuard(keys, trigger, keys.relationKey, policyBefore.revision, undefined, async () => {
+            const view: SuperAgentAssessmentView = {
+              eventId: keys.eventId,
+              threadKey: keys.threadKey,
+              sourceKind: trigger.source.kind,
+              sourceInstanceId: trigger.source.instanceId,
+              triggerKind: "follow_up",
+              occurredAt: trigger.occurredAt,
+              ...(trigger.text !== undefined ? { text: trigger.text } : {}),
+              ...(trigger.context ? { context: trigger.context } : {}),
+              policyRevision: policyBefore.revision,
+              permittedScopes: [],
+              maxStrength: "inferred",
+              openCandidateCount: openCandidates.length,
+              ambiguous: true,
+            };
+            try {
+              const rawProposal = await runWithTimeout(
+                assessmentTimeoutMs,
+                (signal) => assessor.assess(deepFreezeClone(view), signal),
+                `assessor '${assessor.name}'`,
+              );
+              const parsed = AssessmentProposalSchema.safeParse(rawProposal);
+              if (!parsed.success) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "invalid_assessment_proposal",
+                  explanation: "Assessor returned an invalid proposal or disallowed authority/routing fields.",
+                  ...baseIds,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: true,
+                });
+              }
+              if (parsed.data.decision === "accept") {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "invalid_assessment_proposal",
+                  explanation: "Assessor cannot bind or start work for an unattributed follow-up.",
+                  ...baseIds,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: true,
+                });
+              }
+              if (parsed.data.decision === "ignore") {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "assessor_ignored",
+                  explanation: parsed.data.reason,
+                  ...baseIds,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: true,
+                });
+              }
+              if (parsed.data.decision === "unavailable") {
+                return makeOutcome({
+                  disposition: "unavailable",
+                  reason: "assessor_unavailable",
+                  explanation: parsed.data.reason,
+                  ...baseIds,
+                  policyRevision: policyBefore.revision,
+                  assessorCalled: true,
+                });
+              }
+              return makeOutcome({
+                disposition: "ambiguous",
+                reason: "ambiguous_thread_target",
+                explanation: parsed.data.reason,
+                ...baseIds,
+                policyRevision: policyBefore.revision,
+                assessorCalled: true,
+              });
+            } catch (err) {
+              return makeOutcome({
+                disposition: "unavailable",
+                reason: err instanceof TimeoutError ? "assessment_timeout" : "assessment_failed",
+                explanation:
+                  err instanceof TimeoutError
+                    ? "Assessment timed out; no task binding was guessed."
+                    : "Assessment failed; no task binding was guessed.",
+                ...baseIds,
+                policyRevision: policyBefore.revision,
+                assessorCalled: true,
+              });
+            }
+          });
+        }
+
+        if (openCandidates.length >= 1) {
+          return makeOutcome({
+            disposition: "ambiguous",
+            reason: "ambiguous_thread_target",
+            explanation:
+              "Follow-up lacks explicit work attribution; ambient thread context is not treated as standing authority.",
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        if (unownedCandidates.length > 0) {
+          return makeOutcome({
+            disposition: "denied",
+            reason: "unowned_follow_up",
+            explanation: "Follow-up matches only work not owned by this principal.",
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        if (revokedCandidates.length > 0) {
+          return makeOutcome({
+            disposition: "denied",
+            reason: "mandate_revoked",
+            explanation: "Follow-up matches only revoked work.",
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        if (terminalCandidates.length > 0) {
+          return makeOutcome({
+            disposition: "withheld",
+            reason: "target_terminal",
+            explanation: "Follow-up matches only terminal work; no new task was created.",
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        return makeOutcome({
+          disposition: "ambiguous",
+          reason: "ambiguous_thread_target",
+          explanation: "Follow-up has no explicit target work attribution; withheld without creating a new task.",
+          ...baseIds,
+          policyRevision: policyBefore.revision,
+          assessorCalled: false,
+        });
+      }
+
+      // 4. Gate direct requests vs proactive observations.
+      let permittedScopes: string[];
+      let maxStrength: "explicit" | "inferred";
+      if (trigger.kind === "observation") {
+        const proactive = evaluateProactivePolicy(policyBefore, trigger.ruleId, "pre_gate");
+        if (!proactive.ok) {
+          return makeOutcome({
+            disposition: proactive.disposition,
+            reason: proactive.reason,
+            explanation: proactive.explanation,
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        permittedScopes = proactive.allowedScopes;
+        maxStrength = proactive.maxStrength;
+      } else {
+        permittedScopes = uniqueStrings(policyBefore.allowedScopes);
+        if (permittedScopes.length === 0) {
+          return makeOutcome({
+            disposition: "denied",
+            reason: "no_permitted_scope",
+            explanation: "Policy grants no permitted scopes for this request.",
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled: false,
+          });
+        }
+        maxStrength = "explicit";
+      }
+
+      // 5. Enter in-flight dedup ONLY after this caller passed its own trust & policy gates.
+      return runWithInFlightGuard(keys, trigger, keys.relationKey, policyBefore.revision, undefined, async () => {
+        let assessorCalled = false;
+        let chosenScope: string;
+        let chosenStrength: "explicit" | "inferred";
+        let chosenSummary: string;
+
+        if (assessor && policyBefore.assessmentEnabled !== false) {
+          assessorCalled = true;
+          const openCandidateCount = (trigger.threadCandidates ?? []).filter(
+            (c) => (c.status ?? "open") === "open",
+          ).length;
+          const view: SuperAgentAssessmentView = {
+            eventId: keys.eventId,
+            threadKey: keys.threadKey,
+            sourceKind: trigger.source.kind,
+            sourceInstanceId: trigger.source.instanceId,
+            triggerKind: trigger.kind,
+            occurredAt: trigger.occurredAt,
+            ...(trigger.text !== undefined ? { text: trigger.text } : {}),
+            ...(trigger.context ? { context: trigger.context } : {}),
+            policyRevision: policyBefore.revision,
+            permittedScopes,
+            maxStrength,
+            ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
+            openCandidateCount,
+            ambiguous: false,
+          };
+          let proposal: SuperAgentAssessmentProposal;
+          try {
+            const raw = await runWithTimeout(
+              assessmentTimeoutMs,
+              (signal) => assessor.assess(deepFreezeClone(view), signal),
+              `assessor '${assessor.name}'`,
+            );
+            const parsed = AssessmentProposalSchema.safeParse(raw);
+            if (!parsed.success) {
+              return makeOutcome({
+                disposition: "withheld",
+                reason: "invalid_assessment_proposal",
+                explanation:
+                  "Assessor returned an invalid proposal or attempted to supply forbidden authority/routing fields.",
+                ...baseIds,
+                policyRevision: policyBefore.revision,
+                assessorCalled,
+              });
+            }
+            proposal = parsed.data;
+          } catch (err) {
+            return makeOutcome({
+              disposition: "unavailable",
+              reason: err instanceof TimeoutError ? "assessment_timeout" : "assessment_failed",
+              explanation:
+                err instanceof TimeoutError
+                  ? "Assessment timed out; no work was admitted."
+                  : "Assessment failed; no work was admitted.",
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+
+          if (proposal.decision === "ignore") {
+            return makeOutcome({
+              disposition: "withheld",
+              reason: "assessor_ignored",
+              explanation: proposal.reason,
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+          if (proposal.decision === "clarify") {
+            return makeOutcome({
+              disposition: "ambiguous",
+              reason: "assessor_clarify",
+              explanation: proposal.reason,
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+          if (proposal.decision === "unavailable") {
+            return makeOutcome({
+              disposition: "unavailable",
+              reason: "assessor_unavailable",
+              explanation: proposal.reason,
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+          if (!permittedScopes.includes(proposal.scope)) {
+            return makeOutcome({
+              disposition: "withheld",
+              reason: "proposal_scope_not_permitted",
+              explanation: "Assessor proposed a scope outside the permitted policy scopes.",
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+          const proposedStrength = proposal.strength ?? maxStrength;
+          if (maxStrength === "inferred" && proposedStrength === "explicit") {
+            return makeOutcome({
+              disposition: "withheld",
+              reason: "proposal_strength_exceeds_policy",
+              explanation: "Assessor attempted to elevate an inferred observation mandate to explicit.",
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled,
+            });
+          }
+          chosenScope = proposal.scope;
+          chosenStrength = proposedStrength;
+          chosenSummary = sanitizeSummary(proposal.summary, "super-agent request");
+        } else {
+          if (permittedScopes.length !== 1) {
+            return makeOutcome({
+              disposition: "ambiguous",
+              reason: "scope_requires_assessment",
+              explanation:
+                "Multiple permitted scopes exist and no assessor is enabled to select a single scope.",
+              ...baseIds,
+              policyRevision: policyBefore.revision,
+              assessorCalled: false,
+            });
+          }
+          chosenScope = permittedScopes[0];
+          chosenStrength = maxStrength;
+          chosenSummary = sanitizeSummary(trigger.text, trigger.ruleId ?? "super-agent request");
+        }
+
+        // 6. Mandatory post-wait policy revalidation before issuing mandate or submitting work.
+        const preEffect = await readValidatedPolicy({
+          stage: "pre_effect",
+          ...policyQueryBase,
+          scope: chosenScope,
+        });
+        if (!preEffect.ok) {
+          return makeOutcome({
+            disposition: "unavailable",
+            reason: preEffect.reason,
+            explanation: preEffect.explanation,
+            ...baseIds,
+            policyRevision: policyBefore.revision,
+            assessorCalled,
+          });
+        }
+        const policyAfter = preEffect.policy;
+        const actorAfter = checkActorAndPolicyGate(trigger, policyAfter, "pre_effect");
+        if (!actorAfter.ok) {
+          return makeOutcome({
+            disposition: actorAfter.disposition,
+            reason: actorAfter.reason,
+            explanation: actorAfter.explanation,
+            ...baseIds,
+            policyRevision: policyAfter.revision,
+            assessorCalled,
+          });
+        }
+        if (policyAfter.revision !== policyBefore.revision) {
+          return makeOutcome({
+            disposition: "withheld",
+            reason: "policy_changed_during_assessment",
+            explanation: "Policy revision changed during assessment; result withheld for fresh evaluation.",
+            ...baseIds,
+            policyRevision: policyAfter.revision,
+            assessorCalled,
+          });
+        }
+        if (!policyAfter.allowedScopes.includes(chosenScope)) {
+          return makeOutcome({
+            disposition: "withheld",
+            reason: "scope_revoked_during_assessment",
+            explanation: "Selected scope is no longer allowed by current policy.",
+            ...baseIds,
+            policyRevision: policyAfter.revision,
+            assessorCalled,
+          });
+        }
+        if (trigger.kind === "observation") {
+          const proactiveAfter = evaluateProactivePolicy(
+            policyAfter,
+            trigger.ruleId,
+            "pre_effect",
+            chosenScope,
+            chosenStrength,
+          );
+          if (!proactiveAfter.ok) {
+            return makeOutcome({
+              disposition: proactiveAfter.disposition,
+              reason: proactiveAfter.reason,
+              explanation: proactiveAfter.explanation,
+              ...baseIds,
+              policyRevision: policyAfter.revision,
+              assessorCalled,
+            });
+          }
+        }
+
+        // 7. Mint immutable deterministic Mandate and submit detached event to AXON Router.
+        const issuedAt = nowFn().toISOString();
+        const mandate: SuperAgentMandate = Object.freeze({
+          mandateId: `mnd_${sha256Parts([
+            "axon.super_agent.mandate.v1",
+            keys.eventId,
+            policyAfter.revision,
+            chosenScope,
+            chosenStrength,
+            trigger.principal.actorId,
+          ]).slice(0, 32)}`,
+          policyRevision: policyAfter.revision,
+          scope: chosenScope,
+          strength: chosenStrength,
+          sourceKind: trigger.source.kind,
+          sourceInstanceId: trigger.source.instanceId,
+          principalId: trigger.principal.actorId,
+          triggerKind: trigger.kind,
+          ...(trigger.ruleId ? { ruleId: trigger.ruleId } : {}),
+          issuedAt,
+        });
+
+        const envelope: SuperAgentInboundEnvelope = {
+          version: 1,
+          action: "start_work",
+          substantive: true,
+          threadKey: keys.threadKey,
+          relationKey: keys.relationKey,
+          sourceKind: trigger.source.kind,
+          sourceInstanceId: trigger.source.instanceId,
+          summary: chosenSummary,
+          mandate,
+          ...(trigger.context ? { context: trigger.context } : {}),
+        };
+        const event: InboundEvent = {
+          eventId: keys.eventId,
+          source: keys.sourceLabel,
+          kind: trigger.kind === "observation" ? "super_agent.observation" : "super_agent.request",
+          occurredAt: trigger.occurredAt,
+          dedupKey: keys.dedupKey,
+          subscriptionKey: keys.relationKey,
+          ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
+          payload: { superAgentIntake: envelope },
+        };
+
+        return submitDetachedEvent(
+          event,
+          {
+            eventId: keys.eventId,
+            dedupKey: keys.dedupKey,
+            threadKey: keys.threadKey,
+            relationKey: keys.relationKey,
+            policyRevision: policyAfter.revision,
+            mandate,
+            assessorCalled,
+          },
+          "accepted",
+          trigger.kind === "observation" ? "proactive_opt_in_accepted" : "direct_request_accepted",
+          trigger.kind === "observation"
+            ? "Opt-in proactive observation passed policy gate, assessment, and revalidation."
+            : "Authorized direct request passed policy gate, assessment, and revalidation.",
+          "router_ignored",
+          "AXON Router ignored the submitted event; no task was created.",
+        );
+      });
     },
   });
 }

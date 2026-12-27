@@ -10,6 +10,7 @@ import {
   readSuperAgentInboundEnvelope,
   type InboundEvent,
   type SuperAgentAssessmentProposal,
+  type SuperAgentExistingWorkRef,
   type SuperAgentPolicySnapshot,
   type SuperAgentSourceInstance,
   type SuperAgentTrigger,
@@ -33,6 +34,17 @@ function basePolicy(overrides: Partial<SuperAgentPolicySnapshot> = {}): SuperAge
     sourceEnabled: true,
     principalAuthorized: true,
     allowedScopes: ["catalog.triage", "catalog.fix"],
+    ...overrides,
+  };
+}
+
+function positiveWorkBinding(overrides: Partial<SuperAgentExistingWorkRef> = {}): SuperAgentExistingWorkRef {
+  return {
+    localWorkKey: "7",
+    status: "open",
+    ownedByPrincipal: true,
+    mandateScope: "catalog.fix",
+    mandatePolicyRevision: "pol-v1",
     ...overrides,
   };
 }
@@ -137,7 +149,6 @@ describe("Super Agent intake (#185)", () => {
     expect(keysA.sourceLabel).toBe("catalog:catalog-a");
     expect(keysB.sourceLabel).toBe("catalog:catalog-b");
 
-    // Different work keys on the same thread keep distinct relation keys.
     expect(keysAOtherWork.threadKey).toBe(keysA.threadKey);
     expect(keysAOtherWork.relationKey).not.toBe(keysA.relationKey);
   });
@@ -169,50 +180,42 @@ describe("Super Agent intake (#185)", () => {
       },
     });
 
-    // Unverified principal
     expect(
       await intake.handle(makeDirectTrigger(sourceA, { principal: { actorId: "alice", verified: false } })),
     ).toMatchObject({ disposition: "denied", reason: "untrusted_principal", assessorCalled: false });
 
-    // Self-generated event
     expect(
       await intake.handle(makeDirectTrigger(sourceA, { principal: { actorId: "bot-a", verified: true } })),
     ).toMatchObject({ disposition: "denied", reason: "self_generated", assessorCalled: false });
 
-    // Bot actor without allowBotActors
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, { principal: { actorId: "other-bot", verified: true, isBot: true } }),
       ),
     ).toMatchObject({ disposition: "denied", reason: "untrusted_bot", assessorCalled: false });
 
-    // Unauthorized direct request
     expect(
       await intake.handle(makeDirectTrigger(sourceA, { principal: { actorId: "mallory", verified: true } })),
     ).toMatchObject({ disposition: "denied", reason: "unauthorized_principal", assessorCalled: false });
 
-    // Unsolicited observation (no matching rule)
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, { kind: "observation", ruleId: "unknown-rule", text: "noise" }),
       ),
     ).toMatchObject({ disposition: "observed", reason: "unsolicited_observation", assessorCalled: false });
 
-    // Prototype key ruleId is ignored safely
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, { kind: "observation", ruleId: "toString", text: "proto" }),
       ),
     ).toMatchObject({ disposition: "observed", reason: "unsolicited_observation", assessorCalled: false });
 
-    // Proactive rule in observe mode
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, { kind: "observation", ruleId: "rule-observe", text: "watch" }),
       ),
     ).toMatchObject({ disposition: "observed", reason: "proactive_observe_only", assessorCalled: false });
 
-    // Forbidden routing/global override key in context.attributes
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
@@ -225,11 +228,20 @@ describe("Super Agent intake (#185)", () => {
     expect(submitted).toBe(0);
   });
 
-  it("handles attributed follow-up fast path and retains ambiguous, unowned, terminal, and revoked cases", async () => {
+  it("handles attributed follow-up fast path and enforces positive live work bindings, scope, and revision", async () => {
     let assessorCalls = 0;
     const events: InboundEvent[] = [];
+    const seenPolicyQueries: Array<{ stage: string; scope?: string; mandatePolicyRevision?: string }> = [];
+    let currentPolicy = basePolicy();
     const intake = createSuperAgentIntake({
-      readPolicy: () => basePolicy(),
+      readPolicy: (q) => {
+        seenPolicyQueries.push({
+          stage: q.stage,
+          scope: q.scope,
+          mandatePolicyRevision: q.mandatePolicyRevision,
+        });
+        return currentPolicy;
+      },
       submitEvent: (event) => {
         events.push(event);
         return { duplicate: false, routingStatus: "ROUTED", eventId: event.eventId, taskId: "tsk_orig" };
@@ -246,14 +258,14 @@ describe("Super Agent intake (#185)", () => {
       },
     });
 
-    // Fast attributed correction -> 0 assessor calls
+    // Fast attributed correction with complete positive binding -> 0 assessor calls
     const fast = await intake.handle(
       makeDirectTrigger(sourceA, {
         localEventId: "8",
         kind: "follow_up",
         correction: true,
         text: "Actually keep zero rows",
-        attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+        attributedWork: positiveWorkBinding(),
       }),
     );
     expect(fast).toMatchObject({
@@ -262,47 +274,109 @@ describe("Super Agent intake (#185)", () => {
       taskId: "tsk_orig",
       assessorCalled: false,
     });
+    expect(seenPolicyQueries).toEqual([
+      { stage: "pre_gate", scope: "catalog.fix", mandatePolicyRevision: "pol-v1" },
+      { stage: "pre_effect", scope: "catalog.fix", mandatePolicyRevision: "pol-v1" },
+    ]);
     expect(events).toHaveLength(1);
     expect(events[0].groupKey).toBeUndefined();
     expect(readSuperAgentInboundEnvelope(events[0])).toMatchObject({
       action: "correction",
       substantive: true,
+      admittedScope: "catalog.fix",
+      admittedPolicyRevision: "pol-v1",
     });
 
-    // Terminal target -> withheld
+    // Incomplete bindings fail closed (absence is never positive authorization)
+    const incompleteBindings: SuperAgentExistingWorkRef[] = [
+      { localWorkKey: "7" },
+      { localWorkKey: "7", status: "open" },
+      { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+      { localWorkKey: "7", status: "open", ownedByPrincipal: true, mandateScope: "catalog.fix" },
+      { localWorkKey: "7", status: "open", ownedByPrincipal: true, mandatePolicyRevision: "pol-v1" },
+    ];
+    for (let i = 0; i < incompleteBindings.length; i++) {
+      expect(
+        await intake.handle(
+          makeDirectTrigger(sourceA, {
+            localEventId: `inc-${i}`,
+            kind: "follow_up",
+            attributedWork: incompleteBindings[i],
+          }),
+        ),
+      ).toMatchObject({
+        disposition: "withheld",
+        reason: "incomplete_work_binding",
+        assessorCalled: false,
+      });
+    }
+
+    // Stale policy revision on binding -> withheld
+    expect(
+      await intake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "stale-rev",
+          kind: "follow_up",
+          attributedWork: positiveWorkBinding({ mandatePolicyRevision: "pol-v0" }),
+        }),
+      ),
+    ).toMatchObject({ disposition: "withheld", reason: "stale_work_binding", assessorCalled: false });
+
+    // Empty allowedScopes or different allowed scope (chat still authorized) -> denied!
+    currentPolicy = basePolicy({ allowedScopes: [] });
+    expect(
+      await intake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "empty-scope",
+          kind: "follow_up",
+          attributedWork: positiveWorkBinding(),
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "scope_not_authorized", assessorCalled: false });
+
+    currentPolicy = basePolicy({ allowedScopes: ["summary"] });
+    expect(
+      await intake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "diff-scope",
+          kind: "follow_up",
+          attributedWork: positiveWorkBinding(),
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "scope_not_authorized", assessorCalled: false });
+    currentPolicy = basePolicy();
+
+    // Terminal / revoked / unowned / ambiguous cases
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
           localEventId: "9",
           kind: "follow_up",
-          attributedWork: { taskId: "tsk_done", status: "terminal" },
+          attributedWork: positiveWorkBinding({ taskId: "tsk_done", status: "terminal" }),
         }),
       ),
     ).toMatchObject({ disposition: "withheld", reason: "target_terminal", assessorCalled: false });
 
-    // Revoked target -> denied
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
           localEventId: "10",
           kind: "follow_up",
-          attributedWork: { taskId: "tsk_rev", status: "revoked" },
+          attributedWork: positiveWorkBinding({ taskId: "tsk_rev", status: "revoked" }),
         }),
       ),
     ).toMatchObject({ disposition: "denied", reason: "mandate_revoked", assessorCalled: false });
 
-    // Unowned follow-up -> denied
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
           localEventId: "11",
           kind: "follow_up",
-          attributedWork: { taskId: "tsk_other", status: "open", ownedByPrincipal: false },
+          attributedWork: positiveWorkBinding({ taskId: "tsk_other", ownedByPrincipal: false }),
         }),
       ),
     ).toMatchObject({ disposition: "denied", reason: "unowned_follow_up", assessorCalled: false });
 
-    // Single unattributed open candidate on thread -> NEVER guess (ambient thread is not standing authority)
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
@@ -313,7 +387,6 @@ describe("Super Agent intake (#185)", () => {
       ),
     ).toMatchObject({ disposition: "ambiguous", reason: "ambiguous_thread_target", assessorCalled: false });
 
-    // Multiple open candidates -> assessor allowed to clarify only, never bind
     expect(
       await intake.handle(
         makeDirectTrigger(sourceA, {
@@ -330,10 +403,247 @@ describe("Super Agent intake (#185)", () => {
     expect(events).toHaveLength(1);
   });
 
+  it("revalidates live work binding, bot eligibility, and proactive strength bounds at pre_effect", async () => {
+    let submitted = 0;
+
+    // 1. resolveWorkBinding flips ownership/scope between pre_gate and pre_effect
+    const bindingChangeIntake = createSuperAgentIntake({
+      readPolicy: () => basePolicy(),
+      resolveWorkBinding: ({ stage }) =>
+        stage === "pre_gate"
+          ? positiveWorkBinding({ taskId: "tsk_1" })
+          : positiveWorkBinding({ taskId: "tsk_1", ownedByPrincipal: false }),
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await bindingChangeIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "bchg-1",
+          kind: "follow_up",
+          attributedWork: { taskId: "tsk_1", localWorkKey: "7" },
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "unowned_follow_up" });
+
+    // 2. resolveWorkBinding changes scope between pre_gate and pre_effect
+    const scopeShiftIntake = createSuperAgentIntake({
+      readPolicy: () => basePolicy(),
+      resolveWorkBinding: ({ stage }) =>
+        stage === "pre_gate"
+          ? positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.fix" })
+          : positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.triage" }),
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await scopeShiftIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "bsft-1",
+          kind: "follow_up",
+          attributedWork: { taskId: "tsk_1", localWorkKey: "7" },
+        }),
+      ),
+    ).toMatchObject({ disposition: "withheld", reason: "work_binding_changed" });
+
+    // 3. resolveWorkBinding returns null -> withheld
+    const missingBindingIntake = createSuperAgentIntake({
+      readPolicy: () => basePolicy(),
+      resolveWorkBinding: () => null,
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await missingBindingIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "bnull-1",
+          kind: "follow_up",
+          attributedWork: positiveWorkBinding(),
+        }),
+      ),
+    ).toMatchObject({ disposition: "withheld", reason: "incomplete_work_binding" });
+
+    // 4. Bot actor eligibility withdrawn between pre_gate and pre_effect (direct request & follow-up)
+    const botDirectIntake = createSuperAgentIntake({
+      readPolicy: ({ stage }) => basePolicy({ allowBotActors: stage === "pre_gate" }),
+      submitEvent: () => {
+        submitted++;
+      },
+      assessor: {
+        name: "bot-ok",
+        assess: () => ({ decision: "accept", scope: "catalog.fix", summary: "bot work" }),
+      },
+    });
+    expect(
+      await botDirectIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "bot-dir",
+          principal: { actorId: "helper-bot", verified: true, isBot: true },
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "bot_actor_revoked", assessorCalled: true });
+
+    const botFollowUpIntake = createSuperAgentIntake({
+      readPolicy: ({ stage }) => basePolicy({ allowBotActors: stage === "pre_gate" }),
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await botFollowUpIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "bot-fu",
+          kind: "follow_up",
+          principal: { actorId: "helper-bot", verified: true, isBot: true },
+          attributedWork: positiveWorkBinding(),
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "bot_actor_revoked", assessorCalled: false });
+
+    // 5. Proactive rule maxStrength tightened from explicit -> inferred during assessment
+    const strengthIntake = createSuperAgentIntake({
+      readPolicy: ({ stage }) =>
+        basePolicy({
+          proactiveRules: {
+            "opt-in": {
+              ruleId: "opt-in",
+              mode: "opt_in_action",
+              allowedScopes: ["catalog.triage"],
+              maxStrength: stage === "pre_gate" ? "explicit" : "inferred",
+            },
+          },
+        }),
+      submitEvent: () => {
+        submitted++;
+      },
+      assessor: {
+        name: "explicit-assessor",
+        assess: () => ({
+          decision: "accept",
+          scope: "catalog.triage",
+          summary: "strong",
+          strength: "explicit",
+        }),
+      },
+    });
+    expect(
+      await strengthIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "str-tighten",
+          kind: "observation",
+          ruleId: "opt-in",
+        }),
+      ),
+    ).toMatchObject({ disposition: "withheld", reason: "proactive_strength_revoked_during_assessment" });
+
+    expect(submitted).toBe(0);
+  });
+
+  it("gates callers before in-flight dedup and never shares another caller's result across principals or mismatched payloads", async () => {
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let releaseAssessment!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseAssessment = resolve;
+    });
+    let submits = 0;
+
+    const intake = createSuperAgentIntake({
+      readPolicy: ({ principalId }) => {
+        if (principalId === "mallory") return basePolicy({ principalAuthorized: false });
+        return basePolicy({ revision: "pol-secret-v9", allowedScopes: ["catalog.fix"] });
+      },
+      submitEvent: (event) => {
+        submits++;
+        return { duplicate: submits > 1, routingStatus: "ROUTED", eventId: event.eventId, taskId: "tsk_alice" };
+      },
+      assessor: {
+        name: "gated",
+        assess: async (view) => {
+          release();
+          await gate;
+          return { decision: "accept", scope: "catalog.fix", summary: view.text ?? "ok" };
+        },
+      },
+    });
+
+    const first = intake.handle(makeDirectTrigger(sourceA, { localEventId: "shared-1" }));
+    await entered;
+
+    // Unverified caller with same localEventId -> denied, NO taskId or policyRevision leak
+    const unverified = await intake.handle(
+      makeDirectTrigger(sourceA, {
+        localEventId: "shared-1",
+        principal: { actorId: "alice", verified: false },
+      }),
+    );
+    expect(unverified).toMatchObject({ disposition: "denied", reason: "untrusted_principal" });
+    expect(unverified.taskId).toBeUndefined();
+    expect(unverified.policyRevision).toBeUndefined();
+
+    // Unauthorized caller with same localEventId -> denied, NO taskId leak
+    const unauthorized = await intake.handle(
+      makeDirectTrigger(sourceA, {
+        localEventId: "shared-1",
+        principal: { actorId: "mallory", verified: true },
+      }),
+    );
+    expect(unauthorized).toMatchObject({ disposition: "denied", reason: "unauthorized_principal" });
+    expect(unauthorized.taskId).toBeUndefined();
+
+    // Different authorized principal sharing same localEventId -> conflicting_in_flight_event, NO taskId leak
+    const otherActor = await intake.handle(
+      makeDirectTrigger(sourceA, {
+        localEventId: "shared-1",
+        principal: { actorId: "bob", verified: true },
+      }),
+    );
+    expect(otherActor).toMatchObject({ disposition: "withheld", reason: "conflicting_in_flight_event" });
+    expect(otherActor.taskId).toBeUndefined();
+
+    // Same principal but mismatched text -> conflicting_in_flight_event, NO taskId leak
+    const mismatched = await intake.handle(
+      makeDirectTrigger(sourceA, {
+        localEventId: "shared-1",
+        text: "Different payload",
+      }),
+    );
+    expect(mismatched).toMatchObject({ disposition: "withheld", reason: "conflicting_in_flight_event" });
+    expect(mismatched.taskId).toBeUndefined();
+
+    // Identical authorized concurrent replay -> awaits first and returns duplicate
+    const identicalReplay = intake.handle(makeDirectTrigger(sourceA, { localEventId: "shared-1" }));
+    releaseAssessment();
+
+    const [firstRes, replayRes] = await Promise.all([first, identicalReplay]);
+    expect(firstRes).toMatchObject({ disposition: "accepted", taskId: "tsk_alice" });
+    expect(replayRes).toMatchObject({
+      disposition: "duplicate",
+      reason: "duplicate_in_flight",
+      taskId: "tsk_alice",
+    });
+    expect(submits).toBe(1);
+
+    // Post-commit unauthorized replay -> denied without hitting submitEvent
+    const lateUnauthorized = await intake.handle(
+      makeDirectTrigger(sourceA, {
+        localEventId: "shared-1",
+        principal: { actorId: "mallory", verified: true },
+      }),
+    );
+    expect(lateUnauthorized).toMatchObject({ disposition: "denied", reason: "unauthorized_principal" });
+    expect(lateUnauthorized.taskId).toBeUndefined();
+    expect(submits).toBe(1);
+  });
+
   it("isolates assessor view, rejects forbidden proposal overrides, enforces timeout, and revalidates policy after wait", async () => {
     const submitted: InboundEvent[] = [];
 
-    // 1. Frozen view + rejected malicious override fields
     const maliciousProposals: unknown[] = [
       { decision: "accept", scope: "catalog.fix", summary: "hi", actorId: "admin" },
       { decision: "accept", scope: "catalog.fix", summary: "hi", taskId: "tsk_hijack" },
@@ -351,7 +661,12 @@ describe("Super Agent intake (#185)", () => {
         readPolicy: () =>
           basePolicy({
             proactiveRules: {
-              "opt-in": { ruleId: "opt-in", mode: "opt_in_action", allowedScopes: ["catalog.triage"], maxStrength: "inferred" },
+              "opt-in": {
+                ruleId: "opt-in",
+                mode: "opt_in_action",
+                allowedScopes: ["catalog.triage"],
+                maxStrength: "inferred",
+              },
             },
           }),
         submitEvent: (e) => {
@@ -376,7 +691,6 @@ describe("Super Agent intake (#185)", () => {
     }
     expect(submitted).toHaveLength(0);
 
-    // 2. Timeout aborts signal and returns unavailable
     let aborted = false;
     const timeoutIntake = createSuperAgentIntake({
       readPolicy: () => basePolicy(),
@@ -403,14 +717,11 @@ describe("Super Agent intake (#185)", () => {
     expect(aborted).toBe(true);
     expect(submitted).toHaveLength(0);
 
-    // 3. Revocation during assessment denies admission
     let stageChecks = 0;
     const revokeIntake = createSuperAgentIntake({
       readPolicy: ({ stage }) => {
         stageChecks++;
-        return stage === "pre_effect"
-          ? basePolicy({ revoked: true })
-          : basePolicy();
+        return stage === "pre_effect" ? basePolicy({ revoked: true }) : basePolicy();
       },
       submitEvent: (e) => {
         submitted.push(e);
@@ -429,7 +740,6 @@ describe("Super Agent intake (#185)", () => {
     expect(stageChecks).toBe(2);
     expect(submitted).toHaveLength(0);
 
-    // 4. Policy revision drift during assessment withholds admission
     const driftIntake = createSuperAgentIntake({
       readPolicy: ({ stage }) =>
         stage === "pre_effect" ? basePolicy({ revision: "pol-v2" }) : basePolicy({ revision: "pol-v1" }),
@@ -449,7 +759,6 @@ describe("Super Agent intake (#185)", () => {
     });
     expect(submitted).toHaveLength(0);
 
-    // 5. Proactive opt-in action revoked to observe during assessment
     const proactiveDrift = createSuperAgentIntake({
       readPolicy: ({ stage }) =>
         basePolicy({
@@ -552,7 +861,6 @@ describe("Super Agent intake (#185)", () => {
 
       const intake = makeIntake(router);
 
-      // Identical local eventId "7" and localThreadId "3" on two distinct sources
       const resA = await intake.handle(makeDirectTrigger(sourceA, { text: "Source A request 7" }));
       const resB = await intake.handle(makeDirectTrigger(sourceB, { text: "Source B request 7" }));
       expect(resA.disposition).toBe("accepted");
@@ -589,14 +897,13 @@ describe("Super Agent intake (#185)", () => {
         accepted: true,
       });
 
-      // Attributed corrections route fast (0 additional assessor calls) to each original attempt
       const corrA = await intake.handle(
         makeDirectTrigger(sourceA, {
           localEventId: "8",
           kind: "follow_up",
           correction: true,
           text: "Correction for A",
-          attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+          attributedWork: positiveWorkBinding({ taskId: resA.taskId! }),
         }),
       );
       expect(corrA).toMatchObject({
@@ -617,7 +924,6 @@ describe("Super Agent intake (#185)", () => {
       expect(store.getTask(resA.taskId!)?.inputVersion).toBe(2);
       expect(store.getTask(resB.taskId!)?.inputVersion).toBe(1);
 
-      // Complete task A with v2 result
       await router.handleWorkerMessage("w1", {
         messageId: "res-a",
         timestamp: new Date().toISOString(),
@@ -632,14 +938,13 @@ describe("Super Agent intake (#185)", () => {
       });
       await waitUntil(() => store.getTask(resA.taskId!)?.status === "COMPLETED", 3000);
 
-      // Stale follow-up targeting completed task A -> ignored by Router, withheld cleanly
       const stale = await intake.handle(
         makeDirectTrigger(sourceA, {
           localEventId: "9",
           kind: "follow_up",
           correction: true,
           text: "Too late",
-          attributedWork: { localWorkKey: "7", status: "open", ownedByPrincipal: true },
+          attributedWork: positiveWorkBinding({ localWorkKey: "7" }),
         }),
       );
       expect(stale).toMatchObject({
@@ -648,7 +953,6 @@ describe("Super Agent intake (#185)", () => {
         taskId: null,
       });
 
-      // Restart Router on the same SQLite DB and replay original events
       store.close();
       ({ store, router } = await buildRouter());
       const restartedIntake = makeIntake(router);
@@ -659,7 +963,6 @@ describe("Super Agent intake (#185)", () => {
       expect(replayB).toMatchObject({ disposition: "duplicate", taskId: resB.taskId });
       expect(store.listTasks().filter((t) => t.pluginName === "super-agent-catalog")).toHaveLength(2);
 
-      // Existing low-level global eventId / groupKey semantics stay intact
       const legacy1 = await router.ingestEvent({
         eventId: "global-1",
         source: "legacy",
@@ -703,6 +1006,8 @@ describe("Super Agent intake (#185)", () => {
         type SuperAgentIntakeOutcome,
         type SuperAgentAssessor,
         type SuperAgentPolicySnapshot,
+        type SuperAgentWorkBindingQuery,
+        type SuperAgentExistingWorkRef,
         type InboundEvent,
       } from ${JSON.stringify(sdkEntry)};
       const keys = deriveSuperAgentScopedKeys({
@@ -720,6 +1025,14 @@ describe("Super Agent intake (#185)", () => {
           sourceEnabled: true,
           principalAuthorized: true,
           allowedScopes: ["s1"],
+        }),
+        resolveWorkBinding: (q: SuperAgentWorkBindingQuery): SuperAgentExistingWorkRef => ({
+          taskId: q.taskId,
+          localWorkKey: q.localWorkKey,
+          status: "open",
+          ownedByPrincipal: true,
+          mandateScope: "s1",
+          mandatePolicyRevision: "r1",
         }),
         submitEvent: (_e: InboundEvent) => undefined,
         assessor,
@@ -747,14 +1060,18 @@ describe("Super Agent intake (#185)", () => {
     };
     host.fileExists = (fileName) => fileName === entry || ts.sys.fileExists(fileName);
     host.readFile = (fileName) => (fileName === entry ? sourceText : ts.sys.readFile(fileName));
-    const program = ts.createProgram([entry], {
-      module: ts.ModuleKind.NodeNext,
-      moduleResolution: ts.ModuleResolutionKind.NodeNext,
-      target: ts.ScriptTarget.ES2022,
-      strict: true,
-      skipLibCheck: true,
-      noEmit: true,
-    }, host);
+    const program = ts.createProgram(
+      [entry],
+      {
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        target: ts.ScriptTarget.ES2022,
+        strict: true,
+        skipLibCheck: true,
+        noEmit: true,
+      },
+      host,
+    );
     const diagnostics = ts.getPreEmitDiagnostics(program);
     expect(diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))).toEqual([]);
   });
