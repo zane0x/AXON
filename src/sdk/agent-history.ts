@@ -32,6 +32,16 @@ export class AgentReads {
   get failed() { return this.denied || this.pending !== 0; }
   close() { this.open = false; }
 
+  // A delayed start needs a fresh, scoped Router read even if the full
+  // input is in the local suffix. Do this before constructing a model view.
+  async confirmObjective(input: string) {
+    const row = await this.guard(this.read)(this.version);
+    if (row.input !== input || row.kind !== (this.version === 1 ? "request" : "correction")) {
+      this.denied = true;
+      throw Error("Unconfirmed planning input");
+    }
+  }
+
   // A swallowed failed read, or an outstanding one at submission, cannot
   // become a successful report. Do not expose a mutable task selector.
   private guard = (reader: AgentMemory["recall"]) => async (...args: [number]): Promise<AgentOriginal> => {

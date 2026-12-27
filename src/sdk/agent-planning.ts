@@ -86,6 +86,7 @@ export const routeSchema = z.object({
   answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
   ownership: z.literal("router").optional(), withdrawal: z.literal(true).optional(), execution: token.optional(),
+  scheduledPlanner: z.literal(true).optional(),
   predecessor: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   surface: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();

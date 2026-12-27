@@ -11,6 +11,7 @@ import { WorkerClient, type WorkerAdapter, type WorkerExecutionCallbacks } from 
 import { canonicalResultJson } from "../worker-sdk/semantic-result.js";
 import { historyLimit, observationsSchema, type AgentState, type CheckedPlan } from "./agent-planning.js";
 import type { AgentConnection, AgentExecution } from "./super-agent.js";
+import type { PlannerSlot } from "./agent-schedule.js";
 
 interface Execution {
   packet: TaskPacket;
@@ -18,6 +19,7 @@ interface Execution {
   controller: AbortController;
   initialVersion: number;
   working?: AgentWorkingMemory;
+  plannerSlot?: PlannerSlot;
   submitted?: boolean;
   prepared?: boolean;
   parking?: string;
@@ -63,6 +65,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
       track: TrackInvocation, observing?: boolean) => Promise<CheckedPlan | undefined>,
     memory?: PinnedMemory,
     contract?: { resource?: string; repair?: boolean; progress?: AgentWorkerProgress;
+      plannerSlot?(): PlannerSlot;
       compatible(packet: TaskPacket, saved?: AgentCheckpoint, observing?: boolean): boolean }): WorkerClient {
   const { workerId } = connection;
   const resources = contract?.resource ? [contract.resource] : [name, ...(connection.resources ?? [])];
@@ -116,6 +119,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
     const { attemptId } = packet;
     const { signal } = controller;
     const version = packet.inputVersion;
+    const slot = job.plannerSlot;
     const reads = job.working && new AgentReads(job.working, version, async revision => {
       if (active.get(attemptId) !== job || packet.inputVersion !== version || !job.callbacks.readAgentOriginal) {
         throw new Error("Stale agent input");
@@ -130,10 +134,21 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         await job.callbacks.reportFailed("Agent input history overflow");
         return;
       }
+      // The scoped read waits for real Router acknowledgements. It also
+      // fences a changed version or policy during either asynchronous gap.
+      const confirm = async () => {
+        if (!reads) throw Error("Missing scoped reader");
+        await reads.confirmObjective((packet.context.agent as AgentState).input);
+        signal.throwIfAborted();
+      };
+      if (slot?.busy) throw Error("Prior planner unresolved");
+      if (slot && !restored) await confirm();
       const plan = await prepare?.(packet, signal, saved ?? restored?.checkpoint, reads,
-        call => invoke(attemptId, call), !!restored && job.observed);
+        call => slot ? slot.invoke(() => invoke(attemptId, call)) : invoke(attemptId, call), !!restored && job.observed);
       if (signal.aborted) return;
       if (reads?.failed) throw new Error("Unverified planning input");
+      if (slot && !restored) await confirm();
+      if (signal.aborted) return;
       let invoked = true;
       let asked = false;
       if (progress && !restored) {
@@ -247,7 +262,13 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         evidence: [], artifacts: [textArtifact(packet.taskId, packet.inputVersion, text, !!packet.context.reworkPlan)],
         unresolved: [], ...(plan && { metadata: { agentPlan: plan } }) }, { waitForAck: allowUpdates });
     } catch (error) {
-      if (!signal.aborted && scan?.uncertain()) {
+      if (!signal.aborted && slot?.busy) {
+        // No evidence that the underlying provider stopped. Keep the
+        // attempt queryable and cancellable, without an automatic retry.
+        held = true;
+        await job.callbacks.reportProgress({ checkpointId: "agent:planner-unconfirmed:v" + version,
+          summary: "Planner did not confirm settlement by the deadline." });
+      } else if (!signal.aborted && scan?.uncertain()) {
         // A lost ACK may have committed the point. Never submit a result or
         // turn uncertainty into a failure that starts unrelated work.
         held = true;
@@ -269,12 +290,15 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
   }
 
   function start(packet: TaskPacket, callbacks: WorkerExecutionCallbacks, initialVersion = packet.inputVersion) {
-    const working = active.get(packet.attemptId)?.working ?? workingFor(packet);
-    const job = { packet, callbacks, initialVersion, working, controller: new AbortController(),
-      observed: active.get(packet.attemptId)?.observed };
+    const previous = active.get(packet.attemptId);
+    const working = previous?.working ?? workingFor(packet);
+    const plannerSlot = previous?.plannerSlot ?? contract?.plannerSlot?.();
+    const job = { packet, callbacks, initialVersion, working, plannerSlot, controller: new AbortController(),
+      observed: previous?.observed };
     active.set(packet.attemptId, job);
     // Let WorkerClient enqueue acceptance (or a processed update) first.
-    setImmediate(() => void run(job));
+    if (previous && plannerSlot) plannerSlot.correct(() => void run(job));
+    else setImmediate(() => void run(job));
   }
 
   const adapter: WorkerAdapter = {
@@ -411,6 +435,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         cancelled.set(id, job?.submitted ? undefined : job?.packet.inputVersion);
         active.delete(id);
         job?.controller.abort();
+        job?.plannerSlot?.cancel();
         job?.working?.close();
       }
       if (!cancelled.get(id)) return { status: "not_found" };

@@ -19,7 +19,10 @@ export function durableAgent(store: Store, task: TaskRecord, attempt: AttemptRec
     const agent = JSON.parse(task.contextJson).agent;
     const original = JSON.parse(attempt.packetJson).context.agent;
     return !!(agent?.continuationRevision || original?.continuationRevision ||
-      ((agent?.progressRevision || original?.progressRevision) && !task.pendingInputRequestJson) ||
+      // A replacement cannot attest to the previous planner's settlement.
+      // Ordinary live questions still use their original answer path.
+      ((agent?.progressRevision || original?.progressRevision || agent?.route?.scheduledPlanner ||
+        original?.route?.scheduledPlanner) && !task.pendingInputRequestJson) ||
       store.returns?.inbox?.scans?.get(attempt.attemptId)?.markerId ||
       JSON.parse(task.pendingInputRequestJson ?? "null")?.requestId?.startsWith("agent-wait:"));
   } catch { return true; }

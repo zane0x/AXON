@@ -3,7 +3,7 @@ import type { SuperAgentPrincipal } from "./super-agent-intake.js";
 export type AgentLanguage = "en" | "zh-CN";
 export type AgentWorkReason = "answer" | "stop_pending" | "execution_failed" | "retry_pending" | "verification_failed" | "reconciling" |
   "admission_pending" | "not_admitted" | "observation" | "unlinked" | "capacity" | "no_worker" |
-  "input_queued" | "disconnected" | "waiting" | "idle" | "unknown" | "unchanged" | "stalled" |
+  "input_queued" | "planner_unconfirmed" | "disconnected" | "waiting" | "idle" | "unknown" | "unchanged" | "stalled" |
   "advancing" | "verified";
 
 export interface AgentOverviewItem {
@@ -60,6 +60,7 @@ const reasons: Record<AgentWorkReason, [string, string]> = {
   capacity: ["Waiting for capacity", "等待空闲执行资源"],
   no_worker: ["No compatible worker online", "没有匹配的执行端在线"],
   input_queued: ["Input received, queued for processing", "已收到补充信息，正在排队"],
+  planner_unconfirmed: ["Planner missed its deadline. No plan confirmed", "规划超时，尚未确认当前方案"],
   disconnected: ["Worker disconnected", "执行端已断开"],
   waiting: ["Waiting, no confirmed action for you", "等待中，暂不需要你操作"],
   idle: ["No active execution", "尚未执行"],

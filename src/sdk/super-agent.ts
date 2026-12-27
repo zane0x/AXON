@@ -28,6 +28,7 @@ import {
   type AgentPlanner, type AgentPlanningInput, type AgentState, type Route,
 } from "./agent-planning.js";
 import { executionResource, executionWorker, memoryLimits } from "./agent-execution.js";
+import { pinSchedule, type AgentPlannerSchedule } from "./agent-schedule.js";
 import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
 
 export interface AgentMessage {
@@ -154,6 +155,8 @@ export interface SuperAgentHostOptions extends Omit<SuperAgentOptions,
   /** One explicit change alert per delivered item. Single private source only. */
   readonly alerts?: AgentAlerts;
   readonly progress?: AgentHostProgress;
+  /** Match the private Worker's optional correction scheduling contract. */
+  readonly plannerSchedule?: AgentPlannerSchedule;
   /** Without a synchronous plan, the Worker must provide a planner. */
   readonly execution: { readonly revision: string; readonly continuation?: string };
   readonly memory?: Omit<AgentMemoryOptions, "summarize">;
@@ -216,6 +219,7 @@ function host(work: WorkPlugin, channel: ReturnChannel): SuperAgentHost {
 export function defineSuperAgentHost(options: SuperAgentHostOptions | AgentSourceHostOptions): SuperAgentHost {
   const execution = z.object({ revision: token, continuation: token.optional() }).strict().parse(options.execution);
   if ("sources" in options) {
+    if ("plannerSchedule" in options) throw Error("Scheduled corrections require a single source");
     return sourceHost(options, (surface, key) => configure(surface, execution.continuation, execution.revision, key));
   }
   return configure(options, execution.continuation, execution.revision);
@@ -303,13 +307,17 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   const alerts = options.alerts !== undefined ? pinAlerts(options.alerts) : undefined;
   const plan = options.plan?.bind(options);
   const planner = !plan;
+  const schedule = options.plannerSchedule === undefined ? undefined : pinSchedule(options.plannerSchedule);
+  if (schedule && (!local || !execution || !planner || !memory || progress || surface)) {
+    throw Error("Scheduled corrections require split Router-owned private planning with memory");
+  }
   const preflight = options.preflight?.bind(options);
   const followUp = options.followUpRejected?.bind(options);
   const verify = options.verify.bind(options);
   const sourceStart = source.start;
   const start = sourceStart.bind(source);
   const resource = (scope: string) => execution && executionResource(name, scope, execution,
-    planner, continuation, budget, !!followUp, progress?.revision);
+    planner, continuation, budget, !!followUp, progress?.revision, schedule);
   // Pending private intake also belongs to this registration, even before
   // an assessor has selected a scope or a task exists.
   const contract = local || execution ? JSON.stringify([ownership, resource("*"), ...(classifyReply ? ["withdraw.v1"] : []), ...(surface ? [surface] : [])]) : undefined;
@@ -319,7 +327,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
   function current(route: Route, taskId?: string, allowCompleted = false, receiptOnly = false): boolean {
-    if (route.surface !== surface || route.name !== name || route.revision !== revision || route.taskId !== taskId ||
+    if (!!route.scheduledPlanner !== !!schedule || route.surface !== surface || route.name !== name ||
+        route.revision !== revision || route.taskId !== taskId ||
         route.execution !== resource(route.scope) || route.ownership !== ownership || !!route.withdrawal !== !!classifyReply || (local && route.isBot) ||
         (route.predecessor && !approve) || !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
     const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
@@ -541,6 +550,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           // Store stable decision fields only. Mandate issue time changes on replay.
           const scope = env.mandate?.scope ?? env.admittedScope!;
           const route: Route = {
+            ...(schedule && { scheduledPlanner: true }),
             name, revision, scope, ...(surface && { surface }), ...(local && { ownership }), ...(classifyReply && { withdrawal: true }), ...(execution && { execution: resource(scope) }),
             policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
             threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,

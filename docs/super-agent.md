@@ -537,7 +537,7 @@ against the instructions and the domain data.
   work, with receipt reason `input_history_overflow`. Execution stops with no
   result. Inspect the task and issue a shorter request. Missing history also
   prevents completion.
-- A correction while computing aborts the earlier signal and starts a new
+- By default a correction while computing aborts the earlier signal and starts a new
   calculation on the same attempt. An answer to a pending clarification
   advances the input version and continues the existing plan. Live `ask`
   resolves to the answer. The original execution snapshot stays unchanged.
@@ -548,6 +548,79 @@ against the instructions and the domain data.
   be cancelled before execution. AXON discards late values but cannot
   interrupt blocking JavaScript or undo external work. Reconnection keeps
   a live Worker. A fresh process can only restore a confirmed wait.
+
+## Group private corrections
+
+Run the [installed inventory](../examples/run-schedule.mjs) from a project
+with `axon` installed. It uses the package CLI and `axon/sdk` on loopback.
+
+```sh
+node node_modules/axon/examples/run-schedule.mjs
+```
+
+From a built checkout use `node examples/run-schedule.mjs dist/cli/index.js`.
+Set the same optional `plannerSchedule` in the [host](../examples/schedule-host.mjs)
+and [Worker](../examples/schedule-worker.mjs). For example, with your existing
+private host and Worker options in separate entry points,
+
+```ts
+import { defineSuperAgentHost, defineSuperAgentWorker, type AgentPlannerSchedule } from "axon/sdk"
+
+const plannerSchedule: AgentPlannerSchedule = { quietMs: 220, maxWaitMs: 600 }
+const host = defineSuperAgentHost({ ...hostOptions, plannerSchedule })
+const createWorker = defineSuperAgentWorker({ ...workerOptions, plannerSchedule })
+```
+
+Use one durable private source, `ownership: "router"`, matching `memory: {}`
+and a split Worker with an asynchronous `planner`. The timings are part
+of the execution resource. A different window or an older Worker will not
+match. Keep the same options across restarts. The option excludes automatic
+repair, immutable progress replay and observation sources. Omit it on both
+sides for immediate replanning.
+
+1. The initial assignment starts without a grouping delay. Each accepted
+   correction retains its own text, timestamp and version. The Worker applies
+   each consecutive append, signals cancellation of obsolete computation
+   immediately and acknowledges processing independently. A quoted answer
+   continues its existing plan. Confirmation and withdrawal use their usual
+   private controls. Withdrawal drops a queued start.
+2. Each assignment has one queued start and one wake-up. Its window ends
+   at the earlier of `quietMs` since the latest correction and `maxWaitMs`
+   since the first queued correction, measured on the Worker's monotonic
+   clock. Both are integer milliseconds, `1 ≤ quietMs ≤ maxWaitMs ≤ 30000`.
+   A new window can begin while a previous callback is still settling.
+3. At most one planner callback per assignment can be outstanding. Its
+   actual return or rejection frees the slot. If a superseded call is still
+   outstanding, wait up to its original `plannerTimeoutMs` deadline (default
+   5000 ms). The grouping window and this wait overlap. If the callback is
+   still unresolved at the later deadline, the private overview can show
+   `planner_unconfirmed`. The same applies if the current provider misses
+   its deadline without confirming settlement. No proposal, retry or stop is
+   inferred. A late value is discarded. After settlement a fresh correction
+   can start another window. Unrelated assignments can proceed independently.
+4. The Worker checks the latest original through the scoped Router reader
+   before planning and again before execution. Changed authority, a stale
+   version or missing input prevents the next callback. A live reconnect
+   retains the assignment. Before dispatch, a restarted Router assigns the
+   latest version. A fresh Worker without an established handoff leaves an
+   interrupted computation unresolved. No timer or pending provider is
+   reconstructed from an intake receipt.
+
+The delay bounds grouping, subject to event loop scheduling. It does not
+bound network latency, callback duration or time to a verified answer.
+A sustained stream needs time for a current read and proposal to finish
+between changes to reach execution. The example uses a 420 ms burst provider
+and a separate stream with 100–160 ms gaps. The latter assumes a responsive
+local machine so the 600 ms boundary can start v7 before v8 arrives.
+
+Read the example's counters separately. `admitted` counts intake receipts.
+`processed` lists versions observed through matching private timeline
+acceptances. `invoked`, `peak` and `settled` count actual local planner
+callbacks, including any that finish after abort. These counters provide
+no billing evidence. For the burst, all six versions are processed, v1
+and v6 invoke the planner, and only v6 is verified and delivered. The verifier
+checks the original inputs independently. For the restart before assignment,
+two inputs are admitted and only v2 has a Worker acceptance.
 
 ## Recall original inputs
 

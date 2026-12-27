@@ -69,6 +69,7 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
   if (attempt.executionHandle !== attemptId) return;
   let assignment, append, accepted = false, processed = false, waiting = false;
   let failedAt: string | undefined;
+  let plannerUnconfirmed = false;
   for (const row of store.listMessagesByTask(taskId)) {
     if (row.taskId !== taskId || row.attemptId !== attemptId || row.workerId !== workerId ||
         row.deliveryState !== "processed" || !["attempt.assign", "attempt.accept", "attempt.append_input",
@@ -96,6 +97,8 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
     }
     if (m.type === "attempt.status" && m.kind === "progress") {
       waiting = m.checkpointId === attempt.lastCheckpointId && m.checkpointId === "agent:input-unavailable:v" + inputVersion;
+      plannerUnconfirmed = accepted && (packet.inputVersion === inputVersion || processed) &&
+        m.checkpointId === attempt.lastCheckpointId && m.checkpointId === "agent:planner-unconfirmed:v" + inputVersion;
     }
     // Never parse a reason from error, summary or notification text. An
     // earlier version's failure cannot establish the fate of a later input.
@@ -106,7 +109,7 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
       failedAt ??= row.createdAt;
     }
   }
-  return { waiting, failedAt };
+  return { waiting, failedAt, plannerUnconfirmed };
 }
 
 /** Only for a freshly authorized owner. Question and report require their own live proofs. */
@@ -169,6 +172,7 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
     return facts(!dependency || !link ? "unknown" : link === "inactive" ? "unlinked" : dependency);
   }
   if (pendingAnswer(store, attempt)) return facts("input_queued");
+  if (history?.plannerUnconfirmed) return facts("planner_unconfirmed");
   if (history?.waiting) return facts("waiting");
   const group = progress === "advancing" || progress === "unchanged" ? "work" : "blocked";
   return { ...facts(progress ?? "unknown", group), ...(units !== undefined && { units }) };

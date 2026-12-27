@@ -10,9 +10,15 @@ import { agentJob, checkedPlan, planningInput, runPlanner, scopeFor, stateSchema
 import { token } from "./return-keys.js";
 import type { AgentConnection, SuperAgentOptions } from "./super-agent.js";
 import { createAgentWorker } from "./super-agent-worker.js";
+import { pinSchedule, PlannerSlot, type AgentPlannerSchedule } from "./agent-schedule.js";
 
 type ExecutionOptions<State> = Pick<SuperAgentOptions<State>,
-  "name" | "planner" | "plannerTimeoutMs" | "continuation" | "execute" | "memory"> & { readonly repair?: boolean; readonly progress?: AgentWorkerProgress };
+  "name" | "planner" | "plannerTimeoutMs" | "continuation" | "execute" | "memory"> & {
+    readonly repair?: boolean;
+    readonly progress?: AgentWorkerProgress;
+    /** Group corrections only. Requires split, Router-owned private planning with memory. */
+    readonly plannerSchedule?: AgentPlannerSchedule;
+  };
 
 /** The Worker needs only the execution contract and its local implementations. */
 export interface SuperAgentWorkerOptions<State = never> extends ExecutionOptions<State> {
@@ -31,9 +37,11 @@ export function memoryLimits(memory?: PinnedMemory) {
 
 // This label selects a compatible Worker. Only the Router authorizes work.
 export function executionResource(name: string, scope: string, revision: string, planner: boolean,
-    continuation: string | undefined, budget: ReturnType<typeof memoryLimits>, repair: boolean, progress?: string): string {
+    continuation: string | undefined, budget: ReturnType<typeof memoryLimits>, repair: boolean, progress?: string,
+    schedule?: AgentPlannerSchedule): string {
   const contract = ["axon.agent.execution.v1", token.parse(name), token.parse(scope), token.parse(revision),
-    planner, token.optional().parse(continuation), budget, repair, ...(progress ? ["scan.v1", progress] : [])];
+    planner, token.optional().parse(continuation), budget, repair, ...(progress ? ["scan.v1", progress] : []),
+    ...(schedule ? ["planner.v1", schedule.quietMs, schedule.maxWaitMs] : [])];
   return "exec:" + createHash("sha256").update(JSON.stringify(contract)).digest("hex");
 }
 
@@ -51,6 +59,10 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
   const planner = options.planner?.bind(options);
   if (!planner && options.plannerTimeoutMs !== undefined) throw new Error("A planner deadline requires a planner");
   const timeout = z.number().int().min(1).max(30_000).parse(options.plannerTimeoutMs ?? 5000);
+  const schedule = options.plannerSchedule === undefined ? undefined : pinSchedule(options.plannerSchedule);
+  if (schedule && (!split || !planner || !options.memory || repair || options.progress)) {
+    throw Error("Scheduled corrections require a split planner with memory and no repair or progress replay");
+  }
   const opt = options.continuation;
   const continuation = opt && {
     revision: token.parse(opt.revision), parse: opt.parse.bind(opt), resume: opt.resume.bind(opt),
@@ -60,11 +72,14 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
   const scope = split?.scope;
   if (options.progress && (!split || repair)) throw Error("Progress requires split execution without repair");
   const progress = options.progress && workerProgress(options.progress);
-  const resource = split && executionResource(name, split.scope, split.revision, !!planner, continuation?.revision, budget, repair, progress?.revision);
+  const resource = split && executionResource(name, split.scope, split.revision, !!planner,
+    continuation?.revision, budget, repair, progress?.revision, schedule);
 
   function stateFor(packet: TaskPacket) {
     const state = stateSchema.parse(packet.context.agent);
     if (state.route.name !== name || state.route.execution !== resource ||
+        !!schedule !== !!state.route.scheduledPlanner ||
+        (schedule && (state.route.ownership !== "router" || !state.route.durable || state.route.isBot || state.route.surface)) ||
         (scope !== undefined && state.route.scope !== scope) || !isDeepStrictEqual(state.memory, budget) ||
         state.progressRevision !== progress?.revision || (progress && state.route.ownership !== "router") ||
         state.continuationRevision !== continuation?.revision || !!state.repair !== repair ||
@@ -112,8 +127,9 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
       const input = planningInput(taskId, inputVersion, context, state);
       // Withdrawal needs evidence of the underlying callback settling, even
       // when runPlanner has already timed out or lost its race with abort.
-      const plan = await runPlanner(state.route.withdrawal ? (job, control) => track(() => planner(job, control)) : planner,
+      const plan = await runPlanner(state.route.withdrawal || schedule ? (job, control) => track(() => planner(job, control)) : planner,
         reads ? reads.view(input) : input, signal, timeout);
       return { ...plan, inputVersion: state.planVersion };
-    }, memory, { resource, compatible, progress, repair });
+    }, memory, { resource, compatible, progress, repair,
+      plannerSlot: schedule && (() => new PlannerSlot(schedule, timeout)) });
 }

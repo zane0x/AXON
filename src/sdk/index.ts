@@ -39,6 +39,7 @@ export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource
   SuperAgentHost, SuperAgentHostOptions } from "./super-agent.js";
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";
 export { defineSuperAgentWorker, type SuperAgentWorkerOptions } from "./agent-execution.js";
+export type { AgentPlannerSchedule } from "./agent-schedule.js";
 export { defineAgentSnapshotReader, type AgentSnapshotReaderOptions,
   defineAgentReader, defineAgentReadTool, defineAgentReaderProgress, type AgentReaderOptions, type AgentReader,
   type AgentReadTool, type AgentReadToolOptions } from "./agent-reader.js";
