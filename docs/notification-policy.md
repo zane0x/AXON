@@ -36,6 +36,14 @@ send one recovery update, not for cancellation or merely starting a retry. Befor
 sending or retrying, AXON checks the current task and its relevant observations again.
 An input version or phase change supersedes older pending notices.
 
+An unsupported cancellation is actionable while its originating attempt remains
+the task's current `CANCEL_REQUESTED` attempt. A later progress report does not
+confirm a stop or restart the grace period: the same alert remains eligible for
+delivery or retry, including after restarting the Router. A confirmed cancellation,
+terminal task or superseded attempt retires the cancellation diagnostic without
+a progress-based recovery message for that signal. Delivery is rechecked before
+each notifier invocation; a send already in progress cannot be recalled.
+
 ## Writing a policy
 
 Register a synchronous, deterministic `NotificationPolicy` to decide from current

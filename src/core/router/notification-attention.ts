@@ -31,10 +31,18 @@ function signalKind(row: NotificationRecord): NotificationSignalKind {
 
 function signalState(store: Store, row: NotificationRecord, task: TaskRecord): SignalState {
   if (row.kind === "stale_result" || !row.binding || !matchesBinding(row.binding, task) || task.status === "CANCELLED") return "obsolete";
-  if (task.status === "COMPLETED") return "recovered";
-  const att = row.attemptId ? store.getAttempt(row.attemptId) : undefined;
-  const active = task.activeAttemptId ? store.getAttempt(task.activeAttemptId) : undefined;
   const signal = signalKind(row);
+  const att = row.attemptId ? store.getAttempt(row.attemptId) : undefined;
+  // Cancellation is not a progress stall: subsequent progress can confirm that
+  // an execution is still running, not that the requested stop succeeded.
+  // Resolve this signal by the exact current attempt before generic recovery.
+  if (signal === "cancel_unsupported") {
+    return task.status !== "COMPLETED" && task.status !== "FAILED" &&
+      task.activeAttemptId === row.attemptId && att?.taskId === task.taskId &&
+      att.status === "CANCEL_REQUESTED" ? "current" : "obsolete";
+  }
+  if (task.status === "COMPLETED") return "recovered";
+  const active = task.activeAttemptId ? store.getAttempt(task.activeAttemptId) : undefined;
   if (signal === "progress_stall" && att?.lastProgressAt &&
       row.idempotencyKey !== `progress_stall:${att.attemptId}:${att.lastProgressAt}`) return "recovered";
   if (active?.lastProgressAt && active.lastProgressAt > row.createdAt) return "recovered";
@@ -53,9 +61,6 @@ function signalState(store: Store, row: NotificationRecord, task: TaskRecord): S
       if (task.status === "WAITING_INPUT" && req?.kind === "decision" && req.attemptId === row.attemptId) return "current";
       break;
     }
-    case "cancel_unsupported":
-      if (active?.attemptId === row.attemptId && att?.status === "CANCEL_REQUESTED") return "current";
-      break;
     case "diagnostic":
       return "current";
   }
