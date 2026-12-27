@@ -203,14 +203,32 @@ if (mode === "phase1") {
   let policyRevision = "r1";
   const bindings = new Map();
 
+  const readBinding = async (query) => {
+    const record = bindings.get(query.relationKey) ?? (query.taskId ? bindings.get(query.taskId) : undefined);
+    if (!record) return null;
+    const detail = await getTaskDetail(record.taskId);
+    const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(detail.task.status);
+    return {
+      taskId: record.taskId,
+      localWorkKey: record.localWorkKey,
+      status: terminal ? "terminal" : "open",
+      ownedByPrincipal: record.principalId === query.principalId,
+      mandateScope: record.scope,
+      mandatePolicyRevision: record.policyRevision,
+    };
+  };
+
   const intake = createSuperAgentIntake({
-    readPolicy: ({ triggerKind }) => ({
+    readPolicy: async (query) => ({
       revision: policyRevision,
       sourceEnabled: true,
       principalAuthorized: true,
       allowBotActors,
       allowedScopes,
-      ...(triggerKind === "observation"
+      ...(query.triggerKind === "follow_up" && query.stage === "pre_effect"
+        ? { workBinding: await readBinding(query) }
+        : {}),
+      ...(query.triggerKind === "observation"
         ? {
             proactiveRules: {
               "obs-watch": { ruleId: "obs-watch", mode: "observe" },
@@ -219,20 +237,7 @@ if (mode === "phase1") {
           }
         : {}),
     }),
-    resolveWorkBinding: async (query) => {
-      const record = bindings.get(query.relationKey) ?? (query.taskId ? bindings.get(query.taskId) : undefined);
-      if (!record) return null;
-      const detail = await getTaskDetail(record.taskId);
-      const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(detail.task.status);
-      return {
-        taskId: record.taskId,
-        localWorkKey: record.localWorkKey,
-        status: terminal ? "terminal" : "open",
-        ownedByPrincipal: record.principalId === query.principalId,
-        mandateScope: record.scope,
-        mandatePolicyRevision: record.policyRevision,
-      };
-    },
+    resolveWorkBinding: (query) => readBinding(query),
     submitEvent: (event) => postEvent(event),
     assessor: {
       name: "pkg-assessor",
@@ -448,9 +453,55 @@ if (mode === "phase1") {
     assert.equal(atomicQueries[1].scope, "catalog.fix");
     assert.equal(atomicQueries[1].mandatePolicyRevision, "r1");
 
-    // Round 3 check 2: Binding mutation DURING awaited readPolicy("pre_effect") is caught by post-policy resolveWorkBinding
+    // Round 3/4 check 2: Single final authoritative pre_effect policy+workBinding snapshot
+    // (resolveWorkBinding is preliminary at pre_gate only and never awaited after pre_effect policy read)
     const driftOrder = [];
+    let driftScopes = ["catalog.fix"];
     let driftStatus = "open";
+    const noAtomicPreEffect = createSuperAgentIntake({
+      readPolicy: async (q) => {
+        driftOrder.push("policy:" + q.stage);
+        return {
+          revision: "r1",
+          sourceEnabled: true,
+          principalAuthorized: true,
+          allowedScopes: driftScopes,
+        };
+      },
+      resolveWorkBinding: async (q) => {
+        driftOrder.push("binding:" + q.stage);
+        await new Promise((r) => setTimeout(r, 10));
+        return {
+          taskId: a.taskId,
+          localWorkKey: "7",
+          status: "open",
+          ownedByPrincipal: true,
+          mandateScope: "catalog.fix",
+          mandatePolicyRevision: "r1",
+        };
+      },
+      submitEvent: (event) => postEvent(event),
+    });
+    const noAtomicOut = await noAtomicPreEffect.handle({
+      source: sourceA,
+      localEventId: "8-no-atomic",
+      thread: { localThreadId: "3" },
+      principal: { actorId: "alice", verified: true },
+      kind: "follow_up",
+      correction: true,
+      occurredAt: "2026-12-27T07:00:01.790Z",
+      text: "No atomic pre_effect workBinding",
+      attributedWork: { taskId: a.taskId, localWorkKey: "7" },
+    });
+    assert.equal(noAtomicOut.disposition, "withheld");
+    assert.equal(noAtomicOut.reason, "live_work_binding_required");
+    assert.deepEqual(driftOrder, [
+      "binding:pre_gate",
+      "policy:pre_gate",
+      "policy:pre_effect",
+    ]);
+
+    driftOrder.length = 0;
     const driftIntake = createSuperAgentIntake({
       readPolicy: async (q) => {
         driftOrder.push("policy:" + q.stage);
@@ -462,12 +513,25 @@ if (mode === "phase1") {
           assert.equal(q.mandatePolicyRevision, "r1");
           await new Promise((r) => setTimeout(r, 10));
           driftStatus = "terminal";
+          driftScopes = [];
         }
         return {
           revision: "r1",
           sourceEnabled: true,
           principalAuthorized: true,
-          allowedScopes: ["catalog.fix"],
+          allowedScopes: driftScopes,
+          ...(q.stage === "pre_effect"
+            ? {
+                workBinding: {
+                  taskId: a.taskId,
+                  localWorkKey: "7",
+                  status: driftStatus,
+                  ownedByPrincipal: true,
+                  mandateScope: "catalog.fix",
+                  mandatePolicyRevision: "r1",
+                },
+              }
+            : {}),
         };
       },
       resolveWorkBinding: (q) => {
@@ -475,7 +539,7 @@ if (mode === "phase1") {
         return {
           taskId: a.taskId,
           localWorkKey: "7",
-          status: driftStatus,
+          status: "open",
           ownedByPrincipal: true,
           mandateScope: "catalog.fix",
           mandatePolicyRevision: "r1",
@@ -500,7 +564,6 @@ if (mode === "phase1") {
       "binding:pre_gate",
       "policy:pre_gate",
       "policy:pre_effect",
-      "binding:pre_effect",
     ]);
 
     const detailAfterDrift = await getTaskDetail(a.taskId);

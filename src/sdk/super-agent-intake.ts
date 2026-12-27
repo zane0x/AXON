@@ -418,6 +418,12 @@ export interface SuperAgentIntakeOptions {
     query: SuperAgentPolicyQuery,
     signal: AbortSignal,
   ): SuperAgentPolicySnapshot | Promise<SuperAgentPolicySnapshot>;
+  /**
+   * Optional preliminary work binding lookup invoked only at `pre_gate` to discover
+   * target identity and admitted scope/revision before the policy query. It is never
+   * invoked at `pre_effect`: the final authoritative follow-up decision MUST come
+   * atomically from `readPolicy({ stage: "pre_effect", ... }).workBinding`.
+   */
   resolveWorkBinding?(
     query: SuperAgentWorkBindingQuery,
     signal: AbortSignal,
@@ -1522,9 +1528,10 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
             policyBefore.revision,
             bindingBefore,
             async () => {
-              // At pre_effect, ALWAYS read policy FIRST with exact work identity. When
-              // resolveWorkBinding is supplied, resolve the live binding AFTER awaiting
-              // readPolicy so any mutation during that callback is caught before submission.
+              // Single final authoritative host decision at pre_effect: readPolicy must
+              // atomically return policy facts together with a fresh live workBinding for
+              // the exact work identity. Separate resolveWorkBinding is preliminary only
+              // (pre_gate) and is never awaited after readPolicy("pre_effect").
               const preEffect = await readValidatedPolicy({
                 stage: "pre_effect",
                 ...policyQueryBase,
@@ -1575,101 +1582,47 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
                   assessorCalled: false,
                 });
               }
-
-              let bindingAfterRaw: ValidatedWorkRef;
-              if (options.resolveWorkBinding) {
-                const liveAfter = await resolveLiveWorkBinding(
-                  "pre_effect",
-                  trigger,
-                  keys,
-                  targetRelationKey,
-                );
-                if (!liveAfter.ok) {
-                  return makeOutcome({
-                    disposition: liveAfter.disposition,
-                    reason: liveAfter.reason,
-                    explanation: liveAfter.explanation,
-                    eventId: keys.eventId,
-                    dedupKey: keys.dedupKey,
-                    threadKey: keys.threadKey,
-                    relationKey: targetRelationKey,
-                    policyRevision: policyAfter.revision,
-                    assessorCalled: false,
-                  });
-                }
-                bindingAfterRaw = liveAfter.binding!;
-                if (policyAfter.workBinding !== undefined) {
-                  if (policyAfter.workBinding === null) {
-                    return makeOutcome({
-                      disposition: "withheld",
-                      reason: "incomplete_work_binding",
-                      explanation: "Host policy did not return a live work binding at pre_effect; follow-up withheld.",
-                      eventId: keys.eventId,
-                      dedupKey: keys.dedupKey,
-                      threadKey: keys.threadKey,
-                      relationKey: targetRelationKey,
-                      policyRevision: policyAfter.revision,
-                      assessorCalled: false,
-                    });
-                  }
-                  if (!bindingsExactlyMatch(bindingAfterRaw, policyAfter.workBinding)) {
-                    return makeOutcome({
-                      disposition: "withheld",
-                      reason: "work_binding_mismatch",
-                      explanation:
-                        "Host policy workBinding disagrees with resolveWorkBinding at pre_effect; follow-up withheld.",
-                      eventId: keys.eventId,
-                      dedupKey: keys.dedupKey,
-                      threadKey: keys.threadKey,
-                      relationKey: targetRelationKey,
-                      policyRevision: policyAfter.revision,
-                      assessorCalled: false,
-                    });
-                  }
-                }
-              } else {
-                if (policyAfter.workBinding === undefined) {
-                  return makeOutcome({
-                    disposition: "withheld",
-                    reason: "live_work_binding_required",
-                    explanation:
-                      "Host policy omitted workBinding at pre_effect; follow-up withheld without a fresh live binding.",
-                    eventId: keys.eventId,
-                    dedupKey: keys.dedupKey,
-                    threadKey: keys.threadKey,
-                    relationKey: targetRelationKey,
-                    policyRevision: policyAfter.revision,
-                    assessorCalled: false,
-                  });
-                }
-                if (policyAfter.workBinding === null) {
-                  return makeOutcome({
-                    disposition: "withheld",
-                    reason: "incomplete_work_binding",
-                    explanation: "Host policy did not return a live work binding at pre_effect; follow-up withheld.",
-                    eventId: keys.eventId,
-                    dedupKey: keys.dedupKey,
-                    threadKey: keys.threadKey,
-                    relationKey: targetRelationKey,
-                    policyRevision: policyAfter.revision,
-                    assessorCalled: false,
-                  });
-                }
-                if (!bindingIdentityMatches(trigger.attributedWork, policyAfter.workBinding)) {
-                  return makeOutcome({
-                    disposition: "withheld",
-                    reason: "work_binding_mismatch",
-                    explanation: "Policy workBinding identity does not match the attributed follow-up target.",
-                    eventId: keys.eventId,
-                    dedupKey: keys.dedupKey,
-                    threadKey: keys.threadKey,
-                    relationKey: targetRelationKey,
-                    policyRevision: policyAfter.revision,
-                    assessorCalled: false,
-                  });
-                }
-                bindingAfterRaw = policyAfter.workBinding;
+              if (policyAfter.workBinding === undefined) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "live_work_binding_required",
+                  explanation:
+                    "Final pre_effect policy snapshot omitted workBinding; a single coherent policy and live work binding decision is required before submission.",
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
               }
+              if (policyAfter.workBinding === null) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "incomplete_work_binding",
+                  explanation: "Host policy did not return a live work binding at pre_effect; follow-up withheld.",
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+              if (!bindingIdentityMatches(trigger.attributedWork, policyAfter.workBinding)) {
+                return makeOutcome({
+                  disposition: "withheld",
+                  reason: "work_binding_mismatch",
+                  explanation: "Policy workBinding identity does not match the attributed follow-up target.",
+                  eventId: keys.eventId,
+                  dedupKey: keys.dedupKey,
+                  threadKey: keys.threadKey,
+                  relationKey: targetRelationKey,
+                  policyRevision: policyAfter.revision,
+                  assessorCalled: false,
+                });
+              }
+              const bindingAfterRaw = policyAfter.workBinding;
 
               const checkAfter = verifyPositiveFollowUpBinding(bindingAfterRaw, policyAfter, "pre_effect");
               if (!checkAfter.ok) {

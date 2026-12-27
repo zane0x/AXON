@@ -510,13 +510,13 @@ describe("Super Agent intake (#185)", () => {
   it("revalidates live work binding, bot eligibility, and proactive strength bounds at pre_effect", async () => {
     let submitted = 0;
 
-    // 1. resolveWorkBinding flips ownership/scope between pre_gate and pre_effect
+    // 1. Atomic pre_effect snapshot flips ownership between pre_gate (preliminary resolver) and pre_effect
     const bindingChangeIntake = createSuperAgentIntake({
-      readPolicy: () => basePolicy(),
-      resolveWorkBinding: ({ stage }) =>
+      readPolicy: ({ stage }) =>
         stage === "pre_gate"
-          ? positiveWorkBinding({ taskId: "tsk_1" })
-          : positiveWorkBinding({ taskId: "tsk_1", ownedByPrincipal: false }),
+          ? basePolicy()
+          : basePolicy({ workBinding: positiveWorkBinding({ taskId: "tsk_1", ownedByPrincipal: false }) }),
+      resolveWorkBinding: () => positiveWorkBinding({ taskId: "tsk_1" }),
       submitEvent: () => {
         submitted++;
       },
@@ -531,13 +531,13 @@ describe("Super Agent intake (#185)", () => {
       ),
     ).toMatchObject({ disposition: "denied", reason: "unowned_follow_up" });
 
-    // 2. resolveWorkBinding changes scope between pre_gate and pre_effect
+    // 2. Atomic pre_effect snapshot changes scope between pre_gate and pre_effect
     const scopeShiftIntake = createSuperAgentIntake({
-      readPolicy: () => basePolicy(),
-      resolveWorkBinding: ({ stage }) =>
+      readPolicy: ({ stage }) =>
         stage === "pre_gate"
-          ? positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.fix" })
-          : positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.triage" }),
+          ? basePolicy()
+          : basePolicy({ workBinding: positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.triage" }) }),
+      resolveWorkBinding: () => positiveWorkBinding({ taskId: "tsk_1", mandateScope: "catalog.fix" }),
       submitEvent: () => {
         submitted++;
       },
@@ -647,7 +647,9 @@ describe("Super Agent intake (#185)", () => {
       ),
     ).toMatchObject({ disposition: "withheld", reason: "proactive_strength_revoked_during_assessment" });
 
-    // 6. Binding mutation DURING final awaited readPolicy("pre_effect") is caught by post-policy resolveWorkBinding
+    // 6. Single coherent final pre_effect decision: resolveWorkBinding is preliminary (pre_gate only)
+    //    and never awaited after readPolicy("pre_effect"). Policy change during async resolver
+    //    with no atomic workBinding at pre_effect MUST fail closed; atomic snapshot catches both.
     const callOrder: string[] = [];
     const seenPreEffectQueries: Array<{
       relationKey?: string;
@@ -656,8 +658,8 @@ describe("Super Agent intake (#185)", () => {
       scope?: string;
       mandatePolicyRevision?: string;
     }> = [];
-    let liveState: SuperAgentExistingWorkRef = positiveWorkBinding({ taskId: "tsk_race" });
-    const raceIntake = createSuperAgentIntake({
+    let liveScopes = ["catalog.fix"];
+    const asyncResolverNoAtomic = createSuperAgentIntake({
       readPolicy: async (q) => {
         callOrder.push(`readPolicy:${q.stage}`);
         if (q.stage === "pre_effect") {
@@ -668,14 +670,92 @@ describe("Super Agent intake (#185)", () => {
             scope: q.scope,
             mandatePolicyRevision: q.mandatePolicyRevision,
           });
-          await Promise.resolve();
-          liveState = { ...liveState, status: "terminal" };
         }
-        return basePolicy();
+        return basePolicy({ allowedScopes: liveScopes });
+      },
+      resolveWorkBinding: async (q) => {
+        callOrder.push(`resolveWorkBinding:${q.stage}`);
+        await Promise.resolve();
+        // Policy withdraws the admitted scope while async resolver is in flight.
+        liveScopes = [];
+        return positiveWorkBinding({ taskId: "tsk_race" });
+      },
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await asyncResolverNoAtomic.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "resolver-only-1",
+          kind: "follow_up",
+          attributedWork: { taskId: "tsk_race", localWorkKey: "7" },
+        }),
+      ),
+    ).toMatchObject({ disposition: "denied", reason: "scope_not_authorized" });
+    expect(callOrder).toEqual(["resolveWorkBinding:pre_gate", "readPolicy:pre_gate"]);
+
+    // Same scenario, except scope stays valid at pre_gate and is withdrawn before pre_effect while
+    // readPolicy("pre_effect") omits workBinding -> fails closed (no separate final resolver call).
+    const preEffectOrder: string[] = [];
+    let livePreEffectScopes = ["catalog.fix"];
+    const noFinalAtomicIntake = createSuperAgentIntake({
+      readPolicy: async (q) => {
+        preEffectOrder.push(`readPolicy:${q.stage}`);
+        return basePolicy({ allowedScopes: livePreEffectScopes });
+      },
+      resolveWorkBinding: async (q) => {
+        preEffectOrder.push(`resolveWorkBinding:${q.stage}`);
+        await Promise.resolve();
+        return positiveWorkBinding({ taskId: "tsk_race" });
+      },
+      submitEvent: () => {
+        submitted++;
+      },
+    });
+    expect(
+      await noFinalAtomicIntake.handle(
+        makeDirectTrigger(sourceA, {
+          localEventId: "resolver-no-atomic-2",
+          kind: "follow_up",
+          attributedWork: { taskId: "tsk_race", localWorkKey: "7" },
+        }),
+      ),
+    ).toMatchObject({ disposition: "withheld", reason: "live_work_binding_required" });
+    expect(preEffectOrder).toEqual([
+      "resolveWorkBinding:pre_gate",
+      "readPolicy:pre_gate",
+      "readPolicy:pre_effect",
+    ]);
+
+    // When readPolicy("pre_effect") returns the coherent atomic snapshot, it catches BOTH
+    // terminal binding and withdrawn scope without invoking resolveWorkBinding at pre_effect.
+    const coherentOrder: string[] = [];
+    let coherentStatus: "open" | "terminal" = "open";
+    let coherentScopes = ["catalog.fix"];
+    const raceIntake = createSuperAgentIntake({
+      readPolicy: async (q) => {
+        coherentOrder.push(`readPolicy:${q.stage}`);
+        if (q.stage === "pre_effect") {
+          seenPreEffectQueries.push({
+            relationKey: q.relationKey,
+            taskId: q.taskId,
+            localWorkKey: q.localWorkKey,
+            scope: q.scope,
+            mandatePolicyRevision: q.mandatePolicyRevision,
+          });
+          await Promise.resolve();
+          coherentStatus = "terminal";
+          coherentScopes = [];
+        }
+        return basePolicy({
+          allowedScopes: coherentScopes,
+          workBinding: positiveWorkBinding({ taskId: "tsk_race", status: coherentStatus }),
+        });
       },
       resolveWorkBinding: (q) => {
-        callOrder.push(`resolveWorkBinding:${q.stage}`);
-        return liveState;
+        coherentOrder.push(`resolveWorkBinding:${q.stage}`);
+        return positiveWorkBinding({ taskId: "tsk_race" });
       },
       submitEvent: () => {
         submitted++;
@@ -696,11 +776,10 @@ describe("Super Agent intake (#185)", () => {
         }),
       ),
     ).toMatchObject({ disposition: "withheld", reason: "target_terminal" });
-    expect(callOrder).toEqual([
+    expect(coherentOrder).toEqual([
       "resolveWorkBinding:pre_gate",
       "readPolicy:pre_gate",
       "readPolicy:pre_effect",
-      "resolveWorkBinding:pre_effect",
     ]);
     expect(seenPreEffectQueries).toEqual([
       {
@@ -711,8 +790,9 @@ describe("Super Agent intake (#185)", () => {
         mandatePolicyRevision: "pol-v1",
       },
     ]);
+    void livePreEffectScopes;
 
-    // 7. Atomic readPolicy.workBinding omitted or drifted at pre_effect fails closed
+    // 7. Atomic readPolicy.workBinding omitted at pre_effect fails closed
     const atomicOmitIntake = createSuperAgentIntake({
       readPolicy: ({ stage }) =>
         stage === "pre_gate" ? basePolicy({ workBinding: positiveWorkBinding({ taskId: "tsk_a" }) }) : basePolicy(),
@@ -730,6 +810,7 @@ describe("Super Agent intake (#185)", () => {
       ),
     ).toMatchObject({ disposition: "withheld", reason: "live_work_binding_required" });
 
+    // Preliminary resolveWorkBinding disagreeing with readPolicy("pre_gate").workBinding fails closed
     const disagreeIntake = createSuperAgentIntake({
       readPolicy: () =>
         basePolicy({ workBinding: positiveWorkBinding({ taskId: "tsk_a", ownedByPrincipal: false }) }),
