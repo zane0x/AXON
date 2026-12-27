@@ -43,11 +43,11 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
 
     try {
       const repoRoot = process.cwd();
-      execFileSync("pnpm", ["build"], { cwd: repoRoot, stdio: "pipe" });
+      execFileSync("pnpm", ["build"], { cwd: repoRoot, stdio: "pipe", timeout: 45_000 });
       execFileSync(
         "pnpm",
         ["pack", "--pack-destination", packDir],
-        { cwd: repoRoot, stdio: "pipe" },
+        { cwd: repoRoot, stdio: "pipe", timeout: 45_000 },
       );
 
       const tarball = findTarball(packDir);
@@ -75,7 +75,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       execFileSync(
         "pnpm",
         ["install", "--prod", "--prefer-offline"],
-        { cwd: consumerDir, stdio: "pipe" },
+        { cwd: consumerDir, stdio: "pipe", timeout: 45_000 },
       );
 
       // Verify devDependency tsx is NOT present in production install
@@ -112,7 +112,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "--target", "ES2023", "--module", "NodeNext", "--types", "node",
         "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
         ...["progress-consumer.mts", "progress-catalog.mts", ...examples, ...demos].map(f => path.join(consumerDir, f))],
-        { cwd: repoRoot });
+        { cwd: repoRoot, timeout: 30_000 });
       // Each driver has a separate SQLite file and ephemeral port. Overlap
       // independent waits while keeping the per-process and suite deadlines.
       const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
@@ -229,7 +229,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "-e",
           "Promise.all([import('axon/protocol'), import('axon/sdk'), import('axon/worker-sdk')]).then(() => console.log('subpaths ok'))",
         ],
-        { cwd: consumerDir, encoding: "utf8" },
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
       );
       expect(exportsOut.trim()).toBe("subpaths ok");
 
@@ -246,7 +246,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"), demo("sources"), demo("wait"),
         promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
-          { cwd: repoRoot }),
+          { cwd: repoRoot, timeout: 30_000 }),
       ]);
       expect(waits.trim().split("\n")).toEqual([
         "4 subscribed waits, no human questions.",
@@ -347,7 +347,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
       }
       const resultsOut = execFileSync(process.execPath, ["verified-results-installed.mjs"],
-        { cwd: consumerDir, encoding: "utf8" });
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(resultsOut.trim()).toBe("verified results ok");
 
       // Exercise the cross-goal read-only SDK through the actually installed package.
@@ -378,7 +378,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(result.code,"pending");
           console.log("cross-goal query ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(conversationOut.trim()).toBe("cross-goal query ok");
 
       // Exercise opt-in ScopedConversationHost exposeFacts through the installed package.
@@ -424,7 +424,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped facts ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(scopedFactsOut.trim()).toBe("scoped facts ok");
 
       // Exercise opt-in topicRetention through the installed package.
@@ -492,7 +492,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(reads, 0);
           console.log("topic continuity ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(topicOut.trim()).toBe("topic continuity ok");
 
       // Exercise opt-in exposeDirect through the installed package.
@@ -528,7 +528,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(reads, 0);
           console.log("scoped direct ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(directOut.trim()).toBe("scoped direct ok");
 
       // Exercise opt-in reasoning through the installed package.
@@ -595,7 +595,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped reasoning ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(reasoningOut.trim()).toBe("scoped reasoning ok");
 
       // Exercise opt-in bounded goal_facts_batch and factCoverage through the installed package.
@@ -677,7 +677,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.equal(res.status, "delivered");
           console.log("scoped batch ok");
         } finally { journal.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(batchOut.trim()).toBe("scoped batch ok");
 
       // Exercise opt-in requireResolvedSelection through the installed package.
@@ -729,7 +729,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           assert.deepEqual(lastTurn, { hasSelection: false, flag: false });
           console.log("scoped resolved ok");
         } finally { j.close(); }
-      `], {cwd:consumerDir,encoding:"utf8"});
+      `], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 });
       expect(resolvedOut.trim()).toBe("scoped resolved ok");
 
       const [[returns, reviews, commands, reader], [observation]] = await Promise.all([consumers, observer]);
@@ -747,7 +747,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(reader).toContain("Revocation blocked further reads.");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
-        encoding: "utf8",
+        encoding: "utf8", timeout: 20_000,
       });
       expect(helpOut).toContain("AXON");
       expect(helpOut).toContain("--source");
@@ -872,7 +872,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "--token",
           "smoke-tok",
         ],
-        { cwd: consumerDir, encoding: "utf8" },
+        { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
       );
       const { taskId } = JSON.parse(sendOut) as { taskId: string };
       expect(taskId).toBeTruthy();
@@ -881,7 +881,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         const listOut = execFileSync(
           axonBin,
           ["task", "list", "--url", routerUrl, "--token", "smoke-tok"],
-          { cwd: consumerDir, encoding: "utf8" },
+          { cwd: consumerDir, encoding: "utf8", timeout: 20_000 },
         );
         const parsed = JSON.parse(listOut) as {
           tasks: Array<{ taskId: string; status: string }>;
@@ -968,7 +968,5 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       vi.unstubAllEnvs();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  // Includes build, pack, production install, consumer type checks and
-  // multiple independent CLI processes. Keep each child deadline above.
-  }, 120_000);
+  }, 120_000); // Includes production install, consumer type checks and all bounded CLI processes.
 });
