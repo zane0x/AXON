@@ -328,7 +328,10 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "updated-consumer.mjs", "updated-catalog.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
       }
-      for (const fixture of ["examples/return-commands.mjs", "test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
+      const installed = path.join(consumerDir, "node_modules/axon");
+      expect(fs.readFileSync(path.join(installed, "docs/return-commands.md"), "utf8")).toContain("defineReturnCommands");
+      fs.copyFileSync(path.join(installed, "examples/return-commands.mjs"), path.join(consumerDir, "return-commands.mjs"));
+      for (const fixture of ["test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
       }
       // One production install. These isolated CLI fixtures use distinct

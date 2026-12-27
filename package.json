@@ -48,6 +48,8 @@
   "files": [
     "dist",
     "examples/catalog-source.mjs",
+    "examples/return-commands.mjs",
+    "docs/return-commands.md",
     "examples/sample-panic-event.json",
     "examples/super-agent.mjs",
     "examples/run-super-agent.mjs",

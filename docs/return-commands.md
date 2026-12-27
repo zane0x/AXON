@@ -5,6 +5,9 @@ ID of its actual root task. The host keeps its own registration, grant and
 recipient. AXON correlates the event with the Router's durable decision.
 No user-facing receipt endpoint or additional service is needed.
 
+Find the installed adapter in `node_modules/axon/examples/return-commands.mjs`.
+The catalog is synthetic and requires no credentials.
+
 ## Connect an existing WorkPlugin
 
 The [synthetic example](../examples/return-commands.mjs) uses the public
