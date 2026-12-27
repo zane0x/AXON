@@ -15,3 +15,4 @@ export * from "./scoped-input-adapter.js";
 export * from "./event-triage.js";
 
 export * from "./scoped-conversation.js";
+export * from "./super-agent-intake.js";
