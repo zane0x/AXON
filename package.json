@@ -47,7 +47,12 @@
   },
   "files": [
     "dist",
+    "examples/catalog-source.mjs",
     "examples/sample-panic-event.json",
+    "examples/super-agent.mjs",
+    "examples/run-super-agent.mjs",
+    "docs/super-agent.md",
+    "examples/observe-progress.mjs",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"

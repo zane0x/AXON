@@ -14,6 +14,7 @@ import {
 import { panicPlugin } from "../plugins/panic/index.js";
 import { definePlugin, type ScopedInputAdapter, type ScopedInputHostHandle } from "../sdk/index.js";
 import { runSimulatedWorkerCli } from "./sim-worker.js";
+import { selectSources, SourceHost } from "./sources.js";
 
 function parseFlags(argv: string[]): {
   positionals: string[];
@@ -119,7 +120,11 @@ async function main(): Promise<void> {
   }
 
   if (group === "router" && sub === "start") {
-    const { flags } = parseFlags(rest);
+    const { flags, positionals } = parseFlags(rest);
+    if (flags.source !== undefined && (positionals.length || rest.some(arg => arg.startsWith("--plugin=")) ||
+        rest.filter(arg => arg === "--plugin").length !== (Array.isArray(flags.plugin) ? flags.plugin.length : 0))) {
+      throw new Error("--source requires explicit option values and --plugin paths");
+    }
     const option = (name: string): string | undefined => {
       const spellings = rest.filter(arg => arg === "--" + name || arg.startsWith("--" + name + "="));
       const value = flags[name];
@@ -155,6 +160,33 @@ async function main(): Promise<void> {
           rest.some(arg => arg.startsWith("--plugin="))) throw new Error("--plugin-principals requires explicit --plugin paths");
     }
     const adapterPath = option("scoped-input-adapter");
+    const returnPath = option("return-channels");
+    const agentPath = option("super-agent");
+    let agent: import("../sdk/index.js").SuperAgent | undefined;
+    if (agentPath) {
+      if (returnPath || positionals.length || (!path.isAbsolute(agentPath) && !agentPath.startsWith("./") &&
+          !agentPath.startsWith("../"))) throw new Error("--super-agent requires one local module and owns its return channels");
+      const file = fs.realpathSync(agentPath);
+      if (!fs.statSync(file).isFile()) throw new Error("Expected a regular agent module");
+      agent = (await import(pathToFileURL(file).href)).default;
+      if (!agent || typeof agent.plugin?.register !== "function" || typeof agent.worker !== "function" ||
+          !Array.isArray(agent.channels) || !agent.channels.length) throw new Error("Expected a Super Agent");
+    }
+    let returnChannels: readonly import("../sdk/index.js").ReturnChannel[] | undefined;
+    if (agent) returnChannels = agent.channels;
+    if (returnPath !== undefined) {
+      try {
+        if (parseFlags(rest).positionals.length ||
+            (!path.isAbsolute(returnPath) && !returnPath.startsWith("./") && !returnPath.startsWith("../"))) throw new Error();
+        const file = fs.realpathSync(returnPath);
+        if (!fs.statSync(file).isFile()) throw new Error();
+        const loaded = await import(pathToFileURL(file).href);
+        if (!Array.isArray(loaded.default)) throw new Error();
+        returnChannels = loaded.default;
+      } catch {
+        throw new Error("--return-channels requires one local module exporting a default array");
+      }
+    }
     let scopedAdapter: ScopedInputAdapter | undefined;
     if (adapterPath) {
       if (!path.isAbsolute(adapterPath) && !adapterPath.startsWith("./") && !adapterPath.startsWith("../")) {
@@ -195,6 +227,7 @@ async function main(): Promise<void> {
                   taskId: payload.taskId,
                   attemptId: payload.attemptId,
                   summary: payload.summary,
+                  ...(payload.kind === "review_required" ? { review: payload.review, idempotencyKey: payload.idempotencyKey } : {}),
                 }),
               );
             },
@@ -206,6 +239,11 @@ async function main(): Promise<void> {
     if (Array.isArray(flags.plugin)) {
       await plugins.loadFromPaths(flags.plugin, bindings);
     }
+    if (agent) {
+      if (plugins.getWorkPlugin(agent.plugin.name)) throw new Error("Duplicate agent work plugin");
+      await plugins.use(agent.plugin);
+    }
+    const sources = selectSources(rest, plugins);
 
     const store = new SqliteStore(dbPath);
     const router = new RouterService({
@@ -213,6 +251,7 @@ async function main(): Promise<void> {
       plugins,
       allowedWorkers,
       decisionTimeoutMs,
+      returnChannels,
       ...(scopedAdapter ? {scopedGoalInput:{authorize:scopedAdapter.authorize.bind(scopedAdapter)}} : {}),
       recordMachineResults: flags["record-machine-results"] === true,
     });
@@ -266,13 +305,57 @@ async function main(): Promise<void> {
         throw new Error("Scoped input adapter startup failed");
       }
     }
+    // Close both private gates on the signal itself, even during startup or
+    // while another adapter is draining. Server.stop awaits the same drain.
+    let closingReturns = false;
+    const closeReturns = () => {
+      if (closingReturns) return;
+      closingReturns = true;
+      setTimeout(() => process.exit(1), 5000);
+      void router.stopReturnChannels().catch(() => process.exit(1));
+    };
+    if (returnChannels) {
+      process.once("SIGINT", closeReturns);
+      process.once("SIGTERM", closeReturns);
+    }
     // The adapter must hydrate authoritative local grants before recovery or any Worker can access the Router.
     const info = await server.start().catch(async err => {
+      if (returnChannels && !closingReturns) setTimeout(() => process.exit(1), 5000);
       await server.stop();
       adapterShutdown.abort();
       store.close();
       throw err;
     });
+    const sourceHost = new SourceHost();
+    let stopping = false;
+    const shutdown = async (code: number) => {
+      if (stopping) return;
+      stopping = true;
+      hostLive = false;
+      // Never close SQLite under an unfinished source delivery. A stuck plugin
+      // forces process termination and normal durable recovery on the next boot.
+      if (sources.length) setTimeout(() => {
+        console.error("Source shutdown timed out");
+        process.exit(1);
+      }, 5000);
+      try { await sourceHost.stop(); } catch {
+        console.error("Source shutdown failed");
+        code = 1;
+      }
+      await server.stop();
+      adapterShutdown.abort();
+      store.close();
+      process.exit(code);
+    };
+    process.on("SIGINT", () => void shutdown(0));
+    process.on("SIGTERM", () => void shutdown(0));
+    try {
+      await sourceHost.start(sources, event => router.ingestEvent(event));
+    } catch {
+      if (!stopping) console.error("Source startup failed");
+      return shutdown(1);
+    }
+    if (stopping) return;
     hostLive = true;
     console.log(
       JSON.stringify({
@@ -284,15 +367,6 @@ async function main(): Promise<void> {
       }),
     );
 
-    const shutdown = async () => {
-      hostLive = false;
-      await server.stop();
-      adapterShutdown.abort();
-      store.close();
-      process.exit(0);
-    };
-    process.on("SIGINT", () => void shutdown());
-    process.on("SIGTERM", () => void shutdown());
     return;
   }
 
@@ -570,7 +644,7 @@ function printHelp(): void {
   console.log(`AXON — SPA Task Router & Control Plane
 
 Usage:
-  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--plugin-principals <json-file>] [--scoped-input-adapter <local-module>] [--decision-timeout-ms <1..30000>] [--record-machine-results]
+  axon router start [--host 127.0.0.1] [--port 8787] [--db ~/.axon/axon.db] [--token <token>] [--allow-worker <id> ...] [--plugin <path> ...] [--source <name> ...] [--plugin-principals <json-file>] [--scoped-input-adapter <local-module>] [--decision-timeout-ms <1..30000>] [--record-machine-results]
   axon router machine-results [--db ~/.axon/axon.db] [--after 0] [--limit 100]
   axon worker sim [--url http://127.0.0.1:8787] [--worker-id sim-worker-1] [--token <token>] [--no-append] [--no-query] [--no-cancel] [--no-resume] [--resource <res> ...]
   axon event send <json-file> --url <url> [--token <token>]
@@ -584,6 +658,10 @@ Usage:
   axon task retry <taskId> [--reason <text>] --url <url> [--token <token>]
   axon task rebind <taskId> --key <idempotencyKey> --input-version <n> --prior-attempt <attemptId> [--mode release_worker_pin|reconfirm_same_worker] [--reason <text>] --url <url> [--token <token>]
   axon task grant-starts <taskId> --key <idempotencyKey> --input-version <n> --plan-version <n> --plan-sha256 <sha256> --starts-used <n> --max-starts <n> [--max-concurrent <n>] [--start-before <rfc3339>] [--reason <text>] --url <url> [--token <token>]
+
+Optional private return adapters
+  axon router start --super-agent ./agent.mjs [other router options]
+  axon router start --return-channels <local-module> [other router options]
 `);
 }
 

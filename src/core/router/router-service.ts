@@ -1,4 +1,9 @@
 import crypto from "node:crypto";
+import type { ReturnChannel } from "../../sdk/return-channel.js";
+import type { ReturnOrigin } from "../store/return-channels.js";
+import { ReturnHost } from "./return-channels.js";
+import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
+import { privateTask, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
 import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
   MONETARY_MAX_RECEIPTS_PER_RESERVATION,
@@ -242,6 +247,8 @@ type ChildReviewSnapshot = z.infer<typeof ChildReviewSnapshotSchema>;
 const childReviewTriggerPrefix = "child_review:";
 const childReviewNoticePrefix = "child_review_notice:";
 const goalRootNoticePrefix = "goal_root_decision_notice:";
+const workerInputSummary = ({ kind, prompt }: Pick<PendingInputRequest, "kind" | "prompt">) =>
+  `Worker requested ${kind}: ${prompt}`;
 const ChildReviewNoticeGuardSchema = z.object({ source: z.string(), snapshot: ChildReviewSnapshotSchema });
 
 const ChildDispatchPreferenceSchema = z.object({
@@ -431,6 +438,7 @@ const ContinuationProposalSchema = z.discriminatedUnion("action", [
 ]);
 
 export interface RouterServiceOptions {
+  returnChannels?: readonly ReturnChannel[];
   scopedGoalInput?: ScopedGoalInputPolicy;
   eventTriage?: EventTriagePolicy;
   store: Store;
@@ -622,6 +630,8 @@ export class RouterService {
   setNativeResultRecoveryConfigured(enabled: boolean): void { this.nativeResultRecoveryConfigured = enabled; }
   private readonly runningResultRecoveries = new Map<string, Promise<DeliveredResultRecovery>>();
   private readonly sendingGuardedNotices = new Set<string>();
+  private readonly returnHost?: ReturnHost;
+  private readonly followUps: VerificationFollowUps;
 
   constructor(opts: RouterServiceOptions) {
     this.store = opts.store;
@@ -647,6 +657,13 @@ export class RouterService {
     this.workerResultVerificationTimeoutMs = resultTimeout;
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
+    this.followUps = new VerificationFollowUps(this.store, this.plugins,
+      task => this.describeReworkBudget(task), () => this.nowIso());
+    if (opts.returnChannels !== undefined) {
+      this.returnHost = new ReturnHost(this.store, opts.returnChannels,
+        (event, origin) => this.ingest(event, origin), name => this.plugins.getWorkPlugin(name),
+        () => this.nowIso(), this.followUps);
+    }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
     // Use a monotonic clock in production: NTP adjustments cannot revive leases.
@@ -754,6 +771,8 @@ export class RouterService {
 
     for (const evt of pendingEvents) {
       try {
+        const origin = reservedKey(evt.eventId) ? this.store.returns?.origin(evt.eventId) : undefined;
+        if (origin?.commandPlugin || origin?.agentPlugin) continue;
         await this.routeEvent(eventRecordToInbound(evt), now);
       } catch {
         // Leave event PENDING if a plugin transiently fails during boot
@@ -807,6 +826,33 @@ export class RouterService {
   // ── Event Ingestion (Dedup -> Subscription -> Grouping -> Task) ────────────
 
   async ingestEvent(raw: IngestEventRequest): Promise<IngestEventResult> {
+    if ([raw.eventId, raw.dedupKey, raw.groupKey, raw.subscriptionKey].some(reservedKey)) {
+      throw new Error("Reserved return key");
+    }
+    return this.ingest(raw);
+  }
+
+  async startReturnChannels(): Promise<void> {
+    if (!this.returnHost) return;
+    // Startup recovery runs before transports start. Wait for the selected
+    // channel and its current grants before considering a pending command.
+    const pending = this.store.listPendingEvents().filter(e => reservedKey(e.eventId));
+    await this.returnHost.start();
+    for (const row of pending) {
+      try {
+        const origin = this.store.returns?.origin(row.eventId);
+        if ((origin?.commandPlugin || origin?.agentPlugin) && this.store.getEventById(row.eventId)?.routingStatus === "PENDING") {
+          await this.ingest(storedReturnEvent(row), origin);
+        }
+      } catch { /* Still pending. Only an exact, currently authorized retry can proceed. */ }
+    }
+  }
+
+  stopReturnChannels(): Promise<void> {
+    return this.returnHost?.stop() ?? Promise.resolve();
+  }
+
+  private async ingest(raw: IngestEventRequest, origin?: ReturnOrigin): Promise<IngestEventResult> {
     const flightKeys: string[] = [];
     if (raw.eventId) flightKeys.push(`id:${raw.eventId}`);
     if (raw.dedupKey) flightKeys.push(`dedup:${raw.dedupKey}`);
@@ -815,6 +861,7 @@ export class RouterService {
       const existingFlight = this.inFlightEvents.get(key);
       if (existingFlight) {
         const res = await existingFlight;
+        if (origin && !sameOrigin(origin, this.store.returns?.origin(res.eventId))) throw new Error("Different origin");
         return {
           duplicate: true,
           routingStatus: res.routingStatus,
@@ -826,7 +873,7 @@ export class RouterService {
       }
     }
 
-    const promise = this.ingestEventInternal(raw);
+    const promise = this.ingestEventInternal(raw, origin);
     for (const key of flightKeys) {
       this.inFlightEvents.set(key, promise);
     }
@@ -843,6 +890,7 @@ export class RouterService {
 
   private async ingestEventInternal(
     raw: IngestEventRequest,
+    origin?: ReturnOrigin,
   ): Promise<IngestEventResult> {
     const now = this.nowIso();
     const candidateEvent: InboundEvent = {
@@ -866,6 +914,7 @@ export class RouterService {
       const existing = byId ?? byDedup;
 
       if (existing) {
+        if (origin && !sameOrigin(origin, this.store.returns?.origin(existing.eventId))) throw new Error("Different origin");
         if (existing.routingStatus !== "PENDING") {
           return {
             kind: "duplicate" as const,
@@ -894,6 +943,7 @@ export class RouterService {
         routingStatus: "PENDING",
         createdAt: now,
       });
+      if (origin) this.store.returns!.record(candidateEvent.eventId, origin);
 
       return {
         kind: "route" as const,
@@ -972,6 +1022,15 @@ export class RouterService {
     event: InboundEvent,
     now: string,
   ): Promise<IngestEventResult> {
+    const origin = reservedKey(event.eventId) ? this.store.returns?.origin(event.eventId) : undefined;
+    if (reservedKey(event.eventId) && (!origin || origin.source !== event.source || !this.returnHost?.configured(origin))) {
+      // A recovery without the exact admission principal leaves the event pending.
+      throw new Error("Return origin unavailable");
+    }
+    const compatible = (id: string) => privateTask(id)
+      ? !!origin && sameOrigin(origin, this.store.returns?.destination(id)) : !origin;
+    const command = origin && this.returnHost!.command(event, origin);
+    const agent = origin && this.returnHost!.agent(origin);
     // Reserved review events are addressed to a native child and never fall through to task admission.
     if (event.kind === "axon.child_review") return this.routeChildReview(event, now);
 
@@ -987,8 +1046,14 @@ export class RouterService {
         ))
       : undefined;
 
+    if (agent && (event.groupKey || !event.subscriptionKey || !origin ||
+        scopedKey(origin, agent.relation(event)) !== event.subscriptionKey ||
+        (event.kind === "super_agent.request" ? !!subscribedTaskId : !subscribedTaskId))) {
+      throw new Error("No exact Super Agent relation");
+    }
+    if (command && subscribedTaskId) throw new Error("Private command requires a new root");
     if (subscribedTaskId) {
-      if (this.store.eventTriage?.getCycleByTaskId(subscribedTaskId)) {
+      if (!compatible(subscribedTaskId) || this.store.eventTriage?.getCycleByTaskId(subscribedTaskId)) {
         const outcome = this.store.transaction(() => {
           const latestEvt = this.store.getEventById(event.eventId);
           if (latestEvt && latestEvt.routingStatus !== "PENDING") {
@@ -1067,7 +1132,8 @@ export class RouterService {
         };
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
-        const proposal = plugin?.onEvent
+        if (agent && agent.work !== plugin) throw new Error("Unexpected agent subscription");
+        const proposal = agent ? agent.amend(ctx, event) : plugin?.onEvent
           ? await plugin.onEvent(ctx, event)
           : { action: "attach_evidence" as const, summary: event.rawText };
 
@@ -1147,7 +1213,13 @@ export class RouterService {
             const nextVersion = substantive
               ? freshTask.inputVersion + 1
               : freshTask.inputVersion;
+            const pending = agent && freshTask.pendingInputRequestJson
+              ? JSON.parse(freshTask.pendingInputRequestJson) as PendingInputRequest : undefined;
+            if (pending && (pending.attemptId !== freshTask.activeAttemptId || pending.kind !== "clarification")) {
+              throw new Error("Not a current clarification");
+            }
             this.store.updateTask(freshTask.taskId, {
+              ...(pending && { pendingInputRequestJson: null }),
               inputVersion: nextVersion,
               contextJson: JSON.stringify(mergedContext),
               updatedAt: now,
@@ -1158,7 +1230,7 @@ export class RouterService {
               nextVersion,
               proposal.summary ?? JSON.stringify(event.payload),
               substantive,
-              undefined,
+              pending?.requestId,
               now,
             );
             outboundToPush = prepared.outbound;
@@ -1238,9 +1310,10 @@ export class RouterService {
     }
 
     // 2. WorkPlugin match + grouping
-    const plugin = this.plugins.matchWorkPlugin(event);
+    const plugin = agent?.work ?? (command ? (command.matches() ? command.work : undefined) : this.plugins.matchWorkPlugin(event));
     if (!plugin) {
       const outcome = this.store.transaction(() => {
+        command?.check();
         const latestEvt = this.store.getEventById(event.eventId);
         if (latestEvt && latestEvt.routingStatus !== "PENDING") {
           return {
@@ -1266,12 +1339,15 @@ export class RouterService {
       };
     }
 
-    const derivedGroupKey = event.groupKey ?? plugin.deriveGroupKey(event);
+    const group = event.groupKey ?? (command ? command.group() : plugin.deriveGroupKey(event));
+    const derivedGroupKey = origin && !event.groupKey && group ? scopedKey(origin, group) : group;
+    if (!origin && reservedKey(derivedGroupKey)) throw new Error("Reserved return group");
     const matchedGroupedTask = derivedGroupKey
       ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
       : undefined;
+    if (command && matchedGroupedTask) throw new Error("Private command requires a new root");
     const existingGroupedTask =
-      matchedGroupedTask && !this.store.eventTriage?.getCycleByTaskId(matchedGroupedTask.taskId)
+      matchedGroupedTask && compatible(matchedGroupedTask.taskId) && !this.store.eventTriage?.getCycleByTaskId(matchedGroupedTask.taskId)
         ? matchedGroupedTask
         : undefined;
 
@@ -1455,8 +1531,12 @@ export class RouterService {
     }
 
     // 3. Create brand new Task (if createInitialPlan throws, event stays PENDING for safe retry/recovery)
-    const plan = plugin.createInitialPlan(event);
-    const candidateTaskId = newId("tsk");
+    const plan = agent ? agent.plan(event) : command ? command.plan() : plugin.createInitialPlan(event);
+    if (origin && (plan.goalOwner || plan.childPlanLimits || plan.continuation || plan.approvalGate ||
+        plan.monetaryBudget || (plan.requiresVerification ?? plugin.requiresVerification) === false)) {
+      throw new Error("Return channels require an ordinary verified root plan");
+    }
+    const candidateTaskId = newId(origin ? "tsk_ret" : "tsk");
 
     const createOutcome = this.store.transaction(() => {
       const latestEvt = this.store.getEventById(event.eventId);
@@ -1471,7 +1551,9 @@ export class RouterService {
       const concurrentTask = derivedGroupKey
         ? this.store.findOpenTaskByGroupKey(derivedGroupKey)
         : undefined;
+      if (command && concurrentTask) throw new Error("Private command requires a new root");
       if (concurrentTask) {
+        if (!compatible(concurrentTask.taskId)) throw new Error("Different origin");
         const contextObj = safeParseJson<Record<string, unknown>>(
           concurrentTask.contextJson,
           {},
@@ -1503,7 +1585,11 @@ export class RouterService {
         };
       }
 
-      this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now);
+      if (agent && !agent.current(plan.context)) throw new Error("Agent authorization changed");
+      command?.checkPlan(plan);
+      command?.check();
+      this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now, true);
+      if (origin) this.store.returns!.bind(event.eventId, candidateTaskId);
       this.store.updateEventRouting(event.eventId, "ROUTED", candidateTaskId);
 
       // Register task_id subscription and optional explicit event subscriptionKey
@@ -1582,6 +1668,7 @@ export class RouterService {
     plan: TaskPlan,
     groupKey: string | null,
     now: string,
+    ordinaryRoot = false,
   ): void {
     const initialRequiresVerification =
       plan.requiresVerification ?? plugin.requiresVerification ?? true;
@@ -1627,7 +1714,16 @@ export class RouterService {
       if (!this.store.continuation) throw new Error("continuation requires a durable continuation store");
       this.store.continuation.setContinuationPolicy(candidateTaskId, ContinuationPolicySchema.parse(plan.continuation));
     }
-    if (plan.reworkPolicy !== undefined) {
+    if (plan.verificationFollowUp === true) {
+      const policy = TaskReworkPolicySchema.parse(plan.reworkPolicy);
+      const followUpBinding = this.followUps.binding(this.store.getTask(candidateTaskId)!, policy);
+      if (!ordinaryRoot || !followUpBinding || !initialRequiresVerification || !this.store.notificationIncidents ||
+          plan.goalOwner || plan.continuation || plan.approvalGate || plan.childPlanLimits || plan.monetaryBudget ||
+          (this.nativeResultRecoveryConfigured && plugin.readNativeResult)) {
+        throw new Error("Verification follow-up requires a trusted, bounded read-only root");
+      }
+      this.store.setTaskReworkPolicy(candidateTaskId, { ...policy, followUpBinding });
+    } else if (plan.reworkPolicy !== undefined) {
       this.store.setTaskReworkPolicy(candidateTaskId, TaskReworkPolicySchema.parse(plan.reworkPolicy));
     }
     if (plan.goalOwner !== undefined) {
@@ -3472,7 +3568,7 @@ export class RouterService {
         if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || assign.packet.nativeResultProtectionSha256 || assign.packet.requiredDynamicResources?.length || (slot && this.childPlanStartBefore(slot)) ||
             this.store.dispatchRecovery?.hasRecoveredInput(row.taskId,assign.packet.inputVersion)) continue;
         const target = this.store.getTask(row.taskId);
-        if (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) continue;
+        if (target && (this.followUps.enabled(target.taskId) || this.queuedOwnerRework(target, assign.packet.inputVersion))) continue;
         if (this.store.getAttempt(row.attemptId)?.status !== "DISPATCHING" ||
             !this.canDeliverChildAssignment(row.taskId, assign.packet) ||
             !this.canDeliverPinnedReworkAssignment(msg.workerId, assign.packet) ||
@@ -3572,7 +3668,7 @@ export class RouterService {
           const slot = this.store.getChildSlot(att.taskId);
           const target = this.store.getTask(att.taskId);
           if (assign.packet.childWriteLease || assign.packet.capabilityGrants?.length || assign.packet.monetaryReservation || (slot && this.childPlanStartBefore(slot)) || (target && this.queuedOwnerRework(target, assign.packet.inputVersion)) ||
-              this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
+              this.followUps.enabled(att.taskId) || this.store.dispatchRecovery?.hasRecoveredInput(att.taskId,assign.packet.inputVersion)) {
             // Notifications and scheduling can await or move the clock before this response leaves the Router.
             deadlineAssignments.push(row);
             continue;
@@ -3895,6 +3991,13 @@ export class RouterService {
       throw new RouterConflictError("assignment changed while authorization was being rechecked");
     }
     if (parsedDecision?.decision === "allow") {
+      if (privateTask(taskId)) {
+        try {
+          if (!this.returnHost?.permitsStart(taskId, after.plugin, after.context.authScope)) {
+            return { ...binding, status: "denied", checkedAt: this.nowIso() };
+          }
+        } catch { return { ...binding, status: "unavailable", checkedAt: this.nowIso() }; }
+      }
       return { ...binding, status: "allowed", checkedAt: this.nowIso() };
     }
     if (parsedDecision?.decision === "deny") {
@@ -4071,7 +4174,9 @@ export class RouterService {
           reported &&
           (reported.state === "running" || reported.state === "waiting")
         ) {
+          // As with a query response, a live inventory does not withdraw a pending stop.
           const restoredAttemptStatus: AttemptStatus =
+            att.status === "CANCEL_REQUESTED" ? att.status :
             reported.state === "waiting" ? "WAITING_INPUT" : "RUNNING";
           this.store.updateAttempt(att.attemptId, {
             status: restoredAttemptStatus,
@@ -4079,10 +4184,12 @@ export class RouterService {
             lastHeartbeatAt: now,
             updatedAt: now,
           });
-          this.store.updateTask(att.taskId, {
-            status: restoredAttemptStatus,
-            updatedAt: now,
-          });
+          if (restoredAttemptStatus !== "CANCEL_REQUESTED") {
+            this.store.updateTask(att.taskId, {
+              status: restoredAttemptStatus,
+              updatedAt: now,
+            });
+          }
         } else if (
           att.status === "DISPATCHING" ||
           att.status === "NEEDS_RECONCILE"
@@ -5176,15 +5283,16 @@ export class RouterService {
         break;
       }
       case "waiting": {
+        // Waiting proves liveness, not that the outstanding stop was resolved.
+        const nextStatus = att.status === "CANCEL_REQUESTED" ? att.status : "WAITING_INPUT";
         this.store.updateAttempt(att.attemptId, {
-          status: "WAITING_INPUT",
+          status: nextStatus,
           lastHeartbeatAt: now,
           updatedAt: now,
         });
-        this.store.updateTask(att.taskId, {
-          status: "WAITING_INPUT",
-          updatedAt: now,
-        });
+        if (nextStatus === "WAITING_INPUT") {
+          this.store.updateTask(att.taskId, { status: nextStatus, updatedAt: now });
+        }
         break;
       }
       case "failed":
@@ -5250,7 +5358,7 @@ export class RouterService {
     // already-delivered destination deduplication still use its original key.
     const previous = this.store.getNotificationByIdempotencyKey(idempotencyKey) ??
       (legacy?.taskId === att.taskId && legacy.attemptId === att.attemptId ? legacy : undefined);
-    const summary = `Worker requested ${msg.kind}: ${msg.prompt}`;
+    const summary = workerInputSummary(msg);
     if (previous) {
       const payload = safeParseJson<NotificationPayload | null>(previous.payloadJson, null);
       if (previous.taskId !== att.taskId || previous.attemptId !== att.attemptId ||
@@ -5265,6 +5373,10 @@ export class RouterService {
       // request, overwrite its original correlation ID, or refresh its timestamp.
       return;
     }
+    // Preserve the recorded disposition and replay checks above, but never
+    // install or repair a question while this attempt is stopping.
+    if (att.status === "CANCEL_REQUESTED") return;
+
     // An older binary could have persisted this exact pending question while
     // another task's legacy row masked its notification. A fresh logical retry
     // can repair that missing notice, without changing the pending binding.
@@ -5899,6 +6011,10 @@ export class RouterService {
     const committed = await this.withWorkerResultGate(gateKey, async () => {
       const pre = this.store.transaction(readResultTargetTx);
       if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
+      // A late acknowledgement during independent verification cannot
+      // retroactively authorize a repair for the submitted result.
+      const inputProof = pre.task.inputVersion > 1 && this.followUps.enabled(pre.task.taskId)
+        ? this.followUps.revisions(pre.task, this.store.listAttemptsByTask(pre.task.taskId))?.proof : null;
       const ownerAuthority = this.store.goalOwners?.getBinding(pre.task.taskId)
         ? this.goalReviewAuthorityBinding(pre.task) : undefined;
       const grantSnapshot=this.grantVerificationSnapshot(pre.task,pre.att);
@@ -5911,6 +6027,11 @@ export class RouterService {
         if (current.ack) return { ack: current.ack, trigger: null, schedule: false };
         assertBeforeDeadline();
         const { att, task } = current;
+        const followUp = this.followUps.enabled(task.taskId);
+        // An already obsolete input is classified by the Router before any plugin call.
+        if (followUp && verdict.status !== "stale" && (!verifier || !this.followUps.bound(task))) {
+          throw new RouterResultVerificationUnavailableError();
+        }
         const decision=this.grantVerificationSnapshot(task,att)!==grantSnapshot
           ? {status:"needs_review" as const,summary:"Grant verification snapshot changed",reasons:["capability_grant_snapshot_changed"]}
           : this.grantResultDecision(task,att,payload,verdict,verifier);
@@ -5926,6 +6047,18 @@ export class RouterService {
         const deferred = this.store.goalOwners?.getBinding(task.taskId)?.deferredVerification && decision.status === "needs_review";
         this.captureDeferredGoalTx(task, att.attemptId, decision, ownerAuthority);
         const updatedTask = this.store.getTask(task.taskId)!;
+        if (followUp) {
+          // The verification, budget debit or handoff, and audit commit together.
+          if (decision.status === "rejected" && task.status === "RUNNING" &&
+              att.status === "RUNNING" && task.activeAttemptId === att.attemptId &&
+              pre.task.status === "RUNNING" && pre.att.status === "RUNNING" &&
+              pre.task.activeAttemptId === att.attemptId && task.inputVersion === payload.inputVersion &&
+              pre.task.inputVersion === task.inputVersion && inputProof !== undefined &&
+              (inputProof === null || pre.task.contextJson === task.contextJson)) {
+            this.applyVerificationFollowUpTx(updatedTask, att, now, inputProof);
+          }
+          return { ack: ack("processed"), trigger: null, schedule: slotReleased };
+        }
         const owner = this.store.goalOwners?.getBinding(task.taskId);
         const continuationSource = !owner && this.continuationConfig(task.taskId) && !this.store.getChildSlot(task.taskId)
           ? this.continuationSource(updatedTask) : null;
@@ -5952,6 +6085,30 @@ export class RouterService {
     if (committed.schedule) this.schedulePendingTasks();
     await this.flushPendingNotifications();
     return committed.ack;
+  }
+
+  private applyVerificationFollowUpTx(task: TaskRecord, attempt: AttemptRecord, now: string, inputProof: string | null) {
+    const { taskId, inputVersion } = task;
+    const result = this.followUps.evaluate(task);
+    if (!result || result.revision.proof !== inputProof || result.attemptId !== attempt.attemptId ||
+        this.store.getDecisionByActionKey(result.key)) return;
+    const { choice, key, proof } = result;
+    const repair = choice.action === "rework";
+    const allowed = this.computeAllowedActions(task, attempt);
+    if (!allowed.includes(repair ? "rework" : "notify") || (repair && !allowed.includes("dispatch_phase"))) return;
+    const trigger = this.enqueueTriggerTx(taskId, "worker_result", key, null,
+      { attemptId: attempt.attemptId, inputVersion, verificationStatus: "rejected" }, now, true);
+    if (!trigger) return;
+    const reason = repair ? "verification_rejected" : "rework_budget_exhausted";
+    const receivers = repair || privateTask(taskId) ? undefined : this.plugins.listNotifiers().map(n => n.name);
+    if (repair) this.queueReworkTx(task, choice.instructions, reason, now,
+      { advanceInput: false, reworkInputs: result.revision.inputs });
+    else this.insertNotificationTx(this.followUps.notice(task, result), now);
+    this.recordDecisionAuditTx({
+      actionKey: key, triggerId: trigger.triggerId, taskId, inputVersion, policyName: task.pluginName,
+      triggerKind: "worker_result", proposedAction: repair ? "rework" : "notify", status: "applied",
+      reason, payloadJson: JSON.stringify({ proof, receivers }), error: null,
+    }, "PROCESSED", null, now);
   }
 
   private async withWorkerResultGate<T>(key: string, process: () => Promise<T>): Promise<T> {
@@ -6041,9 +6198,17 @@ export class RouterService {
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
     const owner = this.store.goalOwners?.getBinding(task.taskId);
     const registered = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
+    const boundFollowUp = this.followUps.enabled(task.taskId);
+    if (boundFollowUp && !this.followUps.bound(task)) throw new RouterResultVerificationUnavailableError();
     if (owner && (!registered || registered.principalId !== owner.verifierPrincipalId ||
         registered.revision !== owner.verifierRevision)) {
       return { status: "needs_review", summary: "The bound trusted verifier is unavailable", reasons: ["missing_bound_goal_verifier"] };
+    }
+    if (privateTask(task.taskId)) {
+      const origin = this.store.returns?.destination(task.taskId);
+      if (!origin || !plugin || (origin.agentPlugin && this.returnHost?.agent(origin)?.work !== plugin)) {
+        throw new RouterResultVerificationUnavailableError();
+      }
     }
     if (!plugin && this.store.getChildSlot(task.taskId)) {
       return {
@@ -6072,7 +6237,10 @@ export class RouterService {
     const ctx = this.buildWorkPluginContext(task);
     if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
       return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
-    const decision = await plugin.verifyResult(ctx, grantGuard ? structuredClone(result) : result, task.inputVersion, signal);
+    const decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
+    if (boundFollowUp && (!this.followUps.bound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
+      throw new RouterResultVerificationUnavailableError();
+    }
     if (owner && this.plugins.getTrustedVerifierPrincipal(plugin) !== registered) {
       return { status: "needs_review", summary: "The bound verification registration changed", reasons: ["stale_goal_verifier"] };
     }
@@ -6108,7 +6276,7 @@ export class RouterService {
   ): string {
     const eventId = `result:${attemptId}:${status}:v${inputVersion}`;
     // An already emitted canonical outcome is not retroactively journaled after enabling capture.
-    if (this.recordMachineResults && status !== "stale" && inputVersion === task.inputVersion &&
+    if (this.recordMachineResults && !privateTask(task.taskId) && status !== "stale" && inputVersion === task.inputVersion &&
         !this.store.getNotificationByIdempotencyKey(eventId)) {
       const taskId = task.taskId;
       // Never export the protected owner path or results within its delegated tree.
@@ -6578,6 +6746,9 @@ export class RouterService {
       }
       this.assertNotClosedEventTriageTask(taskId);
 
+      if (privateTask(taskId) && this.store.returns?.destination(taskId)?.agentPlugin) {
+        throw new RouterConflictError("Use the original authenticated agent channel");
+      }
       if (this.attemptGrantPacket(task.activeAttemptId ? this.store.getAttempt(task.activeAttemptId) : undefined))
         throw new RouterConflictError("cannot change input of active grant-bearing attempt");
       if (this.nativeReviewPending(task) && !req.substantive) throw new RouterConflictError("native result requires protected recovery");
@@ -8424,7 +8595,7 @@ export class RouterService {
         parentTaskId: parentTask.taskId, parentInputVersion: parentTask.inputVersion,
         limits: levelLimits, source: levelSource,
       });
-      const parentPolicy = this.store.getTaskReworkPolicy(parentTask.taskId);
+      const parentPolicy = this.publicReworkPolicy(parentTask.taskId);
       const levelNodes: CreatedNode[] = [];
       for (const child of nodes) {
         const taskId = newId("tsk");
@@ -8851,6 +9022,7 @@ export class RouterService {
 
   private canDeliverChildAssignment(taskId: string, packet?: TaskPacket): boolean {
     const task = this.store.getTask(taskId);
+    if (task && packet && !this.followUps.canDispatch(task, packet)) return false;
     if(packet){
       const att=this.store.getAttempt(packet.attemptId);
       if (packet.childWriteLease || this.writeLeasePacket(att)) {
@@ -9514,6 +9686,7 @@ export class RouterService {
         const pick = group && this.rankNextChild(group);
         if (group && !pick) continue;
         const task = pick?.task ?? queued;
+        if (!this.followUps.canDispatch(task)) continue;
         const grants=this.capabilityRecords(task.taskId,task.inputVersion);
         if(grants.length && (!this.grantExecutionGates(task) || grants.some(r=>r.binding ||
             r.grant.request.phase!==task.phase) || !this.allGrantPoliciesCurrent(task,grants))) continue;
@@ -9539,9 +9712,16 @@ export class RouterService {
         const binding = this.store.getTaskReworkBinding(task.taskId);
         if (binding?.mode === "pinned" && this.pinnedReworkBlocked(task, binding)) continue;
         const excludedWorkers = this.getRejectedWorkerIdsForCurrentCycle(task);
+        let eligibleWorkers = grantWorkers;
+        if (this.followUps.enabled(task.taskId)) {
+          const verifier = this.plugins.getWorkPlugin(task.pluginName);
+          const principal = verifier && this.plugins.getTrustedVerifierPrincipal(verifier);
+          if (!principal) continue;
+          eligibleWorkers = grantWorkers.filter(w => w.workerId !== principal.principalId);
+        }
         const chosen = this.findEligibleWorkerForTask(
           task,
-          grantWorkers,
+          eligibleWorkers,
           activeCounts,
           excludedWorkers,
         );
@@ -10167,7 +10347,11 @@ export class RouterService {
         } }
       : payload;
     const task = this.store.notificationIncidents && this.plugins.hasNotificationPolicies() &&
-      payload.kind !== "needs_input" && payload.kind !== "result_ready" ? this.store.getTask(payload.taskId) : undefined;
+      payload.kind !== "needs_input" && payload.kind !== "result_ready" && payload.kind !== "review_required"
+        ? this.store.getTask(payload.taskId) : undefined;
+    const diagnostic = (payload.kind === "result_ready" && payload.details?.verificationStatus !== "verified" ||
+      payload.kind === "anomaly" && payload.details?.verificationStatus === "rejected" && !task) &&
+      this.followUps.enabled(payload.taskId);
     this.store.insertNotification({
       notificationId: newId("ntf"),
       ...(task ? { binding: { inputVersion: task.inputVersion, phase: task.phase } } : {}),
@@ -10177,10 +10361,38 @@ export class RouterService {
       kind: payload.kind,
       summary: payload.summary,
       payloadJson: JSON.stringify(notification),
-      status: "pending",
+      status: diagnostic ? "suppressed" : "pending",
       createdAt: now,
       updatedAt: now,
     });
+  }
+
+  private workerInputDeliverability(row: NotificationRecord, payload: NotificationPayload): "send" | "hold" | "expired" {
+    const task = this.store.getTask(row.taskId);
+    const attempt = row.attemptId && this.store.getAttempt(row.attemptId);
+    if (!task || !attempt || attempt.taskId !== task.taskId || task.activeAttemptId !== attempt.attemptId ||
+        this.isTerminalTaskStatus(task.status) || ["COMPLETED", "FAILED", "CANCELLED"].includes(attempt.status) ||
+        task.pendingInputRequestJson === null) return "expired";
+
+    const pending = safeParseJson<PendingInputRequest | null>(task.pendingInputRequestJson, null);
+    if (!pending) return "hold";
+    if (payload.idempotencyKey !== row.idempotencyKey || payload.kind !== row.kind ||
+        payload.taskId !== task.taskId || payload.attemptId !== attempt.attemptId ||
+        pending.attemptId !== attempt.attemptId || pending.requestId !== payload.details?.requestId ||
+        payload.summary !== workerInputSummary(pending) ||
+        !isDeepStrictEqual(payload.details?.options, pending.options)) return "expired";
+
+    const slot = this.store.getChildSlot(task.taskId);
+    if (!!slot !== row.idempotencyKey.startsWith("child_input:")) return "expired";
+    if (slot && (!this.childParentIsCurrent(slot) || payload.details?.parentTaskId !== slot.parentTaskId ||
+        payload.details.parentInputVersion !== slot.parentInputVersion || payload.details.childKey !== slot.childKey ||
+        payload.details.inputVersion !== task.inputVersion)) return "expired";
+
+    // Recovery and cancellation can leave the question intact while the outcome
+    // is unresolved. Root progress can also leave a live question on a running attempt.
+    if ((slot && task.status !== "WAITING_INPUT") || !["RUNNING", "WAITING_INPUT"].includes(task.status) ||
+        !["RUNNING", "WAITING_INPUT"].includes(attempt.status)) return "hold";
+    return "send";
   }
 
   async flushPendingNotifications(): Promise<void> {
@@ -10191,9 +10403,15 @@ export class RouterService {
       prepareNotificationAttention(this.store, this.plugins, this.nowIso(), this.sendingGuardedNotices);
       pending = this.store.listPendingNotifications();
     }
-    if (pending.length === 0) return;
-    const notifiers = this.plugins.listNotifiers();
+    const notifiers = pending.length ? this.plugins.listNotifiers() : [];
     for (const row of pending) {
+      if (row.kind === "review_required") {
+        if (this.sendingGuardedNotices.has(row.notificationId)) continue;
+        this.sendingGuardedNotices.add(row.notificationId);
+        try { await this.followUps.send(row); }
+        finally { this.sendingGuardedNotices.delete(row.notificationId); }
+        continue;
+      }
       if (row.idempotencyKey.startsWith(goalRootNoticePrefix)) {
         await this.flushGoalRootDecisionNotice(row);
         continue;
@@ -10201,14 +10419,17 @@ export class RouterService {
       if (row.binding) continue; // Raw diagnostics are never delivered directly once bound.
       const payload = JSON.parse(row.payloadJson) as NotificationPayload;
       const childReview = row.idempotencyKey.startsWith(childReviewNoticePrefix);
-      // A concurrently arriving request or replay can flush this same row
-      // while a notifier awaits. Guard worker questions without changing their
-      // retry policy (or the existing semantics for other generic notices).
       const workerInput = row.kind === "needs_input" && (
         row.idempotencyKey.startsWith("needs_input_v2:") ||
         row.idempotencyKey.startsWith("needs_input:") ||
         row.idempotencyKey.startsWith("child_input:"));
-      const guarded = childReview || !!payload.attention || workerInput;
+      // Policy notices and results awaiting review can also be result_ready.
+      const verifiedResult = row.kind === "result_ready" && row.attemptId !== null &&
+        payload.details?.verificationStatus === "verified" &&
+        row.idempotencyKey === `result:${row.attemptId}:verified:v${payload.details.inputVersion}`;
+      const guarded = childReview || !!payload.attention || workerInput || verifiedResult;
+      // Skip active sends without joining a reentrant callback. A later row in
+      // this snapshot may already have been sent while an earlier one awaited.
       if (guarded && (this.sendingGuardedNotices.has(row.notificationId) ||
           this.store.getNotificationByIdempotencyKey(row.idempotencyKey)?.status !== "pending")) continue;
       if (guarded) this.sendingGuardedNotices.add(row.notificationId);
@@ -10217,7 +10438,10 @@ export class RouterService {
           this.store.updateNotificationStatus(row.notificationId, "failed", this.nowIso());
           continue;
         }
-        const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        const deliverability = () => workerInput
+          ? this.workerInputDeliverability(row, payload)
+          : attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+        const eligibility = deliverability();
         if (eligibility !== "send") {
           if (eligibility === "expired") this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
           continue;
@@ -10230,20 +10454,24 @@ export class RouterService {
         const recipients = payload.attention && payload.attention.stage !== "escalated" ? payload.details?.deliveredTo : undefined;
         for (const n of notifiers) {
           if (delivered.includes(n.name) || (Array.isArray(recipients) && !recipients.includes(n.name))) continue;
-          // A prior notifier may have awaited while the child changed or permission was revoked.
+          // A prior notifier may have awaited while a question was answered or permission was revoked.
           if (childReview && !this.childReviewNoticeIsCurrent(payload)) {
             stale = true;
             break;
           }
-          const eligibility = attentionDeliverability(this.store, this.plugins, payload, this.nowIso());
+          const eligibility = deliverability();
           if (eligibility !== "send") {
+            if (workerInput && eligibility === "expired") {
+              this.store.updateNotificationStatus(row.notificationId, "suppressed", this.nowIso());
+            }
             anyFailed = true;
             break;
           }
           try {
             const invoke = this.plugins.getGenericNotifierInvoker(n);
             if (!invoke) { anyFailed = true; continue; }
-            await invoke(payload);
+            // Keep the stored question used for subsequent checks isolated from notifier edits.
+            await invoke(workerInput ? structuredClone(payload) : payload);
             receipts?.markDelivered(row.notificationId, n.name);
           } catch {
             anyFailed = true;
@@ -10259,6 +10487,7 @@ export class RouterService {
         if (guarded) this.sendingGuardedNotices.delete(row.notificationId);
       }
     }
+    if (this.returnHost) await this.returnHost.flush();
   }
 
   private currentGoalRootDecisionNotifier(root: TaskRecord) {
@@ -11108,8 +11337,15 @@ export class RouterService {
     };
   }
 
+  private publicReworkPolicy(taskId: string): TaskReworkPolicy | undefined {
+    const stored = this.store.getTaskReworkPolicy(taskId);
+    if (!stored) return;
+    const { followUpBinding, ...policy } = stored;
+    return policy;
+  }
+
   describeTaskRework(taskId: string) {
-    const policy = this.store.getTaskReworkPolicy(taskId);
+    const policy = this.publicReworkPolicy(taskId);
     const binding = this.store.getTaskReworkBinding(taskId);
     const rebinds = this.store.listTaskReworkRebinds(taskId);
     const task = this.store.getTask(taskId);
@@ -11625,11 +11861,12 @@ export class RouterService {
     summary: string | null,
     payload: Record<string, unknown>,
     now: string,
-    childReview = false,
+    explicitPolicy = false,
   ): TaskTriggerRecord | null {
+    if (!explicitPolicy && this.followUps.enabled(taskId)) return null;
     const continuationTrigger = kind === "worker_result" && !this.store.getChildSlot(taskId) &&
       this.continuationConfig(taskId) !== undefined;
-    if (!childReview && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
+    if (!explicitPolicy && !continuationTrigger && (!this.plugins.hasDecisionPolicies() ||
         (this.store.getChildSlot(taskId) && !this.isPlanningNode(taskId)))) {
       return null;
     }
@@ -12408,7 +12645,7 @@ export class RouterService {
   private queueReworkTx(
     task: TaskRecord, instructions: string, reason: string, now: string,
     opts: { strategy?: ContinuationProgressRecord; prior?: AttemptRecord; advanceInput: boolean; ownerCaseId?: string;
-      review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
+      reworkInputs?: ReworkInput[]; review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
   ): void {
     const context = safeParseJson<Record<string, unknown>>(task.contextJson, {});
     const history = Array.isArray(context.reworkHistory) ? [...context.reworkHistory] : [];
@@ -12417,6 +12654,7 @@ export class RouterService {
     const inputVersion = task.inputVersion + (opts.advanceInput ? 1 : 0);
     this.store.updateTask(task.taskId, {
       contextJson: JSON.stringify({ ...context, reworkInstructions: instructions, reworkHistory: history,
+        ...(opts.reworkInputs ? { reworkInputs: opts.reworkInputs } : {}),
         ...(opts.review ? { childReviewRework: opts.review } : {}) }),
       ...(opts.advanceInput ? { inputVersion } : {}), status: "OPEN", updatedAt: now,
     });
@@ -13980,6 +14218,10 @@ export class RouterService {
         }
 
         case "dispatch_children": {
+          if (privateTask(freshTask.taskId)) {
+            rejectPayload("unsupported_return_plan", "private roots do not dispatch children");
+            return { outcome: "done" as const, needSchedule: false };
+          }
           if (trigger.kind === "worker_result" &&
               safeParseJson<{inputVersion?: number}>(trigger.payloadJson, {}).inputVersion !== freshTask.inputVersion) {
             rejectPayload("stale_child_plan_trigger", "worker result does not belong to the current parent input");

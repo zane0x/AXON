@@ -491,6 +491,8 @@ export interface TaskPlan {
   requiresVerification?: boolean;
   childPlanLimits?: ChildPlanLimits;
   reworkPolicy?: TaskReworkPolicy;
+  /** Opt this ordinary read-only root into its trusted WorkPlugin's bounded follow-up. */
+  verificationFollowUp?: true;
   continuation?: TaskContinuationPolicy;
   goalOwner?: GoalOwnerBinding;
   monetaryBudget?: TaskMonetaryBudgetConfig;
@@ -559,6 +561,29 @@ export interface VerificationDecision {
   continuationProgress?: ContinuationProgressEvidence;
 }
 
+export interface RejectedResult {
+  readonly taskId: string;
+  readonly goal: string;
+  readonly phase: string;
+  readonly attemptId: string;
+  readonly inputVersion: number;
+  readonly verification: { readonly status: "rejected"; readonly summary: string; readonly reasons: readonly string[] };
+  readonly used: number;
+  readonly remaining: number;
+}
+
+export type VerificationFollowUp =
+  | { action: "rework"; instructions: string }
+  | { action: "review"; summary: string; prompt: string };
+
+export interface VerificationReview {
+  readonly reason: "rework_budget_exhausted";
+  readonly inputVersion: number;
+  readonly used: number;
+  readonly remaining: 0;
+  readonly prompt: string;
+}
+
 /**
  * Domain workflow plugin running inside the Router process.
  * Defines business goals, grouping keys, authorization scope, event handling, and verification.
@@ -566,6 +591,8 @@ export interface VerificationDecision {
 export interface WorkPlugin {
   readonly name: string;
   readonly requiresVerification?: boolean;
+  /** Trusted, synchronous and side-effect free. Rechecked at handoff. Return null to withhold. */
+  followUpRejected?(result: RejectedResult): VerificationFollowUp | null;
   /** Trusted principal only. Synchronous, pure, fail-closed policy, called again at dispatch and acceptance.
    * Validate actor, exact permissions, decisionRef, revision and phase against authoritative host state. */
   authorizeCapabilityGrant?(context: WorkPluginContext, grant: CapabilityGrant): boolean;
@@ -667,6 +694,7 @@ export interface NativeResultProof {
 
 export type NotificationKind =
   | "result_ready"
+  | "review_required"
   | "needs_input"
   | "anomaly"
   | "unknown_state"
@@ -678,6 +706,8 @@ export interface NotificationPayload {
   attemptId?: string;
   kind: NotificationKind;
   summary: string;
+  /** Present only for a Router-issued review_required handoff. */
+  review?: VerificationReview;
   details?: Record<string, unknown>;
   /** Actionable notifications share this correlation ID with their recovery update. */
   attention?: {
@@ -960,7 +990,7 @@ export interface DecisionProposal {
   };
   notification?: {
     summary: string;
-    kind?: NotificationKind;
+    kind?: Exclude<NotificationKind, "review_required">;
   };
 }
 

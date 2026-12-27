@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { SimulatedWorkerAdapter } from "../examples/sim-worker/simulated-worker.js";
+import { PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
+import { panicPlugin } from "../src/plugins/panic/index.js";
 import { type AttemptRequestInputMessage, type RouterMessageAck } from "../src/protocol/index.js";
-import { definePlugin, createActionableNotificationPolicy } from "../src/sdk/index.js";
+import { definePlugin, createActionableNotificationPolicy, type NotificationPayload } from "../src/sdk/index.js";
 import { WorkerClient } from "../src/worker-sdk/index.js";
 import { createTempDbPath, startTestRouter, waitUntil } from "./helpers.js";
 
@@ -13,7 +15,7 @@ const envelope = () => ({ messageId: crypto.randomUUID(), timestamp: new Date().
 const question = (target: Target, prompt: string, requestId = "columns"): AttemptRequestInputMessage => ({
   ...envelope(), ...target, type: "attempt.request_input", kind: "clarification", requestId, prompt,
 });
-const inputRows = (env: Env, target: Target) => env.store.listNotificationsByTask(target.taskId)
+const inputRows = (env: Pick<Env, "store">, target: Target) => env.store.listNotificationsByTask(target.taskId)
   .filter(row => row.kind === "needs_input" && row.attemptId === target.attemptId);
 const delivered = (env: Env) => env.notifications.filter(payload => payload.kind === "needs_input");
 const send = async (env: Env, body: object, workerId = "w-1"): Promise<RouterMessageAck> => {
@@ -36,6 +38,212 @@ const admit = async (env: Env, label: string): Promise<Target> => {
   await waitUntil(() => env.store.getTask(taskId!)?.status === "RUNNING");
   return { taskId: taskId!, attemptId: env.store.getTask(taskId!)!.activeAttemptId! };
 };
+
+describe("worker input notification delivery (#177)", () => {
+  async function fixture(policy = false, first?: (payload: NotificationPayload) => Promise<void>) {
+    const tmp = createTempDbPath();
+    const received: NotificationPayload[] = [];
+    const failedCalls: string[] = [];
+    let available = false;
+    const open = async () => {
+      const store = new SqliteStore(tmp.dbPath);
+      const plugins = new PluginRegistry();
+      await plugins.use(panicPlugin);
+      await plugins.use(definePlugin({
+        name: "retry-fixture",
+        register(ctx) {
+          if (policy) ctx.registerNotificationPolicy?.(createActionableNotificationPolicy());
+          if (first) ctx.registerNotifier({ name: "first", notify: first });
+          ctx.registerNotifier({ name: "recorder", async notify(payload) {
+            if (!available) {
+              failedCalls.push(payload.idempotencyKey);
+              throw new Error("offline");
+            }
+            received.push(payload);
+          } });
+        },
+      }));
+      return { store, router: new RouterService({ store, plugins, allowedWorkers: ["w"] }) };
+    };
+    let env = await open();
+    onTestFinished(() => { env.store.close(); tmp.cleanup(); });
+    const register = () => env.router.registerWorker({
+      ...envelope(), type: "worker.register", workerId: "w", activeExecutions: [],
+      capabilities: new SimulatedWorkerAdapter({ capabilities: { supportsQuery: false, maxConcurrency: 8 } }).capabilities,
+    });
+    await register();
+    return {
+      get store() { return env.store; },
+      get router() { return env.router; },
+      received, failedCalls, register,
+      recover() { available = true; },
+      async restart() {
+        env.store.close();
+        env = await open();
+        await env.router.startupRecovery();
+      },
+      async admit(service: string) {
+        const { taskId } = await env.router.ingestEvent({
+          source: "alertmanager", kind: "panic_alert", payload: { service, panicType: "fixture", topFrame: "fixture.go:1" },
+        });
+        const target = { taskId: taskId!, attemptId: env.store.getTask(taskId!)!.activeAttemptId! };
+        const assign = env.store.listMessagesByTask(taskId!).find(m => m.msgType === "attempt.assign")!;
+        expect(await env.router.handleWorkerMessage("w", {
+          ...envelope(), ...target, type: "attempt.accept", inReplyTo: assign.messageId, accepted: true,
+        })).toMatchObject({ stage: "processed" });
+        return target;
+      },
+      async ask(target: Target, id: string) {
+        expect(await env.router.handleWorkerMessage("w", question(target, "Choose " + id, id)))
+          .toMatchObject({ stage: "processed" });
+      },
+      answer: (target: Target, id: string) => env.router.appendUserInput(target.taskId, {
+        content: "yes", substantive: false, replyToRequestId: id,
+      }),
+      status: (target: Target, kind: "waiting" | "progress" | "failed") =>
+        env.router.handleWorkerMessage("w", { ...envelope(), ...target, type: "attempt.status", kind }),
+      async flush() {
+        await env.router.flushPendingNotifications();
+        await env.router.flushPendingNotifications();
+      },
+    };
+  }
+
+  it.each([false, true].flatMap(policy => [false, true].map(restart => ({ policy, restart }))))(
+    "retries only the current question (policy=$policy, restart=$restart)", async ({ policy, restart }) => {
+      const env = await fixture(policy);
+      const a = await env.admit("answered"), b = await env.admit("superseded"), c = await env.admit("current");
+      for (const target of [a, b, c]) {
+        await env.ask(target, "A");
+        const row = inputRows(env, target)[0];
+        expect(row.status).toBe("pending");
+        expect(env.failedCalls).toContain(row.idempotencyKey);
+      }
+      await env.answer(a, "A");
+      expect(env.store.getTask(a.taskId)?.pendingInputRequestJson).toBeNull();
+      await env.ask(b, "B");
+      const current = env.store.getTask(c.taskId)!.pendingInputRequestJson;
+      expect(current).toBeTruthy();
+      if (!restart) {
+        // Root progress resumes execution without clearing the pending question.
+        await env.status(c, "progress");
+        expect(env.store.getTask(c.taskId)?.status).toBe("RUNNING");
+      }
+      env.recover();
+      if (restart) {
+        expect(env.store.getAttempt(c.attemptId)?.status).toBe("WAITING_INPUT");
+        await env.restart();
+        await env.flush();
+        expect(env.store.getAttempt(c.attemptId)?.status).toBe("NEEDS_RECONCILE");
+        expect(env.received).toEqual([]);
+        expect(inputRows(env, c)[0].status).toBe("pending");
+        for (const target of [a, b]) await env.status(target, "waiting");
+        expect(env.received.map(p => p.details?.requestId)).toEqual(["B"]);
+        await env.status(c, "waiting");
+      }
+      await env.flush();
+      expect(env.received.map(p => [p.taskId, p.details?.requestId]).sort())
+        .toEqual([[b.taskId, "B"], [c.taskId, "A"]].sort());
+      expect(inputRows(env, a)[0].status).toBe("suppressed");
+      expect(inputRows(env, b).map(r => r.status).sort()).toEqual(["sent", "suppressed"]);
+      expect(inputRows(env, c)[0].status).toBe("sent");
+      expect(env.store.getTask(c.taskId)?.pendingInputRequestJson).toBe(current);
+    });
+
+  it("drops questions answered or replaced during startup reconciliation", async () => {
+    const env = await fixture();
+    const a = await env.admit("answer"), b = await env.admit("replace");
+    await env.ask(a, "A");
+    await env.ask(b, "A");
+    env.recover();
+    await env.restart();
+    expect(env.received).toEqual([]);
+    await env.answer(a, "A");
+    await env.ask(b, "B");
+    for (const target of [a, b]) await env.status(target, "waiting");
+    await env.flush();
+    expect(env.received.map(p => [p.taskId, p.details?.requestId])).toEqual([[b.taskId, "B"]]);
+  });
+
+  it("holds a question through UNKNOWN until the Worker reports waiting", async () => {
+    const env = await fixture();
+    const target = await env.admit("reconcile");
+    await env.ask(target, "A");
+    env.router.onWorkerDisconnect("w");
+    env.recover();
+    await env.register();
+    expect(env.store.getAttempt(target.attemptId)?.status).toBe("UNKNOWN");
+    await env.flush();
+    expect(inputRows(env, target)[0].status).toBe("pending");
+    expect(env.received.some(p => p.kind === "needs_input")).toBe(false);
+    await env.status(target, "waiting");
+    await env.flush();
+    expect(env.received.filter(p => p.kind === "needs_input")).toHaveLength(1);
+  });
+
+  it("discards terminal questions even with pending JSON and preserves retry and diagnostic notices", async () => {
+    const env = await fixture();
+    const failed = await env.admit("failed"), cancelled = await env.admit("cancelled");
+    await env.ask(failed, "same");
+    await env.ask(cancelled, "same");
+    await env.status(failed, "failed");
+    expect(env.store.getTask(failed.taskId)?.pendingInputRequestJson).toBeTruthy();
+    const cancel = env.router.requestCancel(cancelled.taskId, "stop");
+    env.recover();
+    await env.flush();
+    expect.soft(inputRows(env, cancelled)[0].status).toBe("pending");
+    expect.soft(inputRows(env, failed)[0].status).toBe("suppressed");
+    await env.router.handleWorkerMessage("w", {
+      ...envelope(), ...cancelled, type: "attempt.cancel_ack", inReplyTo: cancel.messageId!, status: "cancel_confirmed",
+    });
+    expect(env.store.getTask(cancelled.taskId)?.status).toBe("CANCELLED");
+    const retry = env.router.retryTask(failed.taskId, { reason: "retry" });
+    const next = { taskId: failed.taskId, attemptId: retry.dispatchedAttemptId! };
+    expect(next.attemptId).not.toBe(failed.attemptId);
+    await env.ask(next, "same");
+    await env.flush();
+    expect(env.received.map(p => [p.kind, p.attemptId]))
+      .toEqual([["anomaly", failed.attemptId], ["needs_input", next.attemptId]]);
+    for (const old of [failed, cancelled]) expect(inputRows(env, old)[0].status).toBe("suppressed");
+  });
+
+  it.each(["answer", "replace", "disconnect", "cancel"])("rechecks after an awaited notifier during %s", async change => {
+    const calls: unknown[] = [];
+    const env = await fixture(false, async payload => {
+      calls.push(payload.details?.requestId);
+      if (calls.length !== 1) return;
+      await env.router.flushPendingNotifications(); // reentrant flush while the original is in flight
+      if (change === "disconnect") env.router.onWorkerDisconnect("w");
+      if (change === "cancel") {
+        const cancel = env.router.requestCancel(target.taskId, "stop");
+        await env.router.handleWorkerMessage("w", {
+          ...envelope(), ...target, type: "attempt.cancel_ack", inReplyTo: cancel.messageId!, status: "cancel_confirmed",
+        });
+      }
+      if (change === "replace") await env.ask(target, "B");
+      if (change === "answer") {
+        await env.answer(target, "A");
+        throw new Error("first notifier failed after the reply");
+      }
+    });
+    const target = await env.admit("between-notifiers");
+    env.recover();
+    await env.ask(target, "A");
+    await env.flush();
+    const original = () => inputRows(env, target).find(r => JSON.parse(r.payloadJson).details.requestId === "A")!;
+    expect(env.received.map(p => p.details?.requestId)).toEqual(change === "replace" ? ["B"] : []);
+    expect(calls).toEqual(change === "replace" ? ["A", "B"] : ["A"]);
+    if (change === "disconnect") {
+      expect(original().status).toBe("pending");
+      await env.status(target, "waiting");
+      await env.flush();
+      expect(env.received.map(p => p.details?.requestId)).toEqual(["A"]);
+      expect(original().status).toBe("sent");
+    } else {
+      expect(original().status).toBe("suppressed");
+    }
+  });
+});
 
 describe("worker input notification identity (#166)", () => {
   it("delivers distinct same-ID root questions through WorkerClient, preserves correlation and rejects conflicts", async () => {
@@ -115,11 +323,15 @@ describe("worker input notification identity (#166)", () => {
       await client.connect();
       const a = await admit(env, "legacy-owner"), b = await admit(env, "legacy-missed");
       const c = await admit(env, "legacy-answered"), retry = await admit(env, "legacy-pending");
+      const stale = await admit(env, "legacy-stale");
       const first = question(a, "Question A");
       const missed = question(b, "Question B");
       const answered = question(c, "Question C");
       const pending = question(retry, "Question awaiting retry", "old-retry");
       for (const msg of [first, missed, answered, pending]) expect((await send(env, msg)).stage).toBe("processed");
+      await send(env, question(stale, "Old answered question", "old:answered"));
+      await env.router.appendUserInput(stale.taskId, { content: "done", substantive: false, replyToRequestId: "old:answered" });
+      const staleRow = inputRows(env, stale)[0];
       await env.router.appendUserInput(c.taskId, { content: "Answered", substantive: false, replyToRequestId: "columns" });
       expect(env.store.getTask(c.taskId)!.pendingInputRequestJson).toBeNull();
       const originalPending = env.store.getTask(b.taskId)!.pendingInputRequestJson;
@@ -139,13 +351,16 @@ describe("worker input notification identity (#166)", () => {
         };
         oldKey(ownerRow, "columns", "sent");
         oldKey(retryRow, "old-retry", "pending");
+        oldKey(staleRow, "old:answered", "pending");
         for (const row of missingRows) db.prepare("DELETE FROM notifications WHERE notification_id=?").run(row.notificationId);
       } finally { db.close(); }
 
       env = await startTestRouter({ dbPath: tmp.dbPath, heartbeatTimeoutMs: 30_000 }); closed = false;
       client = worker(env, adapter); await client.connect();
+      await waitUntil(() => env.store.getAttempt(retry.attemptId)?.status !== "NEEDS_RECONCILE");
       await env.router.flushPendingNotifications();
       expect(delivered(env).map(p => p.idempotencyKey)).toEqual(["needs_input:old-retry"]);
+      expect(inputRows(env, stale)[0]).toMatchObject({ idempotencyKey: "needs_input:old:answered", status: "suppressed" });
       expect((await send(env, { ...first, ...envelope() })).stage).toBe("processed");
       expect((await send(env, first)).stage).toBe("duplicate");
       expect((await send(env, { ...first, ...envelope(), prompt: "Changed legacy question" })).stage).toBe("rejected");

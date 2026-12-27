@@ -1,5 +1,6 @@
 export * from "./types.js";
 export { createActionableNotificationPolicy } from "./notification-policy.js";
+export { inspectTaskAttention, type TaskAttention } from "./task-attention.js";
 import type { AxonPlugin } from "./types.js";
 
 /**
@@ -13,6 +14,14 @@ export * from "./conversation.js";
 export { SqliteConversationJournal } from "./conversation-journal.js";
 export * from "./scoped-input-adapter.js";
 export * from "./event-triage.js";
+export * from "./progress-observer.js";
+export * from "./return-channel.js";
+export { deriveReturnEventId } from "./return-keys.js";
+export { defineReturnCommands, type ReturnCommand, type ReturnCommandOptions } from "./return-commands.js";
 
 export * from "./scoped-conversation.js";
-export * from "./super-agent-intake.js";
+export type * from "./super-agent-intake.js";
+export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInboundEnvelope } from "./super-agent-intake.js";
+export type { AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
+  AgentExecution, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent } from "./super-agent.js";
+export { defineSuperAgent } from "./super-agent.js";

@@ -801,6 +801,7 @@ export interface MonetaryBudgetStore {
 }
 
 export interface Store {
+  readonly returns?: import("./return-channels.js").ReturnStore;
   readonly monetaryBudget?: MonetaryBudgetStore;
   readonly capabilityGrants?: CapabilityGrantStore;
   /** Optional atomic, private no-start rejection recovery; absent capability fails closed. */
@@ -897,8 +898,8 @@ export interface Store {
   insertChildSlot(slot: ChildSlotRecord): void;
 
   // Stateful rework policy, binding & explicit rebind audit
-  setTaskReworkPolicy(taskId: string, policy: TaskReworkPolicy): void;
-  getTaskReworkPolicy(taskId: string): TaskReworkPolicy | undefined;
+  setTaskReworkPolicy(taskId: string, policy: TaskReworkPolicy & { followUpBinding?: string }): void;
+  getTaskReworkPolicy(taskId: string): (TaskReworkPolicy & { followUpBinding?: string }) | undefined;
   upsertTaskReworkBinding(taskId: string, binding: TaskReworkBinding): void;
   getTaskReworkBinding(taskId: string): TaskReworkBinding | undefined;
   deleteTaskReworkBinding(taskId: string): void;

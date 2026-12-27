@@ -39,6 +39,7 @@ function guardedFile(specifier: string): { url: string; identity: string } {
  */
 export class PluginRegistry {
   private readonly sources = new Map<string, SourceAdapter>();
+  private readonly ambiguousSources = new Set<string>();
   private readonly workPlugins: WorkPlugin[] = [];
   private readonly workPluginNames = new Set<string>();
   private decisionPolicies: DecisionPolicy[] = [];
@@ -75,6 +76,7 @@ export class PluginRegistry {
   private readonly nativeResultPrincipals = new WeakMap<WorkPlugin,{principal:TrustedGoalPrincipal; callback:NonNullable<WorkPlugin["readNativeResult"]>}>();
   private readonly capabilityPolicies = new WeakMap<WorkPlugin, NonNullable<WorkPlugin["authorizeCapabilityGrant"]>>();
   private readonly verifierPrincipals = new WeakMap<WorkPlugin, { principal: TrustedGoalPrincipal; name: string; callback: WorkPlugin["verifyResult"] }>();
+  private readonly followUps = new WeakMap<WorkPlugin, NonNullable<WorkPlugin["followUpRejected"]>>();
   private readonly executorPrincipals = new WeakMap<ContinuationExecutor, { principal: TrustedGoalPrincipal; name: string; callback: ContinuationExecutor["decide"] }>();
 
   /** The embedding host assigns a stable administrative principal. Plugin manifests/aliases do not. */
@@ -94,7 +96,7 @@ export class PluginRegistry {
     const trustedGoalNotifiers: Notifier[] = [];
     const trustedParentNative: GoalParentNativeVerifier[] = [];
     const trustedMonetaryMeters: MonetaryMeteringAdapter[] = [];
-    const pendingSources = new Map<string, SourceAdapter>();
+    const pendingSources: [string, SourceAdapter][] = [];
     const pendingDecisions = new Map<string, DecisionPolicy>();
     const pendingNotifications = new Map<string, NotificationPolicy>();
     const pendingNotifiers = new Map<string, Notifier>();
@@ -122,7 +124,8 @@ export class PluginRegistry {
     const ctx: PluginContext = {
       registerSource: (source) => {
         assertOpen();
-        (staged ? pendingSources : this.sources).set(source.name, source);
+        if (staged) pendingSources.push([source.name, source]);
+        else this.installSource(source.name, source);
       },
       registerWorkPlugin: (wp) => {
         assertOpen();
@@ -202,7 +205,8 @@ export class PluginRegistry {
       await plugin.register(ctx);
       registrationOpen = false;
       if (principal) {
-        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult, native:wp.readNativeResult, capability:wp.authorizeCapabilityGrant }));
+        const verifiers = trustedWork.map((wp) => ({ wp, name: wp.name, callback: wp.verifyResult,
+          native: wp.readNativeResult, capability: wp.authorizeCapabilityGrant, followUp: wp.followUpRejected }));
         const executors = trustedExecutors.map((executor) => ({ executor, name: executor.name, callback: executor.decide }));
         const arbiters = trustedArbiters.map((arbiter) => ({ arbiter, name: arbiter.name, callback: arbiter.decide }));
         const parentHandlers = trustedParentHandlers.map((handler) => ({
@@ -229,6 +233,7 @@ export class PluginRegistry {
           readCallback: adapter.readUsageReceipt,
         }));
         const callbacks = [...verifiers.map((entry) => entry.callback), ...verifiers.flatMap(entry=>entry.native===undefined?[]:[entry.native]), ...verifiers.flatMap(entry=>entry.capability===undefined?[]:[entry.capability]), ...executors.map((entry) => entry.callback),
+          ...verifiers.flatMap(entry => entry.followUp === undefined ? [] : [entry.followUp]),
           ...arbiters.map((entry) => entry.callback), ...parentHandlers.map((entry) => entry.callback),
           ...parentHandlers.flatMap((entry) => entry.nativeCallback === undefined ? [] : [entry.nativeCallback]),
           ...goalNotifiers.map((entry) => entry.callback), ...parentNative.map((entry) => entry.callback),
@@ -262,7 +267,8 @@ export class PluginRegistry {
         }
 
         // Commit every staged registration together after all plugin code and validation.
-        for (const { wp, name, callback, native, capability } of verifiers) {
+        for (const { wp, name, callback, native, capability, followUp } of verifiers) {
+          if (typeof followUp === "function") this.followUps.set(wp, followUp);
           this.workPlugins.push(wp);
           this.workPluginNames.add(name);
           this.verifierPrincipals.set(wp, { principal, name, callback });
@@ -294,7 +300,7 @@ export class PluginRegistry {
           this.monetaryMeterPrincipals.set(adapter, { principal, name, verifyCallback, readCallback });
         }
         for (const cb of callbacks) this.trustedCallbacks.add(cb);
-        for (const [name, source] of pendingSources) this.sources.set(name, source);
+        for (const [name, source] of pendingSources) this.installSource(name, source);
         for (const [name, policy] of pendingNotifications) this.notificationPolicies.set(name, policy);
         for (const [name, notifier] of pendingNotifiers) this.notifiers.set(name, notifier);
         if (pendingDecisions.size) {
@@ -321,7 +327,7 @@ export class PluginRegistry {
           else { this.workPlugins.push(plugin); this.workPluginNames.add(name); }
         }
         for (const [name, executor] of legacyExecutors) this.continuationExecutors.set(name, executor);
-        for (const [name, source] of pendingSources) this.sources.set(name, source);
+        for (const [name, source] of pendingSources) this.installSource(name, source);
         for (const [name, policy] of pendingNotifications) this.notificationPolicies.set(name, policy);
         for (const [name, notifier] of pendingNotifiers) this.notifiers.set(name, notifier);
         for (const [name, policy] of pendingDecisions) {
@@ -388,6 +394,18 @@ export class PluginRegistry {
     }
   }
 
+  private installSource(name: string, source: SourceAdapter): void {
+    // Passive lookup keeps its last-registration behavior. Execution requires
+    // a unique name, including registrations in the same staged plugin.
+    if (this.sources.has(name)) this.ambiguousSources.add(name);
+    this.sources.set(name, source);
+  }
+
+  getUniqueSource(name: string): SourceAdapter | undefined {
+    if (this.ambiguousSources.has(name)) throw new Error("Ambiguous --source registration");
+    return this.sources.get(name);
+  }
+
   getSource(name: string): SourceAdapter | undefined {
     return this.sources.get(name);
   }
@@ -425,6 +443,13 @@ export class PluginRegistry {
   getTrustedVerifierPrincipal(plugin: WorkPlugin): TrustedGoalPrincipal | undefined {
     const registered = this.verifierPrincipals.get(plugin);
     return registered?.name === plugin.name && registered.callback === plugin.verifyResult ? registered.principal : undefined;
+  }
+
+  getTrustedFollowUp(plugin: WorkPlugin) {
+    const callback = this.followUps.get(plugin);
+    const principal = this.getTrustedVerifierPrincipal(plugin);
+    return principal && callback && callback === plugin.followUpRejected
+      ? { principal, decide: callback.bind(plugin) } : undefined;
   }
 
   getTrustedOwnerPrincipal(executor: ContinuationExecutor): TrustedGoalPrincipal | undefined {

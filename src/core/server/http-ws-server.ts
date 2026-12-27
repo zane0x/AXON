@@ -181,6 +181,7 @@ export class HttpWsServer {
       this.server!.listen(this.requestedPort, this.host);
     });
 
+    await this.router.startReturnChannels();
     if (this.supervisorIntervalMs > 0) {
       this.supervisorTimer = setInterval(() => {
         void this.router.tickSupervisor();
@@ -192,6 +193,7 @@ export class HttpWsServer {
   }
 
   async stop(): Promise<void> {
+    const drained = this.router.stopReturnChannels().then(() => true, () => false);
     if (this.supervisorTimer) {
       clearInterval(this.supervisorTimer);
       this.supervisorTimer = null;
@@ -221,6 +223,7 @@ export class HttpWsServer {
       });
       this.server = null;
     }
+    if (!await drained) throw new Error("Return channel shutdown failed");
   }
 
   getAddressInfo(): ServerAddressInfo {

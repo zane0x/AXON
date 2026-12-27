@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
 import { panicPlugin } from "../src/plugins/panic/index.js";
+import type { ActiveExecutionSummary } from "../src/protocol/index.js";
 import { createActionableNotificationPolicy, definePlugin, type NotificationPayload } from "../src/sdk/index.js";
 import { createTempDbPath } from "./helpers.js";
 
@@ -42,12 +43,13 @@ async function scenario(options: { policy?: boolean; sinks?: string[]; hook?: De
     return { store, router };
   };
   let env = await open();
-  await env.router.registerWorker({
+  const register = (activeExecutions: ActiveExecutionSummary[] = []) => env.router.registerWorker({
     ...envelope(), type: "worker.register", workerId: "w-1",
     capabilities: { runtime: "custom", resources: [], supportsAppendInput: false, supportsQuery: false,
       supportsCancel: true, supportsResume: false, inputAckGranularity: "received", maxConcurrency: 5 },
-    activeExecutions: [],
+    activeExecutions, trackedAttempts: [],
   });
+  await register();
 
   const admit = async (label = "cancel") => {
     const { taskId } = await env.router.ingestEvent({
@@ -61,14 +63,14 @@ async function scenario(options: { policy?: boolean; sinks?: string[]; hook?: De
       ...envelope(), ...target, type: "attempt.accept", inReplyTo: assign.messageId,
       accepted: true, executionHandle: label,
     });
-    expect(ack.stage).toBe("processed");
+    expect(ack).toMatchObject({ stage: "processed" });
     return target;
   };
   const cancelAck = async (target: Target, inReplyTo: string, status: "unsupported" | "cancel_confirmed") => {
     const ack = await env.router.handleWorkerMessage("w-1", {
       ...envelope(), ...target, type: "attempt.cancel_ack", inReplyTo, status,
     });
-    expect(ack.stage).toBe("processed");
+    expect(ack).toMatchObject({ stage: "processed" });
   };
   const cancel = async (target: Target) => {
     const request = env.router.requestCancel(target.taskId, "stop");
@@ -82,14 +84,14 @@ async function scenario(options: { policy?: boolean; sinks?: string[]; hook?: De
   return {
     get store() { return env.store; },
     get router() { return env.router; },
-    deliveries, admit, cancel, cancelAck,
+    deliveries, admit, cancel, cancelAck, register, envelope,
     advance(ms: number) { time += ms; },
     async status(target: Target, kind: "progress" | "heartbeat" | "failed") {
       const ack = await env.router.handleWorkerMessage("w-1", {
         ...envelope(), ...target, type: "attempt.status", kind,
         ...(kind === "failed" ? { error: "fixture worker failed" } : {}),
       });
-      expect(ack.stage).toBe("processed");
+      expect(ack).toMatchObject({ stage: "processed" });
     },
     async restart() {
       env.store.close();
@@ -99,6 +101,98 @@ async function scenario(options: { policy?: boolean; sinks?: string[]; hook?: De
     close() { env.store.close(); tmp.cleanup(); },
   };
 }
+
+describe("pending stop across Worker reports (#181)", () => {
+  it.each(["cancel_confirmed", "failed"] as const)(
+    "preserves cancellation through waiting, restart and retry until %s", async outcome => {
+      let online = false;
+      const s = await scenario({ hook: async () => { if (!online) throw new Error("offline"); } });
+      try {
+        const target = await s.admit();
+        const stop = s.router.requestCancel(target.taskId, "stop");
+        s.advance(100);
+        const waiting = { ...s.envelope(), ...target, type: "attempt.status", kind: "waiting" } as const;
+        const receive = (msg: typeof waiting) => s.router.handleWorkerMessage("w-1", msg);
+        expect(await receive(waiting)).toMatchObject({ stage: "processed" });
+        expect(s.store.getMessage(waiting.messageId)?.deliveryState).toBe("processed");
+        expect(s.store.getAttempt(target.attemptId)?.lastHeartbeatAt).toBe(waiting.timestamp);
+        expect.soft(s.store.getAttempt(target.attemptId)?.status).toBe("CANCEL_REQUESTED");
+        expect.soft(s.store.getTask(target.taskId)?.status).toBe("RUNNING");
+        await s.cancelAck(target, stop.messageId!, "unsupported");
+        s.advance(1150);
+        await s.router.tickSupervisor();
+        const pending = s.store.listPendingNotifications();
+        expect(pending).toMatchObject([{ idempotencyKey: expect.stringMatching(/^attention:.*:escalated$/) }]);
+        const [queued] = pending;
+        await s.restart();
+        expect(await receive(waiting)).toMatchObject({ stage: "duplicate" });
+        expect(await receive({ ...waiting, ...s.envelope() })).toMatchObject({ stage: "processed" });
+        const late = { ...s.envelope(), ...target, type: "attempt.request_input",
+          kind: "clarification", requestId: "q", prompt: "Which column?" } as const;
+        expect(await s.router.handleWorkerMessage("w-1", late)).toMatchObject({ stage: "processed" });
+        await s.restart();
+        expect(await s.router.handleWorkerMessage("w-1", late)).toMatchObject({ stage: "duplicate" });
+        online = true;
+        await s.router.flushPendingNotifications();
+        await s.router.flushPendingNotifications();
+        expect(await receive({ ...waiting, ...s.envelope() })).toMatchObject({ stage: "processed" });
+        expect(s.deliveries.map(d => d.payload.idempotencyKey)).toEqual([queued.idempotencyKey]);
+        expect(s.store.getAttempt(target.attemptId)?.status).toBe("CANCEL_REQUESTED");
+        expect(s.store.getTask(target.taskId)).toMatchObject({
+          status: "RUNNING", activeAttemptId: target.attemptId, pendingInputRequestJson: null,
+        });
+        if (outcome === "failed") await s.status(target, "failed");
+        else await s.cancelAck(target, stop.messageId!, outcome);
+        s.advance(1150);
+        await s.router.tickSupervisor();
+        const terminal = outcome === "failed" ? "FAILED" : "CANCELLED";
+        expect(s.store.getAttempt(target.attemptId)?.status).toBe(terminal);
+        expect(s.store.getTask(target.taskId)).toMatchObject({ status: terminal, activeAttemptId: null });
+        expect(s.deliveries.map(d => d.payload.attention?.stage))
+          .toEqual(outcome === "failed" ? ["escalated", "updated"] : ["escalated"]);
+      } finally { s.close(); }
+    });
+
+  it.each(["waiting", "running"] as const)("keeps a stop on reconnect without query support (%s)", async state => {
+    const s = await scenario();
+    try {
+      const target = await s.admit(), other = await s.admit("other");
+      await s.cancel(target);
+      await s.restart();
+      await s.register([target, other].map(({ attemptId }) => ({ attemptId, state })));
+      expect(s.store.getAttempt(other.attemptId)?.status).toBe(state === "waiting" ? "WAITING_INPUT" : "RUNNING");
+      expect(s.store.getAttempt(target.attemptId)?.status).toBe("CANCEL_REQUESTED");
+      expect(s.store.getTask(target.taskId)?.status).toBe("RUNNING");
+      s.advance(1150);
+      await s.router.tickSupervisor();
+      expect(s.deliveries.map(d => d.payload.attention?.stage)).toEqual(["escalated"]);
+    } finally { s.close(); }
+  });
+
+  it("retains an earlier question and its replay checks without blocking another live attempt", async () => {
+    const s = await scenario();
+    try {
+      const target = await s.admit(), live = await s.admit("live");
+      const ask = (owner: Target, requestId: string, prompt: string) => s.router.handleWorkerMessage("w-1", {
+        ...s.envelope(), ...owner, type: "attempt.request_input", kind: "clarification", requestId, prompt,
+      });
+      await ask(target, "original", "First?");
+      const before = s.store.getTask(target.taskId)!.pendingInputRequestJson;
+      expect(before).toBeTruthy();
+      await s.cancel(target);
+      expect(await ask(target, "original", "Changed")).toMatchObject({ stage: "rejected" });
+      expect(await ask(target, "late", "Continue?")).toMatchObject({ stage: "processed" });
+      await s.router.handleWorkerMessage("w-1", { ...s.envelope(), ...live, type: "attempt.status", kind: "waiting" });
+      expect(s.store.getAttempt(live.attemptId)?.status).toBe("WAITING_INPUT");
+      expect(await ask(live, "late", "Continue?")).toMatchObject({ stage: "processed" });
+      expect(s.store.getTask(target.taskId)?.pendingInputRequestJson).toBe(before);
+      expect(s.store.getAttempt(target.attemptId)?.status).toBe("CANCEL_REQUESTED");
+      expect(s.store.getAttempt(live.attemptId)?.status).toBe("WAITING_INPUT");
+      expect(s.deliveries.map(d => [d.payload.taskId, d.payload.details?.requestId]))
+        .toEqual([[target.taskId, "original"], [live.taskId, "late"]]);
+    } finally { s.close(); }
+  });
+});
 
 describe("unsupported cancellation attention (#178)", () => {
   it.each(["before", "after", "heartbeat"] as const)(

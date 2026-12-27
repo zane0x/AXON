@@ -154,7 +154,7 @@ const ProactiveRulePolicySchema = z
   })
   .strict();
 
-const PolicySnapshotSchema = z
+export const PolicySnapshotSchema = z
   .object({
     revision: boundedIdSchema(ID_MAX_LEN),
     sourceEnabled: z.boolean(),
@@ -720,7 +720,18 @@ export function readSuperAgentInboundEnvelope(event: InboundEvent): SuperAgentIn
  * delegating task persistence, routing, assignment, and deduplication to AXON's Router.
  */
 export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperAgentIntake {
-  if (!options || typeof options.readPolicy !== "function" || typeof options.submitEvent !== "function") {
+  if (!options || typeof options.submitEvent !== "function") {
+    throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
+  }
+  return createThreadIntake(options, (event, signal) => options.submitEvent(event, signal));
+}
+
+// Package-internal composition. The immutable source trigger travels with its
+// own submission, never in a last-recipient slot or in the assessment view.
+export function createThreadIntake(options: Omit<SuperAgentIntakeOptions, "submitEvent">,
+    submit: (event: InboundEvent, signal: AbortSignal, trigger: SuperAgentTrigger) =>
+      ReturnType<SuperAgentIntakeOptions["submitEvent"]>): SuperAgentIntake {
+  if (!options || typeof options.readPolicy !== "function" || typeof submit !== "function") {
     throw new Error("createSuperAgentIntake requires readPolicy and submitEvent functions");
   }
   if (options.resolveWorkBinding !== undefined && typeof options.resolveWorkBinding !== "function") {
@@ -1071,7 +1082,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
   };
 
   const submitDetachedEvent = async (
-    event: InboundEvent,
+    trigger: SuperAgentTrigger, event: InboundEvent,
     baseMeta: {
       eventId: string;
       dedupKey: string;
@@ -1088,7 +1099,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
     ignoredExplanation: string,
   ): Promise<SuperAgentIntakeOutcome> => {
     try {
-      const submission = await options.submitEvent(deepFreezeClone(event), new AbortController().signal);
+      const submission = await submit(deepFreezeClone(event), new AbortController().signal, deepFreezeClone(trigger));
       if (submission === undefined) {
         return makeOutcome({
           disposition: acceptedDisposition,
@@ -1684,7 +1695,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
                 ...(trigger.text !== undefined ? { rawText: trigger.text } : {}),
                 payload: { superAgentIntake: envelope },
               };
-              return submitDetachedEvent(
+              return submitDetachedEvent(trigger,
                 event,
                 {
                   eventId: keys.eventId,
@@ -2132,7 +2143,7 @@ export function createSuperAgentIntake(options: SuperAgentIntakeOptions): SuperA
           payload: { superAgentIntake: envelope },
         };
 
-        return submitDetachedEvent(
+        return submitDetachedEvent(trigger,
           event,
           {
             eventId: keys.eventId,

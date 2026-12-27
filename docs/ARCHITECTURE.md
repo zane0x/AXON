@@ -88,6 +88,64 @@ For host-authorized scoped event matching, unique active Goals, immutable eviden
 
 For optional multi-source Super Agent intake that derives domain-separated scoped keys, separates deterministic policy gates from bounded replaceable assessment, and delegates durable execution to existing `WorkPlugin` and `WorkerClient` contracts, see [Portable Super Agent intake](./super-agent-intake.md).
 
+### Running a source
+
+Load only trusted in-process modules. Use `axon router start --plugin ./feed.mjs
+--source books` to run a registered adapter. Repeat `--source` for distinct
+names in startup order. Names are case-sensitive, start with an ASCII letter
+or digit and may contain letters, digits, dots, underscores, colons and dashes
+(128 characters maximum). All selections must resolve uniquely and implement
+`start`. Registration alone leaves every source idle, including parse-only
+adapters. The CLI never polls `parse` or adds an endpoint.
+
+See [the packaged example](../examples/catalog-source.mjs) for a complete
+two-message exchange. A live adapter owns platform authentication, listening
+scope, sender checks, self-message filtering and the durable read cursor.
+Check those before forwarding input, including replies. A source label is
+not proof of identity. Only accept routing keys from a trusted mapping.
+The Router still owns routing, assignment and permissions.
+
+After recovery and server startup, the CLI calls `start(emit)` and awaits
+initialization before reporting `router_started`. Set up a listener and return
+once ready. Keep any long-running loop in the adapter and handle its failures.
+The callback accepts one `InboundEvent` and returns `Promise<void>`. It captures
+a detached snapshot before yielding. Use plain JSON objects, dense arrays and
+finite numbers, at most 64 KiB of UTF-8 JSON and 32 levels below the event.
+Accessors, conversion hooks, extra envelope fields and `__proto__` keys are rejected.
+Supply an explicit stable `eventId`, the exact registered `source`, a `kind`, an
+ISO timestamp with UTC or an offset in `occurredAt`, and an object `payload`.
+Optional `rawText` is a string. IDs and keys must be nonempty, without surrounding
+whitespace or control characters.
+
+| Field | Router behavior |
+| --- | --- |
+| `eventId` | Identifies a single observation across retries and restarts. |
+| `dedupKey` | Optional second identity for the same observation across deliveries. |
+| `subscriptionKey` | Routes follow-ups to a subscribed task before ordinary matching. Use a new event ID per reply. |
+| `groupKey` | Allows related events to coalesce with an open task after plugin matching. A WorkPlugin can also derive it. |
+
+The existing intake shares global event IDs and deduplication keys with HTTP
+and other sources. Namespace keys by source instance and scope. A collision
+can acknowledge a different event. The Router reuses its first stored record
+even if content differs, checking the event ID before the deduplication key.
+No automatic subscription or key prefix is added by the source host.
+
+Await each emission before sending the next. Each source has one in-flight
+slot and no queue. A resolved promise means the Router finished intake,
+including a duplicate or an ignored event. It grants no authority and gives
+no assurance of task creation, Worker delivery or completion. Advance the
+cursor only after resolution. On rejection, retain the cursor, fix invalid
+input or back off and retry the same immutable observation. A failed call
+may already have a durable pending record that recovery can route.
+
+SIGINT, SIGTERM and failed startup close admission first. Implement optional
+`stop()` to cancel listeners and release resources even after partial startup.
+The CLI calls it in reverse startup order, including the failing adapter,
+and drains accepted calls before closing the server and SQLite. Late calls
+reject. Shutdown errors produce a nonzero exit. After five seconds the CLI
+forces exit instead of closing the store beneath a stuck delivery. Plugins
+must cooperate with the event loop and keep sensitive data out of their logs.
+
 ## Explicit capability grants (ADR: bounded, revocable overlays)
 
 A later authorization is a separate immutable fact, not a rewrite of Task

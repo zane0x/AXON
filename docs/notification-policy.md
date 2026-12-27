@@ -44,6 +44,12 @@ terminal task or superseded attempt retires the cancellation diagnostic without
 a progress-based recovery message for that signal. Delivery is rechecked before
 each notifier invocation; a send already in progress cannot be recalled.
 
+While an attempt is `CANCEL_REQUESTED`, the Router records a valid late Worker
+question or `waiting` report as processed without opening or replacing a question.
+An exact wire replay is acknowledged as a duplicate. A live execution reported
+on reconnect also leaves the stop in place. These rules apply with or without
+the actionable policy. The attempt can still report a confirmed stop or failure.
+
 ## Writing a policy
 
 Register a synchronous, deterministic `NotificationPolicy` to decide from current
@@ -100,13 +106,32 @@ scoped notice without replacing the original pending binding. An answered or
 superseded historical question is not resurrected. There is no automatic history
 backfill or claim that downgrading to a legacy writer fixes its collision behavior.
 
-Worker questions bypass the actionable policy and use the existing outbox retry
-semantics. Concurrent flushes in one Router do not send the same in-flight
-question twice; after committed delivery, replay/restart sees the existing sent
-row. Destination-side deduplication should use the exact notification
-`idempotencyKey`, including legacy keys. As above, a crash between external
-delivery and the durable sent state, or a partial failure across multiple sinks,
-can lead to a retry; this is not an external exactly-once guarantee.
+Worker questions bypass the actionable policy. Before each notifier call, the
+Router checks the pending question, active attempt and, for a child, the current
+ancestor plan generations. Answered or replaced questions and questions from
+terminal executions remain in the outbox as `suppressed`. A matching question
+stays `pending` during reconciliation, an unknown execution or an unconfirmed
+cancellation. Once the execution is known to be live, the Router checks again.
+Root progress can leave a question pending. Resuming a child clarification
+through progress clears it.
+
+The Router cannot retract a call already in progress. If the question becomes
+obsolete during that call, the Router skips remaining notifiers and retries.
+Suppression does not certify what an earlier notifier received. Concurrent
+flushes in one Router guard the same in-flight question. After a committed
+delivery, replay and restart see the existing `sent` row. A crash before that
+commit or a partial failure across sinks can still lead to a retry. Use the exact
+notification `idempotencyKey`, including legacy keys, for destination deduplication.
+
+## Ordinary verified results
+
+Within one Router, overlapping flushes skip a verified result while its
+notifiers run and recheck pending status before acting on an older snapshot.
+Other results can proceed independently. Each pass visits the configured
+notifiers in registration order. A failed callback leaves the row pending
+for retry with the same `payload.idempotencyKey`. Keep using that key at the
+destination because a partial fan-out failure or a crash before the sent
+status commits can still cause a retry.
 
 ## Machine result consumers
 

@@ -71,7 +71,7 @@ AXON uses a **worker-initiated, single-port WebSocket + HTTP** architecture. Wor
 | Subpath | Source | Responsibility |
 | :--- | :--- | :--- |
 | `axon/protocol` | [src/protocol/index.ts](./src/protocol/index.ts) | Pure cross-process wire schemas (Zod) and inferred TypeScript types (`TaskPacket`, `WorkerCapabilities`, `AuthScope`, `EvidenceRef`, `ArtifactRef`, protocol messages, HTTP sync/control payloads). Contains zero SQLite or scheduling logic. |
-| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router-process extension contracts only: `definePlugin`, `SourceAdapter`, `WorkPlugin`, `Notifier`. `WorkerAdapter` intentionally does **not** live here. |
+| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router plugin contracts and optional host tools, including [one-shot external progress observation](docs/progress-observer.md). |
 | `axon/worker-sdk` | [src/worker-sdk/index.ts](./src/worker-sdk/index.ts) | Worker-side client runtime (`WorkerClient`) and `WorkerAdapter`. All workers — local or remote — communicate with the Router over the same protocol. |
 
 ---
@@ -89,6 +89,13 @@ Every guarantee below is implemented in [`RouterService`](./src/core/router/rout
 - **Two-Phase Cancel & Version Gates**: Cancels distinguish `CANCEL_REQUESTED` from `CANCELLED` (`cancel_confirmed`). `inputVersion` increments only on substantive input.
 
 ---
+
+## Run one Super Agent
+
+After building, run `node examples/run-super-agent.mjs`. One catalog request waits
+for clarification while another finishes. The Router restarts, then the original
+Worker processes the correction and returns an independently checked report.
+See the [short host](examples/super-agent.mjs) and [SDK guide](docs/super-agent.md).
 
 ## 60-Second Quickstart
 
@@ -130,6 +137,37 @@ pnpm cli task show <taskId> --url http://127.0.0.1:8787 --token dev-secret
 
 AXON keeps the open-source core clean of any private company URLs, tokens, or workflows. Private integrations plug in from outside via two clean boundaries:
 
+### Inspect Worker attention (`axon/sdk`)
+
+Pass an already authorized JSON response from `GET /api/v1/tasks/:taskId` to
+`inspectTaskAttention`. The function is synchronous and reads only the supplied
+snapshot. It returns two fields and never fetches data, sends input or grants permission.
+
+```ts
+import { inspectTaskAttention } from "axon/sdk";
+
+const { state, question } = inspectTaskAttention(detail);
+```
+
+| `state` | `question` | Meaning |
+| --- | --- | --- |
+| `clear` | `none` | The current execution is running without a pending Worker question. Other blockers may exist. |
+| `question` | `clarification`, `decision` or `permission` | The current question matches a processed inbound request. Progress alone can leave it pending. |
+| `stop_pending` | A verified kind, `none` or `unknown` | The current attempt has an unconfirmed stop. Do not prompt for a reply. |
+| `inactive` | `none` | The task is terminal. This view does not distinguish the outcome. |
+| `unknown` | `unknown` | Evidence is missing, stale, malformed or conflicting. Refresh the authorized detail before relying on it. |
+
+Matching uses the active attempt, Worker, phase, accepted input version and exact
+request message. After a substantive revision, the Router's records must establish
+acceptance before the question. Ambiguous timing yields an unknown question.
+When retries of the same request share the original Router millisecond, older
+Routers can reopen an answered request under a new message ID. The SDK returns
+`unknown` for that tie unless the matching scoped v2 key confirms that retries
+preserve the original binding. It never uses message order to break a tie.
+If a live status conflicts with an unresolved cancellation for that same attempt,
+the result is `unknown`. A notification alone cannot establish a question. The
+function does not verify the snapshot's origin or track changes after the read.
+
 ### Router-Side Plugin (`axon/sdk`)
 
 Add custom event sources, workflow plugins (phases, read/write `authScope`, evidence verification), or IM notifiers, and load them with `axon router start --plugin ./my-plugin.js`:
@@ -149,6 +187,28 @@ export default definePlugin({
   },
 });
 ```
+
+#### Run a trusted event source
+
+`--plugin` loads and registers a module. Sources stay passive until selected by
+their exact registered name. Try the [catalog example](./examples/catalog-source.mjs)
+from a local installation on an empty database.
+
+```sh
+./node_modules/.bin/axon router start --db ./catalog.db --port 0 \
+  --plugin ./node_modules/axon/examples/catalog-source.mjs --source books
+```
+
+The source awaits two events with different IDs and one subscription key. The
+first creates a task and the reply updates its input to version 2. Stop with
+Ctrl-C and run again against the same database to replay both without repeating
+the work. Omit `--source books` to leave the source idle.
+
+Implement `start(emit)` with one awaited `emit(event)` at a time. Keep the
+platform cursor in the adapter. Resolution includes ignored and duplicate
+events and says nothing about Worker completion. See the
+[source integration guide](./docs/ARCHITECTURE.md#running-a-source) for identity,
+scope, limits and shutdown.
 
 ### Worker-Side Adapter (`axon/worker-sdk`)
 
@@ -222,6 +282,10 @@ Contributions are very welcome on any of the next building blocks:
 AXON is open-source software licensed under the [MIT](./LICENSE) License.
 
 For optional notification aggregation and recovery updates, see [Actionable notification decisions](docs/notification-policy.md).
+
+For private worker questions and verified results, see [Return channels](docs/return-channels.md).
+
+For one permitted correction followed by a human review if necessary, see [Verification follow-up](docs/verification-follow-up.md).
 For later, bounded authorization on an existing Task, see [Explicit capability grants](docs/capability-grants.md).
 For host-authorized scoped event matching, immutable evidence tracking, persistent fenced leases, and read-only preview, see [Scoped event triage](docs/event-triage.md).
 

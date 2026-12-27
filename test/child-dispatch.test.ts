@@ -399,6 +399,28 @@ describe("one-level child plans through the Router HTTP API", () => {
     } finally { await other?.close(); await env.close(); verified.cleanup(); revoked.cleanup(); tmp.cleanup(); }
   });
 
+  it("keeps a child stop across waiting reports and still rejects an inactive child (#181)", async () => {
+    const tmp = createTempDbPath();
+    const env = await start(tmp.dbPath, { plan: makePlan(), verifyA: true });
+    try {
+      const parent = (await env.admit("stop-child")).body.taskId;
+      await env.sync();
+      const [work] = await env.sync();
+      const { taskId, attemptId } = work.packet;
+      const send = (body: object) => env.api("workers/w/messages", { ...envelope(), taskId, attemptId, ...body });
+      await send({ type: "attempt.accept", inReplyTo: work.messageId, accepted: true });
+      env.router.requestCancel(taskId, "stop");
+      const question = { type: "attempt.request_input", kind: "clarification", requestId: "q", prompt: "Continue?" };
+      expect((await send({ type: "attempt.status", kind: "waiting" })).body.stage).toBe("processed");
+      expect((await send(question)).body.stage).toBe("processed");
+      expect(env.store.getAttempt(attemptId)?.status).toBe("CANCEL_REQUESTED");
+      expect(env.store.getTask(taskId)).toMatchObject({ status: "RUNNING", pendingInputRequestJson: null });
+      expect(env.store.listNotificationsByTask(taskId).some(n => n.idempotencyKey.startsWith("child_input:"))).toBe(false);
+      env.router.requestCancel(parent, "stop parent");
+      expect((await send(question)).body).toMatchObject({ stage: "rejected", detail: "inactive child attempt" });
+    } finally { await env.close(); tmp.cleanup(); }
+  });
+
   it("does not release an old graph after parent revision or cancellation, and retains late evidence", async () => {
     const tmp = createTempDbPath("axon-child-revision-");
     const env = await start(tmp.dbPath, { plan: makePlan(), verifyA: true });
@@ -458,6 +480,40 @@ describe("one-level child plans through the Router HTTP API", () => {
       expect(env.store.listTasks()).toHaveLength(7);
     } finally { await env.close(); tmp.cleanup(); }
   });
+  it.each(["reply", "progress", "revise", "cancel", "current"])(
+    "checks the child clarification and ancestor generation on retry after %s (#177)", async change => {
+      const tmp = createTempDbPath();
+      let available = false;
+      const received: NotificationPayload[] = [];
+      const env = await start(tmp.dbPath, { plan: makePlan(), verifyA: false, async notify(payload) {
+        if (!available) throw new Error("offline");
+        received.push(payload);
+      } });
+      try {
+        const parent = (await env.admit("retry-child")).body.taskId;
+        const [a] = (await env.inspect(parent)).childPlans[0].children;
+        await env.sync();
+        const [work] = await env.sync();
+        const { taskId, attemptId } = work.packet;
+        const requestId = "child:question";
+        const key = `child_input:${attemptId}:${requestId}`;
+        await env.api("workers/w/messages", {
+          ...envelope(), type: "attempt.request_input", taskId, attemptId, requestId, kind: "clarification", prompt: "Which fixture?",
+        });
+        expect(env.store.getNotificationByIdempotencyKey(key)?.status).toBe("pending");
+        if (change === "reply") await env.router.appendUserInput(taskId, { content: "first", substantive: false, replyToRequestId: requestId });
+        if (change === "progress") await env.api("workers/w/messages", { ...envelope(), type: "attempt.status", taskId, attemptId, kind: "progress" });
+        if (change === "revise") await env.router.appendUserInput(parent, { content: "revision", substantive: true });
+        if (change === "cancel") env.router.requestCancel(parent, "stop");
+        available = true;
+        await env.router.flushPendingNotifications();
+        await env.router.flushPendingNotifications();
+        expect(received.filter(p => p.idempotencyKey === key)).toHaveLength(change === "current" ? 1 : 0);
+        expect(env.store.getNotificationByIdempotencyKey(key)?.status).toBe(change === "current" ? "sent" : "suppressed");
+        expect(received.filter(p => p.idempotencyKey === `child_approval:${a.taskId}`)).toHaveLength(1);
+      } finally { await env.close(); tmp.cleanup(); }
+    });
+
   it("offers durable parent observations for waits, approvals and re-verification without duplicating notices", async () => {
     const tmp = createTempDbPath("axon-child-observer-");
     const observations: DecisionPolicyContext[] = [];

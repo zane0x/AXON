@@ -1,0 +1,274 @@
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import type { AuthScope, TaskPacket } from "../protocol/index.js";
+import type { WorkerClient, WorkerClientOptions } from "../worker-sdk/index.js";
+import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext, WorkPluginEventProposal } from "./types.js";
+import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
+import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
+import { token } from "./return-keys.js";
+import {
+  createThreadIntake, deriveSuperAgentScopedKeys, PolicySnapshotSchema, readSuperAgentInboundEnvelope,
+  type SuperAgentAssessor, type SuperAgentIntakeDisposition, type SuperAgentPolicyQuery,
+  type SuperAgentPolicySnapshot, type SuperAgentPrincipal, type SuperAgentSourceInstance,
+} from "./super-agent-intake.js";
+import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
+
+export interface AgentMessage {
+  readonly id: string;
+  readonly occurredAt: string;
+  readonly principal: SuperAgentPrincipal;
+  readonly conversationRef: string;
+  readonly text: string;
+  readonly kind: "request" | "observation" | "correction";
+  /** Original source-local request ID, required for corrections. */
+  readonly replyTo?: string;
+}
+
+export interface AgentReceipt {
+  readonly disposition: SuperAgentIntakeDisposition;
+  readonly reason: string;
+  readonly taskId?: string;
+}
+
+export type AgentReceive = (message: AgentMessage) => Promise<AgentReceipt>;
+
+export interface AgentSource extends SuperAgentSourceInstance {
+  readonly principalId: string;
+  readonly revision: string;
+  start(receive: AgentReceive): void | Promise<void>;
+  stop?(): void | Promise<void>;
+}
+
+export interface AgentPlan {
+  readonly goal: string;
+  readonly steps: readonly string[];
+}
+
+export interface AgentJob extends AgentPlan {
+  readonly scope: string;
+  readonly request: string;
+  readonly input: string;
+  readonly inputVersion: number;
+  readonly taskId: string;
+}
+
+export interface AgentExecution {
+  readonly attemptId: string;
+  readonly signal: AbortSignal;
+  /** Wait for the next authorized correction on this execution. */
+  ask(prompt: string): Promise<string>;
+}
+
+export interface SuperAgentOptions extends Pick<ReturnChannel, "authorize" | "deliver" | "receipt"> {
+  readonly name: string;
+  readonly source: AgentSource;
+  /** Synchronous authoritative snapshot, also checked at Router handoff. */
+  readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
+  readonly assessor?: SuperAgentAssessor;
+  plan(request: { text: string; summary: string; scope: string }): AgentPlan;
+  execute(job: AgentJob, execution: AgentExecution): string | Promise<string>;
+  verify(job: AgentJob, artifact: string, signal?: AbortSignal): boolean | Promise<boolean>;
+}
+
+export interface SuperAgentCommands extends ReturnCommandOptions {
+  /** The original domain owns verification and live pre-start authorization. */
+  execute(packet: TaskPacket, signal: AbortSignal): string | Promise<string>;
+}
+
+export type AgentConnection = Pick<WorkerClientOptions, "workerId" | "routerUrl" | "authToken" | "tls" | "autoReconnect"> & { resources?: readonly string[] };
+export interface SuperAgent {
+  readonly plugin: AxonPlugin;
+  readonly channels: readonly ReturnChannel[];
+  worker(connection: AgentConnection): WorkerClient;
+}
+
+// Only ReturnHost can enter this route. An ordinary HTTP event never matches.
+export const agentAdapter = Symbol("super agent");
+export type AgentChannel = ReturnChannel & { [agentAdapter]: AgentAdapter };
+export interface AgentAdapter {
+  work: WorkPlugin;
+  start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
+    { taskId: string; context: Record<string, unknown> } | undefined): void | Promise<void>;
+  relation(event: InboundEvent): string;
+  current(context: Record<string, unknown>): boolean;
+  plan(event: InboundEvent): TaskPlan;
+  amend(ctx: WorkPluginContext, event: InboundEvent): WorkPluginEventProposal;
+}
+
+const line = z.string().trim().min(1).max(500);
+const planSchema = z.object({ goal: line, steps: z.array(line).min(1).max(12) }).strict();
+const routeSchema = z.object({
+  name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
+  threadKey: token, relationKey: token, summary: z.string(),
+  localWorkKey: token, taskId: token.optional(),
+}).strict();
+const stateSchema = z.object({
+  route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
+}).strict();
+type Route = z.infer<typeof routeSchema>;
+const scopeFor = (scope: string): AuthScope =>
+  ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
+
+export function agentJob(name: string, taskId: string, inputVersion: number, context: Record<string, unknown>): AgentJob {
+  const { route, plan, request, input, version } = stateSchema.parse(context.agent);
+  if (version !== inputVersion || route.name !== name) throw new Error("Mismatched work version");
+  return { ...plan, taskId, scope: route.scope, request, input, inputVersion };
+}
+
+function compose(work: WorkPlugin, channel: ReturnChannel, worker: SuperAgent["worker"]): SuperAgent {
+  const plugin: AxonPlugin = { name: work.name, register: ctx => ctx.registerWorkPlugin(work) };
+  return Object.freeze({ plugin: Object.freeze(plugin), channels: Object.freeze([channel]), worker });
+}
+
+/** A single authenticated source and its private read-only execution domain. */
+export function defineSuperAgent(options: SuperAgentOptions): SuperAgent;
+export function defineSuperAgent(options: SuperAgentCommands): SuperAgent;
+export function defineSuperAgent(options: SuperAgentOptions | SuperAgentCommands): SuperAgent {
+  if ("commands" in options) {
+    if (!options.work.recheckAttemptAuthorization || typeof options.execute !== "function") {
+      throw new Error("Commands require an executor and a current domain pre-start check");
+    }
+    const pair = defineReturnCommands(options);
+    const execute = options.execute.bind(options);
+    return compose(pair.work, pair.channel, connection =>
+      createAgentWorker(connection, pair.work.name, false, (packet, control) => execute(packet, control.signal)));
+  }
+
+  const { name, source, assessor } = options;
+  const { kind, instanceId, selfActorId, principalId, revision, eventSource = kind + ":" + instanceId } = source;
+  const identity = { kind, instanceId, selfActorId, eventSource };
+  [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
+  const readPolicy = options.readPolicy.bind(options);
+  const plan = options.plan.bind(options);
+  const verify = options.verify.bind(options);
+  const execute = options.execute.bind(options);
+  const start = source.start.bind(source);
+
+  // Reconstruct the trusted query from the admitted route, never from a
+  // planner proposal. A recovered pending event has to pass the same check.
+  function current(route: Route, taskId?: string): boolean {
+    if (route.name !== name || route.revision !== revision || route.taskId !== taskId) return false;
+    const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
+    const policy = PolicySnapshotSchema.parse(readPolicy({
+      stage: "pre_effect", sourceKind: kind, sourceInstanceId: instanceId, sourceLabel: eventSource,
+      principalId, scope, threadKey, triggerKind: taskId ? "follow_up" : "direct_request",
+      ...(taskId && { relationKey, taskId, localWorkKey, mandatePolicyRevision: policyRevision }),
+    }));
+    const b = policy.workBinding;
+    return policy.sourceEnabled && !policy.revoked && policy.principalAuthorized &&
+      (!route.isBot || policy.allowBotActors === true) && policy.revision === policyRevision &&
+      policy.allowedScopes.includes(scope) && (!taskId || (b?.taskId === taskId &&
+        b.localWorkKey === localWorkKey && b.status === "open" && b.ownedByPrincipal === true &&
+        b.mandatePolicyRevision === policyRevision && b.mandateScope === scope));
+  }
+
+  const work: WorkPlugin = {
+    name, requiresVerification: true, matches: () => false, deriveGroupKey: () => undefined,
+    createInitialPlan() { throw new Error("Private agent source required"); },
+    recheckAttemptAuthorization(ctx) {
+      const state = stateSchema.parse(ctx.context.agent);
+      return state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
+        isDeepStrictEqual(ctx.authScope, scopeFor(state.route.scope)) && current(state.route)
+        ? { decision: "allow" } : { decision: "deny" };
+    },
+    async verifyResult(ctx, result, version, signal) {
+      const job = agentJob(name, ctx.taskId, version, ctx.context);
+      const { route } = stateSchema.parse(ctx.context.agent);
+      const ok = result.inputVersion === version && result.unresolved.length === 0 &&
+        isDeepStrictEqual(result.artifacts, [textArtifact(ctx.taskId, version, result.conclusion)]) && current(route) &&
+        await verify(job, result.conclusion, signal) === true && !signal?.aborted && current(route);
+      return ok ? { status: "verified", summary: "Verified report", reasons: [] } :
+        { status: "rejected", summary: "Report not verified", reasons: ["independent_check_failed"] };
+    },
+  };
+
+  const adapter: AgentAdapter = {
+    work: Object.freeze(work),
+    relation: event => routeSchema.parse(event.payload.route).relationKey,
+    current: context => current(stateSchema.parse(context.agent).route),
+    plan(event) {
+      const route = routeSchema.parse(event.payload.route);
+      if (event.kind !== "super_agent.request" || !current(route)) throw new Error("No current mandate");
+      const text = event.rawText!;
+      const proposal = planSchema.parse(plan({ text, summary: route.summary, scope: route.scope }));
+      return {
+        title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
+        requiredResources: [name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true },
+        deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
+        context: { agent: { route, plan: proposal, request: text, input: text, version: 1 } },
+      };
+    },
+    amend(ctx, event) {
+      const state = stateSchema.parse(ctx.context.agent);
+      const route = routeSchema.parse(event.payload.route);
+      const root = state.route;
+      if (event.kind !== "super_agent.correction" || state.version !== ctx.inputVersion ||
+          route.threadKey !== root.threadKey || route.relationKey !== root.relationKey ||
+          route.scope !== root.scope || route.policyRevision !== root.policyRevision ||
+          route.localWorkKey !== root.localWorkKey || !current(root) || !current(route, ctx.taskId)) {
+        throw new Error("No current binding");
+      }
+      return { action: "update_input", substantive: true, summary: event.rawText,
+        contextPatch: { agent: { ...state, version: ctx.inputVersion + 1, input: event.rawText } } };
+    },
+    start(intake, lookup) {
+      const gate = createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
+        const env = readSuperAgentInboundEnvelope(event)!;
+        const target = trigger.attributedWork;
+        // Store stable decision fields only. Mandate issue time changes on replay.
+        const route: Route = {
+          name, revision, scope: env.mandate?.scope ?? env.admittedScope!,
+          policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
+          threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
+          localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
+          ...(target && { taskId: target.taskId }),
+        };
+        if (!current(route, target?.taskId)) throw new Error();
+        const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
+          payload: { route } }, trigger.thread.localThreadId);
+        if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
+        return { ...receipt, eventId: event.eventId };
+      });
+
+      return start(async message => {
+        const { id, principal, occurredAt, kind, conversationRef, text, replyTo } = message;
+        if (principal?.actorId !== principalId || principal.verified !== true || principalId === selfActorId ||
+            !token.safeParse(conversationRef).success || !token.safeParse(id).success ||
+            typeof text !== "string" || !text.trim() || !["request", "observation", "correction"].includes(kind) ||
+            (kind === "correction" ? !token.safeParse(replyTo).success : replyTo !== undefined)) {
+          return { disposition: "denied", reason: "invalid_source_message" };
+        }
+        const thread = { localThreadId: conversationRef };
+        let attributedWork;
+        if (replyTo) {
+          let found;
+          try {
+            const { relationKey } = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef,
+              localEventId: id, localWorkKey: replyTo });
+            found = lookup(conversationRef, relationKey);
+          } catch { return { disposition: "withheld", reason: "no_current_work" }; }
+          const state = stateSchema.safeParse(found?.context.agent);
+          if (!found || !state.success || state.data.route.localWorkKey !== replyTo) {
+            return { disposition: "withheld", reason: "no_current_work" };
+          }
+          attributedWork = { taskId: found.taskId, localWorkKey: replyTo,
+            mandateScope: state.data.route.scope, mandatePolicyRevision: state.data.route.policyRevision };
+        }
+        const result = await gate.handle({ source: identity, thread, principal, localEventId: id,
+          occurredAt, text, kind: kind === "observation" ? kind : replyTo ? "follow_up" : "direct_request",
+          ...(attributedWork && { attributedWork, correction: true }) });
+        const { disposition, reason, taskId } = result;
+        return { disposition, reason, ...(taskId && ["accepted", "accepted_follow_up", "duplicate"].includes(disposition) && { taskId }) };
+      });
+    },
+  };
+
+  const channel: AgentChannel = {
+    source: eventSource, principalId, revision, [agentAdapter]: Object.freeze(adapter),
+    start() { throw new Error("Agent requires its paired Router"); }, stop: source.stop?.bind(source),
+    authorize: options.authorize.bind(options), deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
+  };
+  return compose(work, Object.freeze(channel), connection =>
+    createAgentWorker(connection, name, true, (packet, control) => execute(
+      agentJob(name, packet.taskId, packet.inputVersion, packet.context), control)));
+}

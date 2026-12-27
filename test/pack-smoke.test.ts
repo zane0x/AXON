@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { AttemptAssignMessage, AttemptQueryMessage, WorkerSyncResponse } from "../src/protocol/index.js";
 import { waitUntil } from "./helpers.js";
+import { checkPackedSources } from "./packed-sources.js";
 
 function findTarball(dir: string): string {
   const files = fs.readdirSync(dir).filter((f) => f.endsWith(".tgz"));
@@ -80,10 +82,69 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         false,
       );
 
+      // Strictly compile the shipped example and consumer against installed declarations.
+      for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
+      }
+      fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples/observe-progress.mjs"),
+        path.join(consumerDir, "observe-progress.mjs"));
+      execFileSync("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
+        "--target", "ES2023", "--module", "NodeNext", "--types", "node",
+        "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
+        ...["progress-consumer.mts", "progress-catalog.mts", "observe-progress.mjs"].map(f => path.join(consumerDir, f))],
+        { cwd: repoRoot, stdio: "inherit" });
+      const observation = execFileSync(process.execPath, ["compiled/progress-consumer.mjs"], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(observation.trim()).toBe("external observation ok");
+
       // Check the installed declarations from a consumer, including callers that
       // forward the four-argument transport result as Promise<boolean> (#173).
       const transportCheck = path.join(consumerDir, "transport.mts");
       fs.writeFileSync(transportCheck, `
+        import { inspectTaskAttention, type TaskAttention } from "axon/sdk";
+        const inspect: (detail: unknown) => TaskAttention = inspectTaskAttention;
+        const result = inspect(null);
+        if (result.state === "question") {
+          const kind: "clarification" | "permission" | "decision" = result.question;
+        }
+        import { defineSuperAgent, type AgentSource, type SuperAgentOptions } from "axon/sdk";
+        export function reader(source: AgentSource, readPolicy: SuperAgentOptions["readPolicy"]) {
+          return defineSuperAgent({
+            name: "books", source, readPolicy,
+            plan: ({ text }) => ({ goal: text, steps: ["read"] }),
+            execute: ({ input }, { ask }) => input || ask("Color?"),
+            verify: (job, artifact) => job.input === artifact,
+            authorize: target => target.principalId === source.principalId,
+            deliver: () => "unknown",
+          });
+        }
+        import { deriveReturnEventId } from "axon/sdk";
+        import { defineReturnCommands, type ReturnChannel, type WorkPlugin, type ReturnCommand,
+          type ReturnRoutingReceipt } from "axon/sdk";
+        export function install(work: WorkPlugin, channel: ReturnChannel, commands: ReturnCommand[]) {
+          return defineReturnCommands({ work, channel, commands, authorize: (command, taskId) =>
+            command.event.kind === "count" && taskId === undefined });
+        }
+        export const start: ReturnChannel["start"] = async (emit, intake) => {
+          if (!intake) return;
+          const read = async (command: ReturnCommand) => {
+            const { event, conversationRef } = command;
+            const result: ReturnRoutingReceipt = await intake.submit(event, conversationRef);
+            if (result.routingStatus === "ROUTED") {
+              const id: string = result.taskId;
+              // @ts-expect-error The return address is private.
+              result.conversationRef;
+            } else {
+              // @ts-expect-error No binding from transport, ignored or uncertain outcomes.
+              result.taskId;
+            }
+            return intake.lookup(event, conversationRef);
+          };
+        };
+        const routed: string = deriveReturnEventId({ source: "films", principalId: "operator" }, "7");
+        // @ts-expect-error A conversation address is outside the comparison API.
+        deriveReturnEventId({ source: "films", principalId: "operator", conversationRef: "private" }, "7");
         import type { ConversationBinding, ScopedConversationReply, ScopedConversationTransport,
           ScopedDisclosure } from "axon/sdk";
         export async function forward(t: ScopedConversationTransport, b: ConversationBinding,
@@ -113,10 +174,27 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       );
       expect(exportsOut.trim()).toBe("subpaths ok");
 
+      // The installed host uses the public SDK and its own real CLI process.
+      for (const extra of ["no", "yes"]) {
+        const transcript = execFileSync(process.execPath, ["node_modules/axon/examples/run-super-agent.mjs"], {
+          cwd: consumerDir, env: { ...process.env, EXTRA_BOOK: extra }, encoding: "utf8", timeout: 20_000,
+        });
+        expect(transcript).toContain("desk > " + (extra === "yes" ? "Lakes, Rivers, Sky" : "Rivers, Sky"));
+        expect(transcript).toContain("Verified v2 on the original attempt");
+      }
+
+      for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
+      }
+      const resultsOut = execFileSync(process.execPath, ["verified-results-installed.mjs"],
+        { cwd: consumerDir, encoding: "utf8" });
+      expect(resultsOut.trim()).toBe("verified results ok");
+
       // Exercise the cross-goal read-only SDK through the actually installed package.
       const conversationOut = execFileSync(process.execPath, ["--input-type=module", "-e", `
         import assert from "node:assert/strict";
-        import {ReadOnlyConversationHost,SqliteConversationJournal} from "axon/sdk";
+        import {ReadOnlyConversationHost,SqliteConversationJournal,inspectTaskAttention} from "axon/sdk";
+        assert.deepEqual(inspectTaskAttention(null), {state:"unknown",question:"unknown"});
         const journal = new SqliteConversationJournal("./conversation-smoke.db");
         try {
           const goals = [
@@ -495,11 +573,32 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(resolvedOut.trim()).toBe("scoped resolved ok");
 
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
+      for (const fixture of ["return-consumer.mjs", "return-catalog.mjs", "review-consumer.mjs", "review-catalog.mjs",
+        "updated-consumer.mjs", "updated-catalog.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
+      }
+      const returns = execFileSync(process.execPath, ["return-consumer.mjs", axonBin], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(returns.trim()).toBe("catalog returns ok");
+      const reviews = execFileSync(process.execPath, ["review-consumer.mjs", axonBin], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(reviews.trim()).toBe("catalog reviews ok");
+      for (const fixture of ["examples/return-commands.mjs", "test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
+      }
+      const commands = execFileSync(process.execPath, ["command-consumer.mjs", axonBin], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(commands.trim()).toBe("private commands ok");
       const helpOut = execFileSync(axonBin, ["--help"], {
         cwd: consumerDir,
         encoding: "utf8",
       });
       expect(helpOut).toContain("AXON");
+      expect(helpOut).toContain("--source");
+      await checkPackedSources(consumerDir, axonBin);
 
       const write = (name: string, value: unknown) => {
         fs.writeFileSync(path.join(consumerDir,name+".tmp"),JSON.stringify(value));
@@ -648,12 +747,13 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
         expect(res.ok).toBe(true);return res.json();
       };
-      const route="workers/sim-smoke-1", sync=()=>api(route+"/sync",{capabilities});
+      const route="workers/sim-smoke-1", sync=(): Promise<WorkerSyncResponse> => api(route+"/sync",{capabilities});
       const worker = (body:object)=>api(route+"/messages",{messageId:crypto.randomUUID(),timestamp:new Date().toISOString(),...body});
       const admit = async (service:string) => {
         await sync();
         const {taskId}=await api("events",{source:"alertmanager",kind:"panic_alert",payload:{service,panicType:"fixture",topFrame:"report.go:8",requiredResources:[]}});
-        const assign=(await sync()).pendingMessages.find(m=>m.type==="attempt.assign"&&m.packet.taskId===taskId)!;
+        const assign=(await sync()).pendingMessages.find((m): m is AttemptAssignMessage =>
+          m.type==="attempt.assign" && m.packet.taskId===taskId)!;
         expect(assign).toBeDefined();
         const executionHandle="handle-"+service;
         await worker({type:"attempt.accept",taskId,attemptId:assign.packet.attemptId,inReplyTo:assign.messageId,accepted:true,executionHandle});
@@ -696,15 +796,16 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       write("initialized",true);
       await waitUntil(()=>restartedOutput.includes("router_started"),4000);
       routerUrl=JSON.parse(restartedOutput.split("\n").find(l=>l.includes("router_started"))!).url;
-      const reconnect=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      const reconnect: WorkerSyncResponse = await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
       expect(reconnect.pendingMessages.some(m=>m.type==="attempt.append_input")).toBe(false);
       expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"sent"});
-      const query=reconnect.pendingMessages.find(m=>m.type==="attempt.query"&&m.attemptId===inventory.attemptId);
+      const query=reconnect.pendingMessages.find((m): m is AttemptQueryMessage =>
+        m.type==="attempt.query" && m.attemptId===inventory.attemptId)!;
       expect(query).toBeDefined();
       await worker({type:"attempt.query_response",attemptId:inventory.attemptId,queryId:query.queryId,inReplyTo:query.messageId,
         found:true,querySupported:true,state:"running",executionHandle:inventory.executionHandle,inputVersion:1});
-      const resumed=await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
-      const resent=resumed.pendingMessages.find(m=>m.type==="attempt.append_input");
+      const resumed: WorkerSyncResponse = await api(route+"/sync",{capabilities:{...capabilities,supportsQuery:true}});
+      const resent=resumed.pendingMessages.find(m=>m.type==="attempt.append_input")!;
       expect(resent).toMatchObject({messageId:sent[1].messageId,attemptId:inventory.attemptId,content:"Keep zero rows"});
       await worker({type:"message.ack",targetMessageId:resent.messageId,attemptId:inventory.attemptId,inputVersion:2,stage:"processed"});
       expect(await command({binding:base.binding},undefined,edit.receiptId)).toMatchObject({stage:"processed"});

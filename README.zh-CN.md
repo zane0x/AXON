@@ -71,7 +71,7 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 | 子路径 | 源码位置 | 职责边界 |
 | :--- | :--- | :--- |
 | `axon/protocol` | [src/protocol/index.ts](./src/protocol/index.ts) | 纯跨进程协议数据契约（Zod 校验与推导类型，含 `TaskPacket`、`WorkerCapabilities`、`AuthScope`、`EvidenceRef`、`ArtifactRef`、双向消息与 HTTP 同步结构）。不含任何 SQLite 记录或调度逻辑。 |
-| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router 进程内扩展接口：`definePlugin`、`SourceAdapter`、`WorkPlugin`、`Notifier`。`WorkerAdapter` 不在此导出。 |
+| `axon/sdk` | [src/sdk/index.ts](./src/sdk/index.ts) | Router 插件接口和可选宿主工具，包括[在独立进程中检查任务进展](docs/progress-observer.md)。 |
 | `axon/worker-sdk` | [src/worker-sdk/index.ts](./src/worker-sdk/index.ts) | Worker 侧运行客户端（`WorkerClient`）与 `WorkerAdapter` 接口。本地和远端 Worker 统一经标准协议与 Router 协作。 |
 
 ---
@@ -89,6 +89,12 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 - **取消两阶段确认与版本闸门**：严格区分 `CANCEL_REQUESTED` 与 `CANCELLED`（`cancel_confirmed`）；`inputVersion` 仅在有效实质性输入时递增。
 
 ---
+
+## 运行一个 Super Agent
+
+构建后运行 `node examples/run-super-agent.mjs`。第一条目录请求等待澄清时，第二条可以先完成。
+Router 重启后，原 Worker 接收更正，独立验证器核对报告，再将结果发回原会话。
+参见[宿主示例](examples/super-agent.mjs)和[SDK 指南](docs/super-agent.md)。
 
 ## 60 秒本地体验
 
@@ -130,6 +136,33 @@ pnpm cli task show <taskId> --url http://127.0.0.1:8787 --token dev-secret
 
 AXON 开源主干保持零私有逻辑。接入公司内部环境或个人工作流时，通过以下两类扩展点即可轻松集成：
 
+### 读取 Worker 待答问题和停止状态（`axon/sdk`）
+
+将已获授权的 `GET /api/v1/tasks/:taskId` 响应 JSON 传给同步函数
+`inspectTaskAttention`。它只读取这份快照，返回两个字段，不联网、不写入，也不授予操作权限。
+
+```ts
+import { inspectTaskAttention } from "axon/sdk";
+
+const { state, question } = inspectTaskAttention(detail);
+```
+
+| `state` | `question` | 含义 |
+| --- | --- | --- |
+| `clear` | `none` | 当前执行正在运行，未挂起 Worker 问题。仍可能有其他阻塞。 |
+| `question` | `clarification`、`decision` 或 `permission` | 当前问题与已处理的入站请求匹配。上报进度后问题仍可能待答。 |
+| `stop_pending` | 已核实的类型、`none` 或 `unknown` | 当前执行尚未确认停止。此时不应提示用户继续作答。 |
+| `inactive` | `none` | 任务已进入终态，具体结果需另查。 |
+| `unknown` | `unknown` | 证据缺失、已过期、损坏或相互冲突。请重新读取已获授权的详情再判断。 |
+
+函数会核对当前执行、Worker、阶段、已接受的输入版本和原始请求消息。实质性输入变更后，
+Router 的记录必须能证明变更已在提问前被接受。时间顺序无法判定时，问题类型为 `unknown`。
+同一执行中，同一请求在首条消息入库的毫秒内重发时，旧版 Router 可能用新消息 ID 重新挂起
+已答问题。此时只有匹配的 v2 去重键能确认 Router 会保留原始绑定，否则问题类型为
+`unknown`。函数不会用消息排列顺序推断先后。
+如果运行或等待状态与同一次执行尚未解决的取消记录冲突，结果为 `unknown`。
+仅凭通知无法确认问题。函数不验证快照来源，也不跟踪读取后的变化。
+
 ### 1. Router 侧插件（`axon/sdk`）
 
 在外部包中定义内部事件源、业务工作插件（阶段、只读/受限 `authScope`、证据验收规则）或群消息通知器，启动时通过 `--plugin ./my-plugin.js` 挂载：
@@ -149,6 +182,22 @@ export default definePlugin({
   },
 });
 ```
+
+#### 启动可信事件源
+
+`--plugin` 负责加载并注册模块。只有通过 `--source` 指定注册名后，Router 才会启动对应的事件源。
+本地安装后，可以用空数据库运行包内的[目录查询示例](./examples/catalog-source.mjs)。
+
+```sh
+./node_modules/.bin/axon router start --db ./catalog.db --port 0 \
+  --plugin ./node_modules/axon/examples/catalog-source.mjs --source books
+```
+
+示例先后提交两个事件，事件 ID 不同，订阅键相同。首次请求创建任务，后续回复把输入版本更新到 2。
+按 Ctrl-C 停止后用同一数据库重启，重放不会重复创建任务或追加输入。省略 `--source books` 时事件源保持空闲。
+
+在 `start(emit)` 中逐条等待 `emit(event)` 完成，适配器自行维护平台游标。成功返回也可能表示事件已被忽略或去重，
+不能据此判断 Worker 已完成工作。身份、范围、限额与关停顺序见[事件源接入说明](./docs/ARCHITECTURE.md#running-a-source)。
 
 ### 2. Worker 侧适配器（`axon/worker-sdk`）
 
@@ -222,6 +271,10 @@ await client.connect();
 AXON 基于 [MIT](./LICENSE) 协议开源。
 
 如需启用通知聚合、持久化去重与恢复更新，请参阅[通知决策指南](docs/notification-policy.md)。
+
+如需将 Worker 的当前问题和已验证结果仅发回原会话，请参阅[私有回传通道](docs/return-channels.md)。
+
+如需允许一次纠错，并在仍未通过独立验算时请人复核，请参阅[验证后续处理](docs/verification-follow-up.md)。
 
 已有 Task 的后续受限授权与撤销，见 [Capability Grants](docs/capability-grants.md)（默认关闭；独立授权、验收，原有 scope 与历史记录保持不变）。
 
