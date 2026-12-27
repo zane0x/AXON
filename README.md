@@ -134,6 +134,10 @@ Run `node examples/run-successor.mjs` to [revise a delivered report](docs/super-
 Quote a verified list after restart and get a count using both original filters.
 The example checks replay, withdrawal and the unchanged earlier artifact.
 
+Run `node examples/run-selection.mjs` to [revise one result in a digest](docs/super-agent.md#revise-one-result-in-a-digest).
+Choose West in a summary of opening times and ask when it closes. After
+restart, choose East independently. The host checks each new answer.
+
 Run `node examples/run-sources.mjs` to [subscribe to evidence from another source](docs/super-agent.md#subscribe-to-evidence-from-another-source).
 A checklist selects the release to inspect. Two private requests with identical
 local IDs receive independent, verified replies across a Router restart.

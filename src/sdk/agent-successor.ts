@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { InboxEntry } from "../core/store/agent-inbox.js";
-import type { AgentPorts, PreviousReport } from "./agent-access.js";
+import type { AgentPorts, PreviousReport, ReportRef } from "./agent-access.js";
 import type { DurableInboxConfig } from "./agent-inbox.js";
 import type { AgentPrevious, Route } from "./agent-planning.js";
 import type { ReturnChannel } from "./return-channel.js";
@@ -27,7 +27,7 @@ export function predecessor(ports: AgentPorts, source: string, route: Route, cou
   if (!entry || !link || !route.predecessor || route.predecessor !== link.binding ||
       !isDeepStrictEqual(ports.store?.successor?.(link.deliveryId),
         { source, id: entry.id, binding: link.binding })) throw Error("Missing predecessor");
-  const report = ports.previous(entry.message.conversationRef, link.deliveryId, count);
+  const report = ports.previous(entry.message.conversationRef, link, count);
   if (!report || report.scope !== route.scope || report.policyRevision !== route.policyRevision ||
       entry.expiresAt > report.expiresAt || binding(report, entry.message) !== link.binding) {
     throw Error("Predecessor unavailable");
@@ -37,15 +37,15 @@ export function predecessor(ports: AgentPorts, source: string, route: Route, cou
 
 export function successorAdmission(load: AgentPorts["previous"], authorize: ReturnChannel["authorize"],
     approve: AgentSuccessor["approve"]) {
-  return async (config: DurableInboxConfig, message: AgentMessage, deliveryId: string): Promise<InboxEntry | undefined> => {
+  return async (config: DurableInboxConfig, message: AgentMessage, ref: ReportRef): Promise<InboxEntry | undefined> => {
     const { store, source, name, identity, revision, contract, attention, conversation, check, inspect, now } = config;
     const { id, occurredAt, text, conversationRef } = message;
     const claimed = store.successor?.bind(store);
     if (!conversation || !claimed) return;
     const read = () => {
-      if (store.read(source, id) || store.controls?.read(source, id) || claimed(deliveryId) ||
+      if (store.read(source, id) || store.controls?.read(source, id) || claimed(ref.deliveryId) ||
           inspect(message)) return;
-      const report = load(conversationRef, deliveryId);
+      const report = load(conversationRef, ref);
       if (!report || !(Date.parse(occurredAt) >= Date.parse(report.sentAt))) return;
       const policy = check(message, "pre_effect", report.scope);
       if (policy?.revision !== report.policyRevision || policy.assessmentEnabled === false ||
@@ -65,7 +65,7 @@ export function successorAdmission(load: AgentPorts["previous"], authorize: Retu
       if (!(Date.parse(now()) < expiresAt) || approve(Object.freeze({ text, scope, previous })) !== true) return;
       const row = store.insert({ source, id, name, identity, message, revision, contract, attention,
         policyRevision, expiresAt, conversation: conversation.name, assessor: conversation.name,
-        successor: { deliveryId, scope, binding: binding(report, message) } });
+        successor: { ...ref, scope, binding: binding(report, message) } });
       return store.advance(row, { state: "decided", proposal: {
         decision: "accept", scope, strength: "explicit", summary: "Revise a verified report",
       } });

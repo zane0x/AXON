@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { promisify } from "node:util";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AttemptAssignMessage, AttemptQueryMessage, WorkerSyncResponse } from "../src/protocol/index.js";
 import { waitUntil } from "./helpers.js";
 import { checkPackedSources } from "./packed-sources.js";
@@ -83,6 +83,10 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         false,
       );
 
+      // Share only compiled code between fresh Node processes in this
+      // temporary install. Each CLI still loads the actual installed files.
+      vi.stubEnv("NODE_COMPILE_CACHE", path.join(tmpRoot, "node-cache"));
+
       // Strictly compile the shipped example and consumer against installed declarations.
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
@@ -96,28 +100,34 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
         "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
         "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor",
-        "sources-host", "sources-worker", "run-sources", "wait-host", "wait-worker", "run-wait"].map(name => "examples/" + name + ".mjs");
+        "sources-host", "sources-worker", "run-sources", "wait-host", "wait-worker", "run-wait",
+        "selection-host", "selection-worker", "run-selection"].map(name => "examples/" + name + ".mjs");
       fs.mkdirSync(path.join(consumerDir, "examples"));
       for (const name of demos) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
       }
-      execFileSync("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
+      // Only progress-consumer needs emitted JS. The installed CLI examples
+      // can run directly while TypeScript checks the whole set.
+      const compile = () => promisify(execFile)("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
         "--target", "ES2023", "--module", "NodeNext", "--types", "node",
         "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
         ...["progress-consumer.mts", "progress-catalog.mts", ...examples, ...demos].map(f => path.join(consumerDir, f))],
-        { cwd: repoRoot, stdio: "inherit" });
+        { cwd: repoRoot });
       // Each driver has a separate SQLite file and ephemeral port. Overlap
       // independent waits while keeping the per-process and suite deadlines.
       const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
-      const [observation, standard, expanded, rooms, withdrawn, recoveredScan, slots] = await Promise.all([
-        run("compiled/progress-consumer.mjs"),
+      const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
+      // This fixture launches a series of short-lived CLI observers. Let
+      // it span both demo groups, and propagate any failure at the join.
+      const observer = Promise.allSettled([compile().then(() => run("compiled/progress-consumer.mjs"))]);
+      const [standard, expanded, rooms, withdrawn, recoveredScan, slots] = await Promise.all([
         demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
         demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
         demo("private"), demo("withdraw"), demo("progress"), demo("slots"),
+        checkPackedSources(consumerDir, axonBin),
       ]);
-      expect(observation.trim()).toBe("external observation ok");
       expect(recoveredScan).toContain("1 plan, 11 reads, 11 commits, 1 verification, 1 delivery.");
       expect(recoveredScan).toContain("Changed catalog blocked the old scan.");
       expect(recoveredScan).toContain("Withdrawal blocked the old scan.");
@@ -313,6 +323,22 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         expect(Number(bytes)).toBeLessThanOrEqual(Math.floor(16384 * 0.95));
       }
       expect(memory.match(/^desk > .*$/gm)).toEqual(["desk > 2"]);
+
+      for (const fixture of ["return-consumer.mjs", "return-catalog.mjs", "review-consumer.mjs", "review-catalog.mjs",
+        "updated-consumer.mjs", "updated-catalog.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
+      }
+      for (const fixture of ["examples/return-commands.mjs", "test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
+        fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
+      }
+      // One production install. These isolated CLI fixtures use distinct
+      // database names, logs and ephemeral ports. Keep the same time limits.
+      const consumer = async (name: string) => (await promisify(execFile)(process.execPath,
+        [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
+      // Start these before the synchronous SDK probes and join below.
+      const consumers = Promise.all([
+        consumer("return"), consumer("review"), consumer("command"), demo("reader"),
+      ]);
 
       for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
@@ -703,22 +729,9 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       `], {cwd:consumerDir,encoding:"utf8"});
       expect(resolvedOut.trim()).toBe("scoped resolved ok");
 
-      const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
-      for (const fixture of ["return-consumer.mjs", "return-catalog.mjs", "review-consumer.mjs", "review-catalog.mjs",
-        "updated-consumer.mjs", "updated-catalog.mjs"]) {
-        fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));
-      }
-      for (const fixture of ["examples/return-commands.mjs", "test/fixtures/command-host.mjs", "test/fixtures/command-consumer.mjs"]) {
-        fs.copyFileSync(path.join(repoRoot, fixture), path.join(consumerDir, path.basename(fixture)));
-      }
-      // One production install. These isolated CLI fixtures use distinct
-      // database names, logs and ephemeral ports. Keep the same time limits.
-      const consumer = async (name: string) => (await promisify(execFile)(process.execPath,
-        [name + "-consumer.mjs", axonBin], { cwd: consumerDir, encoding: "utf8", timeout: 20_000 })).stdout;
-      const [returns, reviews, commands, reader] = await Promise.all([
-        consumer("return"), consumer("review"), consumer("command"), demo("reader"),
-        checkPackedSources(consumerDir, axonBin),
-      ]);
+      const [[returns, reviews, commands, reader], [observation]] = await Promise.all([consumers, observer]);
+      if (observation.status === "rejected") throw observation.reason;
+      expect(observation.value.trim()).toBe("external observation ok");
       expect(returns.trim()).toBe("catalog returns ok");
       expect(reviews.trim()).toBe("catalog reviews ok");
       expect(commands.trim()).toBe("private commands ok");
@@ -949,6 +962,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
     } finally {
       await stopProc(workerProc);
       await stopProc(routerProc);
+      vi.unstubAllEnvs();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 45000);

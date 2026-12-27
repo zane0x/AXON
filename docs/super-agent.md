@@ -1032,7 +1032,7 @@ A task ID, quoted text, observation or ordinary request cannot select an
 earlier report. A `request` quoting a live question still answers it.
 The application needs no task map or saved copy of prior instructions.
 
-The Router checks the exact sent, individually delivered result, verified
+The Router checks the exact confirmed result, verified
 artifact, input versions and live ownership of every link. It checks the
 destination again through `authorize` before calling the synchronous
 `approve` hook. Only literal `true` accepts the revision. The source,
@@ -1052,11 +1052,63 @@ independently. Earlier plans, tool results and permissions never carry over.
 Each confirmed delivery can start one successor. Replaying the same action
 or calling `inbox.lookup(action)` can recover the routed receipt. A later
 revision must quote the latest verified delivery. Stopping a successor
-leaves the earlier result sealed and its link used. Missing, uncertain,
-grouped or inconsistent evidence blocks carryover. The limit is four prior
+leaves the earlier result sealed and its link used. Missing, uncertain
+or inconsistent evidence blocks carryover. The limit is four prior
 reports, 128 earlier input versions and 8192 UTF-8 bytes of serialized
 history including clarification fields. The working memory limit also
 applies. AXON never drops a constraint to fit.
+
+### Revise one result in a digest
+
+The reader selects **West** in a private summary of library opening times
+and asks “Now check this branch's closing time.” The Worker reads the
+current hours. The host independently verifies **West closes at 19:30.**
+East is still available for a separate request after restart.
+
+Run the [installed example](../examples/run-selection.mjs) using local data.
+
+```sh
+node node_modules/axon/examples/run-selection.mjs
+```
+
+Use [attention](#choose-which-results-interrupt) and the same
+`successor.approve` policy on a private host. In `attention.deliver`, build
+one button per entry from the supplied `digest.items`. Keep the returned
+pair in the transport's authenticated metadata. On selection, authenticate
+the sender, room and original button, then submit the new text once.
+
+```ts
+import { selectDigestItem, type AgentAction, type AgentDigest,
+  type AgentDigestSelection, type AgentReceive } from "axon/sdk";
+
+export function buttons(digest: AgentDigest) {
+  return digest.items.map(item => selectDigestItem(digest, item));
+}
+
+export function revise(receive: AgentReceive, button: AgentDigestSelection,
+    event: Pick<AgentAction, "id" | "occurredAt" | "principal" | "conversationRef">,
+    text: string) {
+  return receive({ ...event, kind: "revise", ...button, text });
+}
+```
+
+The two fields are `inReplyTo: digest.deliveryId` and `item: item.deliveryId`.
+Keep both even for a one-item digest. A bare digest quote, an item handle
+alone, a title or a task ID cannot select a result. No application task
+map is needed. Keep the association with the original row even if titles
+repeat or the preview omits some rows.
+
+The Router checks the ordered receipt group and its confirmed summary,
+then rechecks the selected report through the same authorization and
+approval path as a standalone result. Each item can start one successor.
+Only its approved instruction history enters the new work. See the
+[host](../examples/selection-host.mjs) and [Worker](../examples/selection-worker.mjs).
+
+If the digest delivery is uncertain, resolve it with `attention.receipt`.
+Only a fresh action after confirmation is eligible. If the action receipt
+is lost, pass the exact original action to `inbox.lookup(action)`, including
+both handles, event ID, timestamp and text. Replaying a routed action
+returns its receipt without starting another task or sending another digest.
 
 ## Resume an immutable scan
 

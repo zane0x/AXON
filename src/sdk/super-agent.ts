@@ -13,7 +13,7 @@ import { durableAccess, pinAttention, type AgentPorts } from "./agent-access.js"
 import { pinConversation, type AgentConversation } from "./agent-conversation.js";
 import { predecessor, successorAdmission, type AgentSuccessor } from "./agent-successor.js";
 import { createDurableInbox } from "./agent-inbox.js";
-import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
+import type { AgentAttention, AgentDigestSelection, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
 import { plain, token } from "./return-keys.js";
 import {
   createThreadIntake, deriveSuperAgentScopedKeys, PolicySnapshotSchema, readSuperAgentInboundEnvelope,
@@ -44,7 +44,8 @@ export interface AgentMessage {
 export type AgentAction = Pick<AgentMessage, "id" | "principal" | "conversationRef" | "occurredAt"> & (
   | { readonly kind: "withdraw"; readonly replyTo: string; readonly inReplyTo?: never }
   | { readonly kind: "withdraw"; readonly inReplyTo: string; readonly replyTo?: never }
-  | { readonly kind: "revise"; readonly inReplyTo: string; readonly text: string; readonly replyTo?: never }
+  | ({ readonly kind: "revise"; readonly text: string; readonly replyTo?: never } &
+      (AgentDigestSelection | { readonly inReplyTo: string; readonly item?: never }))
   | { readonly kind: "answer"; readonly inReplyTo: string; readonly replyTo?: never }
 );
 

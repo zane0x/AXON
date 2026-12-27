@@ -21,7 +21,7 @@ interface InboxInput {
   conversation?: string;
   combined?: string;
   clarificationId?: string;
-  successor?: { deliveryId: string; binding: string; scope: string };
+  successor?: { deliveryId: string; digestId?: string; binding: string; scope: string };
 }
 
 interface InboxProgress {

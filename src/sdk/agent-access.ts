@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
-import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
+import type { AgentAttention, AgentDurableIntake, AgentInbox, AgentReport } from "./agent-attention.js";
 import type { AgentSubscription } from "./agent-sources.js";
 import type { AgentPrevious } from "./agent-planning.js";
 import type { ReturnTarget } from "./return-channel.js";
@@ -12,6 +12,8 @@ import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, Trig
   type SuperAgentSourceInstance } from "./super-agent-intake.js";
 import { deriveReturnEventId, scopedKey, token } from "./return-keys.js";
 import type { InboundEvent } from "./types.js";
+
+export type ReportRef = Pick<AgentReport, "deliveryId" | "digestId">;
 
 export interface PreviousReport {
   target: ReturnTarget;
@@ -26,7 +28,7 @@ export interface PreviousReport {
 export interface AgentPorts {
   subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
   publish?(event: InboundEvent): Promise<void>;
-  previous(ref: string, deliveryId: string, count?: number): PreviousReport | undefined;
+  previous(ref: string, report: ReportRef, count?: number): PreviousReport | undefined;
   store?: AgentInboxStore;
   control?(input: AgentAction | AgentMessage, answer?: (held: AgentMessage) => Promise<AgentReceipt>):
     Promise<AgentReceipt | undefined>;

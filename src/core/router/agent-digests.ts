@@ -4,6 +4,7 @@ import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
 import type { ReturnReceipt, ReturnTarget } from "../../sdk/return-channel.js";
 import { probeDue, type AgentDigestStore, type StoredReport } from "../store/agent-digests.js";
 import type { PendingReturn } from "../store/return-channels.js";
+import { returnTarget } from "./agent-reports.js";
 
 interface Verified {
   target: ReturnTarget;
@@ -38,6 +39,10 @@ export async function readReceipt(receipt: () => ReturnReceipt | Promise<ReturnR
   } finally { clearTimeout(timer); }
 }
 
+function digestKey(items: readonly ReturnTarget[], summary: string) {
+  return "digest:" + createHash("sha256").update(JSON.stringify([items, summary])).digest("hex");
+}
+
 function decision(policy: AgentAttention, target: ReturnTarget) {
   try { return policy.decide(Object.freeze(target)); } catch { return "hold"; }
 }
@@ -47,6 +52,17 @@ export class AgentDigests {
   constructor(private readonly store: AgentDigestStore, private readonly now: () => string,
       private readonly current: (row: PendingReturn) => Verified | undefined,
       private readonly authorize: (target: ReturnTarget) => Promise<boolean>) {}
+
+  // Rebuild the confirmed envelope from its ordered receipt handles. Only
+  // the selected report will be opened and authorized as a predecessor.
+  selected(digestId: string, deliveryId: string) {
+    const members = this.store.sentMembers(digestId);
+    const selected = members.find(m => m.row.deliveryId === deliveryId);
+    if (!selected?.summary || members.some(m => m.digestId !== digestId || m.summary !== selected.summary ||
+        m.updatedAt !== selected.updatedAt || m.checks !== selected.checks) ||
+        digestKey(members.map(m => returnTarget(m.row)), selected.summary) !== digestId) return;
+    return selected;
+  }
 
   async flush(rows: PendingReturn[], policy: AgentAttention) {
     const groups = new Map<string, PendingReturn[]>();
@@ -118,7 +134,7 @@ export class AgentDigests {
     const summary = probe ? members[0].summary! : summarize(results, policy.maxChars);
     // Include every original handle and the exact preview in the delivery
     // identity. A partial or changed group cannot query or settle a receipt.
-    const deliveryId = "digest:" + createHash("sha256").update(JSON.stringify([items, summary])).digest("hex");
+    const deliveryId = digestKey(items, summary);
     if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;
     const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId, items, summary });
     const reserved = this.store.change(members, "unknown", this.now(), digest);

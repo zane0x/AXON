@@ -23,6 +23,7 @@ export * from "./scoped-conversation.js";
 export type * from "./super-agent-intake.js";
 export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInboundEnvelope } from "./super-agent-intake.js";
 export type * from "./agent-attention.js";
+export { selectDigestItem } from "./agent-attention.js";
 export type { AgentExecutionProgress, AgentProgressPoint, AgentHostProgress, AgentWorkerProgress } from "./agent-scan.js";
 export type { AgentConversation, AgentConversationView, AgentConversationProposal,
   AgentConversationReply, AgentConversationTarget } from "./agent-conversation.js";

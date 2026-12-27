@@ -21,6 +21,19 @@ export interface AgentDigest extends ReturnIdentity {
   readonly items: readonly ReturnTarget[];
 }
 
+/** Retain both receipt handles together in authenticated button metadata. */
+export interface AgentDigestSelection {
+  readonly inReplyTo: string;
+  readonly item: string;
+}
+
+/** Build a button for one of the delivered items. The Router checks the
+ * actual receipt and current authority when the source submits a revision. */
+export function selectDigestItem(digest: AgentDigest, item: ReturnTarget): AgentDigestSelection {
+  if (!digest.items.includes(item) || item.kind !== "result_ready") throw Error("Expected a digest result");
+  return Object.freeze({ inReplyTo: digest.deliveryId, item: item.deliveryId });
+}
+
 export interface AgentAttention {
   readonly windowMs: number;
   readonly maxChars: number;

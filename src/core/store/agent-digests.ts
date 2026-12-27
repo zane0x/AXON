@@ -14,6 +14,7 @@ export interface StoredReport {
 
 export interface AgentDigestStore {
   report(taskId: string): StoredReport | undefined;
+  sentMembers(digestId: string): StoredReport[];
   reserveProbe(row: PendingReturn, now: string): boolean;
   change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest): StoredReport[];
 }
@@ -47,23 +48,37 @@ export class SqliteAgentDigests implements AgentDigestStore {
           CREATE INDEX IF NOT EXISTS idx_returns_origin ON return_receipts(origin_event_id);
         `);
       }
+      db.exec("CREATE INDEX IF NOT EXISTS idx_return_digest ON return_receipts(digest_id) WHERE digest_id IS NOT NULL");
     })();
   }
 
-  report(taskId: string): StoredReport | undefined {
-    const record = this.db.prepare(`SELECT o.source, o.principal_id AS principalId, o.revision,
+  private readonly reports = `SELECT o.source, o.principal_id AS principalId, o.revision,
         o.conversation_ref AS conversationRef, n.notification_id AS deliveryId, n.task_id AS taskId,
         n.attempt_id AS attemptId, n.kind, n.idempotency_key AS key, n.created_at AS createdAt,
         r.input_version AS inputVersion, r.phase, r.question, r.generation, r.state AS disposition,
         r.digest_id AS digestId, r.digest_summary AS summary, r.digest_checks AS checks, n.updated_at AS updatedAt
       FROM return_origins o JOIN return_receipts r ON r.origin_event_id = o.event_id
       JOIN notifications n ON n.notification_id = r.notification_id AND n.task_id = o.task_id
-      WHERE o.task_id = ? AND o.agent_plugin IS NOT NULL AND n.kind = 'result_ready' AND
+      WHERE o.agent_plugin IS NOT NULL AND n.kind = 'result_ready' AND
         ((n.status = 'return_pending' AND r.state IN ('ready','unknown')) OR
          (n.status = 'sent' AND r.state = 'sent') OR
-         (n.status = 'suppressed' AND r.state IN ('silent','available')))
+         (n.status = 'suppressed' AND r.state IN ('silent','available')))`;
+
+  report(taskId: string): StoredReport | undefined {
+    const record = this.db.prepare(this.reports + ` AND o.task_id = ?
       ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1`).get(taskId) as ReportRow | undefined;
-    if (!record) return;
+    return record && this.decode(record);
+  }
+
+  // Match the order used by pending() at delivery. Never reconstruct a
+  // selection by searching the preview or by consulting current task titles.
+  sentMembers(digestId: string): StoredReport[] {
+    const rows = this.db.prepare(this.reports + ` AND r.digest_id = ? AND r.state = 'sent'
+      AND r.generation >= 2 ORDER BY n.created_at, n.rowid`).all(digestId) as ReportRow[];
+    return rows.map(row => this.decode(row));
+  }
+
+  private decode(record: ReportRow): StoredReport {
     const { disposition, digestId, summary, checks, updatedAt, ...row } = record;
     return { row: { ...row, state: disposition === "unknown" ? "unknown" : "ready" },
       state: disposition, checks, updatedAt, ...(digestId && summary ? { digestId, summary } : {}) };

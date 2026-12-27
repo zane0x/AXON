@@ -1,7 +1,7 @@
 import { parked, waitingFor } from "./agent-observation-wait.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
-import type { PreviousReport } from "../../sdk/agent-access.js";
+import type { PreviousReport, ReportRef } from "../../sdk/agent-access.js";
 import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
@@ -156,7 +156,7 @@ export class ReturnHost {
               const { source, principalId, revision } = c;
               return routerBinding(this.store, taskId, { source, principalId, revision, agentPlugin: c.agent!.work.name }, allowCompleted);
             }),
-            previous: (ref, deliveryId, count) => this.store.transaction(() => this.previous(c, ref, deliveryId, count)),
+            previous: (ref, report, count) => this.store.transaction(() => this.previous(c, ref, report, count)),
             inspect: (message, keys) => this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
             observe: message => this.observe(c, message),
@@ -441,15 +441,22 @@ export class ReturnHost {
     } catch { return; }
   }
 
+  private delivered({ deliveryId, digestId }: ReportRef) {
+    if (digestId !== undefined) return this.digests?.selected(digestId, deliveryId);
+    const taskId = this.outbox.sentReportTask?.(deliveryId);
+    return taskId ? this.outbox.digests?.report(taskId) : undefined;
+  }
+
   // Each nested binding replays admission for one fewer predecessor. Check
   // the depth before following a link, including on malformed cyclic data.
-  private previous(c: Pinned, conversationRef: string, deliveryId: string, count?: number): PreviousReport | undefined {
+  private previous(c: Pinned, conversationRef: string, ref: ReportRef, count?: number): PreviousReport | undefined {
     if (!this.active(c) || !c.agent?.routerOwned || !c.agent.memoryBytes) return;
-    const taskId = this.outbox.sentReportTask?.(deliveryId);
-    if (!taskId) return;
-    const record = this.outbox.digests?.report(taskId);
-    if (!record || record.state !== "sent" || record.digestId || record.row.deliveryId !== deliveryId ||
+    const { deliveryId, digestId } = ref;
+    if (!!c.agent.attention !== (digestId !== undefined)) return;
+    const record = this.delivered(ref);
+    if (!record || record.state !== "sent" || record.digestId !== digestId || record.row.deliveryId !== deliveryId ||
         !sameOrigin({ ...c, conversationRef }, record.row)) return;
+    const { taskId } = record.row;
     const task = this.store.getTask(taskId);
     if (!task || task.status !== "COMPLETED" || task.inputVersion > 128) return;
     const context = JSON.parse(task.contextJson);
@@ -467,6 +474,7 @@ export class ReturnHost {
       ...clarifiedWords(state.request, route.clarificationOffset) }]);
     const fingerprint = createHash("sha256").update(JSON.stringify([
       "axon.agent.previous.v1", report, route, record.updatedAt, entry.expiresAt, previous,
+      ...(digestId ? [digestId] : []),
     ])).digest("hex");
     return { target: report.target, scope: route.scope, policyRevision: route.policyRevision,
       expiresAt: entry.expiresAt, sentAt: record.updatedAt, previous, fingerprint };

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AgentInboxStore, InboxEntry } from "../core/store/agent-inbox.js";
-import type { AgentPorts } from "./agent-access.js";
+import type { AgentPorts, ReportRef } from "./agent-access.js";
 import type { AgentConversation } from "./agent-conversation.js";
 import { conversationTurns } from "./agent-turn.js";
 import type { AgentDurableIntake } from "./agent-attention.js";
@@ -115,7 +115,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
     return { ...result, stage: "received" };
   }
 
-  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", deliveryId?: string): Promise<AgentReceipt> {
+  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", ref?: ReportRef): Promise<AgentReceipt> {
     try {
       plain(input);
       const message = structuredClone(input);
@@ -125,14 +125,16 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!policy || message.kind !== "request" || message.principal.actorId !== principalId) return denied();
       const { id } = message;
       let row = store.read(source, id);
-      if (deliveryId !== undefined) {
+      if (ref) {
+        const { deliveryId, digestId } = ref;
         if (!config.successor || !token.safeParse(deliveryId).success || message.inReplyTo ||
+            attention !== (digestId !== undefined) || (attention && !token.safeParse(digestId).success) ||
             policy.assessmentEnabled === false) return denied();
-        if (!row && mode === "receive") row = await config.successor(config, message, deliveryId);
-        if (!row || row.successor?.deliveryId !== deliveryId) return denied();
+        if (!row && mode === "receive") row = await config.successor(config, message, ref);
+        if (!row?.successor || row.successor.deliveryId !== deliveryId || row.successor.digestId !== digestId) return denied();
       } else if (row?.successor) return denied();
       if (row && !isDeepStrictEqual(row.message, message)) {
-        return { disposition: "withheld", reason: "conflicting_source_message" };
+        return ref?.digestId ? denied() : { disposition: "withheld", reason: "conflicting_source_message" };
       }
       if (row && (row.contract !== config.contract || row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
           row.revision !== revision || !isDeepStrictEqual(row.identity, identity) ||
@@ -192,16 +194,17 @@ export function createDurableInbox(config: DurableInboxConfig) {
       try { return await process({ ...row, message }); }
       finally { active.delete(id); }
     } catch {
-      return { disposition: "unavailable", reason: "intake_unavailable" };
+      return ref?.digestId ? denied() : { disposition: "unavailable", reason: "intake_unavailable" };
     }
   }
 
   return {
     revise(input: Extract<AgentAction, { kind: "revise" }>, lookup: boolean) {
       plain(input);
-      const { inReplyTo, ...request } = structuredClone(input);
+      const { inReplyTo, item, ...request } = structuredClone(input);
       if (!inReplyTo) return denied();
-      return run({ ...request, kind: "request" }, lookup ? "lookup" : "receive", inReplyTo);
+      const ref = item === undefined ? { deliveryId: inReplyTo } : { deliveryId: item, digestId: inReplyTo };
+      return run({ ...request, kind: "request" }, lookup ? "lookup" : "receive", ref);
     },
     receive: (message: AgentMessage) => run(message, "receive"),
     lookup: (message: AgentMessage) => run(message, "lookup"),
@@ -211,7 +214,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       for (let i = 0; i < pending.length; i += 8) {
         await Promise.allSettled(pending.slice(i, i + 8).map(async id => {
           const row = store.read(source, id);
-          if (row?.message.id === id) await run(row.message, "recover", row.successor?.deliveryId);
+          if (row?.message.id === id) await run(row.message, "recover", row.successor);
         }));
       }
     },
