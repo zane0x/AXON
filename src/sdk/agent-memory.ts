@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { historyLimit, type AgentPlanningInput, type AgentRevision } from "./agent-planning.js";
+import { historyLimit, observationsSchema, type AgentObservation, type AgentPlanningInput, type AgentRevision } from "./agent-planning.js";
 
 export interface AgentOriginal extends AgentRevision {
   readonly kind: NonNullable<AgentRevision["kind"]>;
@@ -20,7 +20,7 @@ export interface AgentMemory {
 }
 
 export interface AgentSummaryInput {
-  /** Consecutive originals, starting immediately after brief when one is present. */
+  /** Consecutive human originals. Observations are never summarized as instructions. */
   readonly history: readonly AgentOriginal[];
   readonly brief?: AgentBrief;
 }
@@ -53,10 +53,12 @@ export function pinMemory(options: AgentMemoryOptions): PinnedMemory {
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function original(value: AgentOriginal, inputVersion: number): AgentOriginal {
+function original(value: AgentOriginal, inputVersion: number, observations?: readonly AgentObservation[]): AgentOriginal {
   const { input, kind } = value;
+  const fact = observations?.find(row => row.inputVersion === inputVersion);
   if (value.inputVersion !== inputVersion || typeof input !== "string" || !input.trim() || input.length > 4000 ||
-      (inputVersion === 1 ? kind !== "request" : kind !== "correction" && kind !== "answer")) {
+      (fact ? kind !== "observation" || input !== fact.value :
+        inputVersion === 1 ? kind !== "request" : kind !== "correction" && kind !== "answer")) {
     throw new Error("Invalid agent revision");
   }
   return Object.freeze({ inputVersion, input, kind });
@@ -66,6 +68,7 @@ function original(value: AgentOriginal, inputVersion: number): AgentOriginal {
 // never a second archive or an authorization decision.
 export class AgentWorkingMemory {
   private owner?: string;
+  private observed?: string;
   private latest = 0;
   private first = 0;
   private fingerprints = new Map<number, string>();
@@ -86,12 +89,13 @@ export class AgentWorkingMemory {
     this.fingerprints.clear();
   }
 
-  private reader(version: number, recall: AgentMemory["recall"], signal?: AbortSignal): AgentMemory["recall"] {
+  private reader(version: number, recall: AgentMemory["recall"], observations?: readonly AgentObservation[],
+      signal?: AbortSignal): AgentMemory["recall"] {
     const current = () => !this.closed && !signal?.aborted && this.latest === version;
     return async index => {
       if (!current() || !Number.isSafeInteger(index) || index < 1 || index > version) throw new Error("Invalid recall");
       // Always go through the authenticated reader, even for a visible row.
-      const row = original(await recall(index), index);
+      const row = original(await recall(index), index, observations);
       const expected = this.fingerprints.get(index);
       if (!current() || (expected && expected !== digest(row))) throw new Error("Stale recall");
       return row;
@@ -101,14 +105,23 @@ export class AgentWorkingMemory {
   view<T extends AgentPlanningInput>(input: T, history: readonly AgentOriginal[],
       recall: AgentMemory["recall"], signal?: AbortSignal): T & { memory: AgentMemory } {
     const { inputVersion: version, taskId, scope, request, clarification } = input;
+    const observations = input.observations && observationsSchema.parse(input.observations);
+    const priorFacts = observations?.filter(row => row.inputVersion <= this.latest);
     const first = version - history.length + 1;
     const owner = digest([taskId, scope, request, clarification, input.previous]);
     if (this.closed || signal?.aborted || (this.owner && owner !== this.owner) || version < this.latest ||
         !Number.isSafeInteger(version) || !history.length || history.length > historyLimit || first < 1 ||
-        history.at(-1)?.input !== input.input || (first === 1 && history[0].input !== request)) {
+        (observations?.at(-1)?.inputVersion ?? 0) > version ||
+        (priorFacts?.length ? digest(priorFacts) : undefined) !== this.observed ||
+        (first === 1 && history[0].input !== request)) {
       throw new Error("Invalid agent memory binding");
     }
-    const rows = Array.from(history, (row, i) => original(row, first + i));
+    const rows = Array.from(history, (row, i) => original(row, first + i, observations));
+    const latestHuman = rows.findLast(row => row.kind !== "observation");
+    if ((latestHuman && latestHuman.input !== input.input) ||
+        (version === (observations?.length ?? 0) + 1 && input.input !== request)) {
+      throw new Error("Invalid agent memory binding");
+    }
     const fingerprints = new Map(rows.map(row => [row.inputVersion, digest(row)]));
     fingerprints.set(1, digest({ inputVersion: 1, input: request, kind: "request" }));
     for (const [index, previous] of this.fingerprints) {
@@ -117,13 +130,17 @@ export class AgentWorkingMemory {
     if (this.pending && this.pending.throughVersion < first - 1) this.pending.controller.abort();
     if (this.brief && this.brief.throughVersion < first - 1) this.brief = undefined;
     this.owner = owner;
+    this.observed = observations && digest(observations);
     this.latest = version;
     this.first = first;
     this.fingerprints = fingerprints;
 
-    const read = this.reader(version, recall, signal);
+    const read = this.reader(version, recall, observations, signal);
+    // Size the public view after separating facts. Keep the contiguous raw
+    // suffix for recall and omittedThrough, never charge for the facts twice.
     const build = (tail: readonly AgentOriginal[], brief?: AgentBrief) => Object.freeze({
-      ...input, history: Object.freeze(tail),
+      ...input, ...(observations && { observations }),
+      history: Object.freeze(observations ? tail.filter(row => row.kind !== "observation") : tail),
       memory: Object.freeze({ omittedThrough: tail[0].inputVersion - 1, ...(brief && { brief }), recall: read }),
     });
     let brief = this.brief;
@@ -149,6 +166,8 @@ export class AgentWorkingMemory {
     const brief = this.brief;
     const start = brief ? brief.throughVersion + 1 - this.first : 0;
     const history = rows.slice(start, start + Math.floor((rows.length - start) / 2));
+    const boundary = history.findIndex(row => row.kind === "observation");
+    if (boundary >= 0) history.length = boundary;
     const input: AgentSummaryInput = { history, ...(brief && { brief }) };
     while (history.length && bytes(input) > this.hard) history.pop();
     if (!history.length) return;

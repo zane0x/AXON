@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
+import type { AgentSubscription } from "./agent-sources.js";
 import type { AgentPrevious } from "./agent-planning.js";
 import type { ReturnTarget } from "./return-channel.js";
 import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
@@ -23,6 +24,8 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
+  publish?(event: InboundEvent): Promise<void>;
   previous(ref: string, deliveryId: string, count?: number): PreviousReport | undefined;
   store?: AgentInboxStore;
   control?(input: AgentAction | AgentMessage, answer?: (held: AgentMessage) => Promise<AgentReceipt>):

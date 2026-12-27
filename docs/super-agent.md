@@ -813,6 +813,90 @@ catalog and current permissions. A progress notification alone cannot restore
 computation. Keep [immutable scan recovery](#resume-an-immutable-scan) separate.
 The adapter refuses scan mode and corrective verification passes.
 
+## Subscribe to evidence from another source
+
+A reader asks in chat whether the release named in a forthcoming checklist
+exports `rainMap`. The same reader asks about `atlas.1` directly on a second
+private surface. Both requests use room `7` and message `17`.
+Run the [installed example](../examples/run-sources.mjs) to see the Router
+restart, receive the checklist during execution and deliver two private replies.
+
+```sh
+node node_modules/axon/examples/run-sources.mjs
+```
+
+Use the existing single `source` option for one channel. To share one Router
+and one read-only Worker definition, supply a `sources` array. Each
+[private surface](../examples/sources-host.mjs) authenticates its own users
+and owns its intake, membership policy, destination and delivery receipts.
+Give each a unique `eventSource`. Register a runnable `SourceAdapter` whose
+name matches the observing surface. Select it at startup with
+`--super-agent ./sources-host.mjs --source feed`.
+
+```ts
+import { defineSuperAgentHost, type AgentInbox, type AgentRequestRef,
+  type AgentSourceHostOptions, type AgentSurface, type SourceAdapter } from "axon/sdk";
+
+export function catalog(chat: AgentSurface, feed: AgentSurface,
+    adapter: SourceAdapter, verify: AgentSourceHostOptions["verify"]) {
+  return defineSuperAgentHost({
+    name: "catalog", execution: { revision: "v1" }, ownership: "router", memory: {},
+    sources: [chat, feed], verify,
+    observations: [{
+      source: adapter, revision: "v1",
+      authorize: t => t.source === "chat" && t.conversationRef === "7" &&
+        t.principalId === "reader" && t.scope === "public" &&
+        t.observer === "feed" && t.thread === "checklist",
+      project({ kind, payload: { revision, version } }) {
+        if (kind !== "release" || typeof revision !== "number" ||
+            !Number.isSafeInteger(revision) || revision < 1 ||
+            (version !== "atlas.1" && version !== "atlas.2")) return null;
+        return { revision, value: version };
+      },
+    }],
+  });
+}
+
+export function link(inbox: AgentInbox, request: AgentRequestRef) {
+  return inbox.subscribe?.(request, { source: "feed", thread: "checklist" }) === true;
+}
+```
+
+Call `link` from the original source after `receive` confirms routing and
+the reader explicitly subscribes. Pass the original local `id`, authenticated
+`principal` and `conversationRef`. The Router resolves the task from its
+durable inbox. Each task can bind one thread, and that thread belongs to one
+task. Calling `inbox.unsubscribe` with the same arguments permanently retires
+the pair. Keep the source clocks synchronized. Both the request and the
+subscription must remain within their respective intake lifetimes.
+
+Authenticate events inside the adapter. Its `start(emit)` can await
+`emit({ source: "feed", eventId: "17", subscriptionKey: "checklist", kind: "release", occurredAt: new Date().toISOString(), payload: { revision: 2, version: "atlas.2" } })`.
+Use a stable event ID unique within the source. The promise yields no task
+information. Only the selected adapter can submit evidence. Matching keys
+in a generic HTTP event confer no access. Both surfaces must still allow
+the scope and membership, and the synchronous `authorize` check must pass.
+Rotate the observer definition's `revision` when its interpretation changes.
+Loss of access also blocks further use of accepted evidence.
+
+Project only public data through a synchronous allowlist. A positive,
+strictly increasing metadata revision and its value advance the task input
+version once. The maximum is eight observations, 1024 characters per value
+and 8192 bytes total as UTF-8 JSON. The planner, executor and verifier see
+`job.observations` with `inputVersion`, `revision` and `value`. Human words
+stay in `request`, `input` and `history`, which can have gaps in version
+numbers. Exact recall tags each projected value as `kind: "observation"`.
+Evidence cannot answer a pending question, change authority, stop work or
+redirect a reply.
+
+The [Worker](../examples/sources-worker.mjs) waits for its first invocation
+to be superseded, then selects an immutable local catalog from the projected
+version and reads its exports. The verifier opens its own copy. The example
+uses synthetic snapshots, checks both receipts after restart and exercises
+duplicate, stale, late, dropped and revoked updates. The multi-source host
+requires Router ownership and bounded memory. It does not support carrying
+over a delivered report or resuming an immutable scan.
+
 ## Revise a delivered report
 
 A reader asks for functions excluding `debug*`, then answers a question

@@ -1,4 +1,5 @@
 import type { ReturnIdentity, ReturnReceipt, ReturnTarget } from "./return-channel.js";
+import type { AgentRequestRef, AgentSubscription } from "./agent-sources.js";
 import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentPrincipal } from "./super-agent-intake.js";
 
@@ -47,6 +48,9 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  /** Trusted source controls. Only the original authenticated request can select work. */
+  subscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;
+  unsubscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;
   /** Read the authenticated original request's current progress without resubmitting it. */
   observe(message: AgentMessage): import("./progress-observer.js").ProgressDetail | null;
   lookup(message: AgentMessage | AgentAction): Promise<AgentReceipt>;

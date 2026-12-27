@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { plain } from "./return-keys.js";
 import type { AgentCheckpoint, AgentProgressMarker, TaskPacket } from "../protocol/index.js";
 import { WorkerClient, type WorkerAdapter, type WorkerExecutionCallbacks } from "../worker-sdk/index.js";
-import { historyLimit, type AgentState, type CheckedPlan } from "./agent-planning.js";
+import { historyLimit, observationsSchema, type AgentState, type CheckedPlan } from "./agent-planning.js";
 import type { AgentConnection, AgentExecution } from "./super-agent.js";
 
 interface Execution {
@@ -349,8 +349,10 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
     },
     async appendInput(update) {
       const job = active.get(update.attemptId);
+      const observation = update.observationRevision !== undefined;
       if (!allowUpdates || !job || (job.waiting?.suspended && !hasCapacity()) || update.taskId !== job.packet.taskId || !update.substantive ||
           update.inputVersion !== job.packet.inputVersion + 1 ||
+          (observation && (job.waiting || progress || !memory || !contract?.resource)) ||
           job.waiting?.id !== update.inReplyToRequestId || job.packet.context.reworkPlan) {
         return { stage: "rejected" };
       }
@@ -362,14 +364,20 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
         return { stage: "rejected" };
       }
       const { context } = job.packet;
-      const state = context.agent as { version: number; input: string; planVersion?: number } | undefined;
+      const state = context.agent as AgentState | undefined;
       if (!state || state.version !== job.packet.inputVersion) return { stage: "rejected" };
+      if (observation) {
+        if (!state.route.surface) return { stage: "rejected" };
+        const facts = observationsSchema.safeParse([...(state.observations ?? []),
+          { inputVersion: update.inputVersion, revision: update.observationRevision, value: update.content }]);
+        if (!facts.success) return { stage: "rejected" };
+        state.observations = facts.data;
+      } else state.input = update.content;
       job.packet.inputVersion = state.version = update.inputVersion;
-      state.input = update.content;
       const updates = (context.subscriptionEvents ??= []) as unknown[];
       if (memory) {
         context.subscriptionEvents = appendRecent(updates as AgentOriginal[], { inputVersion: update.inputVersion,
-          input: update.content, kind: job.waiting ? "answer" : "correction" }, memory.maxBytes);
+          input: update.content, kind: observation ? "observation" : job.waiting ? "answer" : "correction" }, memory.maxBytes);
       } else updates.push({ kind: "super_agent.correction", summary: update.content });
       if (!job.waiting && state.planVersion) state.planVersion = update.inputVersion;
       if (job.waiting && (memory || update.inputVersion <= historyLimit)) {

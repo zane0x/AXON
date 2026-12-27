@@ -4,7 +4,7 @@ import { deriveReturnEventId } from "../../sdk/return-keys.js";
 import { deriveSuperAgentScopedKeys, type SuperAgentExistingWorkRef } from "../../sdk/super-agent-intake.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
-import { original } from "./agent-originals.js";
+import { completeOriginals, original } from "./agent-originals.js";
 import { returnTarget } from "./agent-reports.js";
 import { currentReply } from "./return-reply.js";
 import { privateTask, sameOrigin, scopedKey } from "./return-intake.js";
@@ -30,6 +30,10 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previ
       !isDeepStrictEqual((packet.context.agent as { previous?: unknown }).previous, previous) ||
       packet.priorAttempt || packet.childWriteLease || packet.capabilityGrants ||
       packet.monetaryReservation || packet.nativeResultRecovery || packet.requiredDynamicResources) return false;
+  const facts = JSON.parse(task.contextJson).agent.observations?.filter(
+    (item: { inputVersion: number }) => item.inputVersion <= packet.inputVersion);
+  if (!isDeepStrictEqual((packet.context.agent as { observations?: unknown }).observations,
+      facts?.length ? facts : undefined)) return false;
   if (status === "COMPLETED") {
     const report = store.returns?.digests?.report(taskId);
     if (!report || activeAttemptId || pendingInputRequestJson || attempt.executionHandle !== attempt.attemptId ||
@@ -115,8 +119,8 @@ export function routerBinding(store: Store, taskId: string, expected: Owner,
           store.monetaryBudget?.getLatestAuthorization(taskId) || store.capabilityGrants?.list(taskId).length ||
           agent.repair || context.reworkPlan || store.getTaskReworkBinding(taskId) || store.getTaskReworkPolicy(taskId) ||
           !consistentAttempt(store, task, route, agent.previous)) return;
-      if (agent.memory && (original(store, task, 1).input !== agent.request ||
-          original(store, task, task.inputVersion).input !== agent.input)) return;
+      if (agent.memory && (route.surface ? !completeOriginals(store, task) :
+          original(store, task, 1).input !== agent.request || original(store, task, task.inputVersion).input !== agent.input)) return;
       return { taskId, localWorkKey: message.id, status: terminal ? "terminal" : "open", ownedByPrincipal: true,
         mandatePolicyRevision: entry.policyRevision, mandateScope: route.scope };
     });

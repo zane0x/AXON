@@ -974,6 +974,7 @@ export class WorkerClient {
           content: msg.content,
           substantive: msg.substantive,
           inReplyToRequestId: msg.inReplyToRequestId,
+          ...(msg.observationRevision !== undefined && { observationRevision: msg.observationRevision }),
           resultSubmitter,
         } as DeliveredAppendInputPayload;
         Object.defineProperty(payload, "deliveryId", {

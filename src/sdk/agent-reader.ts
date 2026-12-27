@@ -6,7 +6,7 @@ import {
   AgentReaderError, parseReaderProposal, readerFactSchema, readerToolSchema, readerView, safeReaderData, snapshot,
   type AgentReaderView, type AgentReadFact, type AgentReaderErrorCode as Reason,
 } from "./agent-reader-contract.js";
-import { previousSchema, type AgentRevision } from "./agent-planning.js";
+import { observationsSchema, previousSchema, type AgentRevision } from "./agent-planning.js";
 import { scopedReasoningBudget } from "./scoped-reasoning.js";
 import type { AgentContinuation, AgentExecution, AgentJob } from "./super-agent.js";
 import { token } from "./return-keys.js";
@@ -181,18 +181,33 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
         const previous = checked("unavailable", () => previousSchema.parse(job.previous));
         domainJob = Object.freeze({ ...job, previous });
       }
+      if (job.observations !== undefined) {
+        const observations = checked("unavailable", () => observationsSchema.parse(job.observations));
+        if (!job.memory || job.previous || observations.some(row => row.inputVersion > job.inputVersion)) stop("unavailable");
+        domainJob = Object.freeze({ ...job, observations });
+      }
       pinned = current();
-      const { inputVersion, memory, history, clarification, previous } = domainJob;
+      const { inputVersion, memory, history, clarification, previous, observations } = domainJob;
       if (!Number.isSafeInteger(inputVersion) || inputVersion < 1 || inputVersion > 128) stop("limit");
-      const missing = inputVersion - history.length;
-      if (!history.length || missing < 0 || missing !== (memory?.omittedThrough ?? 0)) stop("unavailable");
+      const missing = memory?.omittedThrough ?? 0;
+      const observed = new Map(observations?.map(row => [row.inputVersion, row.value]));
+      if (!Number.isSafeInteger(missing) || missing < 0 || missing >= inputVersion) stop("unavailable");
       const instructions: AgentRevision[] = [];
+      let next = 0;
       for (let i = 1; i <= inputVersion; i++) {
-        const row = i <= missing ? await call(() => memory!.recall(i), "unavailable") : history[i - missing - 1];
-        if (row.inputVersion !== i || (i === 1 && row.input !== job.request) ||
-            (i === inputVersion && row.input !== job.input)) stop("stale");
+        if (observed.has(i) && i > missing) continue;
+        const row = i <= missing ? await call(() => memory!.recall(i), "unavailable") : history[next++];
+        if (!row) stop("unavailable");
+        if (row.inputVersion !== i || (i === 1 && row.input !== job.request)) stop("stale");
+        if (observed.has(i)) {
+          if (row.kind !== "observation" || row.input !== observed.get(i)) stop("stale");
+          continue;
+        }
+        if (row.kind === "observation") stop("stale");
         instructions.push({ inputVersion: i, input: row.input, ...(row.kind && { kind: row.kind }) });
       }
+      if (next !== history.length) stop("unavailable");
+      if (instructions.at(-1)?.input !== job.input) stop("stale");
 
       // Policy over an earlier restriction must see the same original words
       // as the provider even if the Worker's working view omitted them.
@@ -202,11 +217,12 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
       const version = saved?.version ?? inputVersion;
       const snapshotId = digest(pinned);
       if (saved && saved.snapshotId !== snapshotId) stop("stale");
-      if (saved && (inputVersion !== version + 1 ||
+      if (saved && (inputVersion !== version + 1 || observed.has(inputVersion) ||
           (instructions.at(-1)?.kind && instructions.at(-1)?.kind !== "answer"))) stop("invalid_checkpoint");
       const identity = digest(["axon.reader.v1", revision, tools, maxReads, maxModelTurns,
         job.taskId, control.attemptId, job.scope, job.goal, job.steps, pinned,
-        clarification, instructions.slice(0, version), ...(previous ? [previous] : [])]);
+        clarification, instructions.filter(row => row.inputVersion <= version),
+        ...(previous ? [previous] : []), ...(observations ? ["observations", observations] : [])]);
       const binding = (question: string, facts: Facts) => digest([identity, question, facts]);
       if (saved && saved.binding !== binding(saved.question, saved.facts)) stop("invalid_checkpoint");
 
@@ -225,7 +241,8 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
       async function refresh() {
         if (memory) {
           const row = await call(() => memory.recall(inputVersion), "unavailable");
-          if (row.inputVersion !== inputVersion || row.input !== job.input) stop("stale");
+          if (row.inputVersion !== inputVersion || (row.kind === "observation") !== observed.has(inputVersion) ||
+              row.input !== (observed.get(inputVersion) ?? job.input)) stop("stale");
         }
         validateFacts();
       }
@@ -235,8 +252,8 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
         const budget = scopedReasoningBudget(maxReads, facts.length, maxModelTurns, turn);
         const canAsk = !!control.suspend && !saved && version < 128 &&
           budget.remainingModelTurnsAfterCurrent >= (facts.length ? 1 : 2);
-        const view = readerView({ instructions, ...(clarification && { clarification }), ...(previous && { previous }), tools, facts,
-          budget, canAsk, ...(saved && { question: saved.question }) });
+        const view = readerView({ instructions, ...(clarification && { clarification }), ...(previous && { previous }),
+          ...(observations && { observations }), tools, facts, budget, canAsk, ...(saved && { question: saved.question }) });
         const action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
         await refresh();
         switch (action.kind) {

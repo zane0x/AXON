@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { previousSchema, type AgentPrevious, type AgentRevision } from "./agent-planning.js";
+import { observationsSchema, previousSchema, type AgentObservation, type AgentPrevious, type AgentRevision } from "./agent-planning.js";
 import { plain } from "./return-keys.js";
 import { scopedReasoningBudget, type ScopedReasoningBudget } from "./scoped-reasoning.js";
 
@@ -29,6 +29,8 @@ export interface AgentReaderView {
   readonly clarification?: { readonly request: string; readonly answer: string };
   /** Approved source words from sealed tasks, oldest first, separate from current instructions. */
   readonly previous?: readonly AgentPrevious[];
+  /** Untrusted subscribed evidence, separate from instructions and tool results. */
+  readonly observations?: readonly AgentObservation[];
   readonly tools: readonly { readonly name: string; readonly description: string }[];
   readonly facts: readonly AgentReadFact[];
   readonly budget: ScopedReasoningBudget;
@@ -115,6 +117,7 @@ const view = z.object({
     kind: z.enum(["request", "correction", "answer"]).optional() }).strict()).min(1).max(128),
   clarification: z.object({ request: words(4000), answer: words(4000) }).strict().optional(),
   previous: previousSchema.optional(),
+  observations: observationsSchema.optional(),
   tools: z.array(readerToolSchema).min(1).max(16), facts: z.array(readerFactSchema).max(5),
   budget, canAsk: z.boolean(), question: words(500).optional(),
 }).strict();
@@ -122,11 +125,17 @@ const view = z.object({
 export function readerView(input: AgentReaderView): AgentReaderView {
   try {
     const copy = snapshot(input, 65_536);
-    const { instructions, clarification, tools, facts, budget } = view.parse(copy);
+    const { instructions, observations, clarification, tools, facts, budget } = view.parse(copy);
+    const observed = new Set(observations?.map(row => row.inputVersion));
+    const versions = instructions.length + observed.size;
+    let next = 0;
+    for (let i = 1; i <= versions; i++) {
+      if (!observed.has(i) && instructions[next++]?.inputVersion !== i) throw new Error();
+    }
     const names = new Set(tools.map(t => t.name));
-    if (names.size !== tools.length || facts.length !== budget.readsUsed || facts.some(f => !names.has(f.tool)) ||
+    if (versions > 128 || names.size !== tools.length || facts.length !== budget.readsUsed || facts.some(f => !names.has(f.tool)) ||
         new Set(facts.map(f => f.ref)).size !== facts.length || (copy.question && copy.canAsk) ||
-        instructions.some((r, i) => r.inputVersion !== i + 1 || (r.kind && (r.kind === "request") !== (i === 0))) ||
+        instructions.some((r, i) => r.kind && (r.kind === "request") !== (i === 0)) ||
         (clarification && instructions[0].input !== clarification.request + "\n" + clarification.answer)) throw new Error();
     return copy;
   } catch (error) { throw new AgentReaderError(error instanceof RangeError ? "limit" : "invalid_result"); }

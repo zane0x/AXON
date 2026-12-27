@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { AgentObservation } from "../../sdk/agent-planning.js";
 import type { AgentOriginal } from "../../sdk/agent-memory.js";
 import type { TaskPacket } from "../../protocol/index.js";
 import type { EventRecord, Store, TaskRecord } from "../store/types.js";
@@ -32,8 +33,18 @@ export function original(store: Store, task: TaskRecord, revision: number): Agen
       !Number.isSafeInteger(revision) || revision < 1 || revision > inputVersion ||
       row.taskId !== taskId || row.source !== owner.source || row.routingStatus !== "ROUTED" || !row.rawText ||
       (revision === 1 ? pointer.kind !== "request" || row.kind !== "super_agent.request" || source.rootTaskId !== taskId :
-        !["answer", "correction"].includes(pointer.kind) || row.kind !== "super_agent.correction" || source.rootTaskId) ||
+        source.rootTaskId || (pointer.kind === "observation" ? row.kind !== "super_agent.observation" :
+          !["answer", "correction"].includes(pointer.kind) || row.kind !== "super_agent.correction")) ||
       pointer.fingerprint !== fingerprint(row, revision, pointer.kind)) throw new Error("Original input unavailable");
+  if (pointer.kind === "observation") {
+    const payload = JSON.parse(row.payloadJson);
+    const state = JSON.parse(task.contextJson).agent;
+    const fact = state.observations?.find((item: AgentObservation) => item.inputVersion === revision);
+    const link = returns!.links?.byTask(taskId);
+    if (!link || !state.route.surface || !fact || fact.value !== row.rawText || fact.revision !== payload.revision ||
+        payload.binding !== link.binding || payload.version !== revision - 1 ||
+        !isDeepStrictEqual(payload.route, { ...state.route, taskId })) throw Error("Observation unavailable");
+  }
   return { inputVersion: revision, input: row.rawText, kind: pointer.kind };
 }
 
@@ -58,12 +69,14 @@ export function completeOriginals(store: Store, task: TaskRecord) {
   const { agent, subscriptionEvents = [] } = JSON.parse(task.contextJson);
   if (!Array.isArray(subscriptionEvents) || subscriptionEvents.length >= task.inputVersion ||
       (task.inputVersion > 1 && !subscriptionEvents.length)) return false;
+  let latestHuman, observed = 0;
   for (let version = 1; version <= task.inputVersion; version++) {
     const input = original(store, task, version);
-    if (version === 1 && input.input !== agent.request ||
-        version === task.inputVersion && input.input !== agent.input) return false;
+    if (version === 1 && input.input !== agent.request) return false;
+    if (input.kind === "observation") observed++;
+    else latestHuman = input.input;
     const offset = version - task.inputVersion + subscriptionEvents.length - 1;
     if (offset >= 0 && !isDeepStrictEqual(input, subscriptionEvents[offset])) return false;
   }
-  return true;
+  return latestHuman === agent.input && observed === (agent.observations?.length ?? 0);
 }

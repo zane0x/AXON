@@ -288,6 +288,7 @@ export const AttemptAppendInputMessageSchema = z.object({
   content: z.string().min(1),
   substantive: z.boolean(),
   inReplyToRequestId: z.string().optional(),
+  observationRevision: z.number().int().positive().safe().optional(),
 });
 
 export const AttemptCancelMessageSchema = z.object({
@@ -340,7 +341,10 @@ export const RouterToWorkerMessageSchema = z.discriminatedUnion("type", [
   RouterMessageAckSchema,
 ]).refine(msg => msg.type !== "attempt.query" || !msg.agentProgress ||
   (!msg.agentWait && msg.executionHandle === msg.attemptId && msg.agentProgress.packet.taskId === msg.taskId &&
-   msg.agentProgress.packet.attemptId === msg.attemptId), "Invalid progress query");
+   msg.agentProgress.packet.attemptId === msg.attemptId), "Invalid progress query")
+  .refine(msg => msg.type !== "attempt.append_input" || msg.observationRevision === undefined ||
+    (msg.substantive && msg.inputVersion > 1 && msg.inReplyToRequestId === undefined &&
+     msg.content.length <= 1024 && !!msg.content.trim() && !msg.content.includes("\0")), "Invalid observation");
 
 export type WorkerRegisteredMessage = z.infer<
   typeof WorkerRegisteredMessageSchema

@@ -124,6 +124,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-successor.mjs`，体验[引用已交付的报告发起新任务](docs/super-agent.md#revise-a-delivered-report)。
 重启后，读者只需引用已验证的列表并要求总数，两个过滤条件都会保留。示例还会核对重放、撤回和原始报告的完整性。
 
+运行 `node examples/run-sources.mjs`，体验[订阅另一个来源提供的证据](docs/super-agent.md#subscribe-to-evidence-from-another-source)。
+发布清单送达后，Worker 读取指定版本的导出项。两个私聊使用相同的会话号和消息号，Router 重启后仍会分别核验并回复。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

@@ -95,7 +95,8 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       // The existing external observer fixture also emits progress-catalog.mjs.
       const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
         "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
-        "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor"].map(name => "examples/" + name + ".mjs");
+        "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor",
+        "sources-host", "sources-worker", "run-sources"].map(name => "examples/" + name + ".mjs");
       fs.mkdirSync(path.join(consumerDir, "examples"));
       for (const name of demos) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon", name), path.join(consumerDir, name));
@@ -231,11 +232,17 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       }
 
       // Declaration checks and the second group of installed demos are independent.
-      const [planner, digest, chat, memory, successor] = await Promise.all([
-        demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"),
+      const [planner, digest, chat, memory, successor, sources] = await Promise.all([
+        demo("planner"), demo("digest"), demo("conversation"), demo("memory"), demo("successor"), demo("sources"),
         promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
           { cwd: repoRoot }),
+      ]);
+      expect(sources.trim().split("\n")).toEqual([
+        "feed > atlas.1 does not export rainMap.",
+        "chat > atlas.2 exports rainMap.",
+        "2 private replies, 2 verifications, 1 subscribed update.",
+        "Dropped and revoked links stayed inactive.",
       ]);
       expect(successor.trim().split("\n")).toEqual([
         "desk > Which other prefix should I exclude?",

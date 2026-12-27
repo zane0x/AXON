@@ -1,3 +1,4 @@
+import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
 import type { PreviousReport } from "../../sdk/agent-access.js";
 import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
@@ -55,6 +56,7 @@ export class ReturnHost {
   private readonly busy = new Map<string, Promise<void>>();
   private readonly intake = new Set<Promise<unknown>>();
   private readonly outbox: ReturnStore;
+  readonly observations: ObservationLinks;
   private readonly digests?: AgentDigests;
   private live = false;
   private failed = false;
@@ -67,6 +69,10 @@ export class ReturnHost {
       private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
+    this.observations = new ObservationLinks(store, now, source => {
+      const c = this.channels.get(source);
+      return c && this.active(c) ? c.agent : undefined;
+    }, ingest);
     if (this.outbox.digests) {
       this.digests = new AgentDigests(this.outbox.digests, now, row => this.currentResult(row),
         async target => this.channels.get(target.source)!.authorize(target));
@@ -134,6 +140,8 @@ export class ReturnHost {
               now: this.now, active: () => this.active(c), admitted: id => this.admitted(id),
               progress: ref => this.progress(c, ref), cancel: this.cancelPrivate,
             }) : undefined,
+            subscription: (original, link, drop) => this.observations.subscription(c.source, original, link, drop),
+            publish: event => track(this.observations.publish(c.source, event)),
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
             binding: (query, allowCompleted) => this.store.transaction(() => {
               const { taskId } = query;
@@ -213,8 +221,15 @@ export class ReturnHost {
       const agent = this.agent(origin);
       return !!agent && agent.matchesRoot(event, task.contextJson, task.inputVersion, task.authScopeJson, task.goal) &&
         agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId) &&
-        (!agent.memoryBytes || !["COMPLETED", "DISPATCHING"].includes(task.status) || completeOriginals(this.store, task));
+        (!agent.memoryBytes || this.admittedInputs(origin, task));
     } catch { return false; }
+  }
+
+  private admittedInputs(origin: ReturnOrigin, task: TaskRecord) {
+    const state = JSON.parse(task.contextJson).agent;
+    if (state.route.surface && !this.observations.permits(origin, task.taskId, state)) return false;
+    return (!state.route.surface && !["COMPLETED", "DISPATCHING"].includes(task.status)) ||
+      completeOriginals(this.store, task);
   }
 
   private memoryAllowed(task: TaskRecord) {
@@ -238,7 +253,11 @@ export class ReturnHost {
       }
       if (!this.memoryAllowed(task)) return false;
       const row = original(this.store, task, msg.inputVersion);
-      return row.input === msg.content && row.kind === (msg.inReplyToRequestId ? "answer" : "correction");
+      const fact = stateSchema.parse(context.agent).observations?.find(item => item.inputVersion === msg.inputVersion);
+      if (fact) return row.kind === "observation" && !msg.inReplyToRequestId &&
+        msg.observationRevision === fact.revision && row.input === msg.content;
+      return msg.observationRevision === undefined && row.input === msg.content &&
+        row.kind === (msg.inReplyToRequestId ? "answer" : "correction");
     } catch { return false; }
   }
 

@@ -1,3 +1,4 @@
+import { SqliteObservationLinks } from "./agent-observations.js";
 import type { AgentOriginal } from "../../sdk/agent-memory.js";
 import { SqliteAgentInbox, type AgentInboxStore } from "./agent-inbox.js";
 import { SqliteAgentDigests, type AgentDigestStore } from "./agent-digests.js";
@@ -19,6 +20,7 @@ export interface PendingReturn extends ReturnTarget {
 }
 
 export interface ReturnStore {
+  readonly links?: SqliteObservationLinks;
   readonly inbox?: AgentInboxStore;
   readonly digests?: AgentDigestStore;
   record(eventId: string, origin: ReturnOrigin): void;
@@ -41,6 +43,7 @@ export interface ReturnStore {
 const identity = "source, principal_id AS principalId, revision, conversation_ref AS conversationRef";
 
 export class SqliteReturns implements ReturnStore {
+  readonly links: SqliteObservationLinks;
   readonly inbox: AgentInboxStore;
   readonly digests: AgentDigestStore;
   constructor(private readonly db: Database.Database) {
@@ -90,6 +93,7 @@ export class SqliteReturns implements ReturnStore {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('return_origins') WHERE name = 'agent_plugin'").get()) {
       db.exec("ALTER TABLE return_origins ADD COLUMN agent_plugin TEXT");
     }
+    this.links = new SqliteObservationLinks(db);
     this.inbox = new SqliteAgentInbox(db);
     this.digests = new SqliteAgentDigests(db);
   }

@@ -2,6 +2,7 @@ import { types } from "node:util";
 import { z } from "zod";
 import type { PluginRegistry } from "../core/index.js";
 import { IngestEventRequestSchema } from "../protocol/index.js";
+import { privateObservation, type ObservationAdapter } from "../sdk/agent-sources.js";
 import type { InboundEvent, SourceAdapter } from "../sdk/index.js";
 
 const maxBytes = 64 * 1024;
@@ -56,6 +57,7 @@ type Selected = {
   start: NonNullable<SourceAdapter["start"]>;
   stop: SourceAdapter["stop"];
   current: () => boolean;
+  observe?: ObservationAdapter[typeof privateObservation];
 };
 
 export function selectSources(args: string[], registry: PluginRegistry): Selected[] {
@@ -73,7 +75,11 @@ export function selectSources(args: string[], registry: PluginRegistry): Selecte
     try {
       const { start, stop } = source;
       if (!current() || typeof start !== "function" || (stop !== undefined && typeof stop !== "function")) throw new Error();
-      selected.set(name, { name, start: start.bind(source), stop: stop?.bind(source), current });
+      const observe = (source as Partial<ObservationAdapter>)[privateObservation]?.bind(source);
+      const run: Selected["start"] = observe
+        ? emit => (start as ObservationAdapter["start"]).call(source, emit, current)
+        : start.bind(source);
+      selected.set(name, { name, observe, start: run, stop: stop?.bind(source), current });
     } catch {
       throw new Error("Selected --source is not runnable");
     }
@@ -115,7 +121,8 @@ export class SourceHost {
     // registered identity at handoff, after the caller has relinquished control.
     const delivery = Promise.resolve().then(() => {
       if (!source.current()) throw new Error("Source registration changed");
-      return ingest(event);
+      // Private observers never fall through to general event ingestion.
+      return source.observe ? source.observe(event) : ingest(event);
     });
     this.pending.set(source.name, delivery);
     try {

@@ -9,8 +9,29 @@ export interface AgentRevision {
   readonly inputVersion: number;
   readonly input: string;
   /** Present on exact history entries when bounded memory is enabled. */
-  readonly kind?: "request" | "correction" | "answer";
+  readonly kind?: "request" | "correction" | "answer" | "observation";
 }
+
+/** Projected evidence from a subscribed source. Never an instruction. */
+export interface AgentObservation {
+  readonly inputVersion: number;
+  readonly revision: number;
+  readonly value: string;
+}
+
+function boundedList(raw: unknown) {
+  try {
+    plain(raw);
+    return Buffer.byteLength(JSON.stringify(raw)) <= 8192 ? raw : null;
+  } catch { return null; }
+}
+
+export const observationsSchema: z.ZodType<readonly AgentObservation[], z.ZodTypeDef, unknown> = z.preprocess(
+  boundedList, z.array(z.object({
+    inputVersion: z.number().int().safe().min(2), revision: z.number().int().safe().positive(),
+    value: z.string().min(1).max(1024).refine(s => !!s.trim() && !s.includes("\0")),
+  }).strict().readonly()).min(1).max(8).refine(list => list.every((item, i) => !i ||
+    (item.inputVersion > list[i - 1].inputVersion && item.revision > list[i - 1].revision))).readonly());
 
 /** One sealed predecessor's exact originals, with its own version sequence. */
 export interface AgentPrevious {
@@ -32,13 +53,9 @@ const previousTask = z.object({
   (!clarification || history[0]?.input === clarification.request + "\n" + clarification.answer)).readonly();
 
 // Always retain the complete chain. Never trim earlier constraints to fit.
-export const previousSchema: z.ZodType<readonly AgentPrevious[], z.ZodTypeDef, unknown> = z.preprocess(raw => {
-  try {
-    plain(raw);
-    return Buffer.byteLength(JSON.stringify(raw)) <= 8192 ? raw : null;
-  } catch { return null; }
-}, z.array(previousTask).min(1).max(4).refine(tasks =>
-  tasks.reduce((sum, task) => sum + task.history.length, 0) <= 128).readonly());
+export const previousSchema: z.ZodType<readonly AgentPrevious[], z.ZodTypeDef, unknown> = z.preprocess(
+  boundedList, z.array(previousTask).min(1).max(4).refine(tasks =>
+    tasks.reduce((sum, task) => sum + task.history.length, 0) <= 128).readonly());
 
 export interface AgentPlanningInput extends AgentRevision {
   readonly request: string;
@@ -46,11 +63,13 @@ export interface AgentPlanningInput extends AgentRevision {
   readonly clarification?: { readonly request: string; readonly answer: string };
   /** Approved predecessors, oldest first. The current task starts at version one. */
   readonly previous?: readonly AgentPrevious[];
+  /** Untrusted evidence in input order. Does not change the last human input. */
+  readonly observations?: readonly AgentObservation[];
   readonly taskId: string;
   readonly scope: string;
   /** Present only with opt-in bounded history. */
   readonly memory?: AgentMemory;
-  /** Exact input history in order. With memory this can be a recent suffix. */
+  /** Human inputs in order. With memory this can be a recent suffix with version gaps. */
   readonly history: readonly AgentRevision[];
 }
 
@@ -68,16 +87,22 @@ export const routeSchema = z.object({
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
   ownership: z.literal("router").optional(), withdrawal: z.literal(true).optional(), execution: token.optional(),
   predecessor: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  surface: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 export const stateSchema = z.object({
   memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
   previous: previousSchema.optional(),
+  observations: observationsSchema.optional(),
   progressRevision: token.optional(), continuationRevision: token.optional(), repair: z.literal(true).optional(),
-  // Only a change of objective advances the asynchronous planning version.
+  // An amendment or new evidence advances the asynchronous planning version.
   planVersion: z.number().int().positive().optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
-}).strict().refine(({ previous, route, memory }) => !!previous === !!route.predecessor &&
-  (!previous || (!!memory && route.ownership === "router" && !!route.execution && route.durable && !route.isBot)));
+}).strict().refine(({ previous, route, memory, observations, version, planVersion, progressRevision, repair }) =>
+  !!previous === !!route.predecessor &&
+  (!(previous || route.surface) || (!!memory && route.ownership === "router" && !!route.execution && route.durable && !route.isBot)) &&
+  (!route.surface || (!previous && !progressRevision && !repair)) &&
+  (!observations || (route.surface && observations.every(row => row.inputVersion <= version &&
+    (!planVersion || row.inputVersion <= planVersion)))));
 export type Route = z.infer<typeof routeSchema>;
 export const scopeFor = (scope: string): AuthScope =>
   ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
@@ -113,7 +138,7 @@ export function clarifiedWords(text: string, offset?: number) {
 // Never reconstruct missing words from the proposal or expose transport fields.
 export function planningInput(taskId: string, inputVersion: number, context: Record<string, unknown>,
     state: AgentState): AgentPlanningInput {
-  const { request, input, version, route, previous } = state;
+  const { request, input, version, route, previous, observations } = state;
   const updates = context.subscriptionEvents ?? [];
   if (state.memory) {
     if (version !== inputVersion || !Array.isArray(updates) || updates.length > historyLimit ||
@@ -123,7 +148,7 @@ export function planningInput(taskId: string, inputVersion: number, context: Rec
       history.unshift({ inputVersion: 1, input: request, kind: "request" });
     }
     return { taskId, request, input, inputVersion, scope: route.scope, history, ...(previous && { previous }),
-      ...clarifiedWords(request, route.clarificationOffset) };
+      ...(observations && { observations }), ...clarifiedWords(request, route.clarificationOffset) };
   }
   if (version !== inputVersion || version > historyLimit || !Array.isArray(updates) || updates.length !== version - 1) {
     throw new Error("Incomplete or excessive agent input history");

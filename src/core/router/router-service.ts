@@ -1058,7 +1058,9 @@ export class RouterService {
       ? !!origin && sameOrigin(origin, this.store.returns?.destination(id)) : !origin;
     const command = origin && this.returnHost!.command(event, origin);
     const agent = origin && this.returnHost!.agent(origin);
+    const observed = !!agent && event.kind === "super_agent.observation";
     const checkAccess = () => {
+      if (observed && !this.returnHost!.observations.accepts(event, origin!)) throw Error("Inactive subscription");
       if (agent && !agent.access(event, origin!.conversationRef, this.store.returns?.inbox, this.nowIso())) {
         throw new Error("Agent intake unavailable");
       }
@@ -1266,7 +1268,7 @@ export class RouterService {
               }
             }
             if (agent?.memoryBytes) {
-              const kind = pending ? "answer" : "correction";
+              const kind = observed ? "observation" : pending ? "answer" : "correction";
               indexOriginal(this.store, event.eventId, freshTask.taskId, nextVersion, kind);
               mergedContext.subscriptionEvents = appendRecent(subEvents as AgentOriginal[],
                 { inputVersion: nextVersion, input: event.rawText!, kind }, agent.memoryBytes);
@@ -1285,6 +1287,7 @@ export class RouterService {
               substantive,
               pending?.requestId,
               now,
+              observed ? event.payload.revision as number : undefined,
             );
             outboundToPush = prepared.outbound;
             targetWorkerId = prepared.workerId;
@@ -1295,7 +1298,9 @@ export class RouterService {
             });
           }
 
-          const trigger = this.enqueueTriggerTx(
+          // Subscribed evidence already has one explicit target. It carries
+          // no policy decision, instruction or authority to start new work.
+          const trigger = observed ? null : this.enqueueTriggerTx(
             freshTask.taskId,
             "external_event",
             `evt_trig:${event.eventId}:${freshTask.taskId}`,
@@ -7120,6 +7125,7 @@ export class RouterService {
     substantive: boolean,
     replyToRequestId: string | undefined,
     now: string,
+    observationRevision?: number,
   ): {
     inputVersion: number;
     outbound: AttemptAppendInputMessage | null;
@@ -7177,6 +7183,7 @@ export class RouterService {
       content,
       substantive,
       inReplyToRequestId: replyToRequestId,
+      ...(observationRevision !== undefined && { observationRevision }),
     };
 
     this.insertOutboundMessageTx(
