@@ -68,7 +68,8 @@ reader can be interrupted, the Router calls `verify` against the current
 source, even if the hold spanned a restart without another feed event.
 Reject a stale revision or changed value. Rejection, interruption during
 verification or a conflicting event prevents disclosure. If the reader
-becomes busy during the read, the next release needs a fresh check.
+becomes busy during the read or a newer matching revision supersedes a
+successful check before transport, the next release needs a fresh check.
 Receipt lookups do not repeat verification. The CLI uses its existing
 supervisor. Embedders can call `router.flushPendingNotifications()` when the
 reader returns. No scheduler polls the catalog or revisits idle rules.

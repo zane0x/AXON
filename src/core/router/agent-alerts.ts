@@ -135,7 +135,7 @@ export class PrivateAlerts {
         // Keep the attention window and one trigger. Only an unexposed
         // candidate may follow the feed to a newer, identical fact.
         const queuedAt = row.queuedAt ?? row.checkedAt;
-        if (row.change && !row.reservation && row.state === "ready" && queuedAt &&
+        if (row.change && !row.reservation && (row.state === "ready" || row.state === "checking") && queuedAt &&
             row.noticeId === noticeId(row, queuedAt)) {
           this.db.update(row, { ...data, change: event, noticeId: noticeId({ ...row, change: event }, queuedAt) });
         } else if (row.change && row.state === "checking" && !queuedAt) {
@@ -236,8 +236,10 @@ export class PrivateAlerts {
       if (!current) return;
       if (!passed) { this.db.update(current, { state: "closed" }); return; }
       const choice = this.attention.decide(target);
-      if (choice !== "interrupt") {
-        this.db.update(current, { state: choice === "hold" ? "ready" : "closed" });
+      // A successful read of the older revision cannot verify the new
+      // candidate. Keep it for the next normal flush, without a send.
+      if (choice !== "interrupt" || current.noticeId !== checking.noticeId) {
+        this.db.update(current, { state: choice === "hold" || choice === "interrupt" ? "ready" : "closed" });
         return;
       }
     }

@@ -178,6 +178,28 @@ describe("one private availability alert", () => {
     expect(h.deliveries).toHaveLength(2);
   });
 
+  it("pins the new revision if the reader becomes busy again during verification", async () => {
+    const h = fixture(), s = await h.start();
+    h.gate.busy = true;
+    await s.alerts.publish(h.fact("available", 3));
+    let finish!: (ok: boolean) => void;
+    h.verify.mockImplementation(change => change.revision === 4)
+      .mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
+    h.gate.busy = false;
+    const delivery = s.flush(2000);
+    try {
+      await waitUntil(() => h.verify.mock.calls.length === 1);
+      h.gate.busy = true;
+      await s.alerts.publish(h.fact("same", 4));
+    } finally { finish(true); await delivery; }
+    expect(h.deliveries).toHaveLength(1);
+    const next = await h.boot();
+    h.gate.busy = false;
+    await next.flush();
+    expect(h.verify.mock.calls.map(([change]) => change.revision)).toEqual([3, 4]);
+    expect(h.deliveries).toHaveLength(2);
+  });
+
   it("holds a change across restart and reconciles the same uncertain notice without resending", async () => {
     const h = fixture(), first = await h.start();
     h.gate.busy = true;
