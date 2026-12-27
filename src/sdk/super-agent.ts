@@ -2,6 +2,7 @@ import { pinAlerts, type AgentAlerts } from "./agent-alerts.js";
 import type { InboxEntry } from "../core/store/agent-inbox.js";
 import { sourceHost, type AgentSourceHostOptions, type ObservationPort } from "./agent-sources.js";
 import { hostProgress, type AgentHostProgress, type AgentExecutionProgress } from "./agent-scan.js";
+import { readerProgress } from "./agent-reader-progress.js";
 import { AgentWorkingMemory, pinMemory, type AgentMemoryOptions } from "./agent-memory.js";
 import { AgentReads, verificationReader, type VerificationContext } from "./agent-history.js";
 import { isDeepStrictEqual } from "node:util";
@@ -184,11 +185,10 @@ export interface AgentAdapter {
   memoryBytes?: number;
   routerOwned?: boolean;
   progress?: AgentHostProgress;
+  member?(ref: string, occurredAt: string, now: string): boolean;
   withdrawal?: {
     conversation: AgentConversation;
     classifyReply(text: string, prompt: string): "answer" | "confirm";
-    member(ref: string, occurredAt: string, now: string): boolean;
-    canRead(context: Record<string, unknown>, taskId: string): boolean;
   };
   sourceCurrent(): boolean;
   access(event: InboundEvent, ref: string, store: AgentPorts["store"], now: string, taskId?: string): boolean;
@@ -442,10 +442,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         return JSON.stringify([identity, principalId, revision, p.revision]);
       }
     },
-    ...(classifyReply && durable && conversation && { withdrawal: {
-      conversation, classifyReply, member: durable.member,
-      canRead,
-    } }),
+    member: durable?.member,
+    ...(classifyReply && durable && conversation && { withdrawal: { conversation, classifyReply } }),
     work: Object.freeze(work), progress, attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
       source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
@@ -656,8 +654,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
           if (token.safeParse(input.id).success && ports.alertAction?.(input.id)) return denied;
           if (input.kind === "revise") return approve && inbox ? inbox.revise(input, lookup) : denied;
-          if (classifyReply || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
-            if (!classifyReply || !ports.control) return denied;
+          const control = classifyReply || (progress?.[readerProgress] && input.kind === "correction");
+          if (control || (token.safeParse(input?.id).success && ports.store?.controls?.read(eventSource, input.id))) {
+            if (!control || !ports.control) return denied;
             plain(input);
             input = structuredClone(input);
             const result = await ports.control(input, lookup ? undefined : held => ordinary(held, true));

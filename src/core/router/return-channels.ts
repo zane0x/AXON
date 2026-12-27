@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type { PreviousReport, ReportRef } from "../../sdk/agent-access.js";
 import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
+import { readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
 import { privateActions, type CancelPrivate } from "./agent-withdrawal.js";
 import { routerBinding } from "./agent-ownership.js";
@@ -170,7 +171,7 @@ export class ReturnHost {
               respond: (input: AgentAlertAction) => track(c.alerts!.respond(input)),
               publish: (event: AgentAlertEvent) => track(c.alerts!.publish(event)),
             }),
-            control: c.agent.withdrawal ? privateActions(this.store, c, c.agent, {
+            control: c.agent.withdrawal || c.agent.progress?.[readerProgress] ? privateActions(this.store, c, c.agent, {
               now: this.now, active: () => this.active(c), admitted: id => this.admitted(id),
               progress: ref => this.progress(c, ref), cancel: this.cancelPrivate,
             }) : undefined,
@@ -330,9 +331,11 @@ export class ReturnHost {
       if (!deferred && !c.agent.current(context, row.taskId, true)) return null;
       const waiting = att && waitingFor(this.store, row, att);
       const evidence = att ? scanEvidence(this.store, this, row, att, deferred) : undefined;
-      const units = evidence?.marker?.units;
+      // Reader journal steps include reservations, not just completed work.
+      const units: number | undefined = evidence?.marker && evidence.domain[readerProgress]
+        ? JSON.parse(evidence.marker.json).facts.length : evidence?.marker?.units;
       if (!this.active(c) || !this.permitsAgent(taskId) ||
-          !(deferred ? units && evidence.authorized() : c.agent.current(context, taskId, true))) return null;
+          !(deferred ? evidence?.marker && evidence.authorized() : c.agent.current(context, taskId, true))) return null;
       return { authorized: true, scope: context.agent.route.scope, serverInstanceId: this.serverInstanceId,
         observedAtMs: Date.parse(this.now()), task: { taskId, activeAttemptId, inputVersion, phase, status },
         pendingInput: !!row.pendingInputRequestJson, ...(waiting && { waitingFor: waiting }), units: typeof units === "number" ? units : null,

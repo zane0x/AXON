@@ -4,8 +4,10 @@ import { isPromise } from "node:util/types";
 import { z } from "zod";
 import {
   AgentReaderError, parseReaderProposal, readerFactSchema, readerToolSchema, readerView, safeReaderData, snapshot,
-  type AgentReaderView, type AgentReadFact, type AgentReaderErrorCode as Reason,
+  type AgentReaderView, type AgentReaderProposal, type AgentReadFact, type AgentReaderErrorCode as Reason,
 } from "./agent-reader-contract.js";
+import { parseStep, readerPoint, readerProgress, resumable, type Next } from "./agent-reader-progress.js";
+import type { AgentHostProgress } from "./agent-scan.js";
 import { observationsSchema, previousSchema, type AgentRevision } from "./agent-planning.js";
 import { scopedReasoningBudget } from "./scoped-reasoning.js";
 import type { AgentContinuation, AgentExecution, AgentJob } from "./super-agent.js";
@@ -79,6 +81,8 @@ export function defineAgentReadTool<A extends object, R>(options: AgentReadToolO
 }
 
 export interface AgentReaderOptions {
+  /** Only for deterministic local proposals and explicitly repeatable immutable reads. */
+  readonly repeatableLocal?: true;
   /** Also set execution.continuation to this revision on the private host. */
   readonly revision: string;
   readonly tools: readonly AgentReadTool[];
@@ -153,18 +157,13 @@ export function defineAgentSnapshotReader(options: AgentSnapshotReaderOptions): 
   });
 }
 
-/** Execution-only adapter for defineSuperAgentWorker. The Router owns input,
- * admission, question delivery, verification and the final return channel. */
-export function defineAgentReader(options: AgentReaderOptions): AgentReader {
+type Domain = Omit<AgentReaderOptions, "render" | "propose" | "timeoutMs">;
+function readerDomain(options: Domain) {
   const revision = token.parse(options.revision);
   const maxReads = z.number().int().min(1).max(5).parse(options.maxReads ?? 4);
   const maxModelTurns = z.number().int().min(2).max(6).parse(options.maxModelTurns ?? 6);
-  const timeoutMs = z.number().int().min(1).max(30_000).parse(options.timeoutMs ?? 5000);
-  // Calling with the options object as receiver would expose every tool
-  // and permission callback through the provider's implicit 'this'.
-  const { propose } = options;
   const authorize = options.authorize.bind(options);
-  const dataVersion = options.dataVersion.bind(options), render = options.render.bind(options);
+  const dataVersion = options.dataVersion.bind(options);
   const catalog = new Map<string, AgentReadTool>();
   for (const tool of options.tools) {
     if (catalog.has(tool.name) || !Object.isFrozen(tool) || typeof tool[prepare] !== "function") {
@@ -174,6 +173,80 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
   }
   if (!catalog.size || catalog.size > 16) throw RangeError("Expected 1–16 read tools");
   const tools = Array.from(catalog.values(), ({ name, description }) => ({ name, description }));
+  const contract = options.repeatableLocal === true
+    ? "reader.v1." + digest([revision, tools, maxReads, maxModelTurns]) : undefined;
+  return { revision, maxReads, maxModelTurns, authorize, dataVersion, catalog, tools, contract };
+}
+
+function immutableIdentity(job: AgentJob, attempt: string, contract: string, version: string) {
+  if (job.inputVersion !== 1 || job.input !== job.request || job.previous || job.observations ||
+      job.reworkInstructions !== undefined || job.history.length !== 1 || job.history[0].input !== job.request ||
+      job.history[0].inputVersion !== 1) stop("unavailable");
+  return digest([contract, job.taskId, attempt, job.scope, job.goal, job.steps, version, job.clarification, job.history]);
+}
+
+function reference(identity: string, instructions: readonly AgentRevision[], index: number, tool: string,
+    args: unknown, value: unknown) {
+  return "obs:" + digest([identity, instructions, index, tool, args, value]).slice(0, 24);
+}
+
+function cited(facts: Facts, refs: readonly string[]) {
+  let last = -1;
+  return Object.freeze(refs.map(ref => {
+    const index = facts.findIndex(f => f.ref === ref);
+    if (index <= last) stop("invalid_evidence");
+    last = index;
+    return facts[index];
+  }));
+}
+
+function prepareRead(catalog: Map<string, AgentReadTool>, job: AgentJob, prior: Facts, tool: string, args: unknown) {
+  const definition = catalog.get(tool);
+  if (!definition) stop("unknown_tool");
+  if (prior.some(f => f.tool === tool && isDeepStrictEqual(f.args, args))) stop("repeated_read");
+  return definition[prepare](job, args, prior);
+}
+
+/** Shared by the split host and Worker. Validation invokes only synchronous
+ * domain checks, never the provider, read implementation or renderer. */
+export function defineAgentReaderProgress(options: Domain & { readonly repeatableLocal: true }):
+    Pick<AgentHostProgress, "revision" | "dataVersion" | "validate"> {
+  const { contract, catalog, authorize, dataVersion, maxReads, maxModelTurns } = readerDomain(options);
+  if (!contract) throw TypeError("Explicitly repeatable local reads required");
+  const progress: Omit<AgentHostProgress, "isFenced"> = {
+    revision: contract, [readerProgress]: maxReads,
+    dataVersion: job => digest(token.parse(dataVersion(job))),
+    validate(job, point) {
+      try {
+        const { attemptId, facts, reads, next } = parseStep(point);
+        const reading = typeof next === "object" && next.kind === "read";
+        if (reads > maxReads || reads < facts.length + Number(reading) ||
+            facts.length + Number(reading) >= maxModelTurns || authorize(job) !== true) return false;
+        const version = token.parse(dataVersion(job));
+        const key = immutableIdentity(job, attemptId, contract, version);
+        for (const [index, { tool, args, value, ref }] of facts.entries()) {
+          if (ref !== reference(key, job.history, index, tool, args, value)) return false;
+          prepareRead(catalog, job, Object.freeze(facts.slice(0, index)), tool, args).check(value);
+        }
+        if (typeof next === "object") {
+          if (next.kind === "read") prepareRead(catalog, job, facts, next.tool, next.args);
+          else cited(facts, next.evidence);
+        }
+        return authorize(job) === true && dataVersion(job) === version;
+      } catch { return false; }
+    },
+  };
+  return Object.freeze(progress);
+}
+
+/** Execution-only adapter for defineSuperAgentWorker. The Router owns input,
+ * admission, question delivery, verification and the final return channel. */
+export function defineAgentReader(options: AgentReaderOptions): AgentReader {
+  const { revision, maxReads, maxModelTurns, authorize, dataVersion, catalog, tools, contract } = readerDomain(options);
+  const timeoutMs = z.number().int().min(1).max(30_000).parse(options.timeoutMs ?? 5000);
+  // Never expose the options (including capabilities) through the provider's receiver.
+  const { propose } = options;
+  const render = options.render.bind(options);
 
   function parse(raw: unknown): Saved {
     const saved = exact(raw, value => checkpoint.parse(value), "invalid_checkpoint", 8192);
@@ -182,7 +255,9 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
   }
 
   async function run(job: AgentJob, control: Control, saved?: Saved): Promise<string> {
-    if (control.progress || job.reworkInstructions !== undefined) stop("unavailable");
+    const progress = control.progress;
+    if (job.reworkInstructions !== undefined || !!progress !== !!contract) stop("unavailable");
+    if (progress && (saved || progress[readerProgress]?.revision !== contract)) stop("unavailable");
     const end = performance.now() + timeoutMs;
     const timer = new AbortController();
     const alarm = setTimeout(() => timer.abort(), timeoutMs);
@@ -251,17 +326,31 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
       // recovery never needs counters supplied by the provider.
       const version = saved?.version ?? inputVersion;
       const snapshotId = digest(pinned);
+      if (progress && progress[readerProgress]?.dataVersion !== snapshotId) stop("stale");
       if (saved && saved.snapshotId !== snapshotId) stop("stale");
       if (saved && (inputVersion !== version + 1 || observed.has(inputVersion) ||
           (instructions.at(-1)?.kind && instructions.at(-1)?.kind !== "answer"))) stop("invalid_checkpoint");
-      const identity = digest(["axon.reader.v1", revision, tools, maxReads, maxModelTurns,
-        job.taskId, control.attemptId, job.scope, job.goal, job.steps, pinned,
-        clarification, instructions.filter(row => row.inputVersion <= version),
-        ...(previous ? [previous] : []), ...(observations ? ["observations", observations] : [])]);
+      const identity = contract ? immutableIdentity(domainJob, control.attemptId, contract, pinned) :
+        digest(["axon.reader.v1", revision, tools, maxReads, maxModelTurns,
+          job.taskId, control.attemptId, job.scope, job.goal, job.steps, pinned,
+          clarification, instructions.filter(row => row.inputVersion <= version),
+          ...(previous ? [previous] : []), ...(observations ? ["observations", observations] : [])]);
       const binding = (question: string, facts: Facts) => digest([identity, question, facts]);
       if (saved && saved.binding !== binding(saved.question, saved.facts)) stop("invalid_checkpoint");
 
-      const facts: AgentReadFact[] = saved ? [...saved.facts] : [];
+      const resume = progress?.restored && parseStep(progress.restored);
+      if (resume && (resume.attemptId !== control.attemptId || !resumable(resume, maxReads))) stop("invalid_checkpoint");
+      const facts: AgentReadFact[] = [...(resume?.facts ?? saved?.facts ?? [])];
+      let reads = resume?.reads ?? facts.length;
+      // Only ready, an exact pending read or a checked finish is restorable.
+      // Reserve before a callback. A lost acknowledgement never permits one.
+      async function record(next: Next, report?: string) {
+        if (!progress) return;
+        const value = readerPoint(control.attemptId, facts, reads, next, report);
+        if (!safeReaderData(value.state, 8192)) stop("limit");
+        await call(() => progress.commit(value), "unavailable");
+        await refresh();
+      }
       function validateFacts() {
         current();
         for (const [index, fact] of facts.entries()) {
@@ -284,12 +373,19 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
 
       for (let turn = facts.length + Number(!!saved); turn < maxModelTurns; turn++) {
         await refresh();
-        const budget = scopedReasoningBudget(maxReads, facts.length, maxModelTurns, turn);
-        const canAsk = !!control.suspend && !saved && version < 128 &&
+        const budget = scopedReasoningBudget(maxReads, reads, maxModelTurns, turn);
+        const canAsk = !progress && !!control.suspend && !saved && version < 128 &&
           budget.remainingModelTurnsAfterCurrent >= (facts.length ? 1 : 2);
-        const view = readerView({ instructions, ...(clarification && { clarification }), ...(previous && { previous }),
-          ...(observations && { observations }), tools, facts, budget, canAsk, ...(saved && { question: saved.question }) });
-        const action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
+        const pending = resume && turn === resume.facts.length && typeof resume.next === "object" && resume.next;
+        let action: AgentReaderProposal;
+        if (pending) action = pending;
+        else {
+          const view = readerView({ instructions, ...(clarification && { clarification }), ...(previous && { previous }),
+            ...(observations && { observations }), tools, facts, budget, canAsk, ...(saved && { question: saved.question }) },
+            reads - facts.length);
+          if (progress) await record("proposing");
+          action = parseReaderProposal((await call(() => boxed(propose(view)))).value);
+        }
         await refresh();
         switch (action.kind) {
           case "block": return stop("blocked");
@@ -300,33 +396,34 @@ export function defineAgentReader(options: AgentReaderOptions): AgentReader {
             return control.suspend(action.prompt, point);
           }
           case "finish": {
-            let lastIndex = -1;
-            const evidence = action.evidence.map(ref => {
-              const index = facts.findIndex(f => f.ref === ref);
-              if (index <= lastIndex) stop("invalid_evidence");
-              lastIndex = index;
-              return facts[index];
-            });
-            const text = checked("invalid_evidence", () => render(domainJob, action.conclusion, Object.freeze(evidence)));
+            const evidence = cited(facts, action.evidence);
+            if (progress && !pending) await record(action);
+            const text = checked("invalid_evidence", () => render(domainJob, action.conclusion, evidence));
             if (typeof text !== "string" || !text.trim() || !safeReaderData(text, 8192)) stop("invalid_evidence");
             validateFacts();
+            // Seal the exact report before submission. An uncertain outcome
+            // belongs to normal result reconciliation, never another render.
+            if (progress) await record(action, createHash("sha256").update(text).digest("hex"));
             return text;
           }
           case "read": {
             if (!budget.canRead) stop("limit");
             const { tool, args } = action;
-            const definition = catalog.get(tool);
-            if (!definition) stop("unknown_tool");
-            if (facts.some(f => f.tool === tool && isDeepStrictEqual(f.args, args))) stop("repeated_read");
             const prior = Object.freeze([...facts]);
-            const operation = definition[prepare](domainJob, args, prior);
+            let operation = prepareRead(catalog, domainJob, prior, tool, args);
+            reads++;
+            if (progress) {
+              await record(action);
+              operation = prepareRead(catalog, domainJob, prior, tool, args);
+            }
             const result = await call(() => boxed(operation.read(signal)));
             const raw = checked("invalid_result", () => snapshot(result.value, 4096));
             await refresh();
-            const value = definition[prepare](domainJob, args, prior).check(raw);
-            const ref = "obs:" + digest([identity, instructions, facts.length, tool, args, value]).slice(0, 24);
+            const value = prepareRead(catalog, domainJob, prior, tool, args).check(raw);
+            const ref = reference(identity, instructions, facts.length, tool, args, value);
             facts.push(Object.freeze({ ref, tool, args, value }));
-            if (control.reportRead) await call(() => control.reportRead!(facts.length), "unavailable");
+            if (progress) await record("ready");
+            else if (control.reportRead) await call(() => control.reportRead!(facts.length), "unavailable");
           }
         }
       }

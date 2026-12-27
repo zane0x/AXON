@@ -58,7 +58,7 @@ export class SqliteAgentControls {
       body = json_set(body, '$.consumed', json('true')) WHERE current_question = ?`).run(question);
     this.db.prepare(`INSERT INTO agent_controls (source,local_id,choice_id,current_question,withdrawn_task,body)
       VALUES (?, ?, ?, ?, ?, ?)`).run(source, row.input.id, row.choiceId ?? null, question ?? null,
-      row.input.kind === "withdraw" ? row.taskId : null, JSON.stringify(row));
+      row.input.kind === "withdraw" || row.input.kind === "correction" ? row.taskId : null, JSON.stringify(row));
   }
 
   advance(source: string, row: AgentControl, patch: Pick<AgentControl, "confirmed" | "consumed" | "outcome">) {

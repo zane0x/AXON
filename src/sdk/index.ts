@@ -40,7 +40,7 @@ export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";
 export { defineSuperAgentWorker, type SuperAgentWorkerOptions } from "./agent-execution.js";
 export { defineAgentSnapshotReader, type AgentSnapshotReaderOptions,
-  defineAgentReader, defineAgentReadTool, type AgentReaderOptions, type AgentReader,
+  defineAgentReader, defineAgentReadTool, defineAgentReaderProgress, type AgentReaderOptions, type AgentReader,
   type AgentReadTool, type AgentReadToolOptions } from "./agent-reader.js";
 export { AgentReaderError, type AgentReaderErrorCode, type AgentReaderView,
   type AgentReaderProposal, type AgentReadFact } from "./agent-reader-contract.js";

@@ -4,6 +4,7 @@ import { AgentProgressMarkerSchema, type AgentProgressMarker, type TaskPacket } 
 import { agentJob, stateSchema, type CheckedPlan } from "./agent-planning.js";
 import { plain } from "./return-keys.js";
 import type { AgentJob } from "./super-agent.js";
+import { parseStep, readerProgress, readerRevision, resumable } from "./agent-reader-progress.js";
 
 /** A cumulative measure and a small JSON value. Neither grants permission to run. */
 export interface AgentProgressPoint {
@@ -12,12 +13,14 @@ export interface AgentProgressPoint {
 }
 
 export interface AgentExecutionProgress {
+  readonly [readerProgress]?: { readonly revision: string; readonly dataVersion: string };
   readonly restored?: AgentProgressPoint;
   /** Await each durable acknowledgement before reading the next unit. */
   commit(point: AgentProgressPoint): Promise<void>;
 }
 
 interface ProgressDomain {
+  readonly [readerProgress]?: number;
   readonly revision: string;
   /** Immutable domain snapshot identity, independently known on both sides. */
   dataVersion(job: AgentJob): string;
@@ -38,7 +41,10 @@ export interface AgentWorkerProgress extends ProgressDomain {
 
 const label = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/);
 function domain(input: ProgressDomain) {
-  return { revision: label.parse(input.revision), dataVersion: input.dataVersion.bind(input),
+  const limit = input[readerProgress];
+  if (readerRevision(input.revision) !== !!limit) throw Error("Use the complete reader progress contract");
+  return { ...(limit && { [readerProgress]: limit }),
+    revision: label.parse(input.revision), dataVersion: input.dataVersion.bind(input),
     validate: input.validate.bind(input) };
 }
 export function hostProgress(input: AgentHostProgress) {
@@ -71,6 +77,9 @@ export function validateMarker(domain: ProgressDomain, workerId: string, packet:
   if (revision !== domain.revision || binding !== fingerprint(workerId, packet, marker)) throw Error("Stale progress");
   const state: unknown = JSON.parse(json);
   plain(state);
+  if (domain[readerProgress] && parseStep({ units, state }).attemptId !== packet.attemptId) {
+    throw Error("Wrong reader attempt");
+  }
   if (JSON.stringify(state) !== json || domain.dataVersion(jobFor(packet, plan)) !== dataVersion ||
       domain.validate(jobFor(packet, plan), { units, state: structuredClone(state) }) !== true) {
     throw Error("Invalid scan point");
@@ -78,9 +87,15 @@ export function validateMarker(domain: ProgressDomain, workerId: string, packet:
   return { units, state };
 }
 
+export function canRestore(domain: ProgressDomain, marker: AgentProgressMarker) {
+  const limit = domain[readerProgress];
+  return !limit || resumable(parseStep({ units: marker.units, state: JSON.parse(marker.json) }), limit);
+}
+
 export function scanControl(domain: AgentWorkerProgress, workerId: string, packet: TaskPacket, plan: CheckedPlan | undefined,
     saved: AgentProgressMarker | undefined, current: () => boolean, send: (marker: AgentProgressMarker) => Promise<void>) {
   const restored = saved && validateMarker(domain, workerId, packet, saved);
+  if (saved && !canRestore(domain, saved)) throw Error("Reader cannot continue");
   const dataVersion = saved?.dataVersion ?? label.parse(domain.dataVersion(jobFor(packet, plan)));
   let previous = saved;
   let pending = false;
@@ -107,12 +122,15 @@ export function scanControl(domain: AgentWorkerProgress, workerId: string, packe
     } finally { pending = false; }
   }
   return {
-    api: Object.freeze({ restored, commit(point: AgentProgressPoint) {
-      // The enclosing execution also fails closed if it forgets to await.
-      const receipt = commit(point);
-      void receipt.catch(() => {});
-      return receipt;
-    } }),
+    api: Object.freeze({
+      restored, ...(domain[readerProgress] && { [readerProgress]: Object.freeze({ revision: domain.revision, dataVersion }) }),
+      commit(point: AgentProgressPoint) {
+        // The enclosing execution also fails closed if it forgets to await.
+        const receipt = commit(point);
+        void receipt.catch(() => {});
+        return receipt;
+      },
+    }),
     started: () => !!previous || pending || failed,
     uncertain: () => pending || failed,
     complete: () => domain.dataVersion(jobFor(packet, plan)) === dataVersion,

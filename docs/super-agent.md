@@ -819,12 +819,93 @@ and reads. Limits include 128 input versions, a 65536-byte view, 1024-byte
 arguments, a 4096-byte result per read and an 8192-byte question checkpoint
 in UTF-8 JSON. Oversized or unavailable context stops the adapter.
 
-Each accepted read records ordinary progress for its input version. A single
+By default each accepted read records ordinary progress for its input version. A single
 [suspended question](#release-a-slot-at-a-question) can resume across process
 replacement after confirmed delivery. The Router authorizes the answer and the
 adapter checks the saved prefix against this attempt, instructions, plan,
 catalog and current permissions. A progress notification alone cannot restore
-computation. Keep [immutable scan recovery](#resume-an-immutable-scan) separate.
+computation.
+
+### Recover an immutable reader
+
+Run `node node_modules/axon/examples/run-stalls.mjs` from an installed
+consumer or `node examples/run-stalls.mjs` after a checkout build.
+The [supervisor](../examples/run-stalls.mjs) kills the Worker during read
+three and restarts the Router on the same database. Two checked facts are
+visible through `inbox.observe(original)` with status `UNKNOWN`. Recording
+the exit and reconnecting alone start no work. Two simultaneous trusted
+signals produce one takeover. The four files contain 1, 2, 3 and 4. The
+Worker reads stalls 1, 2, 3, 3, 4 under the original plan and uses five
+proposals. The host checks 10 against its own counts and delivers once.
+
+| Execution | Recovery contract |
+| --- | --- |
+| Ordinary `defineAgentReader` or snapshot reader | Existing questions, corrections and read notifications. A confirmed question can resume on its authorized answer. |
+| [Immutable scan](#resume-an-immutable-scan) with custom `execute` | Application-defined progress and validation remain unchanged. |
+| Supervised immutable reader | Split Router ownership, durable private intake, one input version, fixed or checked Worker plan, local repeatable callbacks. No runtime questions, outside observations, successors or repair. |
+| Paid or changing provider, writes, untrusted exit signals | Ineligible. Keep recovery disabled. |
+
+Use the same [domain](../examples/stalls-data.mjs) in both processes.
+Set `repeatableLocal: true` only when proposals, tool reads and rendering
+are deterministic, local, free of side effects and safe to repeat. Share
+the reader revision, tool definitions, `authorize`, `dataVersion` and
+limits. Import `defineAgentReaderProgress` from `axon/sdk` and spread the
+complete returned object into each progress option.
+
+```ts
+const domain = {
+  revision: "stalls1", tools: [shortage], authorize, dataVersion,
+  maxReads: 5, maxModelTurns: 5, repeatableLocal: true as const,
+}
+const progress = defineAgentReaderProgress(domain)
+
+// Private host
+defineSuperAgentHost({
+  ...host, ownership: "router",
+  execution: { revision: "v1", continuation: domain.revision },
+  progress: { ...progress, isFenced, recheck: true },
+})
+
+// Worker
+defineSuperAgentWorker({
+  name: host.name, scope, revision: "v1", planner,
+  ...defineAgentReader({ ...domain, propose, render }),
+  progress: { ...progress, instanceId },
+})
+```
+
+Keep the verifier and the supervisor's proof source on the
+[host](../examples/stalls-host.mjs). Follow the
+[late evidence procedure](#when-supervisor-evidence-arrives-late) for
+`inbox.recheckProgress`. Use a fresh incarnation of the same registered
+Worker. The [Worker](../examples/stalls-worker.mjs) receives the original
+packet, plan and one checked scan point. Both sides recheck tool arguments,
+permissions, values, ordered references and snapshot identity. Validation
+must be synchronous and must never perform the read. Rotate revisions
+when a prompt, tool implementation, planner or executor changes. AXON
+cannot detect code changes hidden behind unchanged revisions and metadata.
+
+| Last durable point | After independent proof of exit |
+| --- | --- |
+| Fact accepted | Retain the checked prefix and propose the next step. |
+| Proposal started, decision unknown | Stop. Never ask for that proposal again. |
+| Exact read reserved | Recheck the same arguments and reserve one more physical read if budget remains. |
+| Finish decision confirmed | Render from the same conclusion and citations without asking the provider again. |
+| Report sealed for submission | Leave the outcome to normal result reconciliation. Never run the reader again. |
+
+Each reservation spends a read even if the process dies before opening the
+file. A repeat decreases `budget.remainingReads` and can make `readsUsed`
+larger than `facts.length`. It spends no new proposal. The default four
+reads leave no spare call for a four-file job. The active deadline applies
+per invocation. The entire point, including arguments, facts and any pending
+decision, must fit in 8192 UTF-8 JSON bytes in the private Router journal.
+
+An authenticated correction to the original request fences the old answer
+and returns `immutable_reader_stopped`. Check the withdrawal status for
+evidence of an actual stop. A changed objective needs a freshly authorized
+request. The adapter never infers permission to omit a stall. This example
+demonstrates one verified delivery under these conditions. It provides no
+exactly-once guarantee for arbitrary callbacks or external providers.
 The adapter refuses scan mode and corrective verification passes.
 
 ## Subscribe to evidence from another source

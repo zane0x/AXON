@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { AttemptAssignMessageSchema, AttemptQueryMessageSchema, TaskPacketSchema,
   WorkerToRouterMessageSchema, type AttemptQueryMessage, type AttemptQueryResponseMessage,
   type AttemptStatusMessage, type AgentProgressMarker } from "../../protocol/index.js";
-import { validateMarker } from "../../sdk/agent-scan.js";
+import { canRestore, validateMarker } from "../../sdk/agent-scan.js";
+import { follows, readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ScanHead } from "../store/agent-scans.js";
 import type { AttemptRecord, Store, TaskRecord } from "../store/types.js";
 import type { ReturnHost } from "./return-channels.js";
@@ -112,7 +113,8 @@ export function offerScan(store: Store, host: ReturnHost | undefined, task: Task
     instance: string, options?: { ownerId?: string; missing?(head: ScanHead): void }): AttemptQueryMessage["agentProgress"] {
   try {
     const live = assignment(store, host, task, att, options?.ownerId !== undefined);
-    if (!live?.marker || live.head.ownerId === instance || live.marker.instanceId === instance ||
+    if (!live?.marker || !canRestore(live.domain, live.marker) ||
+        live.head.ownerId === instance || live.marker.instanceId === instance ||
         (options?.ownerId !== undefined && live.head.ownerId !== options.ownerId) ||
         (live.domain.recheck && previousOwner(store, att, instance))) return;
     let fenced = false;
@@ -163,6 +165,7 @@ export function advanceScan(store: Store, host: ReturnHost | undefined, task: Ta
   if (previous && (previous.units > point.units || (previous.units === point.units && previous.json !== point.json) ||
       previous.dataVersion !== point.dataVersion || !isDeepStrictEqual(previous.plan, point.plan))) return "rejected";
   validateMarker(live.domain, att.workerId, live.packet, point);
+  if (live.domain[readerProgress] && !follows(previous, point, instance)) return "rejected";
   if (!host?.permitsAgent(task.taskId) || !live.authorized()) return "rejected";
   return scans.advance(att.attemptId, live.head, msg.messageId) ? "processed" : "rejected";
 }

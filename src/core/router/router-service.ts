@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import { advanceScan, awaitingFence, missingProof, offerScan, scanEvidence } from "./agent-scan.js";
+import { readerRevision } from "../../sdk/agent-reader-progress.js";
 import type { ScanHead } from "../store/agent-scans.js";
 import { observationEnvelope, observationOffer, observationReceipt, parked, parkObservation, retireOffer } from "./agent-observation-wait.js";
 import { confirmedWait, durableAgent, occupiesSlot, pendingAnswer, queuedAnswer, reservedAnswer, suspendedId } from "./agent-wait.js";
@@ -6277,10 +6278,13 @@ export class RouterService {
       }
       // Bind both sides of async verification to the last confirmed scan.
       // An obsolete connection cannot submit a result for its successor.
-      if (privateTask(task.taskId) && this.store.returns?.inbox?.scans?.get(att.attemptId)?.markerId) {
+      const reader = privateTask(task.taskId) && readerRevision(
+        safeParseJson<{ agent?: { progressRevision?: string } }>(task.contextJson, {})?.agent?.progressRevision);
+      if (reader || (privateTask(task.taskId) && this.store.returns?.inbox?.scans?.get(att.attemptId)?.markerId)) {
         const live = scanEvidence(this.store, this.returnHost, task, att);
         if (!live?.marker || !registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
             this.scanWorkers.get(registeredConnection)?.agentInstanceId !== live.head.ownerId ||
+            (reader && JSON.parse(live.marker.json).report !== crypto.createHash("sha256").update(payload.conclusion).digest("hex")) ||
             !isDeepStrictEqual(payload.metadata?.agentPlan, live.marker.plan)) {
           const detail = "Unconfirmed scan result";
           this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);

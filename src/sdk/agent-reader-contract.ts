@@ -84,7 +84,7 @@ export const readerFactSchema = z.object({
   ref, tool: name, args, value: z.custom<{} | null>(v => safeReaderData(v, 4096)),
 }).strict();
 
-const proposal = z.discriminatedUnion("kind", [
+export const proposal = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("read"), tool: name, args }).strict(),
   z.object({ kind: z.literal("ask"), prompt: words(500).refine(s => /[\p{L}\p{N}]/u.test(s)) }).strict(),
   z.object({ kind: z.literal("finish"), conclusion: words(2000),
@@ -109,7 +109,7 @@ const budget = z.object({
   maxReads: z.number().int().min(1).max(5), readsUsed: z.number().int().nonnegative(), remainingReads: z.number(),
   maxModelTurns: z.number().int().min(2).max(6), modelTurnsUsed: z.number().int().nonnegative(),
   remainingModelTurns: z.number(), remainingModelTurnsAfterCurrent: z.number(), canRead: z.boolean(),
-}).strict().refine(b => b.readsUsed <= b.maxReads && b.readsUsed <= b.modelTurnsUsed && b.modelTurnsUsed < b.maxModelTurns &&
+}).strict().refine(b => b.readsUsed <= b.maxReads && b.modelTurnsUsed < b.maxModelTurns &&
   isDeepStrictEqual(b, scopedReasoningBudget(b.maxReads, b.readsUsed, b.maxModelTurns, b.modelTurnsUsed)));
 
 const view = z.object({
@@ -122,7 +122,7 @@ const view = z.object({
   budget, canAsk: z.boolean(), question: words(500).optional(),
 }).strict();
 
-export function readerView(input: AgentReaderView): AgentReaderView {
+export function readerView(input: AgentReaderView, repetitions = 0): AgentReaderView {
   try {
     const copy = snapshot(input, 65_536);
     const { instructions, observations, clarification, tools, facts, budget } = view.parse(copy);
@@ -133,7 +133,9 @@ export function readerView(input: AgentReaderView): AgentReaderView {
       if (!observed.has(i) && instructions[next++]?.inputVersion !== i) throw new Error();
     }
     const names = new Set(tools.map(t => t.name));
-    if (versions > 128 || names.size !== tools.length || facts.length !== budget.readsUsed || facts.some(f => !names.has(f.tool)) ||
+    if (versions > 128 || names.size !== tools.length || facts.length > budget.modelTurnsUsed ||
+        !Number.isSafeInteger(repetitions) || repetitions < 0 || facts.length + repetitions !== budget.readsUsed ||
+        facts.some(f => !names.has(f.tool)) ||
         new Set(facts.map(f => f.ref)).size !== facts.length || (copy.question && copy.canAsk) ||
         instructions.some((r, i) => r.kind && (r.kind === "request") !== (i === 0)) ||
         (clarification && instructions[0].input !== clarification.request + "\n" + clarification.answer)) throw new Error();

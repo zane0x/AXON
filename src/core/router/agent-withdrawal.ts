@@ -12,11 +12,14 @@ import { sameOrigin } from "./return-intake.js";
 import { withdrawalEvidence } from "./withdrawal-evidence.js";
 import { awaitingFence } from "./agent-scan.js";
 import { ownsHistory } from "./agent-ownership.js";
+import { readerProgress } from "../../sdk/agent-reader-progress.js";
 
 const identity = z.object({
   id: token, principal: PrincipalSchema, conversationRef: token, occurredAt: z.string().datetime({ offset: true }),
 }).strict();
 const quote = identity.extend({ kind: z.literal("request"), inReplyTo: token, text: z.string().min(1).max(4000).refine(s => !!s.trim()) });
+const edit = identity.extend({ kind: z.literal("correction"), replyTo: token,
+  text: z.string().min(1).max(4000).refine(s => !!s.trim()) });
 const action = z.union([
   identity.extend({ kind: z.literal("withdraw"), replyTo: token }),
   identity.extend({ kind: z.enum(["withdraw", "answer"]), inReplyTo: token }),
@@ -46,7 +49,7 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
   function valid(input: AgentMessage | AgentAction) {
     const { principal, occurredAt, conversationRef } = input;
     return hooks.active() && principal.verified === true && !principal.isBot && principal.actorId === principalId &&
-      opt.member(conversationRef, occurredAt, hooks.now());
+      agent.member?.(conversationRef, occurredAt, hooks.now()) === true;
   }
 
   function bound(row: AgentControl, receipt = false) {
@@ -61,11 +64,13 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
             task.inputVersion === inputVersion + 1)) || !hooks.admitted(taskId) ||
         !sameOrigin({ ...channel, conversationRef: ref }, returns.destination(taskId))) return false;
     const context = JSON.parse(task.contextJson);
-    if (!context.agent.route.withdrawal || context.agent.route.localWorkKey !== root) return false;
-    if (receipt) return opt.canRead(context, taskId);
-    if (input.kind === "withdraw" && input.replyTo === root && task.status === "UNKNOWN" &&
-        agent.progress?.recheck && task.activeAttemptId && store.getAttempt(task.activeAttemptId)?.error === awaitingFence) {
-      return !journal!.withdrawn(taskId) && opt.canRead(context, taskId) &&
+    const correction = input.kind === "correction" && !!agent.progress?.[readerProgress];
+    if ((!context.agent.route.withdrawal && !correction) || context.agent.route.localWorkKey !== root) return false;
+    if (receipt) return agent.canRead(context, taskId);
+    if ((input.kind === "withdraw" || correction) && input.replyTo === root && task.status === "UNKNOWN" &&
+        task.activeAttemptId && (agent.progress?.[readerProgress] ||
+          (agent.progress?.recheck && store.getAttempt(task.activeAttemptId)?.error === awaitingFence))) {
+      return !journal!.withdrawn(taskId) && agent.canRead(context, taskId) &&
         ownsHistory(store, taskId, { ...channel, agentPlugin: agent.work.name });
     }
     return !journal!.withdrawn(taskId) && agent.current(context, taskId, true, row.held);
@@ -73,9 +78,9 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
 
   function replay(row: AgentControl, input: AgentMessage | AgentAction): AgentReceipt {
     if (!isDeepStrictEqual(row.input, input) || !bound(row, true)) return denied();
-    if (input.kind === "withdraw") {
+    if (input.kind === "withdraw" || input.kind === "correction") {
       if (!isDeepStrictEqual(row, journal!.withdrawn(row.taskId))) return denied();
-      return { disposition: "duplicate", reason: row.held ? "report_withdrawn" : "withdrawn",
+      return { disposition: "duplicate", reason: stopReason(row),
         withdrawal: withdrawalEvidence(store, row) };
     }
     if (row.choiceId) {
@@ -83,6 +88,10 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
       return { disposition: "duplicate", reason: "choice_already_offered", stage: "replied", deliveryId: row.choiceId };
     }
     return row.outcome ? { ...row.outcome, disposition: "duplicate" } : uncertain();
+  }
+
+  function stopReason(row: AgentControl) {
+    return row.input.kind === "correction" ? "immutable_reader_stopped" : row.held ? "report_withdrawn" : "withdrawn";
   }
 
   function question(ref: string, id: string) {
@@ -146,14 +155,17 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
     try {
       const prior = journal.read(source, token.parse(input.id));
       if (prior) return store.transaction(() => replay(prior, input));
-      if (input.kind !== "withdraw" && input.kind !== "answer") {
+      // An immutable reader cannot amend its pinned intent. Fence the old
+      // answer using the same durable stop and authenticated source ID.
+      const correction = input.kind === "correction" && !!agent.progress?.[readerProgress];
+      if (input.kind !== "withdraw" && input.kind !== "answer" && !correction) {
         if (!answer || input.kind !== "request" || !input.inReplyTo) return;
         if (!quote.safeParse(input).success || !valid(input) || journal.choice(source, input.inReplyTo)) return denied();
         const item = question(input.conversationRef, input.inReplyTo);
         if (!item) return;
         return await offer(input, item, answer);
       }
-      if (!answer || !action.safeParse(input).success || !valid(input)) return denied();
+      if (!answer || !(correction ? edit : action).safeParse(input).success || !valid(input)) return denied();
       const { row, send, held } = store.transaction(() => {
         const choice = input.inReplyTo ? journal.choice(source, input.inReplyTo) : undefined;
         if (choice && (!choice.confirmed || choice.consumed || !bound(choice) ||
@@ -188,7 +200,7 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
       // The transaction committed the fence and the Router outbox together.
       // No transport call or callback result establishes a stopped execution.
       try { send?.(); } catch { /* The durable outbox can still reconcile. */ }
-      return { disposition: "accepted", reason: row.held ? "report_withdrawn" : "withdrawn",
+      return { disposition: "accepted", reason: stopReason(row),
         withdrawal: withdrawalEvidence(store, row) };
     } catch { return denied(); }
   };

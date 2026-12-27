@@ -145,6 +145,10 @@ Run `node examples/run-reader.mjs` to [connect a provider and read tools](docs/s
 Follow two different citation chains, resume a question after restart and see the
 private host reject incomplete proof. The example uses synthetic notes and a local provider.
 
+Run `node examples/run-stalls.mjs` to [recover a supervised reader](docs/super-agent.md#recover-an-immutable-reader).
+After both processes stop, only the interrupted third read repeats. The host
+independently verifies the total shortage of 10 and delivers it once.
+
 Run `node examples/run-successor.mjs` to [revise a delivered report](docs/super-agent.md#revise-a-delivered-report).
 Quote a verified list after restart and get a count using both original filters.
 The example checks replay, withdrawal and the unchanged earlier artifact.

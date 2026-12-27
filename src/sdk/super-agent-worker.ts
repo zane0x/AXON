@@ -1,6 +1,6 @@
 import { trackReader } from "./agent-reader.js";
 import { AgentReaderError } from "./agent-reader-contract.js";
-import { scanControl, validateMarker, type AgentWorkerProgress } from "./agent-scan.js";
+import { canRestore, scanControl, validateMarker, type AgentWorkerProgress } from "./agent-scan.js";
 import { AgentWorkingMemory, type AgentOriginal, type PinnedMemory } from "./agent-memory.js";
 import { AgentReads, appendRecent } from "./agent-history.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -367,7 +367,7 @@ export function createAgentWorker<State = never>(connection: AgentConnection, na
           packet.nativeResultRecovery || packet.requiredDynamicResources || !contract?.compatible(packet, marker)) return;
       try {
         validateMarker(progress, workerId, packet, marker);
-        if (cancelled.has(attemptId)) return;
+        if (!canRestore(progress, marker) || cancelled.has(attemptId)) return;
         const job: Execution = { packet: structuredClone(packet), initialVersion: packet.inputVersion,
           callbacks, controller: new AbortController(), working: workingFor(packet), prepared: true };
         const saved = structuredClone(marker);

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { TaskPacketSchema } from "../../protocol/index.js";
 import { deriveReturnEventId } from "../../sdk/return-keys.js";
+import { readerRevision } from "../../sdk/agent-reader-progress.js";
 import { deriveSuperAgentScopedKeys, type SuperAgentExistingWorkRef } from "../../sdk/super-agent-intake.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
@@ -113,7 +114,9 @@ function binding(store: Store, taskId: string, expected: Owner, allowCompleted: 
             allowedActions: [], forbiddenActions: [] })) return;
       const entry = returns.inbox?.read(source, route.localWorkKey);
       if (stop && (stop.taskId !== taskId || stop.root !== route.localWorkKey || stop.revision !== revision ||
-          stop.policyRevision !== route.policyRevision || stop.input.kind !== "withdraw" ||
+          stop.policyRevision !== route.policyRevision ||
+          (stop.input.kind !== "withdraw" && !(stop.input.kind === "correction" && stop.input.replyTo === stop.root &&
+            readerRevision(agent.progressRevision))) ||
           stop.inputVersion !== task.inputVersion || stop.input.conversationRef !== origin.conversationRef ||
           stop.input.principal.actorId !== principalId || !stop.input.principal.verified || stop.input.principal.isBot)) return;
       if (!entry || entry.name !== agentPlugin || entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
