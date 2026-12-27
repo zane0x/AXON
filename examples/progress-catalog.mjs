@@ -4,7 +4,7 @@ import { isDeepStrictEqual as same } from "node:util";
 // The trusted mount provides ordered digest metadata for the immutable files.
 // Neither validation nor planning opens a catalog file.
 const hashes = (process.env.CATALOG_HASHES ?? "").split(",");
-if (hashes.length !== 11 || hashes.some(h => !/^[0-9a-f]{64}$/.test(h))) throw Error("Missing catalog manifest");
+if (![8, 11].includes(hashes.length) || hashes.some(h => !/^[0-9a-f]{64}$/.test(h))) throw Error("Missing catalog manifest");
 /** @param {string} text */
 const digest = text => createHash("sha256").update(text).digest("hex");
 const revision = "p1", version = digest(hashes.join(","));

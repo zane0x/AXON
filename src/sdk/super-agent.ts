@@ -197,6 +197,8 @@ export interface AgentAdapter {
   matchesRoot(event: InboundEvent, context: string, version: number, scope: string, goal: string): boolean;
   relation(event: InboundEvent): string;
   current(context: Record<string, unknown>, taskId: string, requireBinding?: boolean, allowCompleted?: boolean): boolean;
+  /** Current policy only. The Router must separately establish historical ownership. */
+  canRead(context: Record<string, unknown>, taskId: string, completed?: boolean): boolean;
   permitsResume(packet: TaskPacket, revision: string, conversationRef: string): boolean;
   plan(event: InboundEvent): TaskPlan;
   amend(ctx: WorkPluginContext, event: InboundEvent, answering: boolean): WorkPluginEventProposal;
@@ -400,7 +402,13 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     },
   };
 
+  function canRead(context: Record<string, unknown>, taskId: string, completed = false) {
+    const state = stateSchema.parse(context.agent);
+    return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, completed, true);
+  }
+
   const adapter: AgentAdapter = {
+    canRead,
     day: options.overview && durable && conversation ? {
       authorize: conversation.authorize,
       room(ref) {
@@ -419,10 +427,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         const grant = durable.check(entry.message, owner!.now(), "pre_effect", p.scope);
         return grant?.revision === entry.policyRevision && grant.allowedScopes.includes(p.scope);
       },
-      canRead(context, taskId, completed) {
-        const state = stateSchema.parse(context.agent);
-        return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, completed, true);
-      },
+      canRead,
     } : undefined,
     alerts,
     eventId: (localEventId, localThreadId) =>
@@ -439,10 +444,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     },
     ...(classifyReply && durable && conversation && { withdrawal: {
       conversation, classifyReply, member: durable.member,
-      canRead(context: Record<string, unknown>, taskId: string) {
-        const state = stateSchema.parse(context.agent);
-        return configured(state) && current(state.route) && current({ ...state.route, taskId }, taskId, false, true);
-      },
+      canRead,
     } }),
     work: Object.freeze(work), progress, attention, routerOwned: local, memoryBytes: memory?.maxBytes, boundedReceipts: !!attention || !!durable,
     sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
@@ -682,7 +684,22 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
             ports.subscription?.(message, structuredClone(link), drop) === true;
         } catch { return false; }
       };
+      const recheckProgress: NonNullable<AgentInbox["recheckProgress"]> = request => {
+        try {
+          if (!ports.active()) return false;
+          plain(request);
+          const { ownerId, instanceId, ...ref } = structuredClone(request);
+          const row = ports.store?.read(eventSource, token.parse(ref.id));
+          if (row?.state !== "routed" || !row.taskId || row.successor || row.message.id !== ref.id ||
+              typeof ownerId !== "string" || typeof instanceId !== "string" || ownerId === instanceId) return false;
+          const { id, principal, conversationRef } = row.message;
+          return isDeepStrictEqual(ref, { id, principal, conversationRef }) &&
+            !!durable?.check(row.message, ports.now(), "pre_effect") && ports.active() &&
+            ports.recheckProgress?.(row.taskId, ownerId, instanceId) === true;
+        } catch { return false; }
+      };
       const access: AgentInbox = {
+        ...(progress?.recheck && { recheckProgress }),
         ...(ports.day && { overview: ports.day.overview, detail: ports.day.detail }),
         ...(alerts && { alerts: ports.alerts }),
         ...(surface && { subscribe: subscription(false), unsubscribe: subscription(true) }),

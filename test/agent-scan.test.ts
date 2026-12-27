@@ -8,14 +8,17 @@ import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const workerId = "catalog-worker", authToken = "fixture";
 const origin = { principal: { actorId: "reader", verified: true }, conversationRef: "desk" };
+const withdraw = (receive: AgentReceive) =>
+  receive({ ...origin, id: "stop", occurredAt: new Date().toISOString(), kind: "withdraw", replyTo: "root" });
 const plan = { goal: "Inventory", steps: ["Read in order"] };
 const catalog = ["A", "B", "C"];
 const failures = ["unfenced", "revoked", "revision", "policy error", "no source", "host data", "worker data",
   "missing data", "invalid", "missing receipt", "changed marker", "changed plan", "changed input",
   "late revocation", "withdrawn", "late withdrawal", "same instance", "late snapshot change"] as const;
-type Scenario = typeof failures[number] | "lose commit" | "lose resume" | "only first fenced" | "observe";
+type Scenario = typeof failures[number] | "lose commit" | "lose resume" | "only first fenced" | "observe" |
+  "late membership loss" | "late proof loss" | "no opt-in";
 
-function fixture() {
+function fixture(recheck = false) {
   const tmp = createTempDbPath();
   const stopped = new Set<string>();
   let close: (() => Promise<void>) | undefined;
@@ -28,17 +31,17 @@ function fixture() {
     await close?.();
     let receive!: AgentReceive, inbox!: AgentInbox, advance!: () => void;
     const pause = () => new Promise<void>(resolve => { advance = resolve; });
-    let revoked = fault === "revoked", changed = false;
+    let revoked = fault === "revoked", changed = false, member = true, proof = !recheck;
     const validate = (job: AgentJob, marker: { units: number; state: unknown }) =>
       job.scope === "books" && job.input === "List" && job.goal === plan.goal && job.steps.length === 1 &&
       job.steps[0] === plan.steps[0] && marker.units <= catalog.length && marker.state === "ABC".slice(0, marker.units);
-    const fenced = vi.fn((id: string) => stopped.has(id) && fault !== "unfenced" &&
+    const fenced = vi.fn((id: string) => proof && stopped.has(id) && fault !== "unfenced" &&
       (fault !== "only first fenced" || id === "first"));
     const host = defineSuperAgentHost({
       name: "catalog", ownership: "router", overview: true, execution: { revision: "v1" },
       source: { kind: "library", instanceId: "shop", principalId: "reader", selfActorId: "bot", revision: "s1",
         start(fn, access) { receive = fn; inbox = access!; } },
-      durableIntake: { ttlMs: 600_000, isMember: () => true },
+      durableIntake: { ttlMs: 600_000, isMember: () => member },
       readPolicy(q) {
         if (fault === "policy error") throw new Error("unavailable");
         return { revision: fault === "revision" ? "p2" : "p1", principalAuthorized: q.conversationRef === "desk",
@@ -47,7 +50,8 @@ function fixture() {
       conversation: { name: "desk", questions: {}, replies: {}, authorize: () => true, deliver: () => "sent",
         propose: () => ({ kind: "delegate", scope: "books", summary: "Inventory" }) },
       withdrawal: { classifyReply: () => "confirm" },
-      progress: { revision: "m1", isFenced: fenced, dataVersion() {
+      progress: { revision: "m1", isFenced: fenced, ...(recheck && fault !== "no opt-in" && { recheck: true as const }),
+        dataVersion() {
           if (fault === "missing data") throw new Error("Snapshot offline");
           return changed || fault === "host data" ? "d2" : "d1";
         },
@@ -63,23 +67,26 @@ function fixture() {
 
     // Drop the real ACK on its way back from the Router, after its transaction.
     let drop: string | undefined, answered = false, lost = false, projected = false;
+    let claim: string | undefined, rejected = false;
     const responses = new Set<string>();
     const hooks: WorkerClientTransportHooks = {
       async onBeforeSend(msg) {
         if (msg.type === "attempt.status" && msg.agentProgress && fault === "lose commit") drop = msg.messageId;
         if (msg.type === "attempt.query_response" || msg.type === "attempt.cancel_ack") responses.add(msg.messageId);
         if (msg.type === "attempt.query_response" && msg.agentResume) {
+          claim = msg.messageId;
           if (fault === "lose resume") drop = msg.messageId;
+          if (fault === "late membership loss") member = false;
+          if (fault === "late proof loss") proof = false;
           if (fault === "late revocation") revoked = true;
           if (fault === "late snapshot change") changed = true;
-          if (fault === "late withdrawal") {
-            await receive({ ...origin, id: "stop", occurredAt: new Date().toISOString(), kind: "withdraw", replyTo: "root" });
-          }
+          if (fault === "late withdrawal") await withdraw(receive);
         }
       },
       onBeforeReceive(msg) {
         if (msg.type === "attempt.query" && msg.agentProgress) projected = true;
         if (msg.type !== "message.ack") return;
+        if (msg.targetMessageId === claim && msg.stage === "rejected") rejected = true;
         if (responses.has(msg.targetMessageId)) answered = true;
         if (msg.targetMessageId !== drop) return;
         if (msg.stage === "processed") lost = true;
@@ -87,10 +94,12 @@ function fixture() {
       },
     };
     const connection = { routerUrl: url, authToken, workerId, autoReconnect: false, hooks };
+    const seats: (() => void)[] = [];
     const worker = defineSuperAgentWorker({
       name: "catalog", scope: "books", revision: "v1", planner,
       progress: { revision: "m1", instanceId, dataVersion: () => fault === "worker data" ? "d2" : "d1", validate },
       async execute(job, { progress }) {
+        if (job.request === "Occupy") return new Promise<string>(resolve => seats.push(() => resolve("ABC")));
         const start = progress?.restored?.units ?? 0;
         starts.push(start);
         if (!progress || job.goal !== plan.goal || job.input !== "List") throw new Error("Wrong assignment");
@@ -117,8 +126,8 @@ function fixture() {
       close = undefined;
     };
     await worker.connect();
-    return { store, router, worker, receive, inbox, url, advance: () => advance(), fenced, lost: () => lost, answered: () => answered,
-      projected: () => projected, revoked: () => revoked };
+    return { store, router, worker, receive, inbox, url, seats, advance: () => advance(), fenced, lost: () => lost, answered: () => answered,
+      projected: () => projected, revoked: () => revoked, publishProof() { proof = true; }, rejected: () => rejected };
   }
 
   async function interrupt(mode?: "lose commit" | "observe") {
@@ -146,6 +155,18 @@ function fixture() {
   }
 
   return { boot, interrupt, tamper, planner, verify, reads, acknowledged, starts, replies };
+}
+
+const signal = { ...origin, id: "root", ownerId: "first", instanceId: "second" };
+async function awaitingProof(fault?: Scenario, pauseAt?: number) {
+  const h = fixture(true);
+  const first = await h.interrupt();
+  const next = await h.boot("second", fault, pauseAt);
+  await waitUntil(next.answered);
+  expect(next.fenced).toHaveBeenCalledWith("first");
+  expect(next.projected()).toBe(false);
+  expect(next.store.getAttempt(first.attemptId)?.status).toBe("UNKNOWN");
+  return { h, first, next };
 }
 
 describe("private progress handoff", () => {
@@ -233,6 +254,174 @@ describe("private progress handoff", () => {
     expect(h.reads).toEqual(["A"]);
   });
 
+  it.each(["same socket", "reconnect", "restart"])("requires a live signal after missing proof on %s", async mode => {
+    const { h, first, next } = await awaitingProof();
+    const active = mode === "restart" ? await h.boot("third") : next;
+    const request = mode === "restart" ? { ...signal, instanceId: "third" } : signal;
+    active.fenced.mockClear();
+    active.publishProof();
+    if (mode === "reconnect") {
+      await active.worker.disconnect();
+      await waitUntil(() => !active.router.isConnectionActive(workerId));
+      expect(active.inbox.recheckProgress!(request)).toBe(false);
+      await active.worker.connect();
+    }
+    expect(active.inbox.observe(first.request)).toMatchObject({ task: { status: "UNKNOWN" }, units: 1 });
+    expect(await active.inbox.overview!(origin)).toMatchObject({ items: [{ reason: "reconciling" }] });
+    expect(active.fenced).not.toHaveBeenCalled();
+    expect(active.inbox.recheckProgress!(request)).toBe(true);
+    expect(active.inbox.recheckProgress!(request)).toBe(false);
+    await waitUntil(() => h.replies.length === 1 && !active.store.returns!.pending().length);
+    expect(active.store.listAttemptsByTask(first.taskId)).toMatchObject([{ attemptId: first.attemptId, status: "COMPLETED" }]);
+    expect(active.store.returns!.inbox!.scans!.get(first.attemptId)?.ownerId).toBe(request.instanceId);
+    expect(active.store.listMessagesByTask(first.taskId).filter(row => row.msgType === "attempt.query_response" &&
+      row.deliveryState === "processed" && JSON.parse(row.payloadJson).agentResume)).toHaveLength(1);
+    expect(h.starts).toEqual([0, 1]);
+    expect(h.reads).toEqual(catalog);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.planner).toHaveBeenCalledOnce();
+    expect(await active.inbox.overview!(origin)).toMatchObject({ items: [{ delivery: "sent" }] });
+  });
+
+  it("does not occupy capacity while uncertain or reserve against a full replacement", async () => {
+    const { h, first, next } = await awaitingProof();
+    for (let i = 0; i < 4; i++) {
+      const receipt = await next.receive({ ...first.request, id: "other-" + i, text: "Occupy" });
+      expect(receipt.stage).toBe("routed");
+      await waitUntil(() => next.seats.length === i + 1);
+    }
+    next.publishProof();
+    next.fenced.mockClear();
+    expect(next.inbox.recheckProgress!(signal)).toBe(false);
+    expect(next.store.getAttempt(first.attemptId)?.status).toBe("UNKNOWN");
+    expect(next.store.listPendingOutboundMessages(workerId).filter(r => r.attemptId === first.attemptId)).toEqual([]);
+    next.seats.shift()!();
+    await waitUntil(() => h.replies.length === 1);
+    expect(next.fenced).not.toHaveBeenCalled();
+    expect(h.reads).toEqual(["A"]);
+    expect(next.inbox.recheckProgress!(signal)).toBe(true);
+    await waitUntil(() => h.replies.some(r => r.taskId === first.taskId));
+    expect(h.reads).toEqual(catalog);
+    for (const done of next.seats) done();
+    await waitUntil(() => h.replies.length === 5);
+  });
+
+  it("binds a delayed check to the request and both incarnations, even after a lost transfer ACK", async () => {
+    const { h, first, next } = await awaitingProof("lose resume");
+    const check = next.inbox.recheckProgress!;
+    const queries = () => next.store.listMessagesByTask(first.taskId).filter(row => row.msgType === "attempt.query");
+    const before = queries();
+    expect(check(signal)).toBe(false);
+    next.publishProof();
+    next.fenced.mockClear();
+    await next.receive(first.request);
+    expect(next.fenced).not.toHaveBeenCalled();
+    for (const change of [{ id: "other" }, { conversationRef: "other" }, { principal: { actorId: "other", verified: true } },
+      { principal: { actorId: "reader", verified: false } }, { ownerId: "other" }, { instanceId: "other" }]) {
+      expect(check({ ...signal, ...change })).toBe(false);
+    }
+    expect(queries()).toEqual(before);
+    // A second notification can arrive synchronously during the authority read.
+    const race = vi.fn(() => check(signal));
+    const proof = next.fenced.getMockImplementation()!;
+    next.fenced.mockImplementationOnce(id => { race(); return proof(id); });
+    expect(check(signal)).toBe(true);
+    expect(race).toHaveReturnedWith(false);
+    expect(check(signal)).toBe(false);
+    expect(next.store.getTask(first.taskId)?.status).toBe("UNKNOWN");
+    expect(next.inbox.observe(first.request)?.task.status).not.toBe("RUNNING");
+    await waitUntil(next.lost);
+    expect(check(signal)).toBe(false);
+    expect(queries()).toHaveLength(before.length + 1);
+    expect(next.store.returns!.inbox!.scans!.get(first.attemptId)?.ownerId).toBe("second");
+    expect(h.reads).toEqual(["A"]);
+
+    const third = await h.boot("third");
+    await waitUntil(third.answered);
+    expect(third.fenced).toHaveBeenCalledWith("second");
+    third.publishProof();
+    expect(check(signal)).toBe(false);
+    expect(third.inbox.recheckProgress!({ ...signal, instanceId: "third" })).toBe(false);
+    expect(third.inbox.recheckProgress!({ ...signal, ownerId: "second", instanceId: "third" })).toBe(true);
+    await waitUntil(() => h.replies.length === 1 && !third.store.returns!.pending().length);
+    expect(h.starts).toEqual([0, 1]);
+    expect(h.reads).toEqual(catalog);
+    expect(h.planner).toHaveBeenCalledOnce();
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies).toMatchObject([{ taskId: first.taskId, attemptId: first.attemptId, conclusion: "ABC" }]);
+  });
+
+  it("refuses a replacement already declared fenced", async () => {
+    const { h, first, next } = await awaitingProof();
+    next.publishProof();
+    next.fenced.mockReturnValue(true);
+    expect(next.inbox.recheckProgress!(signal)).toBe(false);
+    expect(next.fenced).toHaveBeenCalledWith("second");
+    expect(next.store.getAttempt(first.attemptId)?.status).toBe("UNKNOWN");
+    expect(h.reads).toEqual(["A"]);
+  });
+
+  it("rejects a reused incarnation even when it no longer owns the latest marker", async () => {
+    const { h, first, next } = await awaitingProof(undefined, 2);
+    next.publishProof();
+    expect(next.inbox.recheckProgress!(signal)).toBe(true);
+    await waitUntil(() => h.acknowledged.includes(2));
+    const reused = await h.boot("first");
+    await waitUntil(reused.answered);
+    reused.publishProof();
+    expect(reused.inbox.recheckProgress!({ ...signal, ownerId: "second", instanceId: "first" })).toBe(false);
+    expect(reused.store.returns!.inbox!.scans!.get(first.attemptId)?.ownerId).toBe("second");
+    expect(h.reads).toEqual(["A", "B"]);
+  });
+
+  it.each(["same instance", "host data", "no opt-in"] as const)(
+    "cannot retroactively arm an UNKNOWN caused by %s", async fault => {
+      const h = fixture(true);
+      const { attemptId } = await h.interrupt();
+      const next = await h.boot(fault === "same instance" ? "first" : "second", fault);
+      await waitUntil(next.answered);
+      if (fault === "no opt-in") expect(next.inbox.recheckProgress).toBeUndefined();
+      expect(next.store.getAttempt(attemptId)?.status).toBe("UNKNOWN");
+      const third = await h.boot("third");
+      expect(third.fenced).not.toHaveBeenCalled();
+      third.publishProof();
+      expect(third.inbox.recheckProgress!({ ...signal, instanceId: "third" })).toBe(false);
+      expect(third.store.getAttempt(attemptId)?.status).toBe("UNKNOWN");
+      expect(h.reads).toEqual(["A"]);
+    });
+
+  it.each(["changed marker", "changed plan", "missing receipt", "withdrawal"])("refuses a delayed offer after %s", async fault => {
+    const { h, first: { marker, attemptId, taskId }, next } = await awaitingProof();
+    next.publishProof();
+    if (fault === "withdrawal") {
+      expect(await withdraw(next.receive)).toMatchObject({ disposition: "accepted", reason: "withdrawn" });
+    } else if (fault === "missing receipt") {
+      const row = next.store.listMessagesByTask(taskId).find(m => m.msgType === "attempt.query_response")!;
+      expect(row.deliveryState).toBe("processed");
+      next.store.updateMessageDelivery(row.messageId, "rejected", null, row.updatedAt);
+    } else h.tamper(marker.messageId, marker.payloadJson, fault === "changed plan");
+    expect(next.inbox.recheckProgress!(signal)).toBe(false);
+    expect(next.store.getAttempt(attemptId)?.status).toBe(fault === "withdrawal" ? "CANCEL_REQUESTED" : "UNKNOWN");
+    expect(h.reads).toEqual(["A"]);
+  });
+
+  it.each(["late membership loss", "late revocation", "late withdrawal", "late snapshot change", "late proof loss"] as const)(
+    "refuses the prepared delayed claim after %s", async fault => {
+      const { h, first: { attemptId, taskId, marker }, next } = await awaitingProof(fault);
+      next.publishProof();
+      expect(next.inbox.recheckProgress!(signal)).toBe(true);
+      await waitUntil(next.rejected);
+      const inbox = next.store.returns!.inbox!;
+      if (fault === "late withdrawal") expect(inbox.controls!.withdrawn(taskId)).toBeDefined();
+      else expect(next.store.getAttempt(attemptId)?.status).toBe("UNKNOWN");
+      expect(inbox.scans!.get(attemptId)).toMatchObject({ ownerId: "first", markerId: marker.messageId, takeoverId: null });
+      expect(next.store.listAttemptsByTask(taskId)).toHaveLength(1);
+      expect(h.starts).toEqual([0]);
+      expect(h.reads).toEqual(["A"]);
+      expect(h.verify).not.toHaveBeenCalled();
+      expect(h.replies).toEqual([]);
+    });
+
   it.each(failures)("does not restart a scan with %s", async fault => {
     const h = fixture();
     const first = await h.interrupt();
@@ -243,8 +432,7 @@ describe("private progress handoff", () => {
     if (fault === "missing receipt") first.store.updateMessageDelivery(marker.messageId, "rejected", null, marker.updatedAt);
     if (fault === "changed input") first.store.updateTask(taskId, { inputVersion: 2 });
     if (fault === "withdrawn") {
-      expect(await first.receive({ ...origin, id: "stop", occurredAt: new Date().toISOString(), kind: "withdraw", replyTo: "root" }))
-        .toMatchObject({ disposition: "accepted", withdrawal: "pending" });
+      expect(await withdraw(first.receive)).toMatchObject({ disposition: "accepted", withdrawal: "pending" });
       expect(first.store.getAttempt(first.attemptId)?.status).toBe("CANCEL_REQUESTED");
     }
     const next = await h.boot(fault === "same instance" ? "first" : "replacement", fault);

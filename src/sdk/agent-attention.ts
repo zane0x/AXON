@@ -100,6 +100,8 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  /** Trusted supervisor only. True means a fresh check was sent, never permission to run. */
+  recheckProgress?(request: AgentRequestRef & { readonly ownerId: string; readonly instanceId: string }): boolean;
   /** Authenticated private reads only. No admission or notification effects. */
   overview?(request: AgentOverviewRequest): Promise<AgentOverview>;
   detail?(request: AgentDetailRequest): Promise<AgentWorkDetail | undefined>;

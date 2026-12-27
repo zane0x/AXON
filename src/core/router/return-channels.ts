@@ -71,7 +71,8 @@ export class ReturnHost {
       private readonly pluginFor: (name: string) => WorkPlugin | undefined,
       private readonly now: () => string, private readonly followUps: VerificationFollowUps,
       private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string,
-      private readonly health: DayHealth) {
+      private readonly health: DayHealth,
+      private readonly recheckProgress: (taskId: string, ownerId: string, instanceId: string) => boolean) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
     this.observations = new ObservationLinks(store, now, source => {
@@ -152,6 +153,11 @@ export class ReturnHost {
               "DISPATCHING", "NEEDS_RECONCILE"].includes(task.status)) return;
             return { taskId: id, context: JSON.parse(task.contextJson) };
           }, {
+            recheckProgress: (id, owner, instance) => {
+              const origin = this.outbox.destination(id);
+              return !!origin && this.active(c) && this.agent(origin) === c.agent &&
+                this.recheckProgress(id, owner, instance);
+            },
             day: c.agent.day && privateDay(this.store, c, c.agent, this.health, {
               now: this.now, track, active: () => this.active(c), admitted: id => this.admitted(id),
               observe: message => this.observe(c, message),
@@ -318,12 +324,15 @@ export class ReturnHost {
       const row = this.store.getTask(entry.taskId);
       if (!row || !this.permitsAgent(entry.taskId)) return null;
       const context = JSON.parse(row.contextJson);
-      if (!c.agent.current(context, row.taskId, true)) return null;
       const { taskId, activeAttemptId, inputVersion, phase, status } = row;
       const att = activeAttemptId && this.store.getAttempt(activeAttemptId);
+      const deferred = status === "UNKNOWN" && !!c.agent.progress?.recheck;
+      if (!deferred && !c.agent.current(context, row.taskId, true)) return null;
       const waiting = att && waitingFor(this.store, row, att);
-      const units = att && scanEvidence(this.store, this, row, att)?.marker?.units;
-      if (!this.active(c) || !this.permitsAgent(taskId) || !c.agent.current(context, taskId, true)) return null;
+      const evidence = att ? scanEvidence(this.store, this, row, att, deferred) : undefined;
+      const units = evidence?.marker?.units;
+      if (!this.active(c) || !this.permitsAgent(taskId) ||
+          !(deferred ? units && evidence.authorized() : c.agent.current(context, taskId, true))) return null;
       return { authorized: true, scope: context.agent.route.scope, serverInstanceId: this.serverInstanceId,
         observedAtMs: Date.parse(this.now()), task: { taskId, activeAttemptId, inputVersion, phase, status },
         pendingInput: !!row.pendingInputRequestJson, ...(waiting && { waitingFor: waiting }), units: typeof units === "number" ? units : null,

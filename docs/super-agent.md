@@ -1191,6 +1191,63 @@ const workerProgress = { ...progress, instanceId: supervisorAssignedId };
   a question or automatic repair. Missing or incompatible evidence requires
   investigation. There is no fallback to a new scan.
 
+### When supervisor evidence arrives late
+
+Run `node node_modules/axon/examples/run-recovery.mjs` with the installed
+package, or `node examples/run-recovery.mjs` after building a checkout.
+The [supervisor](../examples/run-recovery.mjs) stops both processes after
+five confirmed files. With early proof, normal reconciliation continues at
+file six. With delayed proof, the replacement answers another request.
+Even reconnecting it after the supervisor records the exit leaves the first
+request unconfirmed until the host signals that the evidence has changed.
+Both runs check eight reads in order, one plan, one verification and one
+delivery for the original assignment. All files are synthetic and local.
+
+Opt in on the split [host](../examples/recovery-host.mjs) with
+`progress: { ...hostProgress, recheck: true }`. Keep the independent
+`isFenced` callback. In the live `source.start(receive, inbox)`, bind a
+trusted supervisor event to the following call. Keep ordinary messages on
+`receive`. A reader, model or Worker must never supply this event.
+
+```ts
+const sent = inbox?.recheckProgress?.({
+  id: original.id,
+  principal: original.principal,
+  conversationRef: original.conversationRef,
+  ownerId: supervisor.previousInstance,
+  instanceId: supervisor.currentInstance,
+}) === true
+```
+
+Use the authenticated original source ID and room. Keep the supervisor's
+incarnation IDs separate from task IDs, Worker IDs and reader references.
+The previous owner is the **last committed holder**, even if it died before
+its first new unit. The supervisor must independently know which process
+now holds the registered socket. The Router checks `isFenced(previous)`
+for positive exit evidence and rejects a known fenced replacement.
+
+- Only a checked read-only scan that lacked exit evidence on a compatible
+  replacement's first query and has a correlated, processed negative reply
+  can use this path. The evidence survives a Router restart. Reacquire the
+  inbox from the new source. Enabling this later cannot recover unrelated
+  `UNKNOWN` attempts or migrate old unconfirmed requests.
+- `true` means one check went to the current socket. The task remains
+  `UNKNOWN` until the Router validates the prepared response and commits
+  ownership. Preparation is bounded to 2.5 seconds. The Worker must receive
+  that exact acknowledgement to run. A lost acknowledgement can leave a
+  committed owner with no new work. Fence that owner before replacing it.
+- Missing authority, a changed input or snapshot, withdrawal, an incompatible
+  registration, full capacity or a duplicate can block the check. Nothing
+  queues an automatic retry. If capacity returns, use a fresh trusted event
+  and the current owner information. Never use this for writes, paid calls
+  or work that cannot safely repeat an uncommitted read.
+- The [private overview](day.md) shows an unconfirmed execution before
+  takeover. An authorized `inbox.observe(original)` can still see the last
+  committed count. Neither read checks the exit fence or starts work.
+  After takeover a first sample establishes a baseline. An increase proves
+  progress. The reader can open a verified, held report before the digest
+  has a delivery receipt.
+
 ### Observe from the source
 
 With the exact authenticated original request, use `inbox.observe(request)`

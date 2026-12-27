@@ -4,7 +4,8 @@ import { indexOriginal } from "./agent-originals.js";
 import crypto from "node:crypto";
 import type { ReturnChannel } from "../../sdk/return-channel.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
-import { advanceScan, offerScan, scanEvidence } from "./agent-scan.js";
+import { advanceScan, awaitingFence, missingProof, offerScan, scanEvidence } from "./agent-scan.js";
+import type { ScanHead } from "../store/agent-scans.js";
 import { observationEnvelope, observationOffer, observationReceipt, parked, parkObservation, retireOffer } from "./agent-observation-wait.js";
 import { confirmedWait, durableAgent, occupiesSlot, pendingAnswer, queuedAnswer, reservedAnswer, suspendedId } from "./agent-wait.js";
 import { withdrawalProbeDue } from "./withdrawal-evidence.js";
@@ -606,7 +607,11 @@ export class RouterService {
   private readonly activeConnections = new Map<string, object>();
   private readonly registeredGrantConnections=new Map<string,object>();
   private readonly observationWorkers = new WeakMap<object, WorkerCapabilities>();
-  private readonly scanInstances = new WeakMap<object, string>();
+  private readonly scanWorkers = new WeakMap<object, WorkerCapabilities>();
+  private readonly missingFences = new WeakMap<object, Map<string, { query: AttemptQueryMessage; head: ScanHead }>>();
+  private readonly scanChecks = new WeakMap<object, Map<string, {
+    query: AttemptQueryMessage; ownerId: string; expires: number; projected: boolean;
+  }>>();
   private readonly registeredNativeConnections=new Map<string,object>();
   // Availability is connection-local, never restored from the durable worker record.
   private readonly dynamicResourceSnapshots = new Map<string, {
@@ -691,7 +696,7 @@ export class RouterService {
         }, this.serverInstanceId, {
           intervalMs: this.progressStallTimeoutMs, heartbeatMaxAgeMs: this.heartbeatTimeoutMs,
           noWorker: task => !this.store.listWorkers().some(w => w.online && this.workerMatchesTaskRequirements(w, task)),
-        });
+        }, (id, owner, instance) => this.recheckProgress(id, owner, instance));
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
     this.continuationClockBase = { wallMs: this.nowFn().getTime(), monoMs: this.continuationMonotonicNow() };
@@ -744,14 +749,16 @@ export class RouterService {
     if(this.activeConnections.get(workerId)!==connToken)return;
     this.registeredGrantConnections.delete(workerId);
     this.registeredNativeConnections.delete(workerId);
-    this.scanInstances.delete(connToken);
+    this.scanWorkers.delete(connToken);
+    this.missingFences.delete(connToken);
+    this.scanChecks.delete(connToken);
     this.observationWorkers.delete(connToken);
     if (capabilities.supportsObservationWait && capabilities.runtime === "axon.super-agent" &&
         capabilities.supportsResume && capabilities.supportsAppendInput && capabilities.supportsQuery) {
       this.observationWorkers.set(connToken, structuredClone(capabilities));
     }
     if (capabilities.agentInstanceId && capabilities.supportsQuery && capabilities.supportsResume &&
-        capabilities.runtime === "axon.super-agent") this.scanInstances.set(connToken, capabilities.agentInstanceId);
+        capabilities.runtime === "axon.super-agent") this.scanWorkers.set(connToken, structuredClone(capabilities));
     if(capabilities.supportsCapabilityGrants===true && capabilities.supportsQuery===true)
       this.registeredGrantConnections.set(workerId,connToken);
     if(capabilities.supportsProtectedNativeResultRecovery===true && capabilities.supportsQuery===true)
@@ -4366,14 +4373,14 @@ export class RouterService {
         stage: "rejected", detail: "Suspension requires the registered private Worker" };
     }
     if ((msg.type === "attempt.status" && msg.agentProgress) ||
-        (msg.type === "attempt.query_response" && msg.agentResume)) {
+        (msg.type === "attempt.query_response" && (msg.agentResume || msg.inReplyTo.startsWith("scan_recheck_")))) {
       // Dedicated synchronous ACK path. A rejected or stale message must
       // never inherit the generic duplicate acknowledgement.
       const ack = (stage: RouterMessageAck["stage"]): RouterMessageAck => ({
         messageId: newId("msg"), timestamp: now, type: "message.ack", targetMessageId: msg.messageId, stage,
       });
-      const instance = registeredConnection && this.scanInstances.get(registeredConnection);
-      if (!instance || this.activeConnections.get(workerId) !== registeredConnection) return ack("rejected");
+      const instance = registeredConnection && this.scanWorkers.get(registeredConnection)?.agentInstanceId;
+      if (!registeredConnection || !instance || this.activeConnections.get(workerId) !== registeredConnection) return ack("rejected");
       try {
         return this.store.transaction(() => {
           const att = this.store.getAttempt(msg.attemptId);
@@ -4382,7 +4389,21 @@ export class RouterService {
           if (!att || !task || att.workerId !== workerId || !worker?.online ||
               !this.workerMatchesTaskRequirements(worker, task) ||
               JSON.parse(worker.capabilitiesJson).agentInstanceId !== instance) return ack("rejected");
-          const stage = advanceScan(this.store, this.returnHost, task, att, instance, msg);
+          const check = msg.type === "attempt.query_response" && this.scanChecks.get(registeredConnection)?.get(att.attemptId);
+          if (check) {
+            if (!msg.agentResume || !check.projected || msg.inReplyTo !== check.query.messageId ||
+                check.expires <= performance.now() || !this.scanCapacity(task, att, registeredConnection) ||
+                att.status !== "UNKNOWN") return ack("rejected");
+            // This one-shot query never enters a replay queue. Journal its bare
+            // envelope only with a successful compare-and-swap of the owner.
+            this.insertOutboundMessageTx(workerId, task.taskId, att.attemptId, check.query, "sent", check.query.timestamp);
+          }
+          const stage = advanceScan(this.store, this.returnHost, task, att, instance, msg, check ? check.ownerId : undefined);
+          if (check) {
+            if (stage !== "processed" || check.expires <= performance.now() ||
+                !this.scanCapacity(task, att, registeredConnection)) throw Error("Stale supervisor check");
+            this.store.updateAttempt(att.attemptId, { error: null });
+          }
           if (stage !== "processed") return ack(stage);
           if (this.activeConnections.get(workerId) !== registeredConnection) throw Error("Stale scan connection");
           this.insertInboundMessageTx(workerId, att.taskId, att.attemptId, msg, "processed", null, now);
@@ -4391,6 +4412,12 @@ export class RouterService {
           return ack(stage);
         });
       } catch { return ack("rejected"); }
+      finally {
+        const checks = this.scanChecks.get(registeredConnection);
+        if (msg.type === "attempt.query_response" && checks?.get(msg.attemptId)?.query.messageId === msg.inReplyTo) {
+          checks.delete(msg.attemptId);
+        }
+      }
     }
     if (!validNativeResultEnvelope(msg)) return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"rejected",detail:"invalid native result envelope"};
     if ((msg.type==="attempt.status"||msg.type==="attempt.query_response") && msg.decodeFailureReceipt?.nativeReason &&
@@ -4778,7 +4805,7 @@ export class RouterService {
                 targetMessageId: msg.messageId, stage: "rejected", detail };
             }
           } else {
-            const instance = registeredConnection && this.scanInstances.get(registeredConnection);
+            const instance = registeredConnection && this.scanWorkers.get(registeredConnection)?.agentInstanceId;
             if (instance && msg.accepted && msg.executionHandle === msg.attemptId && privateTask(msg.taskId) &&
                 this.activeConnections.get(workerId) === registeredConnection &&
                 this.store.getAttempt(msg.attemptId)?.status === "DISPATCHING") {
@@ -4804,7 +4831,7 @@ export class RouterService {
           this.applyCancelAckTx(msg, now);
           break;
         case "attempt.query_response":
-          this.applyQueryResponseWithoutResultTx(msg, now);
+          this.applyQueryResponseWithoutResultTx(msg, now, registeredConnection);
           break;
         case "message.ack":
           this.applyWorkerMessageAckTx(workerId, msg, now);
@@ -5726,6 +5753,7 @@ export class RouterService {
   private applyQueryResponseWithoutResultTx(
     msg: AttemptQueryResponseMessage,
     now: string,
+    connection?: object,
   ): void {
     const att = this.store.getAttempt(msg.attemptId)!;
     if (!this.isCurrentChildDispatchQuery(att.workerId, msg)) return;
@@ -5782,7 +5810,15 @@ export class RouterService {
       if (!msg.found || ((owner.pendingInputRequestJson || msg.state === "waiting") &&
           (!waiting || msg.state !== "waiting" || msg.executionHandle !== att.executionHandle ||
            msg.inputVersion !== owner.inputVersion || msg.lastCheckpointId !== waiting.requestId))) {
-        this.markAttemptUnknownTx(att, "No confirmed Super Agent continuation", now);
+        const missing = connection && this.missingFences.get(connection)?.get(att.attemptId);
+        if (!msg.found && missing && missing.query.messageId === msg.inReplyTo &&
+            this.activeConnections.get(att.workerId) === connection && att.status === "NEEDS_RECONCILE" &&
+            isDeepStrictEqual(missing.head, this.store.returns?.inbox?.scans?.get(att.attemptId))) {
+          this.missingFences.get(connection!)!.delete(att.attemptId);
+          const proof = missingProof(missing.head, att.lastCheckpointId, missing.query, msg);
+          this.store.updateMessageDelivery(msg.messageId, "processed", proof, now);
+          this.markAttemptUnknownTx(att, awaitingFence, now);
+        } else this.markAttemptUnknownTx(att, "No confirmed Super Agent continuation", now);
         return;
       }
     }
@@ -6244,7 +6280,7 @@ export class RouterService {
       if (privateTask(task.taskId) && this.store.returns?.inbox?.scans?.get(att.attemptId)?.markerId) {
         const live = scanEvidence(this.store, this.returnHost, task, att);
         if (!live?.marker || !registeredConnection || this.activeConnections.get(workerId) !== registeredConnection ||
-            this.scanInstances.get(registeredConnection) !== live.head.ownerId ||
+            this.scanWorkers.get(registeredConnection)?.agentInstanceId !== live.head.ownerId ||
             !isDeepStrictEqual(payload.metadata?.agentPlan, live.marker.plan)) {
           const detail = "Unconfirmed scan result";
           this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
@@ -10039,9 +10075,55 @@ export class RouterService {
     } catch { return ack("rejected"); }
   }
 
-  private occupied(workerId: string) {
-    return this.store.listActiveAttemptsForWorker(workerId)
-      .filter(att => occupiesSlot(this.store, att)).length;
+  private scanCapacity(task: TaskRecord, att: AttemptRecord, connection: object) {
+    const caps = this.scanWorkers.get(connection);
+    const worker = this.store.getWorker(att.workerId);
+    return !!caps && !!worker?.online && this.activeConnections.get(att.workerId) === connection &&
+      isDeepStrictEqual(safeParseJson(worker.capabilitiesJson, null), caps) &&
+      this.workerMatchesTaskRequirements(worker, task) && this.occupied(att.workerId, att.attemptId) < caps.maxConcurrency;
+  }
+
+  private recheckProgress(id: string, ownerId: string, instanceId: string): boolean {
+    const task = this.store.getTask(id);
+    const att = task?.activeAttemptId && this.store.getAttempt(task.activeAttemptId);
+    if (!task || !att || task.status !== "UNKNOWN" || att.status !== "UNKNOWN" || att.error !== awaitingFence) return false;
+    const connection = this.activeConnections.get(att.workerId);
+    if (!connection || this.scanWorkers.get(connection)?.agentInstanceId !== instanceId ||
+        !this.scanCapacity(task, att, connection) || !this.transport) return false;
+    let checks = this.scanChecks.get(connection);
+    if (!checks) this.scanChecks.set(connection, checks = new Map());
+    const now = performance.now();
+    for (const [key, check] of checks) if (check.expires <= now) checks.delete(key);
+    if (checks.has(att.attemptId)) return false;
+    const query: AttemptQueryMessage = { type: "attempt.query", queryId: newId("qry"), messageId: newId("scan_recheck"),
+      taskId: id, attemptId: att.attemptId, executionHandle: att.attemptId, timestamp: this.nowIso() };
+    const check = { query, ownerId, expires: now + 2500, projected: false };
+    checks.set(att.attemptId, check);
+    let sent = false;
+    try {
+      sent = this.transport.send(att.workerId, query) && check.projected;
+      return sent;
+    } finally {
+      if (!sent) checks.delete(att.attemptId);
+    }
+  }
+
+  private occupied(workerId: string, except?: string) {
+    const connection = this.activeConnections.get(workerId);
+    const instance = connection && this.scanWorkers.get(connection)?.agentInstanceId;
+    return this.store.listActiveAttemptsForWorker(workerId).filter(att => {
+      if (att.attemptId === except) return false;
+      // A replacement has no computation for this scan. Count only the short
+      // preparation handshake, never an indefinite reservation for UNKNOWN.
+      if (connection && instance && att.status === "UNKNOWN" && att.error === awaitingFence && privateTask(att.taskId)) {
+        const head = this.store.returns?.inbox?.scans?.get(att.attemptId);
+        if (head?.markerId && head.ownerId !== instance) {
+          const check = this.scanChecks.get(connection)?.get(att.attemptId);
+          return !!check && check.expires > performance.now();
+        }
+      }
+      return occupiesSlot(this.store, att);
+    }).length;
   }
 
   schedulePendingTasks(): AttemptRecord[] {
@@ -10586,6 +10668,17 @@ export class RouterService {
       const task = this.store.getTask(msg.taskId), att = this.store.getAttempt(msg.attemptId);
       if (msg.type === "attempt.query") {
         const { agentWait: _, agentProgress: _progress, ...query } = msg;
+        const connection = this.activeConnections.get(workerId);
+        const instance = connection && this.scanWorkers.get(connection)?.agentInstanceId;
+        if (query.messageId.startsWith("scan_recheck_")) {
+          const check = connection && this.scanChecks.get(connection)?.get(query.attemptId);
+          if (!connection || !check || !instance || !task || !att || att.workerId !== workerId || check.query !== msg ||
+              check.projected || check.expires <= performance.now() || !this.scanCapacity(task, att, connection)) return [];
+          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance, { ownerId: check.ownerId });
+          if (!agentProgress || check.expires <= performance.now() || !this.scanCapacity(task, att, connection)) return [];
+          check.projected = true;
+          return [{ ...query, agentProgress }];
+        }
         const worker = this.store.getWorker(workerId);
         if (!task || !att || !durableAgent(this.store, task, att) || att.workerId !== workerId ||
             query.executionHandle !== att.executionHandle || !this.isConnectionActive(workerId) ||
@@ -10595,9 +10688,13 @@ export class RouterService {
             row.attemptId !== att.attemptId || row.msgType !== "attempt.query" ||
             !["pending", "sent"].includes(row.deliveryState) ||
             !isDeepStrictEqual(safeParseJson(row.payloadJson, null), query)) return [query];
-        const instance = this.scanInstances.get(this.activeConnections.get(workerId)!);
-        if (instance && !task.pendingInputRequestJson) {
-          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance);
+        if (connection && instance && !task.pendingInputRequestJson) {
+          this.missingFences.get(connection)?.delete(att.attemptId);
+          const agentProgress = offerScan(this.store, this.returnHost, task, att, instance, { missing: head => {
+            const pending = this.missingFences.get(connection) ?? new Map();
+            pending.set(att.attemptId, { query, head });
+            this.missingFences.set(connection, pending);
+          } });
           if (agentProgress) return [{ ...query, agentProgress }];
         }
         const wait = confirmedWait(this.store, this.returnHost, task, att, pendingAnswer(this.store, att));

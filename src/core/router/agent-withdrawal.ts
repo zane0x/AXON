@@ -10,6 +10,8 @@ import type { Store } from "../store/types.js";
 import { progressLabel, type AgentProgressItem } from "./agent-progress.js";
 import { sameOrigin } from "./return-intake.js";
 import { withdrawalEvidence } from "./withdrawal-evidence.js";
+import { awaitingFence } from "./agent-scan.js";
+import { ownsHistory } from "./agent-ownership.js";
 
 const identity = z.object({
   id: token, principal: PrincipalSchema, conversationRef: token, occurredAt: z.string().datetime({ offset: true }),
@@ -61,6 +63,11 @@ export function privateActions(store: Store, channel: Pick<ReturnOrigin, "source
     const context = JSON.parse(task.contextJson);
     if (!context.agent.route.withdrawal || context.agent.route.localWorkKey !== root) return false;
     if (receipt) return opt.canRead(context, taskId);
+    if (input.kind === "withdraw" && input.replyTo === root && task.status === "UNKNOWN" &&
+        agent.progress?.recheck && task.activeAttemptId && store.getAttempt(task.activeAttemptId)?.error === awaitingFence) {
+      return !journal!.withdrawn(taskId) && opt.canRead(context, taskId) &&
+        ownsHistory(store, taskId, { ...channel, agentPlugin: agent.work.name });
+    }
     return !journal!.withdrawn(taskId) && agent.current(context, taskId, true, row.held);
   }
 

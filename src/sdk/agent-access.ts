@@ -27,6 +27,7 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  recheckProgress?(taskId: string, ownerId: string, instanceId: string): boolean;
   day?: Required<Pick<AgentInbox, "overview" | "detail">> & {
     prepare(input: AgentOverviewRequest, deliveryId: string): Promise<() => AgentOverview>;
     visible(ref: string, items: AgentProgressItem[]): Promise<AgentProgressItem[]>;

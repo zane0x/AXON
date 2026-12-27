@@ -26,6 +26,8 @@ interface ProgressDomain {
 }
 
 export interface AgentHostProgress extends ProgressDomain {
+  /** Expose a single-operation supervisor signal on the live private inbox. */
+  readonly recheck?: true;
   /** Trusted supervisor evidence that this incarnation can never execute again. */
   isFenced(instanceId: string): boolean;
 }
@@ -40,7 +42,8 @@ function domain(input: ProgressDomain) {
     validate: input.validate.bind(input) };
 }
 export function hostProgress(input: AgentHostProgress) {
-  return Object.freeze({ ...domain(input), isFenced: input.isFenced.bind(input) });
+  return Object.freeze({ ...domain(input), recheck: z.literal(true).optional().parse(input.recheck),
+    isFenced: input.isFenced.bind(input) });
 }
 export function workerProgress(input: AgentWorkerProgress) {
   return Object.freeze({ ...domain(input), instanceId: label.parse(input.instanceId) });

@@ -125,6 +125,9 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 
 运行 `node examples/run-progress.mjs`，查看[目录扫描如何从已确认的进度继续](docs/super-agent.md#resume-an-immutable-scan)。
 两次强制结束并替换 Router 和 Worker 后，11 个文件各读取一次，只规划一次。
+运行 `node examples/run-recovery.mjs`，体验[旧进程退出证明延迟到达后的恢复](docs/super-agent.md#when-supervisor-evidence-arrives-late)。
+等待证明时可以完成另一条请求。宿主明确发出复核信号并通过检查后，原任务从第六个文件继续。
+
 单独运行 `node examples/run-slots.mjs`，验证[主动挂起后释放执行槽位](docs/super-agent.md#release-a-slot-at-a-question)，以及满载时回答如何跨重启排队。
 
 运行 `node examples/run-reader.mjs`，试用[推理提供方与只读工具](docs/super-agent.md#connect-a-provider-and-read-tools)。

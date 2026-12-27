@@ -79,6 +79,9 @@ export class WorkerClient {
     ws: WebSocket; attemptId: string; settle(ack?: RouterMessageAck): void;
   }>();
   private readonly progressQueries = new Map<string, AttemptQueryMessage>();
+  // A negative lookup still fences every delayed assignment. Only the
+  // supervisor's specific progress query may prepare on this live client.
+  private readonly absentScans = new Map<string, string>();
   private readonly seenInbound = new Map<string, WorkerToRouterMessage[]>();
   private readonly inFlightInbound = new Set<string>();
   private readonly activeAttempts = new Map<string, WorkerActiveAttemptState>();
@@ -529,13 +532,17 @@ export class WorkerClient {
       return;
     }
     const id = this.extractAttemptId(msg);
+    const recheck = progress?.messageId.startsWith("scan_recheck_") &&
+      this.absentScans.get(progress.attemptId) === progress.taskId;
+    if (id) this.absentScans.delete(id);
     for (const [attemptId, query] of this.progressQueries) {
       if (attemptId !== id && !(msg.type === "attempt.assign" && msg.packet.taskId === query.taskId)) continue;
       this.progressQueries.delete(attemptId);
       this.abortedAttempts.add(attemptId);
       for (const pending of this.progressAcks.values()) if (pending.attemptId === attemptId) pending.settle();
     }
-    if (progress && !this.activeAttempts.has(progress.attemptId) && !this.abortedAttempts.has(progress.attemptId)) {
+    if (progress && !this.activeAttempts.has(progress.attemptId) &&
+        (recheck || !this.abortedAttempts.has(progress.attemptId))) {
       this.progressQueries.set(progress.attemptId, progress);
     }
     if (msg.type === "attempt.cancel" || msg.type === "attempt.append_input") {
@@ -1158,6 +1165,10 @@ export class WorkerClient {
         !this.activeAttempts.has(msg.attemptId)
       ) {
         // Tombstone attemptId so any delayed/stale attempt.assign for it cannot start a duplicate execution
+        if (ws && !msg.agentProgress && !msg.agentWait && this.adapter.prepareProgress &&
+            msg.executionHandle === msg.attemptId && !this.abortedAttempts.has(msg.attemptId)) {
+          this.absentScans.set(msg.attemptId, msg.taskId);
+        }
         this.abortedAttempts.add(msg.attemptId);
         this.persistState();
       }
@@ -1343,7 +1354,7 @@ export class WorkerClient {
       !this.findOutboxResult(attemptId) && !this.findSubmittedResult(attemptId) &&
       !this.pendingAppendInputVersions.has(attemptId);
     if (!value || !current() || !this.adapter.capabilities.supportsResume || !this.adapter.prepareProgress ||
-        this.abortedAttempts.has(attemptId) || query.agentWait || query.executionHandle !== attemptId ||
+        query.agentWait || query.executionHandle !== attemptId ||
         value.packet.taskId !== taskId || value.packet.attemptId !== attemptId ||
         value.packet.authScope.mode !== "read_only" || value.packet.childWriteLease ||
         value.packet.capabilityGrants || value.packet.monetaryReservation || value.packet.nativeResultRecovery) return false;
