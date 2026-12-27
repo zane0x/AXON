@@ -144,6 +144,9 @@ try {
   update(invalidated);
   update(change);
   await publish(invalidated, change, change);
+  const latest = fact("Rivers", 104, true);
+  update(latest);
+  await publish(latest); // Same availability, newer authoritative revision.
   assert.deepEqual(seen("check").map(m => m.title), ["Maps"]);
   assert.ok(seen("hold").length > 0);
   assert.equal(seen("notice").length, 0);
@@ -157,14 +160,14 @@ try {
   assert.ok(notice.id && probe.id === notice.id);
   router?.send({ proof: notice.id });
   assert.equal((await wait("matched")).id, notice.id);
-  await publish(change, fact("Rivers", 104, false), fact("Rivers", 105, true));
+  await publish(change, fact("Rivers", 105, false), fact("Rivers", 106, true));
   assert.ok(seen("grant").some(m => m.title === "Stars" && m.granted === false));
   console.log("After restart > Rivers is available. Lost receipt confirmed, no resend.");
 
   await boot();
   assert.equal(await send({ action: lapsing }), false);
   assert.equal(await send({ action: confirmed }), true);
-  await publish(change, invalidated, pending, fact("Rivers", 106, false), fact("Rivers", 107, true));
+  await publish(change, invalidated, pending, fact("Rivers", 107, false), fact("Rivers", 108, true));
   await delay(600);
   await stop();
   assert.deepEqual(counts(), { ...idle, check: 2, notice: 1 });

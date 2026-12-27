@@ -132,7 +132,16 @@ export class PrivateAlerts {
       // call for a repeat. A newer change cancels an outstanding candidate.
       const data = { revision: event.revision, value: event.value, observedAt: event.occurredAt };
       if (same(event.value, row.value)) {
-        this.db.update(row, data);
+        // Keep the attention window and one trigger. Only an unexposed
+        // candidate may follow the feed to a newer, identical fact.
+        const queuedAt = row.queuedAt ?? row.checkedAt;
+        if (row.change && !row.reservation && row.state === "ready" && queuedAt &&
+            row.noticeId === noticeId(row, queuedAt)) {
+          this.db.update(row, { ...data, change: event, noticeId: noticeId({ ...row, change: event }, queuedAt) });
+        } else if (row.change && row.state === "checking" && !queuedAt) {
+          // Initial authorization can still be awaiting a host response.
+          this.db.update(row, { ...data, change: event });
+        } else this.db.update(row, data);
       } else if (row.state !== "active") {
         this.db.update(row, { ...data, state: "closed" });
       } else if (same(event.value, row.rule.proposal.when)) {
@@ -163,7 +172,8 @@ export class PrivateAlerts {
         ["hold", "interrupt"].includes(this.attention.decide(row.rule.target));
     } catch { /* Keep a failed admission silent. */ }
     const latest = this.db.read(row.offer.offerId);
-    if (latest?.state !== "checking" || !same(latest.change, row.change)) return false;
+    if (latest?.state !== "checking" || latest.queuedAt || latest.checkedAt || !latest.change ||
+        !same(latest.change.value, row.change?.value) || latest.change.revision !== latest.revision) return false;
     const ready = eligible && !!this.grant(latest), queuedAt = this.access.now();
     this.db.update(latest, ready ? { state: "ready", queuedAt, noticeId: noticeId(latest, queuedAt) } : { state: "closed" });
     return ready;

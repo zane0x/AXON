@@ -154,6 +154,30 @@ describe("one private availability alert", () => {
     expect(next.store.listTasks()).toHaveLength(1);
   });
 
+  it.each([true, false])("verifies only the freshest matching revision held for delivery (restart=%s)", async restart => {
+    const h = fixture(), s = await h.start();
+    h.gate.busy = true;
+    await s.alerts.publish(h.fact("ready", 3));
+    const grants = h.current.mock.calls.length;
+    await s.alerts.publish(h.fact("same", 4));
+    await s.alerts.publish(h.fact("late", 2));
+    expect(h.current).toHaveBeenCalledTimes(grants);
+    expect(h.verify).not.toHaveBeenCalled();
+    const next = restart ? await h.boot() : s;
+    h.verify.mockImplementation(change => change.revision === 4 && change.eventId === "same");
+    h.gate.busy = false;
+    h.gate.reminder = "unknown";
+    await next.flush(2000);
+    expect(h.deliveries).toHaveLength(2);
+    const reminder = h.deliveries[1];
+    await next.alerts.publish(h.fact("unconfirmed", 5));
+    h.gate.proof = "sent";
+    await next.flush();
+    expect(h.receipt).toHaveBeenCalledWith(reminder);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.deliveries).toHaveLength(2);
+  });
+
   it("holds a change across restart and reconciles the same uncertain notice without resending", async () => {
     const h = fixture(), first = await h.start();
     h.gate.busy = true;

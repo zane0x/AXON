@@ -56,7 +56,10 @@ adapter. Never expose them to the Worker, model output or free text.
   authenticated library events. Use a unique ID per feed, an ISO timestamp
   and increasing positive integer revisions per key. Values are JSON up
   to 1,024 bytes. Object key order is immaterial. Equal values advance
-  the watermark without work. Late, unrelated or replayed facts stay quiet.
+  the watermark without work. While a change is held, its latest equal
+  revision replaces the pending verification input without resetting the
+  window. An in-flight or uncertain delivery keeps its original receipt.
+  Late, unrelated or replayed facts stay quiet.
 
 ## Verification and delivery
 
