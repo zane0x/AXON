@@ -18,9 +18,9 @@ transport. It needs no accounts, models or external services.
    time, a passive reply, a guest, a bot, a guessed handle and 100 fresh
    copies of the same fact trigger no extra decisions, reads or notices.
 3. The reader revokes Maps during verification. Rivers and Stars become
-   available while the reader is busy. Both pass independent checks.
+   available while the reader is busy. The independent reads wait.
 4. The driver replaces the Router without starting another Worker.
-   Stars has lost consent. The original reader receives **Rivers is
+   Stars has lost consent. Only Rivers passes the live check. The original reader receives **Rivers is
    available.** A receipt lookup confirms the lost acknowledgement.
    Another restart, replay and subsequent changes produce no more notices.
 
@@ -60,9 +60,13 @@ adapter. Never expose them to the Worker, model output or free text.
 
 ## Verification and delivery
 
-The first matching change gets one independent check. Rejection, interruption
-during verification or a later conflicting fact prevents disclosure. A
-verified change waits on the normal attention flush. The CLI uses its existing
+The first matching change waits on the normal attention flush. Once the
+reader can be interrupted, the Router calls `verify` against the current
+source, even if the hold spanned a restart without another feed event.
+Reject a stale revision or changed value. Rejection, interruption during
+verification or a conflicting event prevents disclosure. If the reader
+becomes busy during the read, the next release needs a fresh check.
+Receipt lookups do not repeat verification. The CLI uses its existing
 supervisor. Embedders can call `router.flushPendingNotifications()` when the
 reader returns. No scheduler polls the catalog or revisits idle rules.
 
@@ -76,5 +80,5 @@ Deduplicate on the reminder's own `deliveryId`. The Router reserves the
 single notice before calling `attention.deliver`. Only `sent` confirms it.
 On an uncertain outcome, `attention.receipt` can look up the same envelope
 up to three times across restarts. Only a definitive `not_sent` permits
-another attempt. An unresolved receipt stays uncertain. Never resend it
+another attempt with a fresh independent check. An unresolved receipt stays uncertain. Never resend it
 from the application.

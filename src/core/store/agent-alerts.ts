@@ -29,14 +29,15 @@ export interface AlertRow extends AlertDraft {
   confirmedAt?: string;
   observedAt?: string;
   change?: AgentAlertEvent;
-  checkedAt?: string;
+  queuedAt?: string;
+  checkedAt?: string; // Previous builds queued an already checked candidate.
   noticeId?: string;
   reservation?: number;
   checks: number;
   updatedAt: string;
 }
 
-// One rule per original receipt. Only verified, undelivered notices and
+// One rule per original receipt. Only confirmed change candidates and
 // ambiguous sends take part in a flush. Never scan dormant assignments.
 export class SqliteAgentAlerts {
   constructor(private readonly db: Database.Database) {

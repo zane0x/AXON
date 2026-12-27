@@ -149,31 +149,24 @@ export class PrivateAlerts {
           Date.parse(event.occurredAt) > Date.parse(this.access.now())) return;
       const candidates = this.db.transaction(() => this.observe(event));
       if (!candidates.length) return;
-      const ready = await Promise.all(candidates.map(row => this.check(row)));
+      const ready = await Promise.all(candidates.map(row => this.queue(row)));
       if (ready.some(Boolean)) await this.access.flush();
     } catch { /* Invalid or unlinked observations never fall through to ordinary intake. */ }
   }
 
-  private async check(row: AlertRow) {
-    const current = () => {
-      const latest = this.db.read(row.offer.offerId);
-      return latest?.state === "checking" && same(latest.change, row.change) ? latest : undefined;
-    };
-    let passed = false;
+  // Record the candidate while the reader is busy. Save the independent
+  // source read for disclosure so a hold cannot make that read obsolete.
+  private async queue(row: AlertRow) {
+    let eligible = false;
     try {
-      if (this.grant(row) && await this.access.authorize(row.rule.target) === true) {
-        passed = await runWithTimeout(5000, signal => {
-          if (!["hold", "interrupt"].includes(this.attention.decide(row.rule.target))) return false;
-          const latest = current(), grant = latest && this.grant(latest);
-          return !!grant && this.policy.verify(snapshot({ ...grant, ...row.change! }, 32768), signal);
-        }, "alert verification") === true;
-      }
-    } catch { /* Never repeat an ambiguous check after restart. */ }
-    const latest = current();
-    if (!latest) return false;
-    const eligible = passed && !!this.grant(latest), checkedAt = this.access.now();
-    this.db.update(latest, eligible ? { state: "ready", checkedAt, noticeId: noticeId(latest, checkedAt) } : { state: "closed" });
-    return eligible;
+      eligible = !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&
+        ["hold", "interrupt"].includes(this.attention.decide(row.rule.target));
+    } catch { /* Keep a failed admission silent. */ }
+    const latest = this.db.read(row.offer.offerId);
+    if (latest?.state !== "checking" || !same(latest.change, row.change)) return false;
+    const ready = eligible && !!this.grant(latest), queuedAt = this.access.now();
+    this.db.update(latest, ready ? { state: "ready", queuedAt, noticeId: noticeId(latest, queuedAt) } : { state: "closed" });
+    return ready;
   }
 
   pending() { return this.db.pending(this.source); }
@@ -183,10 +176,11 @@ export class PrivateAlerts {
   // a definitive not_sent can release the same reservation for another try.
   async send(pending: AlertRow) {
     const id = pending.offer.offerId;
-    const read = () => {
+    const read = (expected = pending.state) => {
       const row = this.db.read(id);
-      if (!row || row.state !== pending.state || row.reservation !== pending.reservation) return;
-      if (!row.change || !row.checkedAt || row.noticeId !== noticeId(row, row.checkedAt) ||
+      if (!row || row.state !== expected || row.reservation !== pending.reservation) return;
+      const queuedAt = row.queuedAt ?? row.checkedAt;
+      if (!row.change || !queuedAt || row.noticeId !== noticeId(row, queuedAt) ||
           !same(row.value, row.rule.proposal.when) || !this.grant(row)) {
         this.db.update(row, { state: "closed" });
         return;
@@ -206,13 +200,37 @@ export class PrivateAlerts {
       }
       return choice === "interrupt";
     };
-    if (!decide() || (!probe && Date.parse(now) - Date.parse(row.checkedAt!) < this.attention.windowMs)) return;
+    if (!decide() || (!probe && Date.parse(now) - Date.parse(row.queuedAt ?? row.checkedAt!) < this.attention.windowMs)) return;
     const authorized = await this.access.authorize(target);
     const interrupt = authorized === true && decide();
-    const current = read();
+    let current = read();
     if (!current) return;
     if (authorized !== true) { this.db.update(current, { state: "closed" }); return; }
     if (!interrupt) return;
+    if (!probe) {
+      const grant = this.grant(current);
+      if (!grant) return;
+      // Reserve before the asynchronous read. Interrupted checks never
+      // authorize disclosure. A receipt lookup never runs the verifier.
+      const checking = this.db.update(current, { state: "checking" });
+      let passed = false;
+      try {
+        passed = await runWithTimeout(5000, signal =>
+          this.policy.verify(snapshot({ ...grant, ...checking.change! }, 32768), signal), "alert verification") === true;
+      } catch { /* An ambiguous read cannot prove the change. */ }
+      if (passed) {
+        try { passed = await this.access.authorize(target) === true; }
+        catch { passed = false; }
+      }
+      current = read("checking");
+      if (!current) return;
+      if (!passed) { this.db.update(current, { state: "closed" }); return; }
+      const choice = this.attention.decide(target);
+      if (choice !== "interrupt") {
+        this.db.update(current, { state: choice === "hold" ? "ready" : "closed" });
+        return;
+      }
+    }
     const { source, principalId, revision, conversationRef } = target;
     const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId: current.noticeId!,
       summary: notice, items: Object.freeze([]), reminder: true });

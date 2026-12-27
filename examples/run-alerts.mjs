@@ -144,10 +144,10 @@ try {
   update(invalidated);
   update(change);
   await publish(invalidated, change, change);
-  assert.deepEqual(seen("check").map(m => m.title), ["Maps", "Stars", "Rivers"]);
+  assert.deepEqual(seen("check").map(m => m.title), ["Maps"]);
   assert.ok(seen("hold").length > 0);
   assert.equal(seen("notice").length, 0);
-  console.log("Two verified notices held while the reader was busy.");
+  console.log("Two changes held until the reader is available for an alert.");
 
   await boot(lapsing.id);
   const notice = await wait("notice");
@@ -167,7 +167,7 @@ try {
   await publish(change, invalidated, pending, fact("Rivers", 106, false), fact("Rivers", 107, true));
   await delay(600);
   await stop();
-  assert.deepEqual(counts(), { ...idle, check: 3, notice: 1 });
+  assert.deepEqual(counts(), { ...idle, check: 2, notice: 1 });
   assert.equal(seen("probe").length, 1);
   console.log("Lapsed confirmation, replay and later changes produced no additional notice.");
 } finally {

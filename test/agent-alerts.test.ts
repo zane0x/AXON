@@ -154,11 +154,11 @@ describe("one private availability alert", () => {
     expect(next.store.listTasks()).toHaveLength(1);
   });
 
-  it("holds a verified change across restart and reconciles the same uncertain notice without resending", async () => {
+  it("holds a change across restart and reconciles the same uncertain notice without resending", async () => {
     const h = fixture(), first = await h.start();
     h.gate.busy = true;
     await first.alerts.publish(h.fact("ready", 2));
-    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.verify).not.toHaveBeenCalled();
     const next = await h.boot();
     await next.flush(10_000);
     expect(h.deliveries).toHaveLength(1);
@@ -237,7 +237,7 @@ describe("one private availability alert", () => {
       const h = fixture(), s = await h.start();
       h.gate.busy = true;
       await s.alerts.publish(h.fact("ready", 2));
-      expect(h.verify).toHaveBeenCalledOnce();
+      expect(h.verify).not.toHaveBeenCalled();
       const db = new Database(h.dbPath);
       try {
         expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, ?, 'other') WHERE state = 'ready'")
@@ -262,7 +262,7 @@ describe("one private availability alert", () => {
     await s.flush();
     await s.flush();
     expect(h.deliveries.slice(1)).toEqual([reminder, reminder]);
-    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.verify).toHaveBeenCalledTimes(2); // Each actual send requires a current fact.
     expect(await s.alerts.respond(s.action("revoke"))).toBe(false);
   });
 
@@ -279,11 +279,28 @@ describe("one private availability alert", () => {
     expect(h.deliveries).toHaveLength(1);
   });
 
+  it("withholds a held change when the authoritative copy changed without another event", async () => {
+    const h = fixture(), s = await h.start();
+    h.gate.busy = true;
+    await s.alerts.publish(h.fact("available", 2));
+    await s.flush(2000);
+    expect(h.verify).not.toHaveBeenCalled();
+    const next = await h.boot();
+    h.verify.mockReturnValue(false);
+    h.gate.busy = false;
+    await next.flush();
+    await next.flush(5000);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.receipt).not.toHaveBeenCalled();
+  });
+
   it("allows revocation while independent verification is unresolved", async () => {
     const h = fixture(), s = await h.start();
     let finish!: (ok: boolean) => void;
     h.verify.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
-    const pending = s.alerts.publish(h.fact("ready", 2));
+    await s.alerts.publish(h.fact("ready", 2));
+    const pending = s.flush(1000);
     await waitUntil(() => h.verify.mock.calls.length === 1);
     try { expect(await s.alerts.respond(s.action("revoke"))).toBe(true); }
     finally { finish(true); await pending; }
@@ -306,7 +323,7 @@ describe("one private availability alert", () => {
       expect(await s.alerts.respond(s.action("revoke"))).toBe(true);
     } finally { finish(true); await sending; }
     await s.flush();
-    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.verify).not.toHaveBeenCalled();
     expect(h.deliveries).toHaveLength(1);
   });
 
@@ -315,7 +332,7 @@ describe("one private availability alert", () => {
       const h = fixture(), s = await h.start();
       h.gate.busy = true;
       await s.alerts.publish(h.fact("ready", 2));
-      expect(h.verify).toHaveBeenCalledOnce();
+      expect(h.verify).not.toHaveBeenCalled();
       if (reason === "consent") h.gate.consent = false;
       if (reason === "membership") h.gate.member = false;
       if (reason === "policy") h.gate.policy = "p2";
@@ -328,7 +345,7 @@ describe("one private availability alert", () => {
       await s.alerts.publish(h.fact("later", 4));
       await s.flush(1000);
       expect(h.deliveries).toHaveLength(1);
-      expect(h.verify).toHaveBeenCalledOnce();
+      expect(h.verify).not.toHaveBeenCalled();
     });
 
   it.each(["declined", "invalid"])("keeps the requested answer when the suggestion is %s", async kind => {
