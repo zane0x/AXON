@@ -659,7 +659,10 @@ export class RouterService {
     this.serverInstanceId = opts.serverInstanceId ?? newId("srv");
     this.nowFn = opts.now ?? (() => new Date());
     this.followUps = new VerificationFollowUps(this.store, this.plugins,
-      task => this.describeReworkBudget(task), () => this.nowIso());
+      task => this.describeReworkBudget(task), () => this.nowIso(), (task, origin, requireBinding) => {
+        const agent = this.returnHost?.agent(origin);
+        return agent?.work.name === task.pluginName && agent.current(JSON.parse(task.contextJson), task.taskId, requireBinding);
+      });
     if (opts.returnChannels !== undefined) {
       this.returnHost = new ReturnHost(this.store, opts.returnChannels,
         (event, origin) => this.ingest(event, origin), name => this.plugins.getWorkPlugin(name),
@@ -1134,7 +1137,7 @@ export class RouterService {
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
         if (agent && agent.work !== plugin) throw new Error("Unexpected agent subscription");
-        const proposal = agent ? agent.amend(ctx, event) : plugin?.onEvent
+        const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson) : plugin?.onEvent
           ? await plugin.onEvent(ctx, event)
           : { action: "attach_evidence" as const, summary: event.rawText };
 
@@ -1593,7 +1596,7 @@ export class RouterService {
         };
       }
 
-      if (agent && !agent.current(plan.context)) throw new Error("Agent authorization changed");
+      if (agent && !agent.current(plan.context, candidateTaskId)) throw new Error("Agent authorization changed");
       command?.checkPlan(plan);
       command?.check();
       this.admitTaskPlanTx(candidateTaskId, plugin, plan, derivedGroupKey ?? null, now, true);
@@ -6016,6 +6019,15 @@ export class RouterService {
         if (query && alreadyRecorded.detail === confirmedFailedAttemptDetail) this.closeAttemptQueryTx(workerId, query, confirmedFailedAttemptDetail, now);
         return { ack: ack(alreadyRecorded.stage, alreadyRecorded.detail) };
       }
+      // An amended Super Agent keeps the live attempt. Reject obsolete wire
+      // reports both before verification and on commit, before they can spend
+      // that attempt, replace artifacts or trigger a verification follow-up.
+      if (payload.inputVersion !== task.inputVersion && privateTask(task.taskId) &&
+          this.store.returns?.destination(task.taskId)?.agentPlugin) {
+        const detail = "Report does not match the current agent input version";
+        this.insertInboundMessageTx(workerId, task.taskId, att.attemptId, msg, "rejected", detail, now);
+        return { ack: ack("rejected", detail) };
+      }
       const grantError=this.childWriteLifecycleError(att,msg) ?? this.grantLifecycleError(att,msg) ?? this.protectedNativeLifecycleError(att,msg);
       if(grantError){
         this.insertInboundMessageTx(workerId,task.taskId,att.attemptId,msg,"rejected",grantError,now);
@@ -6040,7 +6052,7 @@ export class RouterService {
       if (pre.ack) return { ack: pre.ack, trigger: null, schedule: false };
       // A late acknowledgement during independent verification cannot
       // retroactively authorize a repair for the submitted result.
-      const inputProof = pre.task.inputVersion > 1 && this.followUps.enabled(pre.task.taskId)
+      const inputProof = this.followUps.enabled(pre.task.taskId)
         ? this.followUps.revisions(pre.task, this.store.listAttemptsByTask(pre.task.taskId))?.proof : null;
       const ownerAuthority = this.store.goalOwners?.getBinding(pre.task.taskId)
         ? this.goalReviewAuthorityBinding(pre.task) : undefined;
@@ -6056,7 +6068,7 @@ export class RouterService {
         const { att, task } = current;
         const followUp = this.followUps.enabled(task.taskId);
         // An already obsolete input is classified by the Router before any plugin call.
-        if (followUp && verdict.status !== "stale" && (!verifier || !this.followUps.bound(task))) {
+        if (followUp && verdict.status !== "stale" && (!verifier || !this.followUps.verificationBound(task))) {
           throw new RouterResultVerificationUnavailableError();
         }
         const decision=this.grantVerificationSnapshot(task,att)!==grantSnapshot
@@ -6129,7 +6141,7 @@ export class RouterService {
     const reason = repair ? "verification_rejected" : "rework_budget_exhausted";
     const receivers = repair || privateTask(taskId) ? undefined : this.plugins.listNotifiers().map(n => n.name);
     if (repair) this.queueReworkTx(task, choice.instructions, reason, now,
-      { advanceInput: false, reworkInputs: result.revision.inputs });
+      { advanceInput: false, reworkInputs: result.revision.inputs, reworkPlan: result.reworkPlan });
     else this.insertNotificationTx(this.followUps.notice(task, result), now);
     this.recordDecisionAuditTx({
       actionKey: key, triggerId: trigger.triggerId, taskId, inputVersion, policyName: task.pluginName,
@@ -6226,7 +6238,7 @@ export class RouterService {
     const owner = this.store.goalOwners?.getBinding(task.taskId);
     const registered = plugin && this.plugins.getTrustedVerifierPrincipal(plugin);
     const boundFollowUp = this.followUps.enabled(task.taskId);
-    if (boundFollowUp && !this.followUps.bound(task)) throw new RouterResultVerificationUnavailableError();
+    if (boundFollowUp && !this.followUps.verificationBound(task)) throw new RouterResultVerificationUnavailableError();
     if (owner && (!registered || registered.principalId !== owner.verifierPrincipalId ||
         registered.revision !== owner.verifierRevision)) {
       return { status: "needs_review", summary: "The bound trusted verifier is unavailable", reasons: ["missing_bound_goal_verifier"] };
@@ -6265,7 +6277,7 @@ export class RouterService {
     if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
       return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
     const decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
-    if (boundFollowUp && (!this.followUps.bound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
+    if (boundFollowUp && (!this.followUps.verificationBound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
       throw new RouterResultVerificationUnavailableError();
     }
     if (owner && this.plugins.getTrustedVerifierPrincipal(plugin) !== registered) {
@@ -12699,6 +12711,7 @@ export class RouterService {
   private queueReworkTx(
     task: TaskRecord, instructions: string, reason: string, now: string,
     opts: { strategy?: ContinuationProgressRecord; prior?: AttemptRecord; advanceInput: boolean; ownerCaseId?: string;
+      reworkPlan?: Record<string, unknown>;
       reworkInputs?: ReworkInput[]; review?: { source: string | null; eventId?: string; snapshot?: ChildReviewSnapshot } },
   ): void {
     const context = safeParseJson<Record<string, unknown>>(task.contextJson, {});
@@ -12709,6 +12722,7 @@ export class RouterService {
     this.store.updateTask(task.taskId, {
       contextJson: JSON.stringify({ ...context, reworkInstructions: instructions, reworkHistory: history,
         ...(opts.reworkInputs ? { reworkInputs: opts.reworkInputs } : {}),
+        ...(opts.reworkPlan ? { reworkPlan: opts.reworkPlan } : {}),
         ...(opts.review ? { childReviewRework: opts.review } : {}) }),
       ...(opts.advanceInput ? { inputVersion } : {}), status: "OPEN", updatedAt: now,
     });

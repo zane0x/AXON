@@ -52,7 +52,15 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
         waitId(workerId, packet, prompt, checkpoint) !== requestId) return;
 
     const original = packet.context.agent as Record<string, unknown>;
-    const live = JSON.parse(task.contextJson).agent;
+    const { agent: live, subscriptionEvents = [] } = JSON.parse(task.contextJson);
+    if (original.planVersion || original.repair) {
+      // A restored plan and its earlier amendments must still describe this
+      // exact assignment. Only the correlated answer may extend its history.
+      if (checkpoint.plan?.inputVersion !== (original.planVersion ?? 1) ||
+          !Array.isArray(subscriptionEvents) || subscriptionEvents.length !== task.inputVersion - 1 ||
+          !isDeepStrictEqual(subscriptionEvents.slice(0, version - 1), packet.context.subscriptionEvents ?? []) ||
+          (answer && subscriptionEvents.at(-1)?.summary !== answer.content)) return;
+    }
     if (answer) {
       if (task.status !== "RUNNING" || task.pendingInputRequestJson || task.inputVersion !== version + 1 ||
           !answer.substantive || answer.inReplyToRequestId !== requestId || answer.inputVersion !== task.inputVersion ||

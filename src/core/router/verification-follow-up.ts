@@ -7,7 +7,9 @@ import {
   type AttemptAppendInputMessage, type TaskPacket,
 } from "../../protocol/index.js";
 import type { NotificationPayload, TaskReworkBudgetView, TaskReworkPolicy } from "../../sdk/index.js";
+import { agentPlanSchema } from "../../sdk/agent-planning.js";
 import type { PluginRegistry } from "../plugins/registry.js";
+import type { ReturnOrigin } from "../store/return-channels.js";
 import type { AttemptRecord, MessageRecord, NotificationRecord, Store, TaskRecord } from "../store/types.js";
 import { privateTask } from "./return-intake.js";
 
@@ -73,7 +75,13 @@ function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: 
 export class VerificationFollowUps {
   constructor(private store: Store, private plugins: PluginRegistry,
       private budgetFor: (task: TaskRecord) => TaskReworkBudgetView | undefined,
-      private now: () => string) {}
+      private now: () => string,
+      private currentAgent: (task: TaskRecord, origin: ReturnOrigin, requireBinding: boolean) => boolean) {}
+
+  private agentOrigin(task: TaskRecord) {
+    const origin = privateTask(task.taskId) ? this.store.returns?.destination(task.taskId) : undefined;
+    return origin?.agentPlugin ? origin : undefined;
+  }
 
   binding(task: TaskRecord, policy: TaskReworkPolicy) {
     const plugin = this.plugins.getWorkPlugin(task.pluginName);
@@ -138,10 +146,14 @@ export class VerificationFollowUps {
         }
         if (inputs.length) version = attempt.dispatchedInputVersion;
       }
-      if (!inputs.length) return { proof: null };
-      if (version !== task.inputVersion) return;
+      const agent = this.agentOrigin(task);
+      if (!inputs.length && !agent) return { proof: null };
+      if (inputs.length && version !== task.inputVersion) return;
       const { reworkInputs, reworkHistory, reworkInstructions, ...context } = JSON.parse(task.contextJson);
-      return { inputs, proof: digest([proofs, context]) };
+      // Pin the admitted mandate even on v1. The plan added on debit is
+      // covered separately by the exact rejected result and checked below.
+      if (agent) delete context.reworkPlan;
+      return { inputs: inputs.length ? inputs : undefined, proof: digest([proofs, context]) };
     } catch { return; }
   }
 
@@ -149,24 +161,36 @@ export class VerificationFollowUps {
   // already debited exactly one unit in the same transaction as its audit.
   evaluate(task: TaskRecord, queued = false) {
     try {
-      const { taskId, goal, phase, inputVersion } = task;
-      const store = this.store;
+      const { taskId, inputVersion } = task;
       if (!this.ordinary(task)) return;
-      const attempts = store.listAttemptsByTask(taskId);
+      const attempts = this.store.listAttemptsByTask(taskId);
       if (queued && task.activeAttemptId) {
         const next = attempts.pop();
         if (next?.attemptId !== task.activeAttemptId || next.status !== "DISPATCHING" ||
             task.status !== "DISPATCHING" || next.dispatchedInputVersion !== inputVersion) return;
       } else if (task.activeAttemptId || task.status !== (queued ? "OPEN" : "VERIFYING")) return;
+      const origin = this.agentOrigin(task);
+      if (origin && !this.currentAgent(task, origin, true)) return;
+      return this.decide(task, attempts, queued);
+    } catch { return; }
+  }
 
+  private decide(task: TaskRecord, attempts: AttemptRecord[], queued: boolean) {
+    try {
+      const { taskId, goal, phase, inputVersion } = task;
+      const store = this.store;
       const last = attempts.at(-1);
       const plugin = this.plugins.getWorkPlugin(task.pluginName);
       const trusted = plugin && this.plugins.getTrustedFollowUp(plugin);
       if (!trusted || !last || last.workerId === trusted.principal.principalId ||
           last.status !== "COMPLETED" || last.phase !== phase || !last.resultJson || !last.verificationJson ||
           last.dispatchedInputVersion !== inputVersion || last.acceptedInputVersion !== inputVersion ||
-          AttemptResultPayloadSchema.parse(JSON.parse(last.resultJson)).inputVersion !== inputVersion ||
           store.getDeliveredResultRecovery?.(last.attemptId)) return;
+      const result = AttemptResultPayloadSchema.parse(JSON.parse(last.resultJson));
+      if (result.inputVersion !== inputVersion) return;
+      const reworkPlan = this.agentOrigin(task) && agentPlanSchema.parse(result.metadata?.agentPlan);
+      if (reworkPlan && (reworkPlan.inputVersion > inputVersion ||
+          !isDeepStrictEqual(reworkPlan, result.metadata?.agentPlan))) return;
       const packet: TaskPacket = JSON.parse(last.packetJson);
       if (packet.nativeResultRecovery || packet.taskId !== taskId || packet.attemptId !== last.attemptId ||
           packet.phase !== phase || packet.goal !== goal ||
@@ -179,14 +203,15 @@ export class VerificationFollowUps {
           budget.blockers.some(b => b !== "rework_budget_exhausted")) return;
       const used = budget.used - Number(queued), remaining = budget.remaining + Number(queued);
       const attemptId = last.attemptId;
-      const answer = trusted.decide({ taskId, goal, phase, attemptId, inputVersion, verification, used, remaining });
+      const answer = trusted.decide({ taskId, goal: reworkPlan?.goal ?? goal, phase, attemptId, inputVersion,
+        verification, used, remaining });
       const choice = response.safeParse(answer);
       if (!choice.success || (choice.data.action === "rework") !== (remaining > 0)) return;
       const key = `verification_follow_up:${attemptId}:v${inputVersion}`;
       const proof = digest([store.getTaskReworkPolicy(taskId)?.followUpBinding, last.workerId, last.resultJson,
         last.verificationJson, used, remaining, choice.data, remaining ? null : task.contextJson,
         ...(revision.proof ? [revision.proof] : [])]);
-      return { key, attemptId, used, proof, choice: choice.data, revision };
+      return { key, attemptId, used, proof, choice: choice.data, revision, reworkPlan };
     } catch { return; }
   }
 
@@ -196,18 +221,45 @@ export class VerificationFollowUps {
         task.inputVersion !== packet.inputVersion || packet.phase !== task.phase || packet.goal !== task.goal ||
         !isDeepStrictEqual(packet.authScope, JSON.parse(task.authScopeJson)))) return false;
     const previous = this.store.listAttemptsByTask(task.taskId).filter(a => a.attemptId !== task.activeAttemptId);
-    if (!previous.length) return this.ordinary(task);
-    const current = this.evaluate(task, true);
+    if (!previous.length) {
+      if (!this.ordinary(task)) return false;
+      const origin = this.agentOrigin(task);
+      if (!origin) return true;
+      try {
+        const context = JSON.parse(task.contextJson);
+        return context.reworkPlan === undefined && context.reworkInstructions === undefined &&
+          (!packet || isDeepStrictEqual(packet.context, context)) && this.currentAgent(task, origin, false);
+      } catch { return false; }
+    }
+    return this.matchesRepair(task, this.evaluate(task, true), packet);
+  }
+
+  private matchesRepair(task: TaskRecord, current: ReturnType<VerificationFollowUps["decide"]>, packet?: TaskPacket) {
     if (current?.choice.action !== "rework") return false;
     const context = JSON.parse(task.contextJson);
-    if (current.revision.inputs && (!isDeepStrictEqual(context.reworkInputs, current.revision.inputs) ||
-        (packet && !isDeepStrictEqual(packet.context, context)))) return false;
+    if (current.reworkPlan && !isDeepStrictEqual(context.reworkPlan, current.reworkPlan)) return false;
+    if (current.revision.inputs && !isDeepStrictEqual(context.reworkInputs, current.revision.inputs)) return false;
+    if ((current.reworkPlan || current.revision.inputs) && packet && !isDeepStrictEqual(packet.context, context)) return false;
     const audit = this.store.getDecisionByActionKey(current.key);
     return audit?.status === "applied" && audit.proposedAction === "rework" &&
       audit.taskId === task.taskId && audit.inputVersion === task.inputVersion &&
       audit.payloadJson === JSON.stringify({ proof: current.proof }) &&
       context.reworkInstructions === current.choice.instructions &&
       (!packet || packet.context.reworkInstructions === current.choice.instructions);
+  }
+
+  // A repaired report must still be based on the exact rejection that
+  // authorized its one corrective assignment, including across a restart.
+  verificationBound(task: TaskRecord) {
+    try {
+      if (!this.bound(task)) return false;
+      if (!this.agentOrigin(task)) return true;
+      const attempts = this.store.listAttemptsByTask(task.taskId);
+      const latest = attempts.pop();
+      if (!attempts.length) return JSON.parse(task.contextJson).reworkPlan === undefined;
+      return !!latest && attempts.length === 1 &&
+        this.matchesRepair(task, this.decide(task, attempts, true), JSON.parse(latest.packetJson));
+    } catch { return false; }
   }
 
   notice(task: TaskRecord, result: NonNullable<ReturnType<VerificationFollowUps["evaluate"]>>): NotificationPayload {
@@ -223,6 +275,7 @@ export class VerificationFollowUps {
     const audit = this.store.getDecisionByActionKey(row.idempotencyKey);
     if (!task || !audit || audit.status !== "applied" || audit.proposedAction !== "notify" ||
         audit.taskId !== task.taskId || audit.inputVersion !== task.inputVersion) return;
+    if (this.agentOrigin(task) && !this.verificationBound(task)) return;
     const result = this.evaluate(task);
     if (result?.choice.action !== "review" || result.attemptId !== row.attemptId ||
         result.key !== row.idempotencyKey || row.kind !== "review_required") return;

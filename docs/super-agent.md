@@ -82,14 +82,14 @@ await worker.connect();
   The Router checks the original conversation and task independently. A missing or
   changed grant withholds work. A policy check is a point-in-time decision. Enforce
   resource access at the actual read as well.
-- **Local planning** gets the original request text, summary and admitted scope.
+- **Synchronous planning** gets the original request text, summary and admitted scope.
   Return a goal with 1–12 steps of up to 500 characters each. AXON supplies the
   read-only assignment, runs a live pre-start check and tracks the attempt.
   `execute(job, { ask, signal })` runs the domain work and returns a text report.
   Awaiting `ask` keeps the same execution alive through a Router restart while the
   Worker stays up. A correction during computation aborts the outdated calculation
   and evaluates the new input on that attempt. Honor the signal. The adapter has
-  four live slots. It cannot confirm cancellation. To survive Worker replacement
+  four live slots. A host execution cannot confirm cancellation. To survive Worker replacement
   at a question, opt into the data continuation below.
 - **Independent proof** runs in the Router. `verify(job, report, signal)` must
   check the actual artifact against trusted data and the current input and return
@@ -111,6 +111,115 @@ await worker.connect();
 A duplicate cannot authorize work. An unknown delivery stays reserved until a
 definitive receipt resolves it. Only `not_sent` permits retry. A rejected or
 stale result cannot generate a verified reply.
+
+## Change the goal while work is running
+
+Run the [second driver](../examples/run-planner.mjs) with the installed package.
+
+```sh
+node node_modules/axon/examples/run-planner.mjs
+```
+
+```text
+desk < list the books
+v1 held: List books / list titles
+shelf < list shelf A
+shelf > Rivers
+desk < exclude shelf B in every later format
+Worker reconnected on v2.
+desk < give me only the count
+v3 executed and checked: Count books / exclude shelf B, count
+Late titles ignored. Count 3 rejected. One repair verified count 2.
+desk > 2
+```
+
+The [catalog domain](../examples/planner.mjs) uses the following options in
+`defineSuperAgent`. For an asynchronous planner, replace the synchronous
+`plan` option with `planner`. Keep the same source, policy and transport hooks.
+
+```ts
+plannerTimeoutMs: 2000,
+async planner({ request, input, inputVersion, history, scope }, { signal }) {
+  const rules = await loadLocalRules(scope, { signal });
+  return rules.plan({ request, input, inputVersion, history });
+},
+async execute(job, { signal }) {
+  return readCatalog(job.goal, job.steps, job.reworkInstructions, signal);
+},
+preflight: (job, report) => validFormat(job, report),
+verify: (job, report) => checkAgainstCatalog(job.scope, job.history, report),
+```
+
+The Router admits a fixed read-only task. Its routing goal stays stable. The
+Worker planner supplies just `{ goal, steps }` for execution. Both fields are
+required, with 1–12 nonempty steps and at most 500 characters per string.
+Extra fields, including authority proposals, are rejected. The Router checks
+the plan shape and version again and supplies its **own** ordered inputs to
+the verifier. The plan is a proposal. Check the actual text independently
+against the instructions and the domain data.
+
+- `AgentPlanningInput` contains `taskId`, `scope`, the original `request`,
+  latest `input`, current `inputVersion` and `history`. History starts with
+  the exact request at v1 and includes each correction and clarification
+  answer as `{ inputVersion, input }`. No sender, address or receipt is exposed.
+  `AgentJob` adds the checked `goal` and `steps`. The input snapshots are frozen.
+- Each message is limited to 4000 UTF-16 code units. The maximum history is
+  32 versions including the request. An excess update supersedes earlier
+  work, with receipt reason `input_history_overflow`. Execution stops with no
+  result. Inspect the task and issue a shorter request. Missing history also
+  prevents completion.
+- A correction while computing aborts the earlier signal and starts a new
+  calculation on the same attempt. An answer to a pending clarification
+  advances the input version and continues the existing plan. Live `ask`
+  resolves to the answer. The original execution snapshot stays unchanged.
+  The optional durable wait below stores the plan alongside the checkpoint.
+- The planning deadline defaults to 5000 ms, configurable from 1 to 30000.
+  Exceptions, invalid proposals and timeouts fail the attempt without
+  automatic retries. Honor the signal in local I/O. A pending proposal can
+  be cancelled before execution. AXON discards late values but cannot
+  interrupt blocking JavaScript or undo external work. Reconnection keeps
+  a live Worker. A fresh process can only restore a confirmed wait.
+
+## Allow one corrective pass
+
+The default is no automatic repair. Use the optional synchronous, deterministic
+`followUpRejected` policy on the same definition to opt into the existing
+verification budget. Return `null` to withhold. For example, a count-only domain
+might use the following rule.
+
+```ts
+followUpRejected({ remaining }) {
+  return remaining
+    ? { action: "rework", instructions: "Apply all exclusions before counting." }
+    : { action: "review", summary: "Count still unverified.",
+        prompt: "Check the shelf exclusions or stop." };
+},
+```
+
+Explicitly bind a trusted verifier, distinct from the Worker. Pin its revision
+and change it when the policy changes.
+
+```sh
+axon router start --db ./catalog.db --allow-worker books-worker \
+  --super-agent ./planner.mjs --super-agent-verifier operator-verifier \
+  --super-agent-verifier-revision v1
+```
+
+Only a literal `false` from Router `preflight` or `verify` on a structurally valid
+report qualifies. A failed preflight skips the substantive check. Rework
+requires the same live owner binding as a correction, even on v1. The Router
+checks proof of the rejected report, current permissions and the policy again.
+It debits one pass on the same task and supplies `job.reworkInstructions` to a
+fresh attempt with the same inputs and plan. The planner does not run again.
+The version is pinned during repair. Further amendments are withheld and
+the repair cannot ask a new question.
+
+The driver reads both stored artifacts and the verification outcomes. The
+first count includes shelf B. After the Worker fixes the filter, the Router
+checks the corrected text again. Only the verified answer goes to the
+original reader. If the second check also fails, a policy returning `review`
+leaves the task unverified and sends one private `review_required` prompt
+through the same receipt mechanism.
 
 ## Leave a confirmed question overnight
 

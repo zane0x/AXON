@@ -58,7 +58,9 @@ export interface WorkerExecutionCallbacks {
     options?: string[];
     agentCheckpoint?: AgentCheckpoint;
   }): Promise<void>;
-  deliverResult(result: AttemptResultPayload): Promise<void>;
+  /** Optionally stay available for amendments until the Router acknowledges
+   * this submission. Acknowledgement alone says nothing about verification. */
+  deliverResult(result: AttemptResultPayload, options?: { waitForAck?: boolean }): Promise<void>;
   /** Adapter attests execution ended, but no semantic result could be established. */
   reportUnresolvedResult?(receipt: DeliveredResultReceipt): Promise<"queued"|"recorded"|"unavailable">;
   reportFailed(error: string, decodeFailureReceipt?: DeliveredResultReceipt): Promise<void>;

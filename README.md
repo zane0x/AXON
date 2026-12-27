@@ -97,6 +97,9 @@ for clarification while another finishes. Both processes restart. A fresh Worker
 continues the same attempt after a delayed answer and returns an independently checked report.
 See the [short host](examples/super-agent.mjs) and [SDK guide](docs/super-agent.md).
 
+Run `node examples/run-planner.mjs` to change a list to a count while work is running.
+The Worker keeps the earlier shelf exclusion and repairs one incorrect count before delivery.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

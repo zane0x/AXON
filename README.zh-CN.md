@@ -96,6 +96,9 @@ AXON 采用 **Worker 主动建连、单端口承载 WebSocket + HTTP** 的通信
 Router 和 Worker 一起重启后，新的 Worker 在原执行尝试上接收延迟回答，独立验证器核对报告，再将结果发回原会话。
 参见[宿主示例](examples/super-agent.mjs)和[SDK 指南](docs/super-agent.md)。
 
+运行 `node examples/run-planner.mjs`，可在执行中把书目改成计数。
+Worker 会保留之前排除 B 书架的要求，修正一次错误计数，验证通过后只送达正确答案。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

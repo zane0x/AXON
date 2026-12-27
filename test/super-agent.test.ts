@@ -1,8 +1,9 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgent, type AgentMessage, type AgentReceive, type ReturnReply,
+import { defineSuperAgent, type AgentMessage, type AgentPlanner, type AgentReceive, type ReturnReply,
   type ReturnRoutingReceipt, type SuperAgent, type SuperAgentOptions, type WorkPlugin } from "../src/sdk/index.js";
+import { textArtifact } from "../src/sdk/super-agent-worker.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const message: AgentMessage = { id: "one", kind: "request", conversationRef: "opaque-address", text: "blue",
@@ -13,6 +14,12 @@ const policy: SuperAgentOptions["readPolicy"] = q => ({
   ...grant, workBinding: q.taskId ? { taskId: q.taskId, localWorkKey: q.localWorkKey, status: "open",
     ownedByPrincipal: true, mandateScope: "catalog", mandatePolicyRevision: "v1" } : null,
 });
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 async function open(agent: SuperAgent, path = ":memory:") {
   const store = new SqliteStore(path);
@@ -35,7 +42,7 @@ async function catalog<State = never>(overrides: Partial<SuperAgentOptions<State
   const agent = defineSuperAgent<State>({
     name: "books", source: { kind: "catalog", instanceId: "demo", principalId: "reader",
       selfActorId: "assistant", revision: "r1", start(fn) { receive = fn; } },
-    readPolicy: policy, plan, execute: job => job.input, verify: (job, text) => job.input === text,
+    readPolicy: policy, plan: overrides.planner ? undefined : plan, execute: job => job.input, verify: (job, text) => job.input === text,
     authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; }, ...overrides,
   });
   return { ...await open(agent, path), receive, replies, plan };
@@ -228,6 +235,190 @@ describe("Super Agent", () => {
         } finally { await second.close(); }
       } finally { tmp.cleanup(); }
     });
+
+  it("keeps the whole mandate after two amendments, a late proposal and an actual stale wire result", async () => {
+    const words = ["list the books", "exclude shelf B in every later format", "give me only the count"];
+    const history = words.map((input, i) => ({ inputVersion: i + 1, input }));
+    const delayed = latch(), finish = latch();
+    const planner = vi.fn<AgentPlanner>(async job => {
+      if (job.inputVersion === 1 && job.request === words[0]) await delayed.promise;
+      return job.inputVersion === 3 ? { goal: "Count", steps: ["Exclude B", "Count rows"] } :
+        { goal: "Titles", steps: ["List rows"] };
+    });
+    const execute = vi.fn<SuperAgentOptions["execute"]>(async job => {
+      if (job.request !== words[0]) return job.input;
+      await finish.promise;
+      return job.goal === "Count" && job.steps[0] === "Exclude B" ? "2" : "old titles";
+    });
+    const verify = vi.fn<SuperAgentOptions["verify"]>((job, text) =>
+      job.request !== words[0] ? text === job.input : job.history[1].input === words[1] && text === "2");
+    const h = await catalog({ planner, execute, verify });
+    try {
+      await h.worker.connect();
+      const id = (await h.receive({ ...message, text: words[0] })).taskId!;
+      await waitUntil(() => planner.mock.calls.length === 1);
+      const other = await h.receive({ ...message, id: "other", conversationRef: "shelf" });
+      await waitUntil(() => h.replies.length === 1);
+      expect(h.replies[0]).toMatchObject({ taskId: other.taskId, conclusion: message.text });
+      expect((await h.receive({ ...correction, text: words[1] })).taskId).toBe(id);
+      await waitUntil(() => execute.mock.calls.length === 2);
+      expect(planner.mock.calls[0][1].signal.aborted).toBe(true);
+      expect((await h.receive({ ...correction, id: "three", text: words[2] })).taskId).toBe(id);
+      await waitUntil(() => execute.mock.calls.length === 3);
+      expect(execute.mock.calls[1][1].signal.aborted).toBe(true);
+      delayed.resolve();
+      const attemptId = h.store.getTask(id)!.activeAttemptId!;
+      const late = { type: "attempt.result" as const, messageId: "late", timestamp: message.occurredAt,
+        taskId: id, attemptId, inputVersion: 1, conclusion: "old titles", artifacts: [], evidence: [], unresolved: [] };
+      expect(await h.router.handleWorkerMessage("reader", late)).toMatchObject({ stage: "rejected" });
+      expect(h.store.getTask(id)).toMatchObject({ status: "RUNNING", activeAttemptId: attemptId, inputVersion: 3 });
+      expect(verify).toHaveBeenCalledOnce();
+      finish.resolve();
+      await waitUntil(() => h.replies.length === 2);
+      const input = { taskId: id, request: words[0], input: words[2], scope: "catalog", history, inputVersion: 3 };
+      const latest = { ...input, goal: "Count", steps: ["Exclude B", "Count rows"] };
+      expect(planner.mock.calls.at(-1)![0]).toEqual(input);
+      expect(execute.mock.calls.at(-1)![0]).toEqual(latest);
+      expect(verify.mock.calls.at(-1)![0]).toEqual(latest);
+      expect(execute).toHaveBeenCalledTimes(3);
+      expect(h.replies[1]).toMatchObject({ taskId: id, attemptId, inputVersion: 3, conclusion: "2" });
+      expect(h.store.listAttemptsByTask(id)).toHaveLength(1);
+      expect(h.store.getTask(id)?.status).toBe("COMPLETED");
+      expect(h.plan).not.toHaveBeenCalled();
+    } finally { delayed.resolve(); finish.resolve(); await h.close(); }
+  });
+
+  it.each(["stale", "scope"])("rejects a %s plan attached to a current wire report", async mode => {
+    const verify = vi.fn(() => true);
+    const h = await catalog({ planner: async () => ({ goal: "Count", steps: ["Count rows"] }),
+      execute: () => new Promise<string>(() => {}), verify });
+    try {
+      const id = (await h.receive(message)).taskId!;
+      await h.receive(correction);
+      await h.worker.connect();
+      await waitUntil(() => h.store.getTask(id)?.status === "RUNNING");
+      const attemptId = h.store.getTask(id)!.activeAttemptId!;
+      await h.router.handleWorkerMessage("reader", {
+        type: "attempt.result", messageId: "invalid-plan", timestamp: message.occurredAt,
+        taskId: id, attemptId, inputVersion: 2, conclusion: "3", evidence: [], unresolved: [],
+        artifacts: [textArtifact(id, 2, "3")], metadata: { agentPlan: {
+          goal: "Count", steps: ["Count rows"], inputVersion: mode === "stale" ? 1 : 2,
+          ...(mode === "scope" && { scope: "other" }),
+        } },
+      });
+      expect(verify).not.toHaveBeenCalled();
+      expect(JSON.parse(h.store.getAttempt(attemptId)!.verificationJson!).reasons).toEqual(["invalid_report"]);
+      expect(h.replies).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+
+  it("can still amend a running task while independent verification is in flight", async () => {
+    const hold = latch();
+    const verify = vi.fn<SuperAgentOptions["verify"]>(async job => {
+      if (job.inputVersion === 1) await hold.promise;
+      return true;
+    });
+    const h = await catalog({ planner: async job => ({ goal: job.input, steps: ["Read"] }), verify });
+    try {
+      await h.worker.connect();
+      const id = (await h.receive(message)).taskId!;
+      await waitUntil(() => verify.mock.calls.length === 1);
+      const attemptId = h.store.getTask(id)!.activeAttemptId;
+      expect((await h.receive(correction)).taskId).toBe(id);
+      hold.resolve();
+      await waitUntil(() => h.replies.length === 1);
+      expect(h.replies[0]).toMatchObject({ taskId: id, attemptId, inputVersion: 2, conclusion: correction.text });
+      expect(h.store.listAttemptsByTask(id)).toHaveLength(1);
+      expect(h.store.listArtifactsByTask(id)).toHaveLength(1);
+      expect(verify).toHaveBeenCalledTimes(2);
+    } finally { hold.resolve(); await h.close(); }
+  });
+
+  it.each(["throw", "deadline", "cancel", "scope", "empty", "steps"])("stops a bad or cancelled plan once (%s)", async mode => {
+    const pending = latch();
+    const planner = vi.fn<AgentPlanner>(async () => {
+      if (mode === "throw") throw new Error("no planner");
+      if (mode === "deadline" || mode === "cancel") await pending.promise;
+      return { goal: mode === "empty" ? " " : "Books", steps: Array(mode === "steps" ? 13 : 1).fill("List"),
+        ...(mode === "scope" && { scope: "other" }) };
+    });
+    const execute = vi.fn(() => "wrong"), verify = vi.fn(() => true);
+    const h = await catalog({ planner, execute, verify, plannerTimeoutMs: mode === "deadline" ? 40 : 5000 });
+    try {
+      const receipt = await h.receive(message);
+      expect(receipt.disposition).toBe("accepted");
+      expect(planner).not.toHaveBeenCalled();
+      const id = receipt.taskId!;
+      await h.worker.connect();
+      await waitUntil(() => planner.mock.calls.length === 1);
+      if (mode === "cancel") h.router.requestCancel(id, "Stop");
+      await waitUntil(() => h.store.getTask(id)?.status === (mode === "cancel" ? "CANCELLED" : "FAILED"));
+      if (mode === "cancel" || mode === "deadline") expect(planner.mock.calls[0][1].signal.aborted).toBe(true);
+      pending.resolve();
+      await h.router.tickSupervisor();
+      h.router.schedulePendingTasks();
+      await h.router.flushPendingNotifications();
+      expect(h.store.listAttemptsByTask(id)).toHaveLength(1);
+      expect(planner).toHaveBeenCalledOnce();
+      expect(execute).not.toHaveBeenCalled();
+      expect(verify).not.toHaveBeenCalled();
+      expect(h.replies).toHaveLength(0);
+    } finally { pending.resolve(); await h.close(); }
+  });
+
+  it("projects queued exact inputs after restart and restores a clarification without replanning", async () => {
+    const tmp = createTempDbPath();
+    const words = ["  list the books  ", "exclude shelf B in every later format", "give me only the count", " blue "];
+    const history = words.map((input, i) => ({ inputVersion: i + 1, input }));
+    const planner = vi.fn<AgentPlanner>(async () => ({ goal: "Count by color", steps: ["Exclude B", "Ask color", "Count"] }));
+    const execute = vi.fn<SuperAgentOptions<string>["execute"]>(async (_, { ask }) => ask("Color?", "data"));
+    const resume = vi.fn(() => "2"), verify = vi.fn(() => true);
+    const options = { planner, execute, verify, continuation: { revision: "v1", parse: String, resume } };
+    let h = await catalog<string>(options, tmp.dbPath);
+    try {
+      const id = (await h.receive({ ...message, text: words[0] })).taskId!;
+      for (const i of [1, 2]) expect((await h.receive({ ...correction, id: "m"+i, text: words[i] })).taskId).toBe(id);
+      await h.close();
+      h = await catalog<string>(options, tmp.dbPath);
+      await h.worker.connect();
+      await waitUntil(() => h.replies.length === 1 && !h.store.returns!.pending().length);
+      expect(h.replies[0]).toMatchObject({ kind: "needs_input", inputVersion: 3 });
+      expect(planner.mock.calls[0][0].history).toEqual(history.slice(0, 3));
+      await h.close();
+      h = await catalog<string>(options, tmp.dbPath);
+      await h.worker.connect();
+      await waitUntil(() => h.store.getTask(id)?.status === "WAITING_INPUT");
+      expect((await h.receive({ ...correction, id: "answer", text: words[3] })).taskId).toBe(id);
+      await waitUntil(() => h.replies.length === 1);
+      expect(h.replies[0]).toMatchObject({ taskId: id, inputVersion: 4, conclusion: "2" });
+      expect(planner).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(resume).toHaveBeenCalledWith(expect.objectContaining({ history, goal: "Count by color",
+        input: words[3] }), "data", expect.anything());
+      expect(verify).toHaveBeenCalledWith(expect.objectContaining({ history, goal: "Count by color",
+        steps: ["Exclude B", "Ask color", "Count"], inputVersion: 4 }), "2", expect.anything());
+      expect(h.store.listAttemptsByTask(id)).toHaveLength(1);
+    } finally { await h.close(); tmp.cleanup(); }
+  });
+
+  it("supersedes the previous version on overflow and never presents a shortened history", async () => {
+    const planner = vi.fn(async () => ({ goal: "Books", steps: ["Count"] }));
+    const h = await catalog({ planner });
+    try {
+      const id = (await h.receive(message)).taskId!;
+      for (let n = 2; n <= 33; n++) {
+        const receipt = await h.receive({ ...correction, id: "m"+n, text: "instruction " + n });
+        expect(receipt.taskId).toBe(id);
+        if (n === 33) expect(receipt.reason).toBe("input_history_overflow");
+      }
+      await h.worker.connect();
+      await waitUntil(() => h.store.getTask(id)?.status === "FAILED");
+      expect(h.store.getTask(id)?.inputVersion).toBe(33);
+      expect(h.store.listAttemptsByTask(id)[0].error).toMatch(/history overflow/i);
+      expect(planner).not.toHaveBeenCalled();
+      expect(h.replies).toHaveLength(0);
+    } finally { await h.close(); }
+  });
 
   it.each([true, false])("rechecks the pinned report contract at Worker handoff (grant still live %s)", async live => {
     const event = { source: "books", kind: "report", eventId: "local-7", occurredAt: message.occurredAt, payload: { color: "blue" } };

@@ -1,0 +1,77 @@
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { AgentCheckpointPlanSchema } from "../protocol/index.js";
+import type { AgentPlan } from "./super-agent.js";
+import { plain } from "./return-keys.js";
+
+export interface AgentRevision {
+  readonly inputVersion: number;
+  readonly input: string;
+}
+
+export interface AgentPlanningInput extends AgentRevision {
+  readonly request: string;
+  readonly taskId: string;
+  readonly scope: string;
+  /** Original request and every accepted update, in version order. */
+  readonly history: readonly AgentRevision[];
+}
+
+export type AgentPlanner = (input: AgentPlanningInput, control: { readonly signal: AbortSignal }) =>
+  AgentPlan | Promise<AgentPlan>;
+
+export const agentPlanSchema = AgentCheckpointPlanSchema;
+export const planSchema = agentPlanSchema.omit({ inputVersion: true });
+export type CheckedPlan = z.infer<typeof agentPlanSchema>;
+export const historyLimit = 32;
+const text = z.string().min(1).max(4000);
+const correction = z.object({ kind: z.literal("super_agent.correction"), summary: text });
+
+// The Router records these exact texts transactionally with each version bump.
+// The live Worker extends its private copy only on consecutive append_input.
+// Never reconstruct missing words from the proposal or expose transport fields.
+export function planningInput(taskId: string, inputVersion: number, context: Record<string, unknown>,
+    state: { route: { scope: string }; request: string; input: string; version: number }): AgentPlanningInput {
+  const { request, input, version, route } = state;
+  const updates = context.subscriptionEvents ?? [];
+  if (version !== inputVersion || version > historyLimit || !Array.isArray(updates) || updates.length !== version - 1) {
+    throw new Error("Incomplete or excessive agent input history");
+  }
+  const history = [Object.freeze({ inputVersion: 1, input: text.parse(request) }),
+    ...updates.map((event, i) => Object.freeze({ inputVersion: i + 2, input: correction.parse(event).summary }))];
+  if (history.at(-1)?.input !== input) throw new Error("Stale agent input");
+  return Object.freeze({ taskId, request, input, inputVersion, scope: route.scope, history: Object.freeze(history) });
+}
+
+// Only the descriptive goal and steps come from a Worker. Pin the version
+// independently, and require the same proposal throughout a corrective pass.
+export function checkedPlan(value: unknown, version: number, context: Record<string, unknown>): CheckedPlan {
+  const plan = agentPlanSchema.parse(value);
+  if (plan.inputVersion !== version || (context.reworkInstructions !== undefined &&
+      !isDeepStrictEqual(context.reworkPlan, plan))) throw new Error("Mismatched agent plan");
+  return plan;
+}
+
+export async function runPlanner(planner: AgentPlanner, input: AgentPlanningInput, parent: AbortSignal, timeoutMs: number) {
+  const timeout = new AbortController();
+  const signal = AbortSignal.any([parent, timeout.signal]);
+  signal.throwIfAborted();
+  const end = performance.now() + timeoutMs;
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  try {
+    const aborted = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    const proposal = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return planner(input, { signal });
+    });
+    const value = await Promise.race([proposal, aborted]);
+    signal.throwIfAborted();
+    if (performance.now() >= end) throw new Error("Agent planning timed out");
+    plain(value);
+    const { goal, steps } = planSchema.parse(value);
+    return { goal, steps, inputVersion: input.inputVersion };
+  } finally {
+    clearTimeout(timer);
+  }
+}

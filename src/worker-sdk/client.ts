@@ -1456,7 +1456,7 @@ export class WorkerClient {
           ...(opts.agentCheckpoint && { agentCheckpoint: opts.agentCheckpoint }),
         });
       },
-      deliverResult: async (result: AttemptResultPayload) => {
+      deliverResult: async (result: AttemptResultPayload, options) => {
         if (this.activeAttempts.get(attemptId)?.nativeUnresolvedReceipt) throw new Error("native delivery already recorded");
         if (preStartBinding) preStartBinding.invocation.active = false;
         const messageId = this.getOrCreateResultMessageId(
@@ -1483,9 +1483,7 @@ export class WorkerClient {
         ) {
           this.persistState();
           await this.trySendOutboxMsg(existingOutbox);
-          return;
-        }
-        await this.enqueueReliable({
+        } else await this.enqueueReliable({
           messageId,
           timestamp: new Date().toISOString(),
           type: "attempt.result",
@@ -1499,6 +1497,10 @@ export class WorkerClient {
           metadata: result.metadata,
           ...(result.capabilityGrantUses ? {capabilityGrantUses:result.capabilityGrantUses} : {}),
         });
+        if (options?.waitForAck && this.outbox.has(messageId)) {
+          const prior = this.ackWaiters.get(messageId);
+          await new Promise<void>(resolve => this.ackWaiters.set(messageId, () => { prior?.(); resolve(); }));
+        }
       },
       reportUnresolvedResult: async (raw) => {
         const receipt = DeliveredResultReceiptSchema.parse(raw);

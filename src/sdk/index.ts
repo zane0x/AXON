@@ -22,6 +22,7 @@ export { defineReturnCommands, type ReturnCommand, type ReturnCommandOptions } f
 export * from "./scoped-conversation.js";
 export type * from "./super-agent-intake.js";
 export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInboundEnvelope } from "./super-agent-intake.js";
+export type { AgentRevision, AgentPlanningInput, AgentPlanner } from "./agent-planning.js";
 export type { AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
   AgentExecution, AgentContinuation, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent } from "./super-agent.js";
 export { defineSuperAgent } from "./super-agent.js";

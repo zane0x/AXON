@@ -162,6 +162,11 @@ async function main(): Promise<void> {
     const adapterPath = option("scoped-input-adapter");
     const returnPath = option("return-channels");
     const agentPath = option("super-agent");
+    const principalId = option("super-agent-verifier");
+    const revision = option("super-agent-verifier-revision");
+    if ((principalId || revision) && (!agentPath || !principalId || !revision)) {
+      throw new Error("--super-agent-verifier and --super-agent-verifier-revision require each other and --super-agent");
+    }
     let agent: import("../sdk/index.js").SuperAgent | undefined;
     if (agentPath) {
       if (returnPath || positionals.length || (!path.isAbsolute(agentPath) && !agentPath.startsWith("./") &&
@@ -241,7 +246,7 @@ async function main(): Promise<void> {
     }
     if (agent) {
       if (plugins.getWorkPlugin(agent.plugin.name)) throw new Error("Duplicate agent work plugin");
-      await plugins.use(agent.plugin);
+      await plugins.use(agent.plugin, principalId && revision ? { goalPrincipal: { principalId, revision } } : undefined);
     }
     const sources = selectSources(rest, plugins);
 
@@ -660,7 +665,7 @@ Usage:
   axon task grant-starts <taskId> --key <idempotencyKey> --input-version <n> --plan-version <n> --plan-sha256 <sha256> --starts-used <n> --max-starts <n> [--max-concurrent <n>] [--start-before <rfc3339>] [--reason <text>] --url <url> [--token <token>]
 
 Optional private return adapters
-  axon router start --super-agent ./agent.mjs [other router options]
+  axon router start --super-agent ./agent.mjs [--super-agent-verifier <id> --super-agent-verifier-revision <revision>] [other router options]
   axon router start --return-channels <local-module> [other router options]
 `);
 }

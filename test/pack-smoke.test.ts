@@ -86,12 +86,14 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
-      fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples/observe-progress.mjs"),
-        path.join(consumerDir, "observe-progress.mjs"));
+      const examples = ["observe-progress.mjs", "planner.mjs"];
+      for (const name of examples) {
+        fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
+      }
       execFileSync("pnpm", ["exec", "tsc", "--strict", "--skipLibCheck", "--allowJs", "--checkJs",
         "--target", "ES2023", "--module", "NodeNext", "--types", "node",
         "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
-        ...["progress-consumer.mts", "progress-catalog.mts", "observe-progress.mjs"].map(f => path.join(consumerDir, f))],
+        ...["progress-consumer.mts", "progress-catalog.mts", ...examples].map(f => path.join(consumerDir, f))],
         { cwd: repoRoot, stdio: "inherit" });
       const observation = execFileSync(process.execPath, ["compiled/progress-consumer.mjs"], {
         cwd: consumerDir, encoding: "utf8", timeout: 20_000,
@@ -199,6 +201,22 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         expect(transcript).toContain("One catalog read, one resume.");
         expect(transcript).toContain("Verified v2 on the original attempt");
       }
+
+      const planner = execFileSync(process.execPath, ["node_modules/axon/examples/run-planner.mjs"], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(planner.trim().split("\n")).toEqual([
+        "desk < list the books",
+        "v1 held: List books / list titles",
+        "shelf < list shelf A",
+        "shelf > Rivers",
+        "desk < exclude shelf B in every later format",
+        "Worker reconnected on v2.",
+        "desk < give me only the count",
+        "v3 executed and checked: Count books / exclude shelf B, count",
+        "Late titles ignored. Count 3 rejected. One repair verified count 2.",
+        "desk > 2",
+      ]);
 
       for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));

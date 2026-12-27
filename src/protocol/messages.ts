@@ -87,10 +87,16 @@ export const AttemptStatusMessageSchema = z.object({
   decodeFailureReceipt: DeliveredResultReceiptSchema.optional(),
 });
 
+const planLine = z.string().trim().min(1).max(500);
+export const AgentCheckpointPlanSchema = z.object({
+  goal: planLine, steps: z.array(planLine).min(1).max(12), inputVersion: z.number().int().positive(),
+}).strict();
+
 // Data only. The Router binds it to the original request and confirmed receipt.
 const AgentCheckpointSchema = z.object({
   revision: z.string().min(1).max(1024),
   json: z.string().min(1).max(8192),
+  plan: AgentCheckpointPlanSchema.optional(),
 }).strict();
 export type AgentCheckpoint = z.infer<typeof AgentCheckpointSchema>;
 

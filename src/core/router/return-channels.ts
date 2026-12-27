@@ -268,7 +268,12 @@ export class ReturnHost {
     const destination = this.outbox.destination(taskId);
     if (!destination) return;
     const agent = this.agent(destination);
-    const permitted = () => !agent || agent.current(JSON.parse(this.store.getTask(taskId)!.contextJson));
+    const permitted = () => {
+      if (!agent) return true;
+      const task = this.store.getTask(taskId);
+      return !!task && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
+        agent.current(JSON.parse(task.contextJson), taskId);
+    };
     if (!permitted()) return;
     const channel = this.channels.get(source)!;
     if (row.state === "unknown" && !channel.receipt) return;

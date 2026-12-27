@@ -11,6 +11,10 @@ import {
   type SuperAgentAssessor, type SuperAgentIntakeDisposition, type SuperAgentPolicyQuery,
   type SuperAgentPolicySnapshot, type SuperAgentPrincipal, type SuperAgentSourceInstance,
 } from "./super-agent-intake.js";
+import {
+  checkedPlan, historyLimit, planningInput, planSchema, runPlanner,
+  type AgentPlanner, type AgentPlanningInput, type CheckedPlan,
+} from "./agent-planning.js";
 import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
 
 export interface AgentMessage {
@@ -44,12 +48,9 @@ export interface AgentPlan {
   readonly steps: readonly string[];
 }
 
-export interface AgentJob extends AgentPlan {
-  readonly scope: string;
-  readonly request: string;
-  readonly input: string;
-  readonly inputVersion: number;
-  readonly taskId: string;
+export interface AgentJob extends AgentPlan, AgentPlanningInput {
+  /** Only present for an authorized, version-pinned corrective pass. */
+  readonly reworkInstructions?: string;
 }
 
 export interface AgentContinuation<State> {
@@ -74,7 +75,15 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   /** Synchronous authoritative snapshot, also checked at Router handoff. */
   readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
   readonly assessor?: SuperAgentAssessor;
-  plan(request: { text: string; summary: string; scope: string }): AgentPlan;
+  /** Provide exactly one of the synchronous admission plan or the Worker planner. */
+  plan?(request: { text: string; summary: string; scope: string }): AgentPlan;
+  readonly planner?: AgentPlanner;
+  /** Worker planner deadline, 1–30000 ms, default 5000. */
+  readonly plannerTimeoutMs?: number;
+  /** Optional Router-side artifact check before independent verification. */
+  preflight?(job: AgentJob, artifact: string, signal?: AbortSignal): boolean | Promise<boolean>;
+  /** Requires explicit verifier registration. At most one repair, then review. */
+  readonly followUpRejected?: WorkPlugin["followUpRejected"];
   readonly continuation?: AgentContinuation<State>;
   execute(job: AgentJob, execution: AgentExecution<State>): string | Promise<string>;
   verify(job: AgentJob, artifact: string, signal?: AbortSignal): boolean | Promise<boolean>;
@@ -100,31 +109,39 @@ export interface AgentAdapter {
   start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
     { taskId: string; context: Record<string, unknown> } | undefined): void | Promise<void>;
   relation(event: InboundEvent): string;
-  current(context: Record<string, unknown>): boolean;
+  current(context: Record<string, unknown>, taskId: string, requireBinding?: boolean): boolean;
   permitsResume(packet: TaskPacket, revision: string, conversationRef: string): boolean;
   plan(event: InboundEvent): TaskPlan;
-  amend(ctx: WorkPluginContext, event: InboundEvent): WorkPluginEventProposal;
+  amend(ctx: WorkPluginContext, event: InboundEvent, answering: boolean): WorkPluginEventProposal;
 }
 
-const line = z.string().trim().min(1).max(500);
-const planSchema = z.object({ goal: line, steps: z.array(line).min(1).max(12) }).strict();
 const routeSchema = z.object({
   name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
   threadKey: token, relationKey: token, summary: z.string(),
   localWorkKey: token, taskId: token.optional(),
 }).strict();
 const stateSchema = z.object({
-  continuationRevision: token.optional(),
+  continuationRevision: token.optional(), repair: z.literal(true).optional(),
+  // Only a change of objective advances the asynchronous planning version.
+  planVersion: z.number().int().positive().optional(),
   route: routeSchema, plan: planSchema, request: z.string(), input: z.string(), version: z.number().int().positive(),
 }).strict();
 type Route = z.infer<typeof routeSchema>;
 const scopeFor = (scope: string): AuthScope =>
   ({ mode: "read_only", allowedResources: [scope], allowedActions: [], forbiddenActions: [] });
 
-export function agentJob(name: string, taskId: string, inputVersion: number, context: Record<string, unknown>): AgentJob {
-  const { route, plan, request, input, version } = stateSchema.parse(context.agent);
-  if (version !== inputVersion || route.name !== name) throw new Error("Mismatched work version");
-  return { ...plan, taskId, scope: route.scope, request, input, inputVersion };
+type AgentState = z.infer<typeof stateSchema>;
+
+function agentJob(taskId: string, version: number, context: Record<string, unknown>, state: AgentState,
+    proposed: unknown): AgentJob {
+  const input = planningInput(taskId, version, context, state);
+  const plan = state.planVersion || state.repair
+    ? checkedPlan(proposed, state.planVersion ?? 1, context) : state.plan;
+  if (!state.planVersion && !isDeepStrictEqual({ goal: plan.goal, steps: plan.steps }, state.plan)) {
+    throw new Error("Admission plan changed");
+  }
+  return Object.freeze({ ...input, goal: plan.goal, steps: Object.freeze(plan.steps),
+    ...(!!context.reworkPlan && { reworkInstructions: z.string().min(1).max(2000).parse(context.reworkInstructions) }) });
 }
 
 function compose(work: WorkPlugin, channel: ReturnChannel, worker: SuperAgent["worker"]): SuperAgent {
@@ -143,7 +160,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
     const pair = defineReturnCommands(options);
     const execute = options.execute.bind(options);
     return compose(pair.work, pair.channel, connection =>
-      createAgentWorker(connection, pair.work.name, false, (packet, control) => execute(packet, control.signal)));
+      createAgentWorker(connection, pair.work.name, "commands", (packet, control) => execute(packet, control.signal)));
   }
 
   const { name, source, assessor } = options;
@@ -151,7 +168,14 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   const identity = { kind, instanceId, selfActorId, eventSource };
   [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
   const readPolicy = options.readPolicy.bind(options);
-  const plan = options.plan.bind(options);
+  const plan = options.plan?.bind(options);
+  const planner = options.planner?.bind(options);
+  if (!!plan === !!planner || (!planner && options.plannerTimeoutMs !== undefined)) {
+    throw new Error("Provide either plan or planner");
+  }
+  const timeout = z.number().int().min(1).max(30_000).parse(options.plannerTimeoutMs ?? 5000);
+  const preflight = options.preflight?.bind(options);
+  const followUp = options.followUpRejected?.bind(options);
   const verify = options.verify.bind(options);
   const execute = options.execute.bind(options);
   const start = source.start.bind(source);
@@ -178,37 +202,71 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         b.mandatePolicyRevision === policyRevision && b.mandateScope === scope));
   }
 
+  function configured(state: AgentState) {
+    return state.route.name === name && state.continuationRevision === continuation?.revision &&
+      !!state.planVersion === !!planner && !!state.repair === !!followUp &&
+      (state.planVersion ?? 1) <= state.version;
+  }
+
+  function permitted(state: AgentState, taskId: string, repair: boolean) {
+    return configured(state) && current(state.route) && ((state.version === 1 && !repair) ||
+      current({ ...state.route, taskId }, taskId));
+  }
+
   const work: WorkPlugin = {
     name, requiresVerification: true, matches: () => false, deriveGroupKey: () => undefined,
     createInitialPlan() { throw new Error("Private agent source required"); },
+    ...(followUp && { followUpRejected(result) {
+      if (result.verification.reasons.length !== 1) return null;
+      const [reason] = result.verification.reasons;
+      return reason === "independent_check_failed" || reason === "preflight_failed" ? followUp(result) : null;
+    } }),
     recheckAttemptAuthorization(ctx) {
       const state = stateSchema.parse(ctx.context.agent);
-      return state.continuationRevision === continuation?.revision &&
-        state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
-        isDeepStrictEqual(ctx.authScope, scopeFor(state.route.scope)) && current(state.route)
+      return state.version === ctx.inputVersion && ctx.goal === state.plan.goal &&
+        isDeepStrictEqual(ctx.authScope, scopeFor(state.route.scope)) &&
+        permitted(state, ctx.taskId, !!ctx.context.reworkPlan)
         ? { decision: "allow" } : { decision: "deny" };
     },
     async verifyResult(ctx, result, version, signal) {
-      const job = agentJob(name, ctx.taskId, version, ctx.context);
-      const { route } = stateSchema.parse(ctx.context.agent);
-      const ok = result.inputVersion === version && result.unresolved.length === 0 &&
-        isDeepStrictEqual(result.artifacts, [textArtifact(ctx.taskId, version, result.conclusion)]) && current(route) &&
-        await verify(job, result.conclusion, signal) === true && !signal?.aborted && current(route);
-      return ok ? { status: "verified", summary: "Verified report", reasons: [] } :
-        { status: "rejected", summary: "Report not verified", reasons: ["independent_check_failed"] };
+      const rejected = (reason: string) =>
+        ({ status: "rejected" as const, summary: "Report not verified", reasons: [reason] });
+      const state = stateSchema.parse(ctx.context.agent);
+      const repair = !!ctx.context.reworkPlan;
+      const authorized = () => !signal?.aborted && permitted(state, ctx.taskId, repair);
+      let job: AgentJob;
+      try {
+        if (result.inputVersion !== version || result.unresolved.length || result.evidence.length ||
+            result.capabilityGrantUses || ctx.goal !== state.plan.goal ||
+            !isDeepStrictEqual(result.artifacts, [textArtifact(ctx.taskId, version, result.conclusion, repair)])) {
+          return rejected("invalid_report");
+        }
+        job = agentJob(ctx.taskId, version, ctx.context, state, result.metadata?.agentPlan);
+      } catch { return rejected("invalid_report"); }
+      if (!authorized()) return rejected("not_authorized");
+      if (preflight) {
+        const complete = await preflight(job, result.conclusion, signal);
+        if (!authorized()) return rejected("not_authorized");
+        if (complete !== true) return rejected(complete === false ? "preflight_failed" : "invalid_check");
+      }
+      const ok = await verify(job, result.conclusion, signal);
+      if (!authorized()) return rejected("not_authorized");
+      return ok === true ? { status: "verified", summary: "Verified report", reasons: [] } :
+        rejected(ok === false ? "independent_check_failed" : "invalid_check");
     },
   };
 
   const adapter: AgentAdapter = {
     work: Object.freeze(work),
     relation: event => routeSchema.parse(event.payload.route).relationKey,
-    current: context => current(stateSchema.parse(context.agent).route),
+    current: (context, taskId, requireBinding = false) =>
+      permitted(stateSchema.parse(context.agent), taskId, requireBinding || !!context.reworkPlan),
     permitsResume(packet, revision, conversationRef) {
       if (!continuation || revision !== continuation.revision) return false;
       const state = stateSchema.parse(packet.context.agent);
       const { route } = state;
       const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: route.localWorkKey });
-      return state.continuationRevision === revision && route.threadKey === keys.threadKey &&
+      return configured(state) && state.continuationRevision === revision && route.threadKey === keys.threadKey &&
         route.relationKey === keys.relationKey && state.version === packet.inputVersion &&
         packet.goal === state.plan.goal && isDeepStrictEqual(packet.authScope, scopeFor(route.scope)) &&
         current(route) && current({ ...route, taskId: packet.taskId }, packet.taskId);
@@ -217,28 +275,33 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
       const route = routeSchema.parse(event.payload.route);
       if (event.kind !== "super_agent.request" || !current(route)) throw new Error("No current mandate");
       const text = event.rawText!;
-      const proposal = planSchema.parse(plan({ text, summary: route.summary, scope: route.scope }));
+      // Route and authorize without waiting for, or taking instructions from, a Worker.
+      const proposal = plan ? planSchema.parse(plan({ text, summary: route.summary, scope: route.scope })) :
+        { goal: "Read-only report", steps: ["Plan and execute within the assigned scope"] };
       return {
         title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
         requiredResources: [name], requiredCapabilities: { supportsAppendInput: true, supportsQuery: true,
           ...(continuation && { supportsResume: true }) },
         deliverableSpec: { outputFormat: "text", instructions: proposal.steps.join("\n") },
+        ...(followUp && { verificationFollowUp: true, reworkPolicy: { affinity: "none", maxReworks: 1 } }),
         context: { agent: { route, plan: proposal, request: text, input: text, version: 1,
+          ...(planner && { planVersion: 1 }), ...(followUp && { repair: true }),
           ...(continuation && { continuationRevision: continuation.revision }) } },
       };
     },
-    amend(ctx, event) {
+    amend(ctx, event, answering) {
       const state = stateSchema.parse(ctx.context.agent);
       const route = routeSchema.parse(event.payload.route);
       const root = state.route;
-      if (event.kind !== "super_agent.correction" || state.version !== ctx.inputVersion ||
+      if (!configured(state) || ctx.context.reworkPlan || event.kind !== "super_agent.correction" || state.version !== ctx.inputVersion ||
           route.threadKey !== root.threadKey || route.relationKey !== root.relationKey ||
           route.scope !== root.scope || route.policyRevision !== root.policyRevision ||
           route.localWorkKey !== root.localWorkKey || !current(root) || !current(route, ctx.taskId)) {
         throw new Error("No current binding");
       }
       return { action: "update_input", substantive: true, summary: event.rawText,
-        contextPatch: { agent: { ...state, version: ctx.inputVersion + 1, input: event.rawText } } };
+        contextPatch: { agent: { ...state, version: ctx.inputVersion + 1, input: event.rawText,
+          ...(planner && !answering && { planVersion: ctx.inputVersion + 1 }) } } };
     },
     start(intake, lookup) {
       const gate = createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
@@ -268,6 +331,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           return { disposition: "denied", reason: "invalid_source_message" };
         }
         const thread = { localThreadId: conversationRef };
+        let overflow = false;
         let attributedWork;
         if (replyTo) {
           let found;
@@ -280,6 +344,11 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           if (!found || !state.success || state.data.route.localWorkKey !== replyTo) {
             return { disposition: "withheld", reason: "no_current_work" };
           }
+          if (found.context.reworkPlan) return { disposition: "withheld", reason: "repair_in_progress" };
+          if (state.data.version > historyLimit) return { disposition: "withheld", reason: "input_history_overflow" };
+          // Commit the first excess version to supersede old work. Neither the
+          // Worker nor the verifier may use a truncated history to finish it.
+          overflow = state.data.version === historyLimit;
           attributedWork = { taskId: found.taskId, localWorkKey: replyTo,
             mandateScope: state.data.route.scope, mandatePolicyRevision: state.data.route.policyRevision };
         }
@@ -287,6 +356,9 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           occurredAt, text, kind: kind === "observation" ? kind : replyTo ? "follow_up" : "direct_request",
           ...(attributedWork && { attributedWork, correction: true }) });
         const { disposition, reason, taskId } = result;
+        if (overflow && taskId && disposition === "accepted_follow_up") {
+          return { disposition, taskId, reason: "input_history_overflow" };
+        }
         return { disposition, reason, ...(taskId && ["accepted", "accepted_follow_up", "duplicate"].includes(disposition) && { taskId }) };
       });
     },
@@ -297,9 +369,28 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
     start() { throw new Error("Agent requires its paired Router"); }, stop: source.stop?.bind(source),
     authorize: options.authorize.bind(options), deliver: options.deliver.bind(options), receipt: options.receipt?.bind(options),
   };
+  function jobFor(packet: TaskPacket, plan?: CheckedPlan) {
+    const state = stateSchema.parse(packet.context.agent);
+    if (!configured(state)) throw new Error("Incompatible agent");
+    return agentJob(packet.taskId, packet.inputVersion, packet.context, state, plan);
+  }
+
   return compose(work, Object.freeze(channel), connection =>
-    createAgentWorker(connection, name, true, (packet, control) => execute(
-      agentJob(name, packet.taskId, packet.inputVersion, packet.context), control),
-      continuation && { ...continuation, resume: (packet, state, control) => continuation.resume(
-        agentJob(name, packet.taskId, packet.inputVersion, packet.context), state, control) }));
+    createAgentWorker(connection, name, planner ? "planner" : "agent",
+      (packet, control, plan) => execute(jobFor(packet, plan), control),
+      continuation && { ...continuation, resume: (packet, state, control, plan) =>
+        continuation.resume(jobFor(packet, plan), state, control) },
+      async (packet, signal, saved) => {
+        const { context, taskId, inputVersion } = packet;
+        const state = stateSchema.parse(context.agent);
+        if (!configured(state) || packet.goal !== state.plan.goal ||
+            !isDeepStrictEqual(packet.authScope, scopeFor(state.route.scope))) throw new Error("Invalid assignment");
+        if (!planner && !followUp) return;
+        if (saved || context.reworkInstructions !== undefined) {
+          return checkedPlan(saved ? saved.plan : context.reworkPlan, state.planVersion ?? 1, context);
+        }
+        if (!planner) return { ...state.plan, inputVersion: 1 };
+        if (state.planVersion !== inputVersion) throw new Error("Missing clarification plan");
+        return runPlanner(planner, planningInput(taskId, inputVersion, context, state), signal, timeout);
+      }));
 }
