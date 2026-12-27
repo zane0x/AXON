@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AgentInboxStore, InboxEntry } from "../core/store/agent-inbox.js";
+import type { AgentPorts } from "./agent-access.js";
+import type { AgentConversation } from "./agent-conversation.js";
+import { conversationTurns } from "./agent-turn.js";
 import type { AgentDurableIntake } from "./agent-attention.js";
 import { plain } from "./return-keys.js";
 import type { AgentMessage, AgentReceipt } from "./super-agent.js";
@@ -16,8 +19,12 @@ export interface DurableInboxConfig {
   attention: boolean;
   assessor?: SuperAgentAssessor;
   now(): string;
-  check(message: AgentMessage): { revision: string; assessmentEnabled?: boolean } | undefined;
-  handle(message: AgentMessage, assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean): Promise<AgentReceipt>;
+  conversation?: AgentConversation;
+  progress: AgentPorts["progress"];
+  describe: AgentPorts["describe"];
+  check(message: AgentMessage, stage?: "pre_gate" | "pre_effect"):
+    { revision: string; assessmentEnabled?: boolean; allowedScopes: readonly string[] } | undefined;
+  handle(message: AgentMessage, assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean, offset?: number): Promise<AgentReceipt>;
   /** Only return undefined when neither event key exists. */
   inspect(message: AgentMessage): AgentReceipt | undefined;
 }
@@ -32,16 +39,24 @@ export function createDurableInbox(config: DurableInboxConfig) {
   const { ttlMs } = options;
   const reconcile = options.reconcile?.bind(options);
   const active = new Set<string>();
+  const { conversation } = config;
+  const turns = conversation && conversationTurns(config, conversation);
+  const effective = (entry: InboxEntry) => entry.combined ? { ...entry.message, text: entry.combined } : entry.message;
 
   // Re-enter the ordinary admission gate on every resume. This wrapper only
   // supplies a proposal, never a mandate. Both assessment and read-only
   // reconciliation run under the gate's deadline and abort signal.
   async function process(entry: InboxEntry): Promise<AgentReceipt> {
+    if (turns && !entry.proposal) {
+      const result = await turns.next(entry);
+      if ("disposition" in result) return result;
+      entry = result;
+    }
     const { message, policyRevision } = entry;
     const current = () => {
       const policy = check(message);
       return policy?.revision === policyRevision && Date.parse(now()) < entry.expiresAt &&
-        (!entry.assessor || policy.assessmentEnabled !== false);
+        (!entry.assessor || policy.assessmentEnabled !== false) && (!turns || turns.current(entry));
     };
     let supplied = !entry.assessor;
     const wrapped: SuperAgentAssessor | undefined = entry.assessor ? {
@@ -72,15 +87,15 @@ export function createDurableInbox(config: DurableInboxConfig) {
       },
     } : undefined;
 
-    const result = await handle(message, wrapped, () => {
+    const result = await handle(effective(entry), wrapped, () => {
       // An assessment-disabled policy must not bypass a recorded decision.
       if (!supplied || !current()) return false;
       entry = store.advance(entry, { state: "submitting", proposal: entry.proposal });
       return true;
-    });
+    }, entry.combined ? entry.combined.length - message.text.length - 1 : undefined);
     if (!current()) return denied();
     if (entry.state === "submitting") {
-      const proof = inspect(message);
+      const proof = inspect(effective(entry));
       if (!proof?.taskId || proof.stage !== "routed" || (result.taskId && result.taskId !== proof.taskId)) {
         return uncertain("submission_outcome_uncertain");
       }
@@ -108,12 +123,13 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (row && !isDeepStrictEqual(row.message, message)) {
         return { disposition: "withheld", reason: "conflicting_source_message" };
       }
-      if (row && (row.name !== name || row.attention !== attention || row.revision !== revision || !isDeepStrictEqual(row.identity, identity) ||
+      if (row && (row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
+          row.revision !== revision || !isDeepStrictEqual(row.identity, identity) ||
           row.policyRevision !== policy.revision || !(Date.parse(now()) < row.expiresAt))) return denied();
 
       // Query historical routing evidence even before the first insert. A
       // request from a previous registration may predate the durable inbox.
-      const proof = inspect(message);
+      const proof = inspect(row ? effective(row) : message);
       if (proof) {
         if (row && row.state !== "submitting" && (row.state !== "routed" || row.taskId !== proof.taskId)) {
           return uncertain("inconsistent_routing_evidence");
@@ -126,6 +142,9 @@ export function createDurableInbox(config: DurableInboxConfig) {
       }
       if (row?.state === "routed") return uncertain("missing_routing_evidence");
       if (row?.state === "closed") {
+        if (turns && row.turn?.state === "sent") {
+          return turns.current(row) ? turns.replied(row, true) : denied();
+        }
         if (!row.outcome) return uncertain("missing_outcome");
         return { disposition: row.outcome.disposition, reason: row.outcome.reason, stage: "received" };
       }
@@ -134,11 +153,12 @@ export function createDurableInbox(config: DurableInboxConfig) {
           (!row.assessor && (row.state === "assessing" || row.state === "decided")))) {
         return uncertain("invalid_intake_state");
       }
-      if (row?.state === "assessing" && (!reconcile || (row.probes ?? maxProbes) >= maxProbes)) {
+      if (row?.state === "assessing" && (!(conversation ? conversation.reconcile : reconcile) || (row.probes ?? maxProbes) >= maxProbes)) {
         return uncertain("assessment_uncertain");
       }
       if (mode === "lookup") {
         if (!row) return { disposition: "unavailable", reason: "no_receipt" };
+        if (row.turn?.state === "unknown") return uncertain("conversation_uncertain");
         if (row.state === "assessing") return uncertain("assessment_uncertain");
         if (row.state === "submitting") return uncertain("submission_outcome_uncertain");
         return received();
@@ -147,11 +167,15 @@ export function createDurableInbox(config: DurableInboxConfig) {
         if (mode === "recover") return denied();
         const expiresAt = Math.min(Number.MAX_SAFE_INTEGER, Date.parse(message.occurredAt) + ttlMs);
         if (!Number.isSafeInteger(expiresAt) || !(Date.parse(now()) < expiresAt)) return denied();
-        row = store.insert({ source, id, identity, message, name, attention, revision, policyRevision: policy.revision,
-          expiresAt, ...(assessor && policy.assessmentEnabled !== false && { assessor: assessor.name }) });
+        if (conversation && policy.assessmentEnabled === false) return denied();
+        const input = { source, id, identity, message, name, attention, revision, policyRevision: policy.revision };
+        row = conversation && turns
+          ? store.insert({ ...input, ...turns.prepare(message, policy.revision, expiresAt),
+            conversation: conversation.name, assessor: conversation.name })
+          : store.insert({ ...input, expiresAt, ...(assessor && policy.assessmentEnabled !== false && { assessor: assessor.name }) });
       }
       if (row.state === "received" && row.assessor !==
-          (policy.assessmentEnabled === false ? undefined : assessor?.name)) return denied();
+          (policy.assessmentEnabled === false ? undefined : conversation?.name ?? assessor?.name)) return denied();
       active.add(id);
       try { return await process({ ...row, message }); }
       finally { active.delete(id); }

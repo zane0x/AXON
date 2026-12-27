@@ -103,6 +103,8 @@ Worker 会保留之前排除 B 书架的要求，修正一次错误计数，验�
 A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 示例会[取回每份已验证的报告](docs/super-agent.md#return-to-one-digest-after-an-interruption)，并在回执丢失时查证送达状态，避免重复发送。
 
+运行 `node examples/run-conversation.mjs`，在[同一个私聊](docs/super-agent.md#one-private-conversation)中问候、澄清需求、查询两个任务各自在等什么，再分别回答 Worker 的原问题，取得经独立验证的结果。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

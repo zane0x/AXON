@@ -44,6 +44,59 @@ async function open(options: Partial<SuperAgentOptions> = {}, path = ":memory:",
 }
 
 describe("private Super Agent verification follow-up", () => {
+  it.each(["before", "after", "missing acceptance", "missing processing"])(
+    "checks the actual v2 exchange when correction races acceptance (%s)", async mode => {
+      let started!: () => void, release!: () => void, accepted!: () => void;
+      const executing = new Promise<void>(resolve => { started = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const confirmed = new Promise<void>(resolve => { accepted = resolve; });
+      const h = await open({ async execute(job, { signal }) {
+        if (job.inputVersion === 1) {
+          started();
+          await new Promise(resolve => signal.addEventListener("abort", resolve));
+        }
+        return "3";
+      } });
+      const handle = h.router.handleWorkerMessage.bind(h.router);
+      let firstAcceptance = true;
+      vi.spyOn(h.router, "handleWorkerMessage").mockImplementation(async (...args) => {
+        if (args[1].type !== "attempt.accept" || !firstAcceptance) return handle(...args);
+        firstAcceptance = false;
+        await gate;
+        const ack = await handle(...args);
+        accepted();
+        return ack;
+      });
+      // Simulate missing durable evidence without changing the live attempt's
+      // accepted version. The high-water mark alone must never grant repair.
+      const messages = h.store.listMessagesByTask.bind(h.store);
+      const missing = mode === "missing acceptance" ? "attempt.accept" : mode === "missing processing" ? "message.ack" : null;
+      if (missing) vi.spyOn(h.store, "listMessagesByTask").mockImplementation(id =>
+        messages(id).filter(row => row.msgType !== missing));
+      try {
+        await h.worker.connect();
+        const id = (await h.receive(request)).taskId!;
+        await executing;
+        if (mode === "after") { release(); await confirmed; }
+        expect(h.store.getTask(id)?.status).toBe(mode === "after" ? "RUNNING" : "DISPATCHING");
+        expect(await h.receive(correction)).toMatchObject({ disposition: "accepted_follow_up", taskId: id });
+        release();
+        const attempts = () => h.store.listAttemptsByTask(id);
+        await waitUntil(() => !!attempts()[0]?.verificationJson);
+        const first = attempts()[0];
+        const sequence = messages(id).filter(m => m.attemptId === first.attemptId).map(m => m.msgType);
+        const middle = ["attempt.append_input", "attempt.accept"];
+        expect(sequence).toEqual(["attempt.assign", ...(mode === "after" ? middle.reverse() : middle),
+          "message.ack", "attempt.result"]);
+        expect(first.acceptedInputVersion).toBe(2);
+        expect(h.router.describeTaskRework(id).reworkBudget?.used).toBe(missing ? 0 : 1);
+        expect(attempts()).toHaveLength(missing ? 1 : 2);
+        if (!missing) await waitUntil(() => h.replies.length === 1);
+        await h.router.flushPendingNotifications();
+        expect(h.replies).toMatchObject(missing ? [] : [{ kind: "review_required", taskId: id, inputVersion: 2 }]);
+      } finally { release(); await h.close(); }
+    });
+
   it.each(["corrected", "exhausted", "revoked"])("pins the corrected plan and privately handles %s work", async mode => {
     const execute = vi.fn<SuperAgentOptions["execute"]>(async (job, { signal }) => {
       if (job.inputVersion === 1) await new Promise(resolve => signal.addEventListener("abort", resolve));

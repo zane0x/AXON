@@ -1143,7 +1143,8 @@ export class RouterService {
         };
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
-        if (agent && (agent.work !== plugin || !this.returnHost!.permitsAgent(task.taskId))) {
+        if (agent && (agent.work !== plugin || !this.returnHost!.permitsAgent(task.taskId) ||
+            !this.returnHost!.permitsAnswer(event, origin!, task.taskId))) {
           throw new Error("Unexpected agent subscription");
         }
         const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson) : plugin?.onEvent
@@ -1182,7 +1183,8 @@ export class RouterService {
 
           const freshTask = guard.task;
           checkAccess();
-          if (agent && !this.returnHost!.permitsAgent(freshTask.taskId)) throw new Error("Agent authorization changed");
+          if (agent && (!this.returnHost!.permitsAgent(freshTask.taskId) ||
+              !this.returnHost!.permitsAnswer(event, origin!, freshTask.taskId))) throw new Error("Agent authorization changed");
           if (proposal.action === "ignore") {
             this.store.updateEventRouting(
               event.eventId,

@@ -56,6 +56,8 @@
     "examples/run-planner.mjs",
     "examples/digest.mjs",
     "examples/run-digest.mjs",
+    "examples/conversation.mjs",
+    "examples/run-conversation.mjs",
     "docs/super-agent.md",
     "examples/observe-progress.mjs",
     "README.md",
@@ -70,12 +72,12 @@
     "cli": "tsx src/cli/index.ts"
   },
   "dependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "better-sqlite3": "^12.0.0",
     "ws": "^8.18.0",
     "zod": "^3.24.4"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.18.0",
     "tsx": "^4.19.0",

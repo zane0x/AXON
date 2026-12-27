@@ -1,6 +1,7 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import { promisify } from "node:util";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { AttemptAssignMessage, AttemptQueryMessage, WorkerSyncResponse } from "../src/protocol/index.js";
@@ -86,7 +87,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
-      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs"];
+      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs", "conversation.mjs"];
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
@@ -95,9 +96,16 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "--typeRoots", path.join(repoRoot, "node_modules/@types"), "--outDir", path.join(consumerDir, "compiled"),
         ...["progress-consumer.mts", "progress-catalog.mts", ...examples].map(f => path.join(consumerDir, f))],
         { cwd: repoRoot, stdio: "inherit" });
-      const observation = execFileSync(process.execPath, ["compiled/progress-consumer.mjs"], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
+      // Each driver has a separate SQLite file and ephemeral port. Overlap
+      // independent waits while keeping the per-process and suite deadlines.
+      const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
+        { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
+      const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
+      const [observation, standard, expanded] = await Promise.all([
+        run("compiled/progress-consumer.mjs"),
+        demo("super-agent", { ...process.env, EXTRA_BOOK: "no" }),
+        demo("super-agent", { ...process.env, EXTRA_BOOK: "yes" }),
+      ]);
       expect(observation.trim()).toBe("external observation ok");
 
       // Check the installed declarations from a consumer, including callers that
@@ -192,19 +200,14 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(exportsOut.trim()).toBe("subpaths ok");
 
       // The installed host uses the public SDK and its own real CLI process.
-      for (const extra of ["no", "yes"]) {
-        const transcript = execFileSync(process.execPath, ["node_modules/axon/examples/run-super-agent.mjs"], {
-          cwd: consumerDir, env: { ...process.env, EXTRA_BOOK: extra }, encoding: "utf8", timeout: 20_000,
-        });
+      for (const [extra, transcript] of [["no", standard], ["yes", expanded]]) {
         expect(transcript).toContain("desk > " + (extra === "yes" ? "Lakes, Rivers, Sky" : "Rivers, Sky"));
         expect(transcript).toContain("Fresh Router and Worker. One question still waiting after 1600 ms.");
         expect(transcript).toContain("One catalog read, one resume.");
         expect(transcript).toContain("Verified v2 on the original attempt");
       }
 
-      const planner = execFileSync(process.execPath, ["node_modules/axon/examples/run-planner.mjs"], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
+      const [planner, digest, chat] = await Promise.all([demo("planner"), demo("digest"), demo("conversation")]);
       expect(planner.trim().split("\n")).toEqual([
         "desk < list the books",
         "v1 held: List books / list titles",
@@ -218,9 +221,6 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "desk > 2",
       ]);
 
-      const digest = execFileSync(process.execPath, ["node_modules/axon/examples/run-digest.mjs"], {
-        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
-      });
       expect(digest.trim().split("\n").filter(line => !/^\d+\. /.test(line))).toEqual([
         "A received. B routed while A awaited assessment.",
         "Router restarted. A routed from the saved assessment.",
@@ -238,6 +238,16 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(digest).toContain("Count books — 80");
       expect(digest).toContain("Find a title — 📘 Book 17");
       expect(digest).toContain("List books — 📘 Book 01");
+
+      expect(chat).toContain("A > Hello! I can list or count library books.");
+      expect(chat.match(/A > Which topic\?/g)).toHaveLength(1);
+      expect(chat).toContain("Restart confirmed the lost receipt.");
+      expect(chat).toContain("Which task do you mean?");
+      expect(chat.match(/Nature books · execute phase · waiting for input\nWhich shelf for nature books\?/g)).toHaveLength(2);
+      expect(chat).toContain("A < East\nA > Rivers, Sky");
+      expect(chat).toContain("A < West\nA > 1");
+      expect(chat).toContain("Both answers reached the original attempts without another proposal.");
+      expect(chat).toContain("Revoked membership blocked progress and reports.");
 
       for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));

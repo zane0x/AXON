@@ -105,6 +105,10 @@ One conversation gets a three-item digest, the other gets its own result.
 [Look up each verified report](docs/super-agent.md#return-to-one-digest-after-an-interruption)
 and reconcile a lost receipt without repeating the delivery.
 
+Run `node examples/run-conversation.mjs` for [one private conversation](docs/super-agent.md#one-private-conversation).
+Greet the reader, clarify a request, check what two tasks are waiting for
+and answer each question on its original attempt.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

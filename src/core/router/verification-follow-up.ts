@@ -53,7 +53,9 @@ function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: 
     } else if (row.msgType === "attempt.append_input") {
       const update = AttemptAppendInputMessageSchema.parse(raw);
       version += Number(update.substantive);
-      if (!accepted || row.direction !== "outbound" || update.taskId !== taskId ||
+      // The Router may queue an amendment while acceptance is still in
+      // flight. The Worker must accept the assignment before confirming it.
+      if (!assignment || row.direction !== "outbound" || update.taskId !== taskId ||
           update.attemptId !== attemptId || update.inputVersion !== version) return;
       inputs.push(update);
     } else {
@@ -62,7 +64,7 @@ function processedInputs(rows: MessageRecord[], attempt: AttemptRecord, packet: 
       if (row.direction !== "inbound" || ack.attemptId !== attemptId ||
           ack.stage === "rejected" || ack.stage === "unsupported") return;
       if (ack.targetMessageId === assignment) continue;
-      if (!update || ack.targetMessageId !== update.messageId || ack.inputVersion !== update.inputVersion) return;
+      if (!accepted || !update || ack.targetMessageId !== update.messageId || ack.inputVersion !== update.inputVersion) return;
       if (ack.stage === "processed") receipts.push(ack.messageId);
     }
   }

@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import type { AgentTurn } from "../../sdk/agent-conversation.js";
+import { SqliteAgentReferences } from "./agent-references.js";
 import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentSourceInstance } from "../../sdk/super-agent-intake.js";
 
@@ -13,11 +15,15 @@ interface InboxInput {
   policyRevision: string;
   expiresAt: number;
   assessor?: string;
+  conversation?: string;
+  combined?: string;
+  clarificationId?: string;
 }
 
 interface InboxProgress {
   state: "received" | "assessing" | "decided" | "submitting" | "routed" | "closed";
   probes?: number;
+  turn?: AgentTurn;
   proposal?: SuperAgentAssessmentProposal;
   taskId?: string;
   outcome?: Pick<AgentReceipt, "disposition" | "reason">;
@@ -25,7 +31,17 @@ interface InboxProgress {
 
 export type InboxEntry = InboxInput & InboxProgress & { generation: number };
 
+export interface AgentReferences {
+  claim(scope: string, deliveryId: string, source: string, id: string, fingerprint: string): number;
+  confirm(scope: string, deliveryId: string, sequence: number, hashes: readonly string[]): void;
+  resolve(scope: string, deliveryId: string): { source: string; id: string; hashes: readonly string[] } | undefined;
+  consume(scope: string, deliveryId: string, source: string, id: string): boolean;
+  consumedBy(scope: string, deliveryId: string): { source: string; id: string } | undefined;
+}
+
 export interface AgentInboxStore {
+  transaction<T>(fn: () => T): T;
+  references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
   pending(source: string): string[];
   insert(input: InboxInput): InboxEntry;
@@ -45,6 +61,14 @@ export class SqliteAgentInbox implements AgentInboxStore {
       CREATE INDEX IF NOT EXISTS agent_inbox_pending ON agent_inbox(source)
         WHERE state NOT IN ('routed', 'closed');
     `);
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
+  }
+
+  references(now: () => number): AgentReferences {
+    return this.transaction(() => new SqliteAgentReferences(this.db, now));
   }
 
   read(source: string, id: string): InboxEntry | undefined {

@@ -1,0 +1,93 @@
+import { inspectTaskAttention } from "../../sdk/task-attention.js";
+import type { ReturnOrigin } from "../store/return-channels.js";
+import type { Store, TaskRecord } from "../store/types.js";
+import { privateTask, sameOrigin, token } from "./return-intake.js";
+import { currentReply } from "./return-reply.js";
+
+/** Router-only identity for fresh comparisons. Never pass this object to an assessor. */
+export interface AgentProgressItem {
+  taskId: string;
+  localWorkKey: string;
+  title: string;
+  phase: string;
+  status: string;
+  inputVersion: number;
+  attemptId?: string;
+  question?: { deliveryId: string; prompt: string; requestId: string };
+}
+
+// Pending input alone is not a visible reference. Require the original
+// exchange, the exact confirmed receipt and a still-live clarification.
+function questionFor(store: Store, origin: ReturnOrigin, task: TaskRecord) {
+  const { taskId, activeAttemptId: attemptId, inputVersion, phase } = task;
+  if (!attemptId || !task.pendingInputRequestJson) return;
+  const attempts = store.listAttemptsByTask(taskId);
+  const latest = attempts.at(-1);
+  if (latest?.attemptId !== attemptId || latest.resultJson || latest.verificationJson) return;
+  const attention = inspectTaskAttention({ task, attempts, messages: store.listMessagesByTask(taskId),
+    notifications: store.listNotificationsByTask(taskId) });
+  if (attention.state !== "question" || attention.question !== "clarification") return;
+  const sent = store.returns?.sentQuestion?.(taskId, attemptId, inputVersion, phase);
+  if (!sent || sent.eventId !== store.returns?.rootEventId(taskId) || sent.question !== task.pendingInputRequestJson) return;
+  const deliveryId = store.getNotificationByIdempotencyKey(sent.key)?.notificationId;
+  if (!deliveryId) return;
+  const target = { ...origin, kind: "needs_input" as const, taskId, attemptId, inputVersion, deliveryId };
+  const reply = currentReply(store, { ...target, phase, key: sent.key, question: sent.question }, target, undefined, "sent");
+  if (typeof reply === "object" && reply.kind === "needs_input" && reply.questionKind === "clarification") {
+    return { deliveryId, prompt: reply.prompt, requestId: reply.requestId };
+  }
+}
+
+export function agentProgress(store: Store, origin: ReturnOrigin,
+    allowed: (taskId: string) => boolean): AgentProgressItem[] | undefined {
+  const returns = store.returns;
+  if (!returns || !origin.agentPlugin) return;
+  try {
+    return store.transaction(() => {
+      const active: TaskRecord[] = [];
+      const ids = returns.activeAgentTaskIds?.(origin);
+      if (!ids) return;
+      for (const id of ids) {
+        const task = store.getTask(id);
+        if (!task) return;
+        if (!privateTask(task.taskId) || task.pluginName !== origin.agentPlugin ||
+            ["COMPLETED", "CANCELLED", "FAILED"].includes(task.status)) continue;
+        const owner = returns.destination(task.taskId);
+        if (owner?.agentPlugin !== origin.agentPlugin || !sameOrigin(origin, owner) || allowed(task.taskId) !== true) continue;
+        if (!token.safeParse(task.phase).success || task.title !== task.goal || !task.title.trim()) return;
+        active.push(task);
+        if (active.length > 20) return;
+      }
+      return active.map(task => {
+        const { taskId, title, phase, status, inputVersion, activeAttemptId } = task;
+        const localWorkKey = token.parse(JSON.parse(task.contextJson).agent.route.localWorkKey);
+        const attempt = activeAttemptId && store.getAttempt(activeAttemptId);
+        if (activeAttemptId && (!attempt || attempt.taskId !== taskId || attempt.phase !== phase)) {
+          throw new Error("Unbound active attempt");
+        }
+        let question;
+        try { question = questionFor(store, origin, task); } catch { /* Keep the task visible without a link. */ }
+        return { taskId, localWorkKey, title, phase, status, inputVersion,
+          ...(activeAttemptId && { attemptId: activeAttemptId }), ...(question && { question }) };
+      });
+    });
+  } catch { return; }
+}
+
+function label(item: AgentProgressItem) {
+  const chars = Array.from(item.title.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim());
+  return chars.length > 64 ? chars.slice(0, 63).join("") + "…" : chars.join("");
+}
+
+export function describeProgress(items: readonly AgentProgressItem[]): { kind: "progress" | "choose"; text: string } {
+  if (!items.length) return { kind: "progress", text: "No active tasks in this conversation." };
+  if (items.length > 1) {
+    const choices = items.map((item, index) => (index + 1) + ". " + label(item));
+    return { kind: "choose", text: ["Which task do you mean? Reply with its number.", ...choices].join("\n") };
+  }
+  const [item] = items;
+  const state = item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :
+    item.status === "NEEDS_RECONCILE" ? "awaiting confirmation" : item.status.toLowerCase();
+  return { kind: "progress", text: label(item) + " · " + item.phase + " phase · " + state +
+    (item.question ? "\n" + item.question.prompt : "") };
+}

@@ -579,7 +579,7 @@ class TimeoutError extends Error {
   }
 }
 
-async function runWithTimeout<T>(
+export async function runWithTimeout<T>(
   timeoutMs: number,
   fn: (signal: AbortSignal) => T | Promise<T>,
   label: string,

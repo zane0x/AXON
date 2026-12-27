@@ -12,6 +12,7 @@ import { deriveReturnEventId, plain, prepareReturnEvent, sameEvent, scopedKey, t
 import type { PendingReturn, ReturnOrigin, ReturnStore } from "../store/return-channels.js";
 import type { NotificationStatus, Store } from "../store/types.js";
 import { privateTask, sameOrigin, storedReturnEvent } from "./return-intake.js";
+import { agentProgress, describeProgress } from "./agent-progress.js";
 import { currentReply } from "./return-reply.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
 
@@ -122,6 +123,7 @@ export class ReturnHost {
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
             inspect: (message, keys) => this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
+            progress: ref => this.progress(c, ref), describe: describeProgress,
           });
         } else await c.start(emit, intake);
       } catch { throw new Error("Return channel startup failed"); }
@@ -179,6 +181,23 @@ export class ReturnHost {
       return !!agent && agent.matchesRoot(event, task.contextJson, task.inputVersion, task.authScopeJson, task.goal) &&
         agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId);
     } catch { return false; }
+  }
+
+  private progress(c: Pinned, conversationRef: string) {
+    if (!c.agent || !this.active(c)) return;
+    const { source, principalId, revision } = c;
+    return agentProgress(this.store, { source, principalId, revision, conversationRef, agentPlugin: c.agent.work.name },
+      id => this.permitsAgent(id) && c.agent!.current(JSON.parse(this.store.getTask(id)!.contextJson), id, true));
+  }
+
+  // A confirmed question may have been answered between proposal and commit,
+  // including if a pending correction is recovered after a Router restart.
+  permitsAnswer(event: InboundEvent, origin: ReturnOrigin, taskId: string) {
+    const answer = (event.payload.route as { answer?: string }).answer;
+    if (answer === undefined) return true;
+    const c = this.channels.get(origin.source);
+    return !!c && this.progress(c, origin.conversationRef)?.some(t => t.taskId === taskId &&
+      t.question?.deliveryId === answer) === true;
   }
 
   private inspectRequest(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined {

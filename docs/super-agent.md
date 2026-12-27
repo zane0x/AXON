@@ -112,6 +112,89 @@ A duplicate cannot authorize work. An unknown delivery stays reserved until a
 definitive receipt resolves it. Only `not_sent` permits retry. A rejected or
 stale result cannot generate a verified reply.
 
+## One private conversation
+
+Run `node examples/run-conversation.mjs` after building. From an installed
+consumer, run the same [driver](../examples/run-conversation.mjs) directly.
+
+```sh
+node node_modules/axon/examples/run-conversation.mjs
+```
+
+The [library host](../examples/conversation.mjs) uses a local CLI, a Worker
+and a deterministic provider. “Hello” creates no task. “Find books” prompts
+“Which topic?” A restart recovers the lost delivery receipt. “Nature” starts one
+job. While the Worker waits for a shelf, “What is blocked?” reports the phase
+and the question. With two jobs waiting, the reader picks a numbered entry.
+Answering the original questions returns “Rivers, Sky” and “1” after verification.
+The driver checks replay, a stale answer, another room and revoked membership.
+
+Add `conversation` and `durableIntake` to the same `defineSuperAgent` call.
+Omit `assessor` when using this option. Keep the existing source, policy,
+planning, execution, verification and private return callbacks.
+
+```ts
+conversation: {
+  name: "library-v1",
+  replies: { hello: "Hello! I can list or count library books." },
+  questions: { topic: "Which topic?" },
+  propose: (view, signal) => provider.propose(view, signal),
+  authorize, deliver, receipt,
+},
+```
+
+Only forward the `AgentConversationView` to a model. It includes the current
+`text`, `permittedScopes` and `openCandidateCount`. A confirmed quote may add
+`clarification: { request, question }` or `selectionCount`. Task IDs, addresses,
+work history, results and Worker prompts stay inside the trusted host. Passive
+observations stay silent. Return one strict `AgentConversationProposal`.
+
+| Proposal | What the Router does |
+| --- | --- |
+| `{ kind: "reply", key }` | Send a localized string from `replies`. |
+| `{ kind: "reply", answer }` | Require a synchronous, repeatable `conversation.checkAnswer(text, answer)` to return literal `true` using trusted data. Omit this check to disable free text. Reserve it for general answers unrelated to work. |
+| `{ kind: "clarify", key }` | Ask one question from `questions` before admission. |
+| `{ kind: "progress", position? }` | Render current work. Only a quote of a confirmed numbered list permits a one-based position. |
+| `{ kind: "delegate", scope, summary }` | Recheck the permitted scope and enter the ordinary admission gate. Only the independent verifier can establish success. |
+
+Keep templates and checked answers within 450 characters. Change `name` if
+the provider or the meaning of a key changes. For progress, supply a current
+owner `workBinding` even for v1. The Router filters by source, principal,
+revision and conversation. It only repeats a live question with a matching
+`sent` receipt. Multiple candidates produce a `choose` reply with up to 20
+numbered titles. Larger sets are withheld. A stale selection cannot slide
+to a different task.
+
+Use `source.start(receive, inbox)` for the whole exchange. For a quoted reply,
+send a `request` with `inReplyTo` set to the confirmed `deliveryId` from
+authenticated transport metadata. Never derive it from the user's text.
+
+- The first valid answer to a clarification consumes that reference. It needs
+  a fresh `delegate` proposal. Its local ID becomes the work key. The original
+  request, a newline and the answer form `job.request` (up to 4,000 UTF-16
+  code units combined). `plan`, `planner`, `execute` and `verify` also receive
+  `clarification: { request, answer }` with both exact strings.
+- A quote of the original, still outstanding Worker clarification goes straight
+  to that attempt without a proposal. Existing `correction` messages with a
+  source-local `replyTo` retain their behavior. Progress checks never answer
+  a Worker. This option supports one pre-admission clarification, with no
+  cross-source linking, revision of completed work or long-term memory.
+
+Share the private transport functions as in the example. Check membership
+again at send time and deduplicate by `deliveryId`. Only `sent` confirms a
+reference. Only `not_sent` permits another delivery. Startup or exact replay
+can probe an uncertain `conversation.receipt(target)` at most three times,
+first immediately, then after 5 and 30 seconds. To recover an interrupted
+proposal, optionally supply a trusted read-only `conversation.reconcile(message,
+signal)` returning the exact previous proposal or `"unknown"`. This has a
+separate three-check budget. Each asynchronous call has a five-second deadline.
+`inbox.lookup` triggers neither proposal nor transport.
+
+The Router shares its SQLite connection with the scoped conversation journal.
+References last at most 24 hours, subject to the intake TTL, current access
+and journal capacity (100 per scope, 5,000 total). The inbox retains plaintext
+inputs. Protect the database and use a stable source identity across restarts.
+
 ## Return to one digest after an interruption
 
 Run `node examples/run-digest.mjs` after building, or run the installed
@@ -174,6 +257,7 @@ This read never invokes an assessor or reconciliation callback.
 | --- | --- |
 | `received` | The input was journalled. Check the disposition for a negative decision. |
 | `uncertain` | The previous outcome lacks proof. A duplicate cannot authorize a fresh assessment. |
+| `replied` | The private conversation transport confirmed this `deliveryId`. No task was admitted by this reply. |
 | `routed` | Both event keys and the original task binding match. `taskId` identifies that task. |
 
 Recovery makes one pass over unfinished inputs at startup. A held assessment

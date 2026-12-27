@@ -6,16 +6,17 @@ import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext,
 import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
 import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
 import { durableAccess, pinAttention, type AgentPorts } from "./agent-access.js";
+import { pinConversation, type AgentConversation } from "./agent-conversation.js";
 import { createDurableInbox } from "./agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
-import { token } from "./return-keys.js";
+import { plain, token } from "./return-keys.js";
 import {
   createThreadIntake, deriveSuperAgentScopedKeys, PolicySnapshotSchema, readSuperAgentInboundEnvelope,
   type SuperAgentAssessor, type SuperAgentIntakeDisposition, type SuperAgentPolicyQuery,
   type SuperAgentPolicySnapshot, type SuperAgentPrincipal, type SuperAgentSourceInstance,
 } from "./super-agent-intake.js";
 import {
-  checkedPlan, historyLimit, planningInput, planSchema, runPlanner,
+  checkedPlan, clarifiedWords, historyLimit, planningInput, planSchema, runPlanner,
   type AgentPlanner, type AgentPlanningInput, type CheckedPlan,
 } from "./agent-planning.js";
 import { createAgentWorker, textArtifact } from "./super-agent-worker.js";
@@ -29,11 +30,14 @@ export interface AgentMessage {
   readonly kind: "request" | "observation" | "correction";
   /** Original source-local request ID, required for corrections. */
   readonly replyTo?: string;
+  /** Authenticated transport metadata, identifying a delivered assistant reply. */
+  readonly inReplyTo?: string;
 }
 
 export interface AgentReceipt {
-  /** Opt-in admission evidence only. Delivery is tracked separately. */
-  readonly stage?: "received" | "uncertain" | "routed";
+  /** Durable intake evidence. A conversational reply is distinct from a verified work result. */
+  readonly stage?: "received" | "uncertain" | "routed" | "replied";
+  readonly deliveryId?: string;
   readonly disposition: SuperAgentIntakeDisposition;
   readonly reason: string;
   readonly taskId?: string;
@@ -81,9 +85,10 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
   readonly assessor?: SuperAgentAssessor;
   readonly durableIntake?: AgentDurableIntake;
+  readonly conversation?: AgentConversation;
   readonly attention?: AgentAttention;
   /** Provide exactly one of the synchronous admission plan or the Worker planner. */
-  plan?(request: { text: string; summary: string; scope: string }): AgentPlan;
+  plan?(request: { text: string; summary: string; scope: string; clarification?: AgentPlanningInput["clarification"] }): AgentPlan;
   readonly planner?: AgentPlanner;
   /** Worker planner deadline, 1–30000 ms, default 5000. */
   readonly plannerTimeoutMs?: number;
@@ -131,6 +136,7 @@ const routeSchema = z.object({
   name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
   threadKey: token, relationKey: token, summary: z.string(),
   localWorkKey: token, taskId: token.optional(),
+  answer: token.optional(), clarificationOffset: z.number().int().positive().max(3998).optional(),
   durable: z.literal(true).optional(), attention: z.literal(true).optional(),
 }).strict();
 const stateSchema = z.object({
@@ -181,7 +187,12 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   const identity = Object.freeze({ kind, instanceId, selfActorId, eventSource });
   [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
   const readPolicy = options.readPolicy.bind(options);
-  const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name, principalId, revision, readPolicy);
+  if (options.conversation && (!options.durableIntake || assessor)) {
+    throw new Error("Conversation requires durableIntake and supplies its own provider");
+  }
+  const conversation = options.conversation && pinConversation(options.conversation);
+  const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name,
+    principalId, revision, readPolicy, conversation?.name);
   const attention = options.attention && pinAttention(options.attention);
   const plan = options.plan?.bind(options);
   const planner = options.planner?.bind(options);
@@ -313,7 +324,8 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
       if (event.kind !== "super_agent.request" || !current(route)) throw new Error("No current mandate");
       const text = event.rawText!;
       // Route and authorize without waiting for, or taking instructions from, a Worker.
-      const proposal = plan ? planSchema.parse(plan({ text, summary: route.summary, scope: route.scope })) :
+      const proposal = plan ? planSchema.parse(plan({ text, summary: route.summary, scope: route.scope,
+        ...clarifiedWords(text, route.clarificationOffset) })) :
         { goal: "Read-only report", steps: ["Plan and execute within the assigned scope"] };
       return {
         title: proposal.goal, goal: proposal.goal, phase: "execute", authScope: scopeFor(route.scope),
@@ -341,7 +353,8 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           ...(planner && !answering && { planVersion: ctx.inputVersion + 1 }) } } };
     },
     async start(intake, lookup, ports) {
-      const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean) =>
+      const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean,
+          link: Pick<Route, "answer" | "clarificationOffset"> = {}) =>
         createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
           const env = readSuperAgentInboundEnvelope(event)!;
           const target = trigger.attributedWork;
@@ -352,7 +365,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
             threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
             localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
             ...(durable && { durable: true }), ...(attention && { attention: true }),
-            ...(target && { taskId: target.taskId }),
+            ...(target && { taskId: target.taskId }), ...link,
           };
           if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
           const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
@@ -406,14 +419,38 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
       const inbox = durable && createDurableInbox({
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, attention: !!attention,
         store: ports.store!, now: ports.now,
-        check: message => ports.active() ? durable.check(message, ports.now()) : undefined,
+        conversation, progress: ports.progress, describe: ports.describe,
+        check: (message, stage) => ports.active() ? durable.check(message, ports.now(), stage) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
           localThreadId: message.conversationRef, localEventId: message.id })),
-        handle: (message, wrapped, guard) => handle(message, makeGate(wrapped, guard)),
+        handle: (message, wrapped, guard, offset) =>
+          handle(message, makeGate(wrapped, guard, offset ? { clarificationOffset: offset } : {})),
       });
       const receive: AgentReceive = async message => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
-        if (inbox && message?.kind === "request") return inbox.receive(message);
+        if (message?.inReplyTo !== undefined && (!conversation || message.kind !== "request")) {
+          return { disposition: "denied", reason: "invalid_reply_link" };
+        }
+        if (inbox && message?.kind === "request") {
+          if (message.inReplyTo && conversation && durable) {
+            try {
+              plain(message);
+              const input = structuredClone(message);
+              const { conversationRef, inReplyTo } = input;
+              if (!inReplyTo || !durable.check(input, ports.now())) throw new Error();
+              const task = ports.progress(conversationRef)?.find(t => t.question?.deliveryId === inReplyTo);
+              if (task) {
+                if (ports.store!.read(eventSource, input.id)) throw new Error();
+                const live = () => ports.active() && !!durable.check(input, ports.now(), "pre_effect") &&
+                  !!ports.progress(conversationRef)?.some(t => t.taskId === task.taskId &&
+                    t.question?.deliveryId === inReplyTo);
+                return handle({ ...input, kind: "correction", replyTo: task.localWorkKey },
+                  makeGate(undefined, live, { answer: inReplyTo }));
+              }
+            } catch { return { disposition: "withheld", reason: "invalid_reply_link" }; }
+          }
+          return inbox.receive(message);
+        }
         // Removing an opt-in cannot turn a journalled input into a new
         // assessment, or allow a correction to reuse its source ID.
         if (message?.kind === "request" || message?.kind === "correction") {

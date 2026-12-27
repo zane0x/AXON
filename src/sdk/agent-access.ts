@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import type { AgentProgressItem, describeProgress } from "../core/router/agent-progress.js";
 import type { AgentInboxStore } from "../core/store/agent-inbox.js";
 import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
 import type { AgentMessage, AgentReceipt } from "./super-agent.js";
@@ -16,6 +17,8 @@ export interface AgentPorts {
   track<T>(work: Promise<T>): Promise<T>;
   inspect(message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined;
   report: AgentInbox["report"];
+  progress(conversationRef: string): AgentProgressItem[] | undefined;
+  describe: typeof describeProgress;
 }
 
 export function pinAttention(input: AgentAttention): AgentAttention {
@@ -27,14 +30,15 @@ export function pinAttention(input: AgentAttention): AgentAttention {
 }
 
 const request = z.object({
-  id: token, conversationRef: token, principal: PrincipalSchema, kind: z.literal("request"),
+  id: token, conversationRef: token, principal: PrincipalSchema, kind: z.literal("request"), inReplyTo: token.optional(),
   occurredAt: z.string().datetime({ offset: true }), text: z.string().min(1).max(4000),
 }).strict();
 
 // This is a live gate, including when a previous assessment or a receipt
 // exists. It cannot create an event, call a model or choose a destination.
 export function durableAccess(options: AgentDurableIntake, identity: SuperAgentSourceInstance, name: string,
-    principalId: string, revision: string, readPolicy: (q: SuperAgentPolicyQuery) => SuperAgentPolicySnapshot) {
+    principalId: string, revision: string, readPolicy: (q: SuperAgentPolicyQuery) => SuperAgentPolicySnapshot,
+    conversation?: string) {
   const ttlMs = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).parse(options.ttlMs);
   const isMember = options.isMember.bind(options);
   const source = identity.eventSource!;
@@ -42,34 +46,46 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
     const age = Date.parse(now) - Date.parse(occurredAt);
     return age >= 0 && age < ttlMs && isMember(Object.freeze({ principalId, conversationRef })) === true;
   }
-  function check(message: AgentMessage, now: string) {
+  function check(message: AgentMessage, now: string, stage: SuperAgentPolicyQuery["stage"] = "pre_gate") {
     const parsed = request.safeParse(message);
-    if (!parsed.success) return;
+    if (!parsed.success || (parsed.data.inReplyTo && !conversation)) return;
     const { id, principal, conversationRef, text, occurredAt } = parsed.data;
     if (!principal.verified || principal.actorId !== principalId || principalId === identity.selfActorId ||
         !text.trim() || !TriggerSchema.safeParse({ source: identity, thread: { localThreadId: conversationRef },
           principal, localEventId: id, kind: "direct_request", occurredAt, text }).success ||
         !member(conversationRef, occurredAt, now)) return;
     const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: id });
-    const policy = PolicySnapshotSchema.parse(readPolicy({ stage: "pre_gate", sourceKind: identity.kind,
+    const policy = PolicySnapshotSchema.parse(readPolicy({ stage, sourceKind: identity.kind,
       sourceInstanceId: identity.instanceId, sourceLabel: source, principalId, triggerKind: "direct_request",
       threadKey: keys.threadKey }));
     if (policy.sourceEnabled && policy.principalAuthorized && !policy.revoked && policy.allowedScopes.length &&
         (!principal.isBot || policy.allowBotActors)) return policy;
   }
   function permits(event: InboundEvent, conversationRef: string, store: AgentInboxStore | undefined, now: string,
-      route: { localWorkKey: string; policyRevision: string; threadKey: string; relationKey: string; scope: string; isBot: boolean; attention?: boolean },
+      route: { localWorkKey: string; policyRevision: string; threadKey: string; relationKey: string; scope: string; isBot: boolean;
+        attention?: boolean; clarificationOffset?: number },
       taskId?: string) {
     const entry = store?.read(source, route.localWorkKey);
     if (!entry || !["submitting", "routed"].includes(entry.state) ||
-        entry.name !== name || entry.attention !== !!route.attention || entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
+        entry.name !== name || entry.conversation !== conversation || entry.attention !== !!route.attention ||
+        entry.revision !== revision || entry.policyRevision !== route.policyRevision ||
         !isDeepStrictEqual(entry.identity, identity) || !(entry.expiresAt > Date.parse(now)) ||
         (entry.state === "routed" && entry.taskId !== taskId)) return false;
     const m = entry.message;
+    if (m.inReplyTo) {
+      const first = entry.clarificationId && store?.read(source, entry.clarificationId);
+      if (!first || first.state !== "closed" || first.turn?.state !== "sent" ||
+          first.turn.proposal.kind !== "clarify" || first.message.inReplyTo ||
+          first.conversation !== conversation || first.revision !== revision || first.name !== name ||
+          first.policyRevision !== entry.policyRevision || first.message.conversationRef !== conversationRef ||
+          !isDeepStrictEqual(first.identity, identity) || !(first.expiresAt > Date.parse(now)) ||
+          check(first.message, now)?.revision !== entry.policyRevision ||
+          route.clarificationOffset !== first.message.text.length || entry.combined !== first.message.text + "\n" + m.text) return false;
+    } else if (entry.combined || entry.clarificationId || route.clarificationOffset) return false;
     const policy = check(m, now);
     if (!policy || policy.revision !== entry.policyRevision || !policy.allowedScopes.includes(route.scope) ||
         m.conversationRef !== conversationRef || m.id !== entry.id || !!m.principal.isBot !== route.isBot ||
-        event.rawText !== m.text || event.occurredAt !== m.occurredAt || event.kind !== "super_agent.request") return false;
+        event.rawText !== (entry.combined ?? m.text) || event.occurredAt !== m.occurredAt || event.kind !== "super_agent.request") return false;
     const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: conversationRef, localEventId: m.id });
     const origin = { source, principalId, revision, conversationRef };
     return keys.threadKey === route.threadKey && keys.relationKey === route.relationKey &&

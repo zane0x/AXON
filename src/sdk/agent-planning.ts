@@ -11,6 +11,8 @@ export interface AgentRevision {
 
 export interface AgentPlanningInput extends AgentRevision {
   readonly request: string;
+  /** Exact source words when this initial request includes one clarification. */
+  readonly clarification?: { readonly request: string; readonly answer: string };
   readonly taskId: string;
   readonly scope: string;
   /** Original request and every accepted update, in version order. */
@@ -27,11 +29,19 @@ export const historyLimit = 32;
 const text = z.string().min(1).max(4000);
 const correction = z.object({ kind: z.literal("super_agent.correction"), summary: text });
 
+export function clarifiedWords(text: string, offset?: number) {
+  if (offset === undefined) return {};
+  if (!Number.isSafeInteger(offset) || offset < 1 || offset >= text.length - 1 || text[offset] !== "\n") {
+    throw new Error("Invalid clarification boundary");
+  }
+  return { clarification: Object.freeze({ request: text.slice(0, offset), answer: text.slice(offset + 1) }) };
+}
+
 // The Router records these exact texts transactionally with each version bump.
 // The live Worker extends its private copy only on consecutive append_input.
 // Never reconstruct missing words from the proposal or expose transport fields.
 export function planningInput(taskId: string, inputVersion: number, context: Record<string, unknown>,
-    state: { route: { scope: string }; request: string; input: string; version: number }): AgentPlanningInput {
+    state: { route: { scope: string; clarificationOffset?: number }; request: string; input: string; version: number }): AgentPlanningInput {
   const { request, input, version, route } = state;
   const updates = context.subscriptionEvents ?? [];
   if (version !== inputVersion || version > historyLimit || !Array.isArray(updates) || updates.length !== version - 1) {
@@ -40,7 +50,8 @@ export function planningInput(taskId: string, inputVersion: number, context: Rec
   const history = [Object.freeze({ inputVersion: 1, input: text.parse(request) }),
     ...updates.map((event, i) => Object.freeze({ inputVersion: i + 2, input: correction.parse(event).summary }))];
   if (history.at(-1)?.input !== input) throw new Error("Stale agent input");
-  return Object.freeze({ taskId, request, input, inputVersion, scope: route.scope, history: Object.freeze(history) });
+  return Object.freeze({ taskId, request, input, inputVersion, scope: route.scope, history: Object.freeze(history),
+    ...clarifiedWords(request, route.clarificationOffset) });
 }
 
 // Only the descriptive goal and steps come from a Worker. Pin the version

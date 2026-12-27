@@ -26,6 +26,7 @@ export interface ReturnStore {
   destination(taskId: string): ReturnOrigin | undefined;
   rootEventId(taskId: string): string | undefined;
   pending(): PendingReturn[];
+  activeAgentTaskIds?(origin: ReturnOrigin): string[];
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
   reserve(row: PendingReturn): boolean;
@@ -124,6 +125,14 @@ export class SqliteReturns implements ReturnStore {
         AND n.kind = 'needs_input' AND r.question IS NOT NULL AND n.status = 'sent' AND r.state = 'sent' LIMIT 2`)
       .all(taskId, attemptId, version, phase) as { eventId: string; question: string; key: string }[];
     return rows.length === 1 ? rows[0] : undefined;
+  }
+
+  activeAgentTaskIds(origin: ReturnOrigin) {
+    return this.db.prepare(`SELECT t.task_id FROM return_origins o JOIN tasks t ON t.task_id = o.task_id
+      WHERE o.source = ? AND o.principal_id = ? AND o.revision = ? AND o.conversation_ref = ?
+        AND o.agent_plugin = ? AND t.status NOT IN ('COMPLETED','FAILED','CANCELLED')
+      ORDER BY t.created_at, t.task_id`).pluck().all(origin.source, origin.principalId, origin.revision,
+        origin.conversationRef, origin.agentPlugin) as string[];
   }
 
   pending(): PendingReturn[] {
