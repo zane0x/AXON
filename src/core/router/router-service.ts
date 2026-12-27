@@ -661,7 +661,8 @@ export class RouterService {
     this.followUps = new VerificationFollowUps(this.store, this.plugins,
       task => this.describeReworkBudget(task), () => this.nowIso(), (task, origin, requireBinding) => {
         const agent = this.returnHost?.agent(origin);
-        return agent?.work.name === task.pluginName && agent.current(JSON.parse(task.contextJson), task.taskId, requireBinding);
+        return agent?.work.name === task.pluginName && this.returnHost!.permitsAgent(task.taskId) &&
+          agent.current(JSON.parse(task.contextJson), task.taskId, requireBinding);
       });
     if (opts.returnChannels !== undefined) {
       this.returnHost = new ReturnHost(this.store, opts.returnChannels,
@@ -1035,6 +1036,12 @@ export class RouterService {
       ? !!origin && sameOrigin(origin, this.store.returns?.destination(id)) : !origin;
     const command = origin && this.returnHost!.command(event, origin);
     const agent = origin && this.returnHost!.agent(origin);
+    const checkAccess = () => {
+      if (agent && !agent.access(event, origin!.conversationRef, this.store.returns?.inbox, this.nowIso())) {
+        throw new Error("Agent intake unavailable");
+      }
+    };
+    checkAccess();
     // Reserved review events are addressed to a native child and never fall through to task admission.
     if (event.kind === "axon.child_review") return this.routeChildReview(event, now);
 
@@ -1136,7 +1143,9 @@ export class RouterService {
         };
         const plugin = this.plugins.getWorkPlugin(task.pluginName);
         const ctx = this.buildWorkPluginContext(task);
-        if (agent && agent.work !== plugin) throw new Error("Unexpected agent subscription");
+        if (agent && (agent.work !== plugin || !this.returnHost!.permitsAgent(task.taskId))) {
+          throw new Error("Unexpected agent subscription");
+        }
         const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson) : plugin?.onEvent
           ? await plugin.onEvent(ctx, event)
           : { action: "attach_evidence" as const, summary: event.rawText };
@@ -1172,6 +1181,8 @@ export class RouterService {
           }
 
           const freshTask = guard.task;
+          checkAccess();
+          if (agent && !this.returnHost!.permitsAgent(freshTask.taskId)) throw new Error("Agent authorization changed");
           if (proposal.action === "ignore") {
             this.store.updateEventRouting(
               event.eventId,
@@ -1596,6 +1607,7 @@ export class RouterService {
         };
       }
 
+      checkAccess();
       if (agent && !agent.current(plan.context, candidateTaskId)) throw new Error("Agent authorization changed");
       command?.checkPlan(plan);
       command?.check();
@@ -6243,12 +6255,14 @@ export class RouterService {
         registered.revision !== owner.verifierRevision)) {
       return { status: "needs_review", summary: "The bound trusted verifier is unavailable", reasons: ["missing_bound_goal_verifier"] };
     }
-    if (privateTask(task.taskId)) {
-      const origin = this.store.returns?.destination(task.taskId);
-      if (!origin || !plugin || (origin.agentPlugin && this.returnHost?.agent(origin)?.work !== plugin)) {
-        throw new RouterResultVerificationUnavailableError();
-      }
+    const origin = privateTask(task.taskId) ? this.store.returns?.destination(task.taskId) : undefined;
+    if (privateTask(task.taskId) && (!origin || !plugin ||
+        (origin.agentPlugin && this.returnHost?.agent(origin)?.work !== plugin))) {
+      throw new RouterResultVerificationUnavailableError();
     }
+    const unauthorized = () => origin?.agentPlugin && !this.returnHost?.permitsAgent(task.taskId);
+    const denied = { status: "rejected" as const, summary: "Report not verified", reasons: ["not_authorized"] };
+    if (unauthorized()) return denied;
     if (!plugin && this.store.getChildSlot(task.taskId)) {
       return {
         status: "needs_review",
@@ -6277,6 +6291,7 @@ export class RouterService {
     if(grantGuard && (!grantAttempt || this.grantVerificationSnapshot(task,grantAttempt,ctx)!==grantGuard.snapshot))
       return {status:"needs_review",summary:"Grant verification snapshot changed before review",reasons:["capability_grant_snapshot_changed"]};
     const decision = await plugin.verifyResult(ctx, grantGuard || boundFollowUp ? structuredClone(result) : result, task.inputVersion, signal);
+    if (unauthorized()) return denied;
     if (boundFollowUp && (!this.followUps.verificationBound(task) || this.plugins.getTrustedVerifierPrincipal(plugin) !== registered)) {
       throw new RouterResultVerificationUnavailableError();
     }

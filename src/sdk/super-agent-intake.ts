@@ -64,7 +64,7 @@ const SourceInstanceSchema = z
   })
   .strict();
 
-const PrincipalSchema = z
+export const PrincipalSchema = z
   .object({
     actorId: boundedIdSchema(ID_MAX_LEN),
     verified: z.boolean(),
@@ -124,7 +124,7 @@ const BoundedContextSchema = z
   })
   .strict();
 
-const TriggerSchema = z
+export const TriggerSchema = z
   .object({
     source: SourceInstanceSchema,
     localEventId: boundedIdSchema(ID_MAX_LEN),
@@ -168,7 +168,7 @@ export const PolicySnapshotSchema = z
   })
   .strict();
 
-const AssessmentProposalSchema = z.discriminatedUnion("decision", [
+export const AssessmentProposalSchema = z.discriminatedUnion("decision", [
   z
     .object({
       decision: z.literal("accept"),

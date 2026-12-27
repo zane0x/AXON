@@ -99,6 +99,10 @@ Router 和 Worker 一起重启后，新的 Worker 在原执行尝试上接收延
 运行 `node examples/run-planner.mjs`，可在执行中把书目改成计数。
 Worker 会保留之前排除 B 书架的要求，修正一次错误计数，验证通过后只送达正确答案。
 
+运行 `node examples/run-digest.mjs`，模拟接收请求时中断，重启后并行处理四个任务。
+A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
+示例会[取回每份已验证的报告](docs/super-agent.md#return-to-one-digest-after-an-interruption)，并在回执丢失时查证送达状态，避免重复发送。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

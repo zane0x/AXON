@@ -74,7 +74,7 @@ export function confirmedWait(store: Store, host: ReturnHost | undefined, task: 
         !event || event.taskId !== taskId || event.routingStatus !== "ROUTED" || event.kind !== "super_agent.request") return;
     const agent = host?.agent(origin);
     const root = storedReturnEvent(event);
-    if (!agent || root.source !== origin.source || root.rawText !== original.request ||
+    if (!agent || !host?.permitsAgent(taskId) || root.source !== origin.source || root.rawText !== original.request ||
         !isDeepStrictEqual(root.payload.route, original.route) || root.subscriptionKey !== scopedKey(origin, agent.relation(root)) ||
         store.findActiveTaskIdBySubscription("event_key", root.subscriptionKey) !== taskId ||
         !agent.permitsResume(packet, checkpoint.revision, origin.conversationRef)) return;

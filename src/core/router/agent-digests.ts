@@ -1,0 +1,129 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
+import type { ReturnReceipt, ReturnTarget } from "../../sdk/return-channel.js";
+import { probeDue, type AgentDigestStore, type StoredReport } from "../store/agent-digests.js";
+import type { PendingReturn } from "../store/return-channels.js";
+
+interface Verified {
+  target: ReturnTarget;
+  title: string;
+  conclusion: string;
+}
+
+function preview(text: string, size: number) {
+  const points = Array.from(text.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim());
+  return points.length <= size ? points.join("") : points.slice(0, size - 1).join("") + "…";
+}
+
+function summarize(results: Verified[], limit: number) {
+  const total = results.length;
+  const heading = total + (total === 1 ? " verified result" : " verified results");
+  const count = Math.min(total, 6, Math.max(1, Math.floor((limit - heading.length - 12) / 30)));
+  const more = count < total ? "\n+" + (total - count) + " more" : "";
+  const width = Math.min(140, Math.floor((limit - heading.length - more.length) / count) - 7);
+  return heading + results.slice(0, count).map(({ title, conclusion }, index) => {
+    const label = preview(title, Math.floor(width / 3));
+    return "\n" + (index + 1) + ". " + label + " — " + preview(conclusion, width - Array.from(label).length);
+  }).join("") + more;
+}
+
+// A late answer to a timed-out read cannot settle a newer reservation.
+export async function readReceipt(receipt: () => ReturnReceipt | Promise<ReturnReceipt>): Promise<ReturnReceipt> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([receipt(), new Promise<ReturnReceipt>(resolve => {
+      timer = setTimeout(() => resolve("unknown"), 5_000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+function decision(policy: AgentAttention, target: ReturnTarget) {
+  try { return policy.decide(Object.freeze(target)); } catch { return "hold"; }
+}
+
+export class AgentDigests {
+  private readonly busy = new Set<string>();
+  constructor(private readonly store: AgentDigestStore, private readonly now: () => string,
+      private readonly current: (row: PendingReturn) => Verified | undefined,
+      private readonly authorize: (target: ReturnTarget) => Promise<boolean>) {}
+
+  async flush(rows: PendingReturn[], policy: AgentAttention) {
+    const groups = new Map<string, PendingReturn[]>();
+    for (const row of rows) {
+      if (row.kind !== "result_ready") continue;
+      const key = JSON.stringify([row.source, row.principalId, row.revision, row.conversationRef]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(row);
+    }
+    const work: Promise<void>[] = [];
+    for (const [key, members] of groups) {
+      if (this.busy.has(key)) continue;
+      this.busy.add(key);
+      // Reserve the conversation before invoking any adapter. A callback
+      // can itself flush without waiting on its own in-flight operation.
+      work.push(Promise.resolve().then(() => this.process(members, policy))
+        .finally(() => this.busy.delete(key)));
+    }
+    await Promise.allSettled(work);
+  }
+
+  private async process(rows: PendingReturn[], policy: AgentAttention) {
+    const ready: StoredReport[] = [];
+    const uncertain = new Map<string, StoredReport[]>();
+    const now = this.now();
+    for (const row of rows) {
+      const member = this.store.report(row.taskId);
+      if (!member || !isDeepStrictEqual(row, member.row)) continue;
+      if (member.state === "unknown") {
+        const { digestId, checks, updatedAt } = member;
+        if (!digestId || !policy.receipt || !probeDue(checks, updatedAt, now)) continue;
+        if (!uncertain.has(digestId)) uncertain.set(digestId, []);
+        uncertain.get(digestId)!.push(member);
+      } else if (member.state === "ready") {
+        const result = this.current(row);
+        if (!result) continue;
+        const choice = decision(policy, result.target);
+        if (choice === "silent" || choice === "available") this.store.change([member], choice, now);
+        else if (choice === "interrupt") ready.push(member);
+      }
+    }
+    const work = Array.from(uncertain.values(), batch => this.send(batch, policy));
+    const due = (m: StoredReport) => Date.parse(now) - Date.parse(m.row.createdAt!) >= policy.windowMs;
+    if (ready.some(due)) work.push(this.send(ready, policy));
+    await Promise.allSettled(work);
+  }
+
+  private async send(batch: StoredReport[], policy: AgentAttention) {
+    const probe = batch[0].state === "unknown";
+    const grants = await Promise.all(batch.map(async ({ row }) => {
+      try {
+        const candidate = this.current(row);
+        if (!candidate || (probe && decision(policy, candidate.target) !== "interrupt")) return;
+        return await this.authorize(Object.freeze(candidate.target)) === true ? candidate : undefined;
+      } catch { return undefined; }
+    }));
+    // Re-read all permissions, artifacts and decisions after the last await.
+    // A denied member cannot contribute even a title to a new summary.
+    const members: StoredReport[] = [], results: Verified[] = [];
+    for (const [i, member] of batch.entries()) {
+      const result = grants[i] && this.current(member.row);
+      if (!result || !isDeepStrictEqual(result, grants[i]) || decision(policy, result.target) !== "interrupt") continue;
+      members.push(member);
+      results.push(result);
+    }
+    if (!members.length || (probe && members.length !== batch.length)) return;
+    const { source, principalId, revision, conversationRef } = members[0].row;
+    const items = Object.freeze(results.map(r => Object.freeze(r.target)));
+    const summary = probe ? members[0].summary! : summarize(results, policy.maxChars);
+    // Include every original handle and the exact preview in the delivery
+    // identity. A partial or changed group cannot query or settle a receipt.
+    const deliveryId = "digest:" + createHash("sha256").update(JSON.stringify([items, summary])).digest("hex");
+    if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;
+    const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId, items, summary });
+    const reserved = this.store.change(members, "unknown", this.now(), digest);
+    const outcome = probe ? await readReceipt(() => policy.receipt!(digest)) : await policy.deliver(digest);
+    if (outcome === "sent") this.store.change(reserved, "sent", this.now(), digest);
+    if (outcome === "not_sent") this.store.change(reserved, "ready", this.now());
+  }
+}

@@ -1,10 +1,16 @@
+import { isDeepStrictEqual } from "node:util";
+import type { AgentReportRequest, AgentReport } from "../../sdk/agent-attention.js";
+import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
+import type { SuperAgentScopedKeys } from "../../sdk/super-agent-intake.js";
+import { AgentDigests, readReceipt } from "./agent-digests.js";
+import { reportRequest, returnTarget, verifiedReport } from "./agent-reports.js";
 import type { InboundEvent, ReturnChannel, ReturnEmit, ReturnIdentity, ReturnIntake, ReturnRoutingReceipt,
-  ReturnTarget, TaskPlan, WorkPlugin } from "../../sdk/index.js";
+  TaskPlan, WorkPlugin } from "../../sdk/index.js";
 import { agentAdapter, type AgentChannel, type AgentAdapter } from "../../sdk/super-agent.js";
 import { commandAdapter, type CommandAdapter, type CommandChannel } from "../../sdk/return-commands.js";
-import { prepareReturnEvent, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
+import { deriveReturnEventId, plain, prepareReturnEvent, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
 import type { PendingReturn, ReturnOrigin, ReturnStore } from "../store/return-channels.js";
-import type { Store } from "../store/types.js";
+import type { NotificationStatus, Store } from "../store/types.js";
 import { privateTask, sameOrigin, storedReturnEvent } from "./return-intake.js";
 import { currentReply } from "./return-reply.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
@@ -29,7 +35,7 @@ function pin(list: readonly ReturnChannel[], channel: ReturnChannel, index: numb
       source === channel.source && principalId === channel.principalId && revision === channel.revision &&
       start === channel.start && stop === channel.stop && authorize === channel.authorize &&
       deliver === channel.deliver && receipt === channel.receipt &&
-      (!commands || commands.current()),
+      (!commands || commands.current()) && (!agent || agent.sourceCurrent()),
   };
 }
 
@@ -39,6 +45,7 @@ export class ReturnHost {
   private readonly busy = new Map<string, Promise<void>>();
   private readonly intake = new Set<Promise<unknown>>();
   private readonly outbox: ReturnStore;
+  private readonly digests?: AgentDigests;
   private live = false;
   private failed = false;
   private closing?: Promise<void>;
@@ -49,6 +56,10 @@ export class ReturnHost {
       private readonly now: () => string, private readonly followUps: VerificationFollowUps) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
+    if (this.outbox.digests) {
+      this.digests = new AgentDigests(this.outbox.digests, now, row => this.currentResult(row),
+        async target => this.channels.get(target.source)!.authorize(target));
+    }
     try {
       if (!Array.isArray(list) || !list.length) throw new Error();
       for (const [index, channel] of list.entries()) {
@@ -97,15 +108,20 @@ export class ReturnHost {
       try {
         Object.freeze(intake);
         if (c.agent) {
+          if (c.agent.boundedReceipts && !this.digests) throw new Error();
           await c.agent.start(intake, (ref, relation) => {
             if (!this.active(c)) return;
             const origin = { ...c, conversationRef: token.parse(ref) };
             const id = this.store.findActiveTaskIdBySubscription("event_key", scopedKey(origin, relation));
-            if (!id || !sameOrigin(origin, this.outbox.destination(id))) return;
+            if (!id || !sameOrigin(origin, this.outbox.destination(id)) || !this.permitsAgent(id)) return;
             const task = this.store.getTask(id);
             if (!task || task.pluginName !== c.agent!.work.name || !["OPEN", "RUNNING", "WAITING_INPUT",
               "DISPATCHING", "NEEDS_RECONCILE"].includes(task.status)) return;
             return { taskId: id, context: JSON.parse(task.contextJson) };
+          }, {
+            store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
+            inspect: (message, keys) => this.inspectRequest(c, message, keys),
+            report: request => track(this.report(c, request)),
           });
         } else await c.start(emit, intake);
       } catch { throw new Error("Return channel startup failed"); }
@@ -147,13 +163,49 @@ export class ReturnHost {
     return c.agent;
   }
 
+  // Bind the live adapter to the original input, not just the current task ID.
+  permitsAgent(taskId: string): boolean {
+    try {
+      const id = this.outbox.rootEventId(taskId);
+      if (!id) return false;
+      const origin = this.outbox.origin(id);
+      const row = this.store.getEventById(id);
+      const task = this.store.getTask(taskId);
+      if (!origin?.agentPlugin || origin.rootTaskId !== taskId || !task || task.pluginName !== origin.agentPlugin ||
+          !row || row.taskId !== taskId || row.routingStatus !== "ROUTED" || row.kind !== "super_agent.request" ||
+          row.source !== origin.source || !sameOrigin(origin, this.outbox.destination(taskId))) return false;
+      const event = storedReturnEvent(row);
+      const agent = this.agent(origin);
+      return !!agent && agent.matchesRoot(event, task.contextJson, task.inputVersion, task.authScopeJson, task.goal) &&
+        agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId);
+    } catch { return false; }
+  }
+
+  private inspectRequest(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined {
+    const eventId = deriveReturnEventId(c, keys.eventId);
+    const dedupKey = deriveReturnEventId(c, keys.dedupKey);
+    const row = this.store.getEventById(eventId);
+    if (!row && !this.store.getEventByDedupKey(dedupKey) && !this.store.getEventByDedupKey(eventId) &&
+        !this.store.getEventById(dedupKey)) return;
+    if (!row || row.dedupKey !== dedupKey || row.rawText !== message.text || row.occurredAt !== message.occurredAt ||
+        row.kind !== "super_agent.request") throw new Error();
+    const { source, principalId, revision } = c;
+    const origin = { source, principalId, revision, conversationRef: message.conversationRef, agentPlugin: c.agent!.work.name };
+    const proof = this.inspect(c, storedReturnEvent(row), origin, true);
+    if (proof === "pending") return { disposition: "unavailable", reason: "routing_pending", stage: "uncertain" };
+    if (!proof || proof.routingStatus !== "ROUTED" || !this.permitsAgent(proof.taskId)) throw new Error();
+    const task = this.store.getTask(proof.taskId)!;
+    if (!c.agent!.current(JSON.parse(task.contextJson), task.taskId)) throw new Error();
+    return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
+  }
+
   // A queued command can outlive its grant or its selected domain. Reuse
   // the original registration check with the actual durable task binding.
   permitsStart(taskId: string, plugin: WorkPlugin | undefined, scope: TaskPlan["authScope"]): boolean {
     const id = this.outbox.rootEventId(taskId);
     const origin = id && this.outbox.origin(id);
     if (!origin || origin.rootTaskId !== taskId || !this.configured(origin)) return false;
-    if (origin.agentPlugin) return this.agent(origin)?.work === plugin;
+    if (origin.agentPlugin) return this.agent(origin)?.work === plugin && this.permitsAgent(taskId);
     if (!origin.commandPlugin) return true;
     const channel = this.channels.get(origin.source);
     const row = this.store.getEventById(id);
@@ -237,10 +289,50 @@ export class ReturnHost {
     };
   }
 
+  private currentResult(row: PendingReturn, status: NotificationStatus = "pending") {
+    try {
+      if (!this.configured(row) || !this.permitsAgent(row.taskId)) return;
+      const task = this.store.getTask(row.taskId)!;
+      const agent = this.channels.get(row.source)?.agent;
+      if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention)) return;
+      return verifiedReport(this.store, row, this.followUps, status);
+    } catch { return; }
+  }
+
+  private async report(c: Pinned, input: AgentReportRequest): Promise<AgentReport | undefined> {
+    try {
+      plain(input);
+      const { principal, conversationRef, taskId } = reportRequest.parse(input);
+      if (!principal.verified || principal.actorId !== c.principalId || !this.active(c)) return;
+      const read = () => {
+        const evidence = this.outbox.digests?.report(taskId);
+        if (!evidence || evidence.state === "silent" || !sameOrigin({ ...c, conversationRef }, evidence.row)) return;
+        const { row, state, digestId } = evidence;
+        const result = this.currentResult(row, state === "sent" ? "sent" : state === "available" ? "suppressed" : "pending");
+        if (!result || JSON.parse(this.store.getTask(taskId)!.contextJson).agent.route.isBot !== !!principal.isBot) return;
+        if (c.agent?.attention?.decide(result.target) === "silent") return;
+        return { ...result, state, digestId };
+      };
+      const first = read();
+      if (!first || await c.authorize(first.target) !== true) return;
+      const latest = read();
+      if (!latest || !isDeepStrictEqual(first, latest)) return;
+      const { state, digestId, conclusion, target: { deliveryId, inputVersion } } = latest;
+      return { taskId, inputVersion, deliveryId, state, conclusion, ...(digestId && { digestId }) };
+    } catch { return; }
+  }
+
   async flush(): Promise<void> {
     if (!this.live) return;
     const work: Promise<void>[] = [];
+    const groups = new Map<Pinned, PendingReturn[]>();
     for (const row of this.outbox.pending()) {
+      const channel = this.channels.get(row.source);
+      if (row.kind === "result_ready" && channel?.agent?.attention) {
+        if (!groups.has(channel)) groups.set(channel, []);
+        groups.get(channel)!.push(row);
+        continue;
+      }
       const id = row.deliveryId;
       if (this.busy.has(id)) continue;
       // Acquire before calling even the first policy hook. Reentrant flushes
@@ -251,14 +343,18 @@ export class ReturnHost {
       this.busy.set(id, send);
       work.push(send);
     }
+    for (const [channel, rows] of groups) {
+      const send = this.digests!.flush(rows, channel.agent!.attention!);
+      this.intake.add(send);
+      void send.then(() => this.intake.delete(send), () => this.intake.delete(send));
+      work.push(send);
+    }
     await Promise.all(work);
   }
 
   private async send(row: PendingReturn): Promise<void> {
-    const { source, principalId, revision, conversationRef, taskId, attemptId, inputVersion, kind, deliveryId } = row;
-    const target: ReturnTarget = Object.freeze({
-      source, principalId, revision, conversationRef, taskId, attemptId, inputVersion, kind, deliveryId,
-    });
+    const target = returnTarget(row);
+    const { source, taskId, kind } = target;
     const check = () => {
       const reply = currentReply(this.store, row, target, this.followUps);
       if (reply === "expired") this.outbox.resolve(row, reply, this.now());
@@ -271,7 +367,7 @@ export class ReturnHost {
     const permitted = () => {
       if (!agent) return true;
       const task = this.store.getTask(taskId);
-      return !!task && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
+      return !!task && this.permitsAgent(taskId) && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
         agent.current(JSON.parse(task.contextJson), taskId);
     };
     if (!permitted()) return;
@@ -285,13 +381,18 @@ export class ReturnHost {
     }
     const reply = check();
     if (!reply || !permitted()) return;
+    let returnBody = reply;
+    if (agent?.attention && Array.from(reply.summary).length > agent.attention.maxChars) {
+      returnBody = { ...reply, summary: Array.from(reply.summary).slice(0, agent.attention.maxChars - 1).join("") + "…" };
+    }
     if (row.state === "ready" && !this.outbox.reserve(row)) return;
-    const outcome = row.state === "unknown"
-      ? await channel.receipt!(target)
-      : await channel.deliver(Object.freeze(reply));
+    const probe = row.state === "unknown" && agent?.boundedReceipts;
+    if (probe && !this.outbox.digests?.reserveProbe(row, this.now())) return;
+    const outcome = row.state === "ready" ? await channel.deliver(Object.freeze(returnBody))
+      : probe ? await readReceipt(() => channel.receipt!(target)) : await channel.receipt!(target);
     // Only these two literal adapter responses can resolve an uncertain call.
     if (outcome === "sent" || outcome === "not_sent") {
-      const generation = row.state === "ready" ? row.generation + 1 : row.generation;
+      const generation = row.state === "ready" || probe ? row.generation + 1 : row.generation;
       const stale = kind === "review_required" && outcome === "not_sent" &&
         currentReply(this.store, row, target, this.followUps) === "expired";
       this.outbox.resolve({ ...row, generation, state: "unknown" }, stale ? "expired" : outcome, this.now());

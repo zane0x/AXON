@@ -5,6 +5,9 @@ import type { WorkerClient, WorkerClientOptions } from "../worker-sdk/index.js";
 import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext, WorkPluginEventProposal } from "./types.js";
 import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
 import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
+import { durableAccess, pinAttention, type AgentPorts } from "./agent-access.js";
+import { createDurableInbox } from "./agent-inbox.js";
+import type { AgentAttention, AgentDurableIntake, AgentInbox } from "./agent-attention.js";
 import { token } from "./return-keys.js";
 import {
   createThreadIntake, deriveSuperAgentScopedKeys, PolicySnapshotSchema, readSuperAgentInboundEnvelope,
@@ -29,6 +32,8 @@ export interface AgentMessage {
 }
 
 export interface AgentReceipt {
+  /** Opt-in admission evidence only. Delivery is tracked separately. */
+  readonly stage?: "received" | "uncertain" | "routed";
   readonly disposition: SuperAgentIntakeDisposition;
   readonly reason: string;
   readonly taskId?: string;
@@ -39,7 +44,7 @@ export type AgentReceive = (message: AgentMessage) => Promise<AgentReceipt>;
 export interface AgentSource extends SuperAgentSourceInstance {
   readonly principalId: string;
   readonly revision: string;
-  start(receive: AgentReceive): void | Promise<void>;
+  start(receive: AgentReceive, inbox?: AgentInbox): void | Promise<void>;
   stop?(): void | Promise<void>;
 }
 
@@ -75,6 +80,8 @@ export interface SuperAgentOptions<State = never> extends Pick<ReturnChannel, "a
   /** Synchronous authoritative snapshot, also checked at Router handoff. */
   readPolicy(query: SuperAgentPolicyQuery): SuperAgentPolicySnapshot;
   readonly assessor?: SuperAgentAssessor;
+  readonly durableIntake?: AgentDurableIntake;
+  readonly attention?: AgentAttention;
   /** Provide exactly one of the synchronous admission plan or the Worker planner. */
   plan?(request: { text: string; summary: string; scope: string }): AgentPlan;
   readonly planner?: AgentPlanner;
@@ -106,8 +113,13 @@ export const agentAdapter = Symbol("super agent");
 export type AgentChannel = ReturnChannel & { [agentAdapter]: AgentAdapter };
 export interface AgentAdapter {
   work: WorkPlugin;
+  attention?: AgentAttention;
+  boundedReceipts: boolean;
+  sourceCurrent(): boolean;
+  access(event: InboundEvent, ref: string, store: AgentPorts["store"], now: string, taskId?: string): boolean;
   start(intake: ReturnIntake, lookup: (ref: string, relation: string) =>
-    { taskId: string; context: Record<string, unknown> } | undefined): void | Promise<void>;
+    { taskId: string; context: Record<string, unknown> } | undefined, ports: AgentPorts): Promise<void>;
+  matchesRoot(event: InboundEvent, context: string, version: number, scope: string, goal: string): boolean;
   relation(event: InboundEvent): string;
   current(context: Record<string, unknown>, taskId: string, requireBinding?: boolean): boolean;
   permitsResume(packet: TaskPacket, revision: string, conversationRef: string): boolean;
@@ -119,6 +131,7 @@ const routeSchema = z.object({
   name: token, revision: token, scope: token, policyRevision: token, isBot: z.boolean(),
   threadKey: token, relationKey: token, summary: z.string(),
   localWorkKey: token, taskId: token.optional(),
+  durable: z.literal(true).optional(), attention: z.literal(true).optional(),
 }).strict();
 const stateSchema = z.object({
   continuationRevision: token.optional(), repair: z.literal(true).optional(),
@@ -165,9 +178,11 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
 
   const { name, source, assessor } = options;
   const { kind, instanceId, selfActorId, principalId, revision, eventSource = kind + ":" + instanceId } = source;
-  const identity = { kind, instanceId, selfActorId, eventSource };
+  const identity = Object.freeze({ kind, instanceId, selfActorId, eventSource });
   [name, principalId, revision, selfActorId].forEach(s => token.parse(s));
   const readPolicy = options.readPolicy.bind(options);
+  const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name, principalId, revision, readPolicy);
+  const attention = options.attention && pinAttention(options.attention);
   const plan = options.plan?.bind(options);
   const planner = options.planner?.bind(options);
   if (!!plan === !!planner || (!planner && options.plannerTimeoutMs !== undefined)) {
@@ -178,7 +193,8 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   const followUp = options.followUpRejected?.bind(options);
   const verify = options.verify.bind(options);
   const execute = options.execute.bind(options);
-  const start = source.start.bind(source);
+  const sourceStart = source.start;
+  const start = sourceStart.bind(source);
   const opt = options.continuation;
   const continuation = opt && {
     revision: token.parse(opt.revision), parse: opt.parse.bind(opt), resume: opt.resume.bind(opt),
@@ -187,7 +203,8 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
   function current(route: Route, taskId?: string): boolean {
-    if (route.name !== name || route.revision !== revision || route.taskId !== taskId) return false;
+    if (route.name !== name || route.revision !== revision || route.taskId !== taskId ||
+        !!route.durable !== !!durable || !!route.attention !== !!attention) return false;
     const { scope, threadKey, relationKey, localWorkKey, policyRevision } = route;
     const policy = PolicySnapshotSchema.parse(readPolicy({
       stage: "pre_effect", sourceKind: kind, sourceInstanceId: instanceId, sourceLabel: eventSource,
@@ -257,7 +274,27 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
   };
 
   const adapter: AgentAdapter = {
-    work: Object.freeze(work),
+    work: Object.freeze(work), attention, boundedReceipts: !!attention || !!durable,
+    sourceCurrent: () => source.kind === kind && source.instanceId === instanceId &&
+      source.selfActorId === selfActorId && source.principalId === principalId && source.revision === revision &&
+      (source.eventSource ?? source.kind + ":" + source.instanceId) === eventSource && source.start === sourceStart,
+    access(event, ref, store, now, taskId) {
+      const route = routeSchema.parse(event.payload.route);
+      if (!!route.durable !== !!durable || !!route.attention !== !!attention) return false;
+      if (!durable) {
+        if (!attention || event.kind === "super_agent.correction") return true;
+        const keys = deriveSuperAgentScopedKeys({ source: identity, localThreadId: ref, localEventId: route.localWorkKey });
+        return route.threadKey === keys.threadKey && route.relationKey === keys.relationKey;
+      }
+      if (event.kind === "super_agent.correction") return durable.member(ref, event.occurredAt, now);
+      return durable.permits(event, ref, store, now, route, taskId) && current(route);
+    },
+    matchesRoot(event, context, version, scope, goal) {
+      const state = stateSchema.parse(JSON.parse(context).agent);
+      return configured(state) && state.version === version && state.request === event.rawText &&
+        state.plan.goal === goal && isDeepStrictEqual(state.route, event.payload.route) &&
+        isDeepStrictEqual(JSON.parse(scope), scopeFor(state.route.scope));
+    },
     relation: event => routeSchema.parse(event.payload.route).relationKey,
     current: (context, taskId, requireBinding = false) =>
       permitted(stateSchema.parse(context.agent), taskId, requireBinding || !!context.reworkPlan),
@@ -303,26 +340,29 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
         contextPatch: { agent: { ...state, version: ctx.inputVersion + 1, input: event.rawText,
           ...(planner && !answering && { planVersion: ctx.inputVersion + 1 }) } } };
     },
-    start(intake, lookup) {
-      const gate = createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
-        const env = readSuperAgentInboundEnvelope(event)!;
-        const target = trigger.attributedWork;
-        // Store stable decision fields only. Mandate issue time changes on replay.
-        const route: Route = {
-          name, revision, scope: env.mandate?.scope ?? env.admittedScope!,
-          policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
-          threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
-          localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
-          ...(target && { taskId: target.taskId }),
-        };
-        if (!current(route, target?.taskId)) throw new Error();
-        const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
-          payload: { route } }, trigger.thread.localThreadId);
-        if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
-        return { ...receipt, eventId: event.eventId };
-      });
+    async start(intake, lookup, ports) {
+      const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean) =>
+        createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
+          const env = readSuperAgentInboundEnvelope(event)!;
+          const target = trigger.attributedWork;
+          // Store stable decision fields only. Mandate issue time changes on replay.
+          const route: Route = {
+            name, revision, scope: env.mandate?.scope ?? env.admittedScope!,
+            policyRevision: env.mandate?.policyRevision ?? env.admittedPolicyRevision!,
+            threadKey: env.threadKey, relationKey: env.relationKey, summary: env.summary,
+            localWorkKey: target?.localWorkKey ?? trigger.localEventId, isBot: trigger.principal.isBot === true,
+            ...(durable && { durable: true }), ...(attention && { attention: true }),
+            ...(target && { taskId: target.taskId }),
+          };
+          if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
+          const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
+            payload: { route } }, trigger.thread.localThreadId);
+          if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
+          return { ...receipt, eventId: event.eventId };
+        });
 
-      return start(async message => {
+      const gate = makeGate(assessor);
+      const handle = async (message: AgentMessage, intakeGate = gate): Promise<AgentReceipt> => {
         const { id, principal, occurredAt, kind, conversationRef, text, replyTo } = message;
         if (principal?.actorId !== principalId || principal.verified !== true || principalId === selfActorId ||
             !token.safeParse(conversationRef).success || !token.safeParse(id).success ||
@@ -352,7 +392,7 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           attributedWork = { taskId: found.taskId, localWorkKey: replyTo,
             mandateScope: state.data.route.scope, mandatePolicyRevision: state.data.route.policyRevision };
         }
-        const result = await gate.handle({ source: identity, thread, principal, localEventId: id,
+        const result = await intakeGate.handle({ source: identity, thread, principal, localEventId: id,
           occurredAt, text, kind: kind === "observation" ? kind : replyTo ? "follow_up" : "direct_request",
           ...(attributedWork && { attributedWork, correction: true }) });
         const { disposition, reason, taskId } = result;
@@ -360,7 +400,40 @@ export function defineSuperAgent<State>(options: SuperAgentOptions<State> | Supe
           return { disposition, taskId, reason: "input_history_overflow" };
         }
         return { disposition, reason, ...(taskId && ["accepted", "accepted_follow_up", "duplicate"].includes(disposition) && { taskId }) };
+      };
+
+      if (durable && !ports.store) throw new Error("Durable intake requires the Router inbox");
+      const inbox = durable && createDurableInbox({
+        options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, attention: !!attention,
+        store: ports.store!, now: ports.now,
+        check: message => ports.active() ? durable.check(message, ports.now()) : undefined,
+        inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
+          localThreadId: message.conversationRef, localEventId: message.id })),
+        handle: (message, wrapped, guard) => handle(message, makeGate(wrapped, guard)),
       });
+      const receive: AgentReceive = async message => {
+        if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+        if (inbox && message?.kind === "request") return inbox.receive(message);
+        // Removing an opt-in cannot turn a journalled input into a new
+        // assessment, or allow a correction to reuse its source ID.
+        if (message?.kind === "request" || message?.kind === "correction") {
+          try {
+            if (!token.safeParse(message.id).success || ports.store?.read(eventSource, message.id) ||
+                (durable && !durable.member(message.conversationRef, message.occurredAt, ports.now()))) {
+              return { disposition: "withheld", reason: "intake_unavailable" };
+            }
+          } catch { return { disposition: "unavailable", reason: "intake_unavailable" }; }
+        }
+        return handle(message);
+      };
+      if (!attention && !durable) return start(receive);
+      const access: AgentInbox = {
+        lookup: async message => inbox ? inbox.lookup(message) : { disposition: "withheld", reason: "no_durable_intake" },
+        report: ports.report,
+      };
+      await start(message => ports.track(receive(message)), Object.freeze(access));
+      // Recovery never serializes fresh requests behind an earlier assessment.
+      if (inbox) void ports.track(inbox.recover());
     },
   };
 

@@ -1,3 +1,5 @@
+import { SqliteAgentInbox, type AgentInboxStore } from "./agent-inbox.js";
+import { SqliteAgentDigests, type AgentDigestStore } from "./agent-digests.js";
 import type Database from "better-sqlite3";
 import type { ReturnReceipt, ReturnTarget } from "../../sdk/return-channel.js";
 
@@ -7,6 +9,7 @@ export type ReturnOrigin = Pick<ReturnTarget, "source" | "principalId" | "revisi
 };
 
 export interface PendingReturn extends ReturnTarget {
+  createdAt?: string;
   phase: string;
   question: string | null;
   key: string;
@@ -15,6 +18,8 @@ export interface PendingReturn extends ReturnTarget {
 }
 
 export interface ReturnStore {
+  readonly inbox?: AgentInboxStore;
+  readonly digests?: AgentDigestStore;
   record(eventId: string, origin: ReturnOrigin): void;
   bind(eventId: string, taskId: string): void;
   origin(eventId: string): (ReturnOrigin & { rootTaskId?: string }) | undefined;
@@ -30,6 +35,8 @@ export interface ReturnStore {
 const identity = "source, principal_id AS principalId, revision, conversation_ref AS conversationRef";
 
 export class SqliteReturns implements ReturnStore {
+  readonly inbox: AgentInboxStore;
+  readonly digests: AgentDigestStore;
   constructor(private readonly db: Database.Database) {
     // Isolate at insertion, including notices from other producers and subsequent
     // boots without an adapter. Shared polling only ever selects status 'pending'.
@@ -70,6 +77,8 @@ export class SqliteReturns implements ReturnStore {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('return_origins') WHERE name = 'agent_plugin'").get()) {
       db.exec("ALTER TABLE return_origins ADD COLUMN agent_plugin TEXT");
     }
+    this.inbox = new SqliteAgentInbox(db);
+    this.digests = new SqliteAgentDigests(db);
   }
 
   record(eventId: string, origin: ReturnOrigin): void {
@@ -120,7 +129,7 @@ export class SqliteReturns implements ReturnStore {
   pending(): PendingReturn[] {
     return this.db.prepare(`SELECT ${identity}, n.notification_id AS deliveryId, n.task_id AS taskId,
         n.attempt_id AS attemptId, n.kind, n.idempotency_key AS key, r.input_version AS inputVersion,
-        r.phase, r.question, r.state, r.generation
+        n.created_at AS createdAt, r.phase, r.question, r.state, r.generation
       FROM notifications n JOIN return_receipts r ON r.notification_id = n.notification_id
       JOIN return_origins o ON o.event_id = r.origin_event_id AND o.task_id = n.task_id
       WHERE n.status = 'return_pending' AND r.state IN ('ready','unknown')
@@ -130,7 +139,7 @@ export class SqliteReturns implements ReturnStore {
   // Commit uncertainty BEFORE crossing the transport boundary. Never time out a
   // reservation into a retry. A stale callback cannot settle a newer generation.
   reserve(row: PendingReturn): boolean {
-    return this.db.prepare(`UPDATE return_receipts SET state = 'unknown', generation = generation + 1
+    return this.db.prepare(`UPDATE return_receipts SET state = 'unknown', generation = generation + 1, digest_checks = 0
       WHERE notification_id = ? AND generation = ? AND state = 'ready'
       AND EXISTS (SELECT 1 FROM notifications WHERE notification_id = ? AND status = 'return_pending')`)
       .run(row.deliveryId, row.generation, row.deliveryId).changes === 1;

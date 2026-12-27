@@ -54,6 +54,8 @@
     "examples/catalog-worker.mjs",
     "examples/planner.mjs",
     "examples/run-planner.mjs",
+    "examples/digest.mjs",
+    "examples/run-digest.mjs",
     "docs/super-agent.md",
     "examples/observe-progress.mjs",
     "README.md",

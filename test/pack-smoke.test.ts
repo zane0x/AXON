@@ -86,7 +86,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       for (const name of ["progress-consumer.mts", "progress-catalog.mts"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", name), path.join(consumerDir, name));
       }
-      const examples = ["observe-progress.mjs", "planner.mjs"];
+      const examples = ["observe-progress.mjs", "planner.mjs", "digest.mjs"];
       for (const name of examples) {
         fs.copyFileSync(path.join(consumerDir, "node_modules/axon/examples", name), path.join(consumerDir, name));
       }
@@ -217,6 +217,27 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "Late titles ignored. Count 3 rejected. One repair verified count 2.",
         "desk > 2",
       ]);
+
+      const digest = execFileSync(process.execPath, ["node_modules/axon/examples/run-digest.mjs"], {
+        cwd: consumerDir, encoding: "utf8", timeout: 20_000,
+      });
+      expect(digest.trim().split("\n").filter(line => !/^\d+\. /.test(line))).toEqual([
+        "A received. B routed while A awaited assessment.",
+        "Router restarted. A routed from the saved assessment.",
+        "Four jobs running. Identical replay reused the original task.",
+        "A > Which book number?",
+        "A < 17",
+        "B > 1 verified result",
+        "A is busy. Three verified reports held.",
+        "A > 3 verified results",
+        "Lost receipt confirmed by lookup. No digest resent.",
+        "Four full reports retrieved. All 799 catalog characters preserved.",
+        "Access revoked. Receipt and report withheld.",
+      ]);
+      expect(digest).toContain("Closing time — The library closes at 18:00.");
+      expect(digest).toContain("Count books — 80");
+      expect(digest).toContain("Find a title — 📘 Book 17");
+      expect(digest).toContain("List books — 📘 Book 01");
 
       for (const fixture of ["verified-catalog.mjs", "verified-results-installed.mjs"]) {
         fs.copyFileSync(path.join(repoRoot, "test/fixtures", fixture), path.join(consumerDir, fixture));

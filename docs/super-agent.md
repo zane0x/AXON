@@ -112,6 +112,128 @@ A duplicate cannot authorize work. An unknown delivery stays reserved until a
 definitive receipt resolves it. Only `not_sent` permits retry. A rejected or
 stale result cannot generate a verified reply.
 
+## Return to one digest after an interruption
+
+Run `node examples/run-digest.mjs` after building, or run the installed
+[driver](../examples/run-digest.mjs) in a consumer.
+
+```sh
+node node_modules/axon/examples/run-digest.mjs
+```
+
+The [local library](../examples/digest.mjs) has four jobs and one reader
+in two conversations. The driver kills the Router while an assessment
+is outstanding and restarts it on the same SQLite file. Its synthetic
+assessor remembers the decision across that interruption. While A is
+busy, the reader can still answer “Which book number?” and B gets its
+closing time separately. Once A is free, one numbered summary covers
+the three catalog requests. The driver loses an acknowledgement, checks
+the exact transport receipt and compares each full report with its
+artifact, including all 799 characters of the book list. It then
+revokes access and checks both lookup paths.
+
+### Let the Router remember a request
+
+Add these independent options to `defineSuperAgent`. Keep the ordinary
+`authorize`, `deliver` and optional `receipt` for individual questions
+and review requests.
+
+```ts
+durableIntake: {
+  ttlMs: 600_000,
+  isMember: ({ principalId, conversationRef }) => members.has(principalId, conversationRef),
+  reconcile: (message, signal) => assessments.lookup(message, signal),
+},
+attention: {
+  windowMs: 2_000, maxChars: 450,
+  decide: target => busy(target) ? "hold" : "interrupt",
+  deliver: digest => transport.send(digest),
+  receipt: digest => transport.lookup(digest.deliveryId),
+},
+```
+
+With either option, `source.start(receive, inbox)` gets an `AgentInbox`
+capability for that registration. Authenticate each caller in the source.
+Derive `principal` and `conversationRef` from the authenticated session.
+Never trust a user-supplied `verified` flag or let the caller pick an address.
+Keep the capability private. It stops working when the source closes.
+
+With `durableIntake`, the Router checks direct requests and stores their
+exact input, identity, policy revision and expiry before calling an assessor.
+Use a unique ID across the entire source. Changed text, time, principal or
+conversation under that ID cannot start a second job. The TTL starts at
+`occurredAt`. Future and expired messages are withheld. The source,
+membership, policy and time must still match when resuming, reading a
+receipt, dispatching or returning a report. Expiry restricts use of records.
+It does not purge stored text. Protect the SQLite file accordingly.
+
+Call `await inbox.lookup(originalMessage)` with the full original request.
+This read never invokes an assessor or reconciliation callback.
+
+| Receipt stage | Meaning |
+| --- | --- |
+| `received` | The input was journalled. Check the disposition for a negative decision. |
+| `uncertain` | The previous outcome lacks proof. A duplicate cannot authorize a fresh assessment. |
+| `routed` | Both event keys and the original task binding match. `taskId` identifies that task. |
+
+Recovery makes one pass over unfinished inputs at startup. A held assessment
+does not block a new message. Before the first assessor call the Router commits
+its intention. After a crash in that gap, even a call that never reached the
+assessor needs reconciliation. The optional read-only `reconcile` must return
+the exact previously recorded proposal or `"unknown"`. A saved proposal
+passes through current admission checks again. Use a pure synchronous
+`plan` because routing a pending event can run it again. Each uncertain
+assessment has at most three read-only checks across startups and explicit
+redeliveries, with a five-second deadline per check. Missing proof leaves it
+uncertain for operator investigation. There is no background model polling.
+
+Plain observations remain quiet. Corrections still target an existing live
+task through `replyTo`. Without durable intake the source retains its normal
+replay responsibility. Keep the same opt-ins, source identity, revisions and
+agent definition when reopening work.
+
+### Choose which results interrupt
+
+`attention.decide(target)` is a synchronous, repeatable policy over individually
+verified results. Supply the live owner `workBinding` described above for
+each result, including v1. The Router checks it again after asynchronous
+authorization. Continue to enforce recipient access at transport time.
+
+| Decision | Behavior |
+| --- | --- |
+| `silent` | Suppress the notice and withhold the report from this capability. |
+| `available` | Allow a private read without sending anything. |
+| `hold` | Leave the report readable and reconsider it on later flushes. |
+| `interrupt` | Bundle ready reports for that exact source, principal, revision and conversation. |
+
+A flush can send once the oldest eligible result has waited `windowMs`
+(0–60000). The CLI uses the existing supervisor every 500 ms in attention
+mode. Embedders can set `supervisorIntervalMs` or call
+`router.flushPendingNotifications()` when due and when a recipient returns.
+Questions and review requests bypass grouping. The summary limit of
+64–4000 Unicode code points applies to displayed summaries. Structured
+prompts, options, review details and stored reports stay intact.
+
+Use `digest.summary` as plain text and attach a private action for each
+`digest.items` entry, even when only a subset fits the preview. For a
+selected item or a previously routed task, call the following in the source.
+
+```ts
+const report = await inbox.report({ principal, conversationRef, taskId });
+if (report) showFullText(report.conclusion);
+```
+
+The Router checks the current verified version, the original artifact and
+recipient access. A missing or unauthorized report returns `undefined`.
+The report includes the individual `deliveryId`, the group `digestId` when
+reserved, and a state of `ready`, `available`, `unknown` or `sent`. Reading
+does not mark anything sent. Deduplicate transport sends on the digest's
+own `deliveryId`. The group is reserved atomically before delivery. A lost
+acknowledgement permits at most three read-only probes on later flushes
+(first eligible flush, then after 5 and 30 seconds). Each has a five-second
+deadline. Only an explicit `not_sent` permits another send. A missing
+receipt leaves the original group uncertain even across a restart.
+
 ## Change the goal while work is running
 
 Run the [second driver](../examples/run-planner.mjs) with the installed package.

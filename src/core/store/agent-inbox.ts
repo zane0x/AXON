@@ -1,0 +1,79 @@
+import type Database from "better-sqlite3";
+import type { AgentMessage, AgentReceipt } from "../../sdk/super-agent.js";
+import type { SuperAgentAssessmentProposal, SuperAgentSourceInstance } from "../../sdk/super-agent-intake.js";
+
+interface InboxInput {
+  source: string;
+  id: string;
+  identity: SuperAgentSourceInstance;
+  message: AgentMessage;
+  name: string;
+  attention: boolean;
+  revision: string;
+  policyRevision: string;
+  expiresAt: number;
+  assessor?: string;
+}
+
+interface InboxProgress {
+  state: "received" | "assessing" | "decided" | "submitting" | "routed" | "closed";
+  probes?: number;
+  proposal?: SuperAgentAssessmentProposal;
+  taskId?: string;
+  outcome?: Pick<AgentReceipt, "disposition" | "reason">;
+}
+
+export type InboxEntry = InboxInput & InboxProgress & { generation: number };
+
+export interface AgentInboxStore {
+  read(source: string, id: string): InboxEntry | undefined;
+  pending(source: string): string[];
+  insert(input: InboxInput): InboxEntry;
+  advance(entry: InboxEntry, progress: InboxProgress): InboxEntry;
+}
+
+// The local ID is source-wide, including across adapter revisions. Keep the
+// authenticated input immutable and commit each transition before its effect.
+export class SqliteAgentInbox implements AgentInboxStore {
+  constructor(private readonly db: Database.Database) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_inbox (
+        source TEXT NOT NULL, local_id TEXT NOT NULL, input_json TEXT NOT NULL,
+        state TEXT NOT NULL, generation INTEGER NOT NULL, progress_json TEXT NOT NULL,
+        PRIMARY KEY (source, local_id)
+      );
+      CREATE INDEX IF NOT EXISTS agent_inbox_pending ON agent_inbox(source)
+        WHERE state NOT IN ('routed', 'closed');
+    `);
+  }
+
+  read(source: string, id: string): InboxEntry | undefined {
+    const row = this.db.prepare(`SELECT input_json, state, generation, progress_json FROM agent_inbox
+      WHERE source = ? AND local_id = ?`).get(source, id) as
+      { input_json: string; state: InboxEntry["state"]; generation: number; progress_json: string } | undefined;
+    if (!row) return;
+    return { ...JSON.parse(row.input_json), ...JSON.parse(row.progress_json), source, id,
+      state: row.state, generation: row.generation };
+  }
+
+  pending(source: string): string[] {
+    return this.db.prepare(`SELECT local_id FROM agent_inbox
+      WHERE source = ? AND state NOT IN ('routed', 'closed') ORDER BY rowid`).pluck().all(source) as string[];
+  }
+
+  insert(input: InboxInput): InboxEntry {
+    const { source, id, ...body } = input;
+    this.db.prepare(`INSERT INTO agent_inbox (source, local_id, input_json, state, generation, progress_json)
+      VALUES (?, ?, ?, 'received', 0, '{}')`).run(source, id, JSON.stringify(body));
+    return { ...input, state: "received", generation: 0 };
+  }
+
+  advance(entry: InboxEntry, progress: InboxProgress): InboxEntry {
+    const { state, ...data } = progress;
+    const changed = this.db.prepare(`UPDATE agent_inbox SET state = ?, progress_json = ?, generation = generation + 1
+      WHERE source = ? AND local_id = ? AND state = ? AND generation = ?`)
+      .run(state, JSON.stringify(data), entry.source, entry.id, entry.state, entry.generation);
+    if (changed.changes !== 1) throw new Error("Stale intake transition");
+    return { ...entry, ...progress, generation: entry.generation + 1 };
+  }
+}

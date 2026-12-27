@@ -100,6 +100,11 @@ See the [short host](examples/super-agent.mjs) and [SDK guide](docs/super-agent.
 Run `node examples/run-planner.mjs` to change a list to a count while work is running.
 The Worker keeps the earlier shelf exclusion and repairs one incorrect count before delivery.
 
+Run `node examples/run-digest.mjs` to interrupt intake and resume four jobs.
+One conversation gets a three-item digest, the other gets its own result.
+[Look up each verified report](docs/super-agent.md#return-to-one-digest-after-an-interruption)
+and reconcile a lost receipt without repeating the delivery.
+
 ## 60-Second Quickstart
 
 Requires **Node.js 22+** and **pnpm**.

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { AttemptRequestInputMessageSchema, AttemptResultPayloadSchema } from "../../protocol/index.js";
 import type { NotificationPayload, ReturnReply, ReturnTarget } from "../../sdk/index.js";
 import type { PendingReturn } from "../store/return-channels.js";
-import type { PendingInputRequest, Store } from "../store/types.js";
+import type { NotificationStatus, PendingInputRequest, Store } from "../store/types.js";
 import { sameOrigin } from "./return-intake.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
 
@@ -11,7 +11,7 @@ import type { VerificationFollowUps } from "./verification-follow-up.js";
 // No routing metadata, raw work context or arbitrary notification details are
 // copied into the delivery body. Recompute after any asynchronous policy call.
 export function currentReply(store: Store, row: PendingReturn, target: ReturnTarget,
-    followUps: VerificationFollowUps): ReturnReply | "expired" | "hold" {
+    followUps: VerificationFollowUps, status: NotificationStatus = "pending"): ReturnReply | "expired" | "hold" {
   const { taskId, attemptId, inputVersion, kind } = target;
   const notice = store.getNotificationByIdempotencyKey(row.key);
   const task = store.getTask(taskId);
@@ -19,7 +19,7 @@ export function currentReply(store: Store, row: PendingReturn, target: ReturnTar
   if (!task || !attempt || attempt.taskId !== taskId || task.inputVersion !== inputVersion ||
       task.phase !== row.phase || attempt.phase !== row.phase || store.getChildSlot(taskId) ||
       store.goalOwners?.getBinding(taskId) || !sameOrigin(row, store.returns!.destination(taskId)) ||
-      !notice || notice.notificationId !== row.deliveryId || notice.status !== "pending" ||
+      !notice || notice.notificationId !== row.deliveryId || notice.status !== (kind === "result_ready" ? status : "pending") ||
       notice.taskId !== taskId || notice.attemptId !== attemptId || notice.kind !== kind) return "expired";
 
   const payload: NotificationPayload = JSON.parse(notice.payloadJson);

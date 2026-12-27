@@ -1,0 +1,105 @@
+import { isDeepStrictEqual } from "node:util";
+import type Database from "better-sqlite3";
+import type { AgentDigest } from "../../sdk/agent-attention.js";
+import type { PendingReturn } from "./return-channels.js";
+
+export interface StoredReport {
+  row: PendingReturn;
+  state: "ready" | "unknown" | "sent" | "available" | "silent";
+  digestId?: string;
+  summary?: string;
+  checks: number;
+  updatedAt: string;
+}
+
+export interface AgentDigestStore {
+  report(taskId: string): StoredReport | undefined;
+  reserveProbe(row: PendingReturn, now: string): boolean;
+  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest): StoredReport[];
+}
+
+// An unknown effect is never retried by age. Only space out read-only
+// receipt queries, persisting the budget and clock across restarts.
+const probeDelays = [0, 5_000, 30_000];
+export function probeDue(checks: number, updatedAt: string, now: string) {
+  return Number.isInteger(checks) && checks >= 0 && checks < probeDelays.length &&
+    Date.parse(now) - Date.parse(updatedAt) >= probeDelays[checks];
+}
+
+type ReportRow = Omit<PendingReturn, "state"> & {
+  disposition: StoredReport["state"];
+  digestId: string | null;
+  summary: string | null;
+  checks: number;
+  updatedAt: string;
+};
+
+// Membership and uncertain transport calls belong to the existing private
+// receipts. No second queue, copied result artifacts or public notifications.
+export class SqliteAgentDigests implements AgentDigestStore {
+  constructor(private readonly db: Database.Database) {
+    db.transaction(() => {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('return_receipts') WHERE name = 'digest_id'").get()) {
+        db.exec(`
+          ALTER TABLE return_receipts ADD COLUMN digest_id TEXT;
+          ALTER TABLE return_receipts ADD COLUMN digest_summary TEXT;
+          ALTER TABLE return_receipts ADD COLUMN digest_checks INTEGER NOT NULL DEFAULT 0;
+          CREATE INDEX IF NOT EXISTS idx_returns_origin ON return_receipts(origin_event_id);
+        `);
+      }
+    })();
+  }
+
+  report(taskId: string): StoredReport | undefined {
+    const record = this.db.prepare(`SELECT o.source, o.principal_id AS principalId, o.revision,
+        o.conversation_ref AS conversationRef, n.notification_id AS deliveryId, n.task_id AS taskId,
+        n.attempt_id AS attemptId, n.kind, n.idempotency_key AS key, n.created_at AS createdAt,
+        r.input_version AS inputVersion, r.phase, r.question, r.generation, r.state AS disposition,
+        r.digest_id AS digestId, r.digest_summary AS summary, r.digest_checks AS checks, n.updated_at AS updatedAt
+      FROM return_origins o JOIN return_receipts r ON r.origin_event_id = o.event_id
+      JOIN notifications n ON n.notification_id = r.notification_id AND n.task_id = o.task_id
+      WHERE o.task_id = ? AND o.agent_plugin IS NOT NULL AND n.kind = 'result_ready' AND
+        ((n.status = 'return_pending' AND r.state IN ('ready','unknown')) OR
+         (n.status = 'sent' AND r.state = 'sent') OR
+         (n.status = 'suppressed' AND r.state IN ('silent','available')))
+      ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1`).get(taskId) as ReportRow | undefined;
+    if (!record) return;
+    const { disposition, digestId, summary, checks, updatedAt, ...row } = record;
+    return { row: { ...row, state: disposition === "unknown" ? "unknown" : "ready" },
+      state: disposition, checks, updatedAt, ...(digestId && summary ? { digestId, summary } : {}) };
+  }
+
+  // A question or review keeps its individual receipt even in digest mode.
+  reserveProbe(row: PendingReturn, now: string) {
+    return this.db.transaction(() => {
+      const entry = this.db.prepare(`SELECT digest_checks AS checks, n.updated_at AS updatedAt
+        FROM return_receipts JOIN notifications n USING(notification_id)
+        WHERE notification_id = ? AND generation = ? AND state = 'unknown' AND digest_id IS NULL
+          AND n.status = 'return_pending'`).get(row.deliveryId, row.generation) as
+        { checks: number; updatedAt: string } | undefined;
+      if (!entry || !probeDue(entry.checks, entry.updatedAt, now)) return false;
+      this.db.prepare(`UPDATE return_receipts SET generation = generation + 1, digest_checks = digest_checks + 1
+        WHERE notification_id = ?`).run(row.deliveryId);
+      this.db.prepare("UPDATE notifications SET updated_at = ? WHERE notification_id = ?").run(now, row.deliveryId);
+      return true;
+    }).immediate();
+  }
+
+  // Each reservation, receipt probe and settlement advances every generation
+  // together. A stale member rolls back the whole group before transport.
+  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest) {
+    const status = state === "sent" ? "sent" : state === "silent" || state === "available" ? "suppressed" : "return_pending";
+    const update = this.db.prepare(`UPDATE return_receipts SET state = ?, generation = generation + 1,
+      digest_id = ?, digest_summary = ?, digest_checks = ? WHERE notification_id = ?`);
+    const notice = this.db.prepare("UPDATE notifications SET status = ?, updated_at = ? WHERE notification_id = ?");
+    return this.db.transaction(() => members.map(member => {
+      const { row } = member;
+      if (!isDeepStrictEqual(this.report(row.taskId), member)) throw new Error("Stale digest receipt");
+      const checks = member.state === "unknown" && state === "unknown" ? member.checks + 1 :
+        state === "sent" ? member.checks : 0;
+      update.run(state, digest?.deliveryId ?? null, digest?.summary ?? null, checks, row.deliveryId);
+      notice.run(status, now, row.deliveryId);
+      return this.report(row.taskId)!;
+    })).immediate();
+  }
+}

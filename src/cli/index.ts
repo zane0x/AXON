@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { agentAdapter, type AgentChannel } from "../sdk/super-agent.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -289,7 +290,7 @@ async function main(): Promise<void> {
       ...(dispatchRecoveryToken && dispatchRecoveryOperator ? { dispatchRecovery: {authToken:dispatchRecoveryToken,operatorId:dispatchRecoveryOperator} } : {}),
       ...(grantToken && grantOperator ? {capabilityGrants:{authToken:grantToken,operatorId:grantOperator}} : {}),
       ...(monetaryToken && monetaryOperator ? { monetaryBudget: { authToken: monetaryToken, operatorId: monetaryOperator } } : {}),
-      supervisorIntervalMs: 5000,
+      supervisorIntervalMs: (agent?.channels[0] as AgentChannel | undefined)?.[agentAdapter]?.attention ? 500 : 5000,
     });
 
     const adapterShutdown = new AbortController();
