@@ -968,5 +968,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       vi.unstubAllEnvs();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  }, 45000);
+  // Includes build, pack, production install, consumer type checks and
+  // multiple independent CLI processes. Keep each child deadline above.
+  }, 120_000);
 });
