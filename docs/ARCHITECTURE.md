@@ -86,6 +86,8 @@ Embedding hosts may opt into [read-only conversations](./read-only-conversations
 
 For host-authorized scoped event matching, unique active Goals, immutable evidence/revision tracking without bumping `inputVersion`, persistent monotonic fenced leases, and read-only preview (with external action hooks explicitly deferred), see [Scoped event triage](./event-triage.md).
 
+For optional multi-source Super Agent intake that derives domain-separated scoped keys, separates deterministic policy gates from bounded replaceable assessment, and delegates durable execution to existing `WorkPlugin` and `WorkerClient` contracts, see [Portable Super Agent intake](./super-agent-intake.md).
+
 ## Explicit capability grants (ADR: bounded, revocable overlays)
 
 A later authorization is a separate immutable fact, not a rewrite of Task
