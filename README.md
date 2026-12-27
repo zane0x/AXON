@@ -92,6 +92,10 @@ Every guarantee below is implemented in [`RouterService`](./src/core/router/rout
 
 ## Run one Super Agent
 
+Run `node examples/run-assistant.mjs` after building to try the
+[private assistant quickstart](docs/assistant.md). Switch from books to
+revision history with the same two processes, recovery and quiet delivery.
+
 After building, run `node examples/run-super-agent.mjs`. One catalog request waits
 for clarification while another finishes. Both processes restart. A fresh Worker
 continues the same attempt after a delayed answer and returns an independently checked report.

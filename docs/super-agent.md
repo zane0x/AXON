@@ -1,5 +1,9 @@
 # One read-only Super Agent
 
+For a working two-process setup with one validated tool, start with the
+[private assistant quickstart](assistant.md). It covers two domains, process
+replacement, corrections, quiet delivery and an authorized follow-up.
+
 The [catalog host](../examples/super-agent.mjs) imports only `defineSuperAgent` from
 `axon/sdk`. The [driver](../examples/run-super-agent.mjs) plays two conversations
 over a local IPC pipe. It starts the installed CLI with a temporary SQLite file

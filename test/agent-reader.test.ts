@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { AgentReaderError, defineAgentReader, defineAgentReadTool, type AgentJob, type AgentReaderView,
+import { AgentReaderError, defineAgentReader, defineAgentReadTool, defineAgentSnapshotReader, type AgentJob, type AgentReaderView,
   type AgentReadFact } from "../src/sdk/index.js";
 
 const request = "Latest eligible notes, excluding drafts";
@@ -70,6 +70,62 @@ function fixture(options: { maxReads?: number; maxModelTurns?: number; timeoutMs
   }
   return { run, build, checkpoint, propose, render, current, control, controller, read, note };
 }
+
+describe("single snapshot reader", () => {
+  const read = { kind: "read", tool: "list", args: {} };
+  function setup() {
+    const authorize = vi.fn(() => true);
+    const propose = vi.fn((view: AgentReaderView): unknown => view.facts.length ? finish(view) : read);
+    const build = (value: unknown = index) => defineAgentSnapshotReader({ revision: "notes1", propose, authorize,
+      tool: { name: "list", description: "Published identifiers", value, parseResult: listing.parse } });
+    return { build, authorize, propose };
+  }
+
+  it("rejects invalid values and parsers that silently strip fields at startup", () => {
+    const h = setup();
+    expect(() => h.build({ ...index, ids: [1] })).toThrow("invalid_result");
+    expect(() => h.build({ ...index, hidden: "draft" })).toThrow("invalid_result");
+    expect(h.propose).not.toHaveBeenCalled();
+  });
+
+  it.each(["restore", "stale", "forbidden"])("checks the saved read on a replacement reader (%s)", async mode => {
+    const h = setup(), first = controls(), value = structuredClone(index);
+    const reader = h.build(value);
+    value.ids[0] = "draft";
+    h.propose.mockReturnValueOnce(read).mockReturnValueOnce(ask);
+    await expect(reader.execute(job, first.control)).rejects.toBe(first.boundary);
+    const [[prompt, raw]] = first.control.suspend.mock.calls;
+    expect(prompt).toBe(ask.prompt);
+    const { facts } = h.propose.mock.calls[1][0];
+    expect(facts).toEqual([{ tool: "list", args: {}, ref: expect.any(String), value: index }]);
+    expect(Reflect.set((facts[0].value as typeof index).ids, 0, "draft")).toBe(false);
+
+    const { continuation } = h.build(mode === "stale" ? value : structuredClone(index));
+    const { control } = controls(), answer = append("June");
+    if (mode === "forbidden") h.authorize.mockReturnValue(false);
+    const resumed = continuation.resume(answer, continuation.parse(JSON.parse(JSON.stringify(raw))), control);
+    if (mode !== "restore") {
+      await expect(resumed).rejects.toMatchObject({ code: mode });
+      expect(h.propose).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(resumed).resolves.toBe("Blue");
+      expect(h.propose.mock.calls[2][0]).toMatchObject({ facts, question: prompt, instructions: answer.history,
+        canAsk: false, budget: { remainingReads: 0, remainingModelTurns: 1 } });
+    }
+    expect(control.reportRead).not.toHaveBeenCalled();
+  });
+
+  it.each(["invalid_arguments", "invalid_evidence", "forbidden"])("checks every provider turn (%s)", async code => {
+    const h = setup(), { control } = controls();
+    if (code === "invalid_arguments") h.propose.mockReturnValueOnce(list);
+    else h.propose.mockReturnValueOnce(read).mockImplementationOnce(view => {
+      if (code === "forbidden") h.authorize.mockReturnValue(false);
+      return code === "forbidden" ? finish(view) : { ...finish(view), evidence: ["obs:" + "0".repeat(24)] };
+    });
+    await expect(h.build().execute(job, control)).rejects.toMatchObject({ code });
+    expect(control.reportRead.mock.calls).toEqual(code === "invalid_arguments" ? [] : [[1]]);
+  });
+});
 
 describe("execution-only catalog reader", () => {
   it("exposes only exact instructions, tool descriptions, approved facts and remaining allowances", async () => {

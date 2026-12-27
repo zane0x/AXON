@@ -1,4 +1,6 @@
-import type { ReturnIdentity, ReturnReceipt, ReturnTarget } from "./return-channel.js";
+import { optionFields } from "./return-keys.js";
+import type { AgentConversation, AgentConversationReply } from "./agent-conversation.js";
+import type { ReturnIdentity, ReturnReceipt, ReturnReply, ReturnTarget } from "./return-channel.js";
 import type { AgentRequestRef, AgentSubscription } from "./agent-sources.js";
 import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import type { SuperAgentAssessmentProposal, SuperAgentPrincipal } from "./super-agent-intake.js";
@@ -42,6 +44,34 @@ export interface AgentAttention {
   deliver(digest: AgentDigest): ReturnReceipt | Promise<ReturnReceipt>;
   /** Check the entire reserved group by deliveryId, without sending it again. */
   receipt?(digest: AgentDigest): ReturnReceipt | Promise<ReturnReceipt>;
+}
+
+export type AgentPrivateReply = AgentConversationReply | ReturnReply | AgentDigest;
+
+export interface AgentPrivateDelivery extends Pick<AgentDurableIntake, "ttlMs" | "isMember"> {
+  deliver(reply: AgentPrivateReply): ReturnReceipt | Promise<ReturnReceipt>;
+  readonly conversation: Pick<AgentConversation, "name" | "replies" | "questions" | "propose">;
+  readonly attention: Pick<AgentAttention, "windowMs" | "maxChars" | "decide">;
+}
+
+/** One private destination policy and transport for replies, questions and
+ * digests. Supply readPolicy and domain verification separately on the host. */
+export function privateAgentDelivery(options: AgentPrivateDelivery) {
+  // Do not override a more specific policy or drop a receipt checker.
+  if (!optionFields(options, ["ttlMs", "isMember", "deliver", "conversation", "attention"]) ||
+      !optionFields(options.conversation, ["name", "replies", "questions", "propose"]) ||
+      !optionFields(options.attention, ["windowMs", "maxChars", "decide"])) {
+    throw Error("Use separate delivery contracts for additional policies or receipts");
+  }
+  const { ttlMs, conversation, attention } = options;
+  const isMember = options.isMember.bind(options), deliver = options.deliver.bind(options);
+  const authorize: AgentDurableIntake["isMember"] = ({ principalId, conversationRef }) =>
+    isMember(Object.freeze({ principalId, conversationRef })) === true;
+  return {
+    durableIntake: { ttlMs, isMember: authorize }, authorize, deliver,
+    conversation: { ...conversation, authorize, deliver },
+    attention: { ...attention, deliver },
+  };
 }
 
 export interface AgentReportRequest {

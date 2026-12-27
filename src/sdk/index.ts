@@ -23,7 +23,7 @@ export * from "./scoped-conversation.js";
 export type * from "./super-agent-intake.js";
 export { createSuperAgentIntake, deriveSuperAgentScopedKeys, readSuperAgentInboundEnvelope } from "./super-agent-intake.js";
 export type * from "./agent-attention.js";
-export { selectDigestItem } from "./agent-attention.js";
+export { privateAgentDelivery, selectDigestItem } from "./agent-attention.js";
 export type { AgentExecutionProgress, AgentProgressPoint, AgentHostProgress, AgentWorkerProgress } from "./agent-scan.js";
 export type { AgentConversation, AgentConversationView, AgentConversationProposal,
   AgentConversationReply, AgentConversationTarget } from "./agent-conversation.js";
@@ -36,7 +36,8 @@ export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource
   SuperAgentHost, SuperAgentHostOptions } from "./super-agent.js";
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";
 export { defineSuperAgentWorker, type SuperAgentWorkerOptions } from "./agent-execution.js";
-export { defineAgentReader, defineAgentReadTool, type AgentReaderOptions, type AgentReader,
+export { defineAgentSnapshotReader, type AgentSnapshotReaderOptions,
+  defineAgentReader, defineAgentReadTool, type AgentReaderOptions, type AgentReader,
   type AgentReadTool, type AgentReadToolOptions } from "./agent-reader.js";
 export { AgentReaderError, type AgentReaderErrorCode, type AgentReaderView,
   type AgentReaderProposal, type AgentReadFact } from "./agent-reader-contract.js";

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgent, type AgentConversation, type AgentConversationReply, type AgentInbox, type AgentMessage,
+import { defineSuperAgent, privateAgentDelivery, type AgentPrivateDelivery, type AgentConversation, type AgentConversationReply, type AgentInbox, type AgentMessage,
   type AgentReceive, type ReturnReply, type SuperAgentOptions } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
@@ -48,6 +48,39 @@ async function host(overrides: Partial<AgentConversation> = {}, path = ":memory:
   return { access, receive, inbox, replies, privateReplies, worker, store, plan, time, generic, router,
     async close() { await worker.stop(); await server.stop(); store.close(); } };
 }
+
+describe("one private destination", () => {
+  const settings = {
+    ttlMs: 5000, isMember: () => true, deliver: () => "sent",
+    conversation: { name: "desk", replies: { hello: "Hi" }, questions: {}, propose: () => greet },
+    attention: { windowMs: 500, maxChars: 300, decide: () => "hold" },
+  } satisfies AgentPrivateDelivery;
+
+  it("shares the sender but checks current membership at every boundary", () => {
+    let active = true;
+    const channel = privateAgentDelivery({ ...settings, isMember: target => active && target.conversationRef === "one" });
+    const target = { principalId: "reader", conversationRef: "one" };
+    expect(channel.durableIntake.isMember(target)).toBe(true);
+    expect(channel.conversation.authorize(target)).toBe(true);
+    expect(channel.authorize(target)).toBe(true);
+    active = false;
+    expect(channel.durableIntake.isMember(target)).toBe(false);
+    expect(channel.conversation.authorize(target)).toBe(false);
+    expect(channel.authorize(target)).toBe(false);
+    expect(channel.deliver).toBe(channel.conversation.deliver);
+    expect(channel.deliver).toBe(channel.attention.deliver);
+  });
+
+  it("never masks more specific delivery policies", () => {
+    const own = { ...settings.conversation, authorize: () => false };
+    const inherited = Object.assign(new class { authorize() { return false; } }, settings.conversation);
+    const hidden = Object.defineProperty({ ...settings.attention }, "receipt", { value: () => "sent" });
+    for (const conversation of [own, inherited]) {
+      expect(() => privateAgentDelivery({ ...settings, conversation })).toThrow(/separate delivery/);
+    }
+    expect(() => privateAgentDelivery({ ...settings, attention: hidden })).toThrow(/separate delivery/);
+  });
+});
 
 describe("one private assistant stream", () => {
   it("keeps observations and failed authentication away from the provider and deduplicates known turns", async () => {

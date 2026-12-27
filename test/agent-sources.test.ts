@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { selectSources, SourceHost } from "../src/cli/sources.js";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgentHost, defineSuperAgentWorker, type AgentInbox, type AgentJob, type AgentMessage,
+import { defineSuperAgentHost, defineSuperAgentWorker, type AgentAttention, type AgentInbox, type AgentJob, type AgentMessage,
   type AgentOriginal, type AgentPlanningInput, type AgentReceive, type AgentSource, type AgentSurface, type InboundEvent, type ReturnReply,
   type SourceAdapter, type SuperAgentPolicyQuery, type SuperAgentWorkerOptions } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
@@ -92,6 +92,20 @@ function fixture(observationTtl = 120_000) {
 }
 
 describe("explicit observations across private sources", () => {
+  it("rejects an attention policy before a multi-source host can silently bypass it", () => {
+    const shared = { name: "catalog", ownership: "router" as const, execution: { revision: "v1" }, memory: {}, verify: () => true };
+    const attention: AgentAttention = { windowMs: 1000, maxChars: 128, decide: () => "hold", deliver: () => "sent" };
+    const quiet = { ...surface("chat").options, attention };
+    const peer = surface("feed").options;
+    expect(defineSuperAgentHost({ ...shared, ...quiet }).channels).toHaveLength(1);
+    expect(() => defineSuperAgentHost({ ...shared, sources: [peer, quiet] })).toThrow(/attention/);
+
+    const normal = { ...shared, sources: [peer, { ...quiet, attention: undefined }] };
+    expect(defineSuperAgentHost(normal).channels).toHaveLength(2);
+    const misplaced = { ...normal, attention };
+    expect(() => defineSuperAgentHost(misplaced)).toThrow(/attention/);
+  });
+
   it("updates running work while equal local IDs on another channel remain private", async () => {
     const h = fixture(), { chat, feed } = h, s = await h.boot();
     const original = request("1", "Watch"), other = { ...original, text: "Separate" };

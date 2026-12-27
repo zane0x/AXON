@@ -87,3 +87,13 @@ export function sameEvent(a: InboundEvent, b: InboundEvent): boolean {
     a.occurredAt === b.occurredAt && a.dedupKey === b.dedupKey && a.groupKey === b.groupKey &&
     a.subscriptionKey === b.subscriptionKey && a.rawText === b.rawText && isDeepStrictEqual(a.payload, b.payload);
 }
+
+// Narrow presets must not drop a live policy on a reused options object.
+// Require exactly the named data properties, including for untyped callers.
+export function optionFields(input: object, fields: readonly string[]): boolean {
+  return !!input && Object.getPrototypeOf(input) === Object.prototype &&
+    Reflect.ownKeys(input).length === fields.length && fields.every(key => {
+      const d = Object.getOwnPropertyDescriptor(input, key);
+      return d?.enumerable === true && "value" in d;
+    });
+}

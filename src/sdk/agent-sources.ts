@@ -85,6 +85,11 @@ export function sourceHost(options: AgentSourceHostOptions,
     configure: (options: SuperAgentHostOptions, surface: string) => SuperAgentHost): SuperAgentHost {
   if ("source" in options || options.ownership !== "router" || !options.memory ||
       !Array.isArray(options.sources) || options.sources.length < 2) throw Error("Expected private sources and memory");
+  // A reused single-source surface can carry extra fields even in typed callers.
+  const hasAttention = (value: object) => "attention" in value && value.attention !== undefined;
+  if (hasAttention(options) || options.sources.some(hasAttention)) {
+    throw Error("Multi-source hosts do not support attention. Use a single-source host for digest delivery.");
+  }
   const feeds = new Map<string, ReturnType<typeof pin>>();
   for (const input of options.observations ?? []) {
     const feed = pin(input);

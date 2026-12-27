@@ -9,7 +9,7 @@ import {
 import { observationsSchema, previousSchema, type AgentRevision } from "./agent-planning.js";
 import { scopedReasoningBudget } from "./scoped-reasoning.js";
 import type { AgentContinuation, AgentExecution, AgentJob } from "./super-agent.js";
-import { token } from "./return-keys.js";
+import { optionFields, token } from "./return-keys.js";
 
 type Facts = readonly AgentReadFact[];
 function stop(code: Reason): never { throw new AgentReaderError(code); }
@@ -116,6 +116,41 @@ type Control = Pick<AgentExecution<Saved>, "signal" | "attemptId" | "suspend" | 
 export interface AgentReader {
   execute(job: AgentJob, control: AgentExecution<Saved>): Promise<string>;
   readonly continuation: AgentContinuation<Saved>;
+}
+
+export interface AgentSnapshotReaderOptions extends Pick<AgentReaderOptions, "revision" | "authorize" | "propose"> {
+  /** The whole value must be safe for every authorized job to read. */
+  readonly tool: Pick<AgentReadToolOptions<Record<string, never>, unknown>, "name" | "description" | "parseResult"> & {
+    readonly value: unknown;
+  };
+}
+
+/** One immutable, no-argument public read. All proposals, checkpoints and
+ * citations still pass through the regular reader. The host verifies the text. */
+export function defineAgentSnapshotReader(options: AgentSnapshotReaderOptions): AgentReader {
+  if (!optionFields(options, ["revision", "authorize", "propose", "tool"]) ||
+      !optionFields(options.tool, ["name", "description", "parseResult", "value"])) {
+    throw Error("Use defineAgentReader for custom read policies or tools");
+  }
+  const { revision, tool, propose } = options;
+  if (typeof propose !== "function") throw TypeError("A proposal provider is required");
+  const parseResult = tool.parseResult.bind(tool);
+  const value = exact(tool.value, parseResult, "invalid_result", 4096);
+  const version = digest(value);
+  const empty = z.object({}).strict();
+  const read = defineAgentReadTool({
+    name: tool.name, description: tool.description, parseArgs: empty.parse, parseResult,
+    allow: (_job, _args, prior) => prior.length === 0,
+    read: () => value,
+    accept: (_job, _args, actual) => isDeepStrictEqual(actual, value),
+  });
+  return defineAgentReader({
+    revision, propose, authorize: options.authorize.bind(options), tools: [read],
+    maxReads: 1, maxModelTurns: 3, dataVersion: () => version,
+    // A finish requires a nonempty list of distinct, observed references.
+    // With a single permitted read this necessarily cites the snapshot.
+    render: (_job, conclusion) => conclusion,
+  });
 }
 
 /** Execution-only adapter for defineSuperAgentWorker. The Router owns input,
