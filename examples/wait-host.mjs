@@ -36,6 +36,7 @@ function surface(name) {
           if (op === "observe") {
             const state = inbox.observe(original);
             return process.send?.({ event: "observed", waitingFor: state?.waitingFor, pendingInput: state?.pendingInput,
+              status: state?.task.status, acceptedInputVersion: state?.attempt?.acceptedInputVersion,
               version: state?.task.inputVersion, attemptId: state?.task.activeAttemptId });
           }
           const ref = { id: message.id, principal, conversationRef };
@@ -60,7 +61,8 @@ function surface(name) {
     async deliver(reply) {
       if (!process.send) return "unknown";
       const text = reply.kind === "result_ready" ? reply.conclusion : undefined;
-      return new Promise(resolve => process.send?.({ event: "delivery", kind: reply.kind, text },
+      return new Promise(resolve => process.send?.({ event: "delivery", kind: reply.kind, text,
+        source: reply.source, attemptId: reply.attemptId, version: reply.inputVersion },
         error => resolve(error ? "unknown" : "sent")));
     },
   };
@@ -93,6 +95,7 @@ export default defineSuperAgentHost({
     project({ kind, subscriptionKey, payload: { version, revision } }) {
       if (kind !== "release" || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
           version !== subscriptionKey + ".2") return null;
+      if (process.env.CHECKLIST_TRACE) process.send?.({ event: "project" });
       return { revision, value: version };
     },
   }],

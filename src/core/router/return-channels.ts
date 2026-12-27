@@ -189,6 +189,7 @@ export class ReturnHost {
             }) : undefined,
             subscription: (original, link, drop) => this.observations.subscription(c.source, original, link, drop),
             publish: event => track(this.observations.publish(c.source, event)),
+            observerSelected: () => track(this.observations.selected(c.source)),
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
             binding: (query, allowCompleted) => this.store.transaction(() => {
               const { taskId } = query;

@@ -94,6 +94,8 @@
     "examples/sources-host.mjs",
     "examples/sources-worker.mjs",
     "examples/run-wait.mjs",
+    "examples/run-early.mjs",
+    "examples/early-worker.mjs",
     "examples/wait-host.mjs",
     "examples/wait-worker.mjs",
     "examples/run-sources.mjs",

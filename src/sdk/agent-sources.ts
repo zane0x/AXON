@@ -61,10 +61,11 @@ function pin(input: AgentObservationSource) {
   });
   const adapter: ObservationAdapter = Object.freeze({
     name: token.parse(name),
-    start(emit: Parameters<typeof start>[0], current?: () => boolean) {
+    async start(emit: Parameters<typeof start>[0], current?: () => boolean) {
       if (selected || !current?.() || !owner?.active()) throw Error("Inactive observation source");
       selected = current;
-      return start.call(source, emit);
+      await start.call(source, emit);
+      if (port.current()) await owner.observerSelected?.();
     },
     stop() {
       selected = undefined;

@@ -40,6 +40,7 @@ export interface AgentPorts {
   alertAction?(id: string): boolean;
   subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
   publish?(event: InboundEvent): Promise<void>;
+  observerSelected?(): Promise<void>;
   previous(ref: string, report: ReportRef, count?: number): PreviousReport | undefined;
   store?: AgentInboxStore;
   control?(input: AgentAction | AgentMessage, answer?: (held: AgentMessage) => Promise<AgentReceipt>):

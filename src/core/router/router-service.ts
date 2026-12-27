@@ -12,7 +12,7 @@ import { confirmedWait, durableAgent, occupiesSlot, pendingAnswer, queuedAnswer,
 import { withdrawalProbeDue } from "./withdrawal-evidence.js";
 import { ReturnHost } from "./return-channels.js";
 import { VerificationFollowUps, type ReworkInput } from "./verification-follow-up.js";
-import { privateTask, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
+import { privateTask, recordPendingEvent, reservedKey, sameOrigin, scopedKey, storedReturnEvent } from "./return-intake.js";
 import {
   CapabilityGrantSchema, CapabilityGrantRequestSchema, CapabilityGrantRevokeSchema, CapabilityGrantCheckSchema,
   MonetaryAuthorizationReviseRequestSchema,
@@ -984,21 +984,7 @@ export class RouterService {
         };
       }
 
-      this.store.insertEvent({
-        eventId: candidateEvent.eventId,
-        source: candidateEvent.source,
-        kind: candidateEvent.kind,
-        occurredAt: candidateEvent.occurredAt,
-        dedupKey: candidateEvent.dedupKey ?? null,
-        groupKey: candidateEvent.groupKey ?? null,
-        subscriptionKey: candidateEvent.subscriptionKey ?? null,
-        payloadJson: JSON.stringify(candidateEvent.payload),
-        rawText: candidateEvent.rawText ?? null,
-        taskId: null,
-        routingStatus: "PENDING",
-        createdAt: now,
-      });
-      if (origin) this.store.returns!.record(candidateEvent.eventId, origin);
+      recordPendingEvent(this.store, candidateEvent, now, origin);
 
       return {
         kind: "route" as const,
@@ -4557,6 +4543,7 @@ export class RouterService {
     }
 
     let reconciledAnswer = false;
+    let observationAttempt: string | undefined;
     const ack = this.store.transaction((): RouterMessageAck => {
       // Re-check inside tx
       const collision=this.store.getMessage(msg.messageId);
@@ -4793,6 +4780,21 @@ export class RouterService {
         if (msg.type === "attempt.query_response") this.closeAttemptQueryTx(workerId,msg,"native result unresolved",now);
         return {messageId:newId("msg"),timestamp:now,type:"message.ack",targetMessageId:msg.messageId,stage:"processed"};
       }
+      // Only the original registered Worker can confirm a held projection.
+      // Capture the exact outbound challenge before ordinary processing closes it.
+      let confirming = false;
+      if (taskId && privateTask(taskId) && (msg.type === "attempt.accept" || msg.type === "attempt.query_response") &&
+          this.store.returns?.links?.handoff(msg.attemptId)) {
+        confirming = !!registeredConnection && this.activeConnections.get(workerId) === registeredConnection &&
+          this.confirmsObservation(workerId, taskId, msg);
+        // A late assignment acceptance must never acknowledge an append
+        // already dispatched after a successful reconnect query.
+        if (msg.type === "attempt.accept" && msg.accepted && !confirming) {
+          this.store.updateMessageDelivery(msg.messageId, "rejected", "Not a current observation assignment", now);
+          return { messageId: newId("msg"), timestamp: now, type: "message.ack",
+            targetMessageId: msg.messageId, stage: "rejected" };
+        }
+      }
       const childBefore = scopedAck || (msg.type === "attempt.status" && msg.kind === "heartbeat")
         ? null : slot ? this.childLifecycle(slot.taskId) : null;
       switch (msg.type) {
@@ -4847,6 +4849,10 @@ export class RouterService {
 
       if (childBefore && taskId) this.captureChildLifecycleTx(taskId, childBefore, now);
       const postAtt = attemptId ? this.store.getAttempt(attemptId) : undefined;
+      if (confirming && postAtt?.status === "RUNNING" && postAtt.acceptedInputVersion === postAtt.dispatchedInputVersion) {
+        this.store.returns!.links!.confirm(postAtt.attemptId, msg.messageId);
+        observationAttempt = postAtt.attemptId;
+      }
       if (taskId && this.store.monetaryBudget?.getLatestAuthorization(this.monetaryRootTaskId(taskId))) {
         this.syncMonetaryReservationStatesTx(this.monetaryRootTaskId(taskId), now);
       }
@@ -4863,6 +4869,7 @@ export class RouterService {
       };
     });
 
+    if (observationAttempt) await this.returnHost?.observations.drain(observationAttempt);
     if (reconciledAnswer && msg.type === "attempt.query_response") {
       this.returnHost?.reconcileAnswer(msg.attemptId, msg.inputVersion!);
     }
@@ -10007,6 +10014,22 @@ export class RouterService {
     const { task } = group.remaining.get(selectedKey)!;
     group.remaining.delete(selectedKey);
     return { task, choice: { parentInputVersion, selectedKey, readyKeys, preferredKeys, mode, reason } };
+  }
+
+  private confirmsObservation(workerId: string, taskId: string, msg: AttemptAcceptMessage | AttemptQueryResponseMessage) {
+    const task = this.store.getTask(taskId), worker = this.store.getWorker(workerId);
+    const att = this.store.getAttempt(msg.attemptId);
+    if (!att || !task || task.activeAttemptId !== att.attemptId || msg.executionHandle !== att.attemptId ||
+        !worker?.online || worker.runtime !== "axon.super-agent" || !this.workerMatchesTaskRequirements(worker, task)) return false;
+    if (msg.type === "attempt.query_response") return msg.querySupported && msg.found && msg.state === "running" &&
+      msg.inputVersion === task.inputVersion && this.isCurrentAttemptQuery(workerId, msg);
+    const row = this.store.getMessage(msg.inReplyTo);
+    const assign = row && safeParseJson<AttemptAssignMessage | null>(row.payloadJson, null);
+    return msg.accepted && !msg.rejectionCode && !msg.preExecutionRejected && msg.taskId === taskId &&
+      row?.direction === "outbound" && row.workerId === workerId && row.taskId === taskId &&
+      row.attemptId === att.attemptId && row.msgType === "attempt.assign" && row.deliveryState === "sent" &&
+      assign?.type === "attempt.assign" && assign.messageId === msg.inReplyTo && assign.packet.inputVersion === task.inputVersion &&
+      isDeepStrictEqual(assign.packet, safeParseJson(att.packetJson, null));
   }
 
   private observationCapacity(workerId: string, task?: TaskRecord) {

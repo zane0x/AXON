@@ -5,6 +5,7 @@ import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src
 import { defineSuperAgentHost, defineSuperAgentWorker, observeTaskProgress, type AgentContinuation, type AgentInbox, type AgentJob,
   type AgentMessage, type AgentPlanningInput, type AgentReceive, type AgentSurface, type InboundEvent,
   type ReturnReply, type SuperAgentWorkerOptions } from "../src/sdk/index.js";
+import type { WorkerClientTransportHooks } from "../src/worker-sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
 
 const principal = { actorId: "reader", verified: true };
@@ -17,12 +18,13 @@ const fact = (eventId = "ready", revision = 7): InboundEvent => ({ eventId, sour
 const original = () => request("target", "  Check titles  ");
 const outcome = (job: AgentJob) => job.input + "/" + (job.observations?.at(-1)?.value ?? "-");
 
-function fixture() {
+function fixture(hooks?: WorkerClientTransportHooks) {
   const tmp = createTempDbPath(), replies: ReturnReply[] = [];
   let close: (() => Promise<void>) | undefined, release!: () => void;
   const cleanup = new Promise<void>(resolve => { release = resolve; });
   onTestFinished(async () => { release(); await close?.(); tmp.cleanup(); });
   const flags = { paused: false, cleaning: false, member: true, authorized: true, revokeOnParse: false,
+    observer: "reader", policy: "p1", scope: "books", projection: "v1", selected: true,
     offset: 0, heartbeatIntervalMs: 5000 };
   const planner = vi.fn((job: AgentPlanningInput) => ({ goal: job.input.trim(), steps: ["Read"] }));
   const verify = vi.fn((job: AgentJob, text: string) => text === outcome(job));
@@ -41,10 +43,11 @@ function fixture() {
     let inbox!: AgentInbox, receive!: AgentReceive, emit!: (event: InboundEvent) => Promise<void>;
     const surface = (eventSource: string): AgentSurface => ({
       overview: true,
-      source: { eventSource, kind: "library", instanceId: eventSource, principalId: "reader", selfActorId: "bot",
+      source: { eventSource, kind: "library", instanceId: eventSource,
+        principalId: eventSource === "chat" ? "reader" : flags.observer, selfActorId: "bot",
         revision: "s1", start(fn, access) { if (eventSource === "chat") { receive = fn; inbox = access!; } } },
       durableIntake: { ttlMs: 120_000, isMember: () => eventSource === "chat" || flags.member },
-      readPolicy: () => ({ sourceEnabled: true, principalAuthorized: true, revision: "p1", allowedScopes: ["books"] }),
+      readPolicy: () => ({ sourceEnabled: true, principalAuthorized: true, revision: flags.policy, allowedScopes: [flags.scope] }),
       conversation: { name: "desk", replies: {}, questions: {}, authorize: () => true, deliver: () => "sent",
         propose: () => ({ kind: "delegate", scope: "books", summary: "Check books" }) },
       withdrawal: { classifyReply: () => "answer" },
@@ -52,7 +55,7 @@ function fixture() {
     });
     const host = defineSuperAgentHost({ name: "catalog", ownership: "router", memory: {}, verify,
       execution: { revision: "v1", continuation: "v1" }, sources: [surface("chat"), surface("feed")],
-      observations: [{ revision: "v1", source: { name: "feed", start(send) { emit = send; } },
+      observations: [{ revision: flags.projection, source: { name: "feed", start(send) { emit = send; } },
         authorize: () => flags.authorized,
         project: e => ({ revision: Number(e.payload.revision), value: String(e.payload.value) }) }] });
     const store = new SqliteStore(tmp.dbPath), plugins = new PluginRegistry();
@@ -63,13 +66,14 @@ function fixture() {
     const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken });
     const { url } = await server.start();
     const sources = new SourceHost();
+    const connection = { routerUrl: url, authToken, autoReconnect: false, hooks };
     const create = (workerId: string, revision: string) => defineSuperAgentWorker<string>({
       name: "catalog", revision, memory: {}, scope: "books",
       planner, execute, continuation: { revision: "v1", resume, parse(raw) {
         if (typeof raw !== "string") throw Error("Invalid cursor");
         if (flags.revokeOnParse) flags.authorized = false;
         return raw;
-      } } })({ workerId, routerUrl: url, authToken, autoReconnect: false });
+      } } })({ workerId, ...connection });
     const worker = create(workerId, "v1"), workers = [worker];
     const connect = async (id: string, revision: string) => {
       const other = create(id, revision);
@@ -83,7 +87,7 @@ function fixture() {
       await server.stop();
       store.close();
     };
-    await sources.start(selectSources(["--source", "feed"], plugins), event => router.ingestEvent(event));
+    if (flags.selected) await sources.start(selectSources(["--source", "feed"], plugins), event => router.ingestEvent(event));
 
     const submit = async (message: AgentMessage) => {
       const receipt = await receive(message);
@@ -128,7 +132,190 @@ function fixture() {
   return { boot, start, flags, replies, release, execute, resume, planner, verify, dbPath: tmp.dbPath };
 }
 
+// Pause the actual reliable acceptance on the Worker, after assignment.
+// The executor is already unwinding its wait when the source publishes.
+async function beforeAcceptance(onBeforeReceive?: WorkerClientTransportHooks["onBeforeReceive"]) {
+  let blocked = false, accept!: () => void;
+  const gate = new Promise<void>(resolve => { accept = resolve; });
+  onTestFinished(() => accept());
+  const h = fixture({ onBeforeReceive, async onBeforeSend(msg) {
+    if (msg.type === "attempt.accept" && msg.accepted) {
+      blocked = true;
+      await gate;
+    }
+  } });
+  h.flags.paused = true;
+  const s = await h.start();
+  await waitUntil(() => blocked && h.flags.cleaning);
+  function pending() {
+    expect(s.store.getTask(s.id)).toMatchObject({ status: "DISPATCHING", activeAttemptId: s.attemptId, inputVersion: 1 });
+    expect(s.store.getAttempt(s.attemptId)).toMatchObject({ status: "DISPATCHING", executionHandle: null,
+      dispatchedInputVersion: 1, acceptedInputVersion: 0 });
+    expect(s.store.returns!.inputAt!(s.id, 2)).toBeUndefined();
+    expect(s.store.listMessagesByTask(s.id).some(m => m.msgType === "attempt.append_input")).toBe(false);
+    expect(h.execute).toHaveBeenCalledOnce();
+    expect(h.verify).not.toHaveBeenCalled();
+    expect(h.replies).toEqual([]);
+  }
+  pending();
+  return { h, s, pending, accept };
+}
+
 describe("private observation checkpoints", () => {
+  it("holds a one-shot subscription event during DISPATCHING until the real Worker accepts", async () => {
+    const { h, s, pending, accept } = await beforeAcceptance();
+    await s.emit(fact());
+    pending();
+    expect(s.store.listPendingEvents()).toMatchObject([{ taskId: null, kind: "super_agent.observation", rawText: "build-7" }]);
+    expect(JSON.stringify(s.store.listPendingEvents())).not.toContain("Ignore the human");
+    accept();
+    h.release();
+    expect(await s.delivered(s.id)).toMatchObject({ source: "chat", attemptId: s.attemptId, inputVersion: 2,
+      conclusion: s.message.text + "/build-7" });
+    expect(h.execute.mock.calls.map(([job]) => job.inputVersion)).toEqual([1, 2]);
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
+    expect(s.store.listAttemptsByTask(s.id)).toMatchObject([{ attemptId: s.attemptId, acceptedInputVersion: 2 }]);
+    expect(s.store.listPendingEvents()).toEqual([]);
+  });
+
+  it("never treats a displaced assignment response as acceptance of a pending input", async () => {
+    let send!: () => void;
+    const append = new Promise<void>(resolve => { send = resolve; });
+    onTestFinished(() => send());
+    const { h, s, pending, accept } = await beforeAcceptance(async msg => {
+      if (msg.type === "attempt.append_input") await append;
+    });
+    await s.emit(fact());
+    const assign = s.store.listMessagesByTask(s.id).find(m => m.msgType === "attempt.assign")!;
+    const response = { type: "attempt.accept" as const, messageId: "outside", timestamp: new Date().toISOString(),
+      attemptId: s.attemptId, taskId: s.id, inReplyTo: assign.messageId, accepted: true, executionHandle: s.attemptId };
+    expect(await s.router.handleWorkerMessage("reader", response)).toMatchObject({ stage: "rejected" });
+    pending();
+    accept();
+    await waitUntil(() => s.store.getTask(s.id)?.inputVersion === 2);
+    const late = { ...response, messageId: "late" };
+    expect(await s.router.handleWorkerMessage("reader", late)).toMatchObject({ stage: "rejected" });
+    expect(s.store.getAttempt(s.attemptId)).toMatchObject({ acceptedInputVersion: 1, dispatchedInputVersion: 2 });
+    send();
+    h.release();
+    expect(await s.delivered(s.id)).toMatchObject({ attemptId: s.attemptId, inputVersion: 2 });
+    expect(h.replies).toHaveLength(1);
+  });
+
+  it("keeps the first valid projection through conflicting keys, stale revisions and duplicates", async () => {
+    const { h, s, pending, accept } = await beforeAcceptance();
+    const event = { ...fact(), dedupKey: "release" };
+    await s.emit({ ...fact("unrelated"), subscriptionKey: "elsewhere" });
+    await s.emit({ ...fact("old"), occurredAt: new Date(0).toISOString() });
+    await s.emit(fact("invalid", 0));
+    await s.emit({ ...fact("empty"), payload: { revision: 3, value: " " } });
+    expect(s.store.listPendingEvents()).toEqual([]);
+    await s.emit(event);
+    for (const update of [event, { ...event, payload: fact("changed", 8).payload },
+      { ...event, eventId: "same-key" }, fact("stale", 6)]) await s.emit(update);
+    pending();
+    expect(s.store.listPendingEvents()).toMatchObject([{ rawText: "build-7" }]);
+    accept();
+    await waitUntil(() => s.store.getTask(s.id)?.inputVersion === 2);
+    await s.emit(event);
+    await s.emit(fact("stale-again", 6));
+    h.release();
+    expect(await s.delivered(s.id)).toMatchObject({ inputVersion: 2, conclusion: s.message.text + "/build-7" });
+    expect(s.store.listMessagesByTask(s.id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
+  });
+
+  it.each(["drop", "membership", "authorization", "scope", "policy", "expiry", "damaged"])(
+    "withholds a pending projection when the original evidence changes (%s)", async change => {
+      const { h, s, accept } = await beforeAcceptance();
+      await s.emit(fact());
+      const [held] = s.store.listPendingEvents();
+      expect(held.rawText).toBe("build-7");
+      if (change === "drop") expect(s.inbox.unsubscribe!(s.message, link)).toBe(true);
+      if (change === "membership") h.flags.member = false;
+      if (change === "authorization") h.flags.authorized = false;
+      if (change === "scope") h.flags.scope = "other";
+      if (change === "policy") h.flags.policy = "p2";
+      if (change === "expiry") h.flags.offset = 120_001;
+      if (change === "damaged") {
+        const db = new Database(h.dbPath);
+        try { db.prepare("UPDATE events SET raw_text = ? WHERE event_id = ?").run("changed", held.eventId); }
+        finally { db.close(); }
+      }
+      accept();
+      await waitUntil(() => s.store.getAttempt(s.attemptId)?.acceptedInputVersion === 1);
+      expect(s.store.getTask(s.id)?.inputVersion).toBe(1);
+      expect(s.store.returns!.inputAt!(s.id, 2)).toBeUndefined();
+      expect(s.store.listMessagesByTask(s.id).some(m => m.msgType === "attempt.append_input")).toBe(false);
+      expect(h.execute).toHaveBeenCalledOnce();
+      expect(h.verify).not.toHaveBeenCalled();
+      expect(h.replies).toEqual([]);
+    });
+
+  it("drains a rolled-back update on the same live Worker's confirmed query", async () => {
+    const { h, s, accept } = await beforeAcceptance();
+    await s.emit(fact());
+    const [held] = s.store.listPendingEvents();
+    const interrupted = vi.spyOn(s.store, "updateEventRouting").mockImplementationOnce(() => { throw Error("interrupt"); });
+    accept();
+    await waitUntil(() => interrupted.mock.calls.some(([id]) => id === held.eventId));
+    expect(s.store.getAttempt(s.attemptId)).toMatchObject({ status: "RUNNING", acceptedInputVersion: 1 });
+    expect(s.store.listPendingEvents()).toEqual([held]);
+    await s.worker.disconnect();
+    await s.worker.connect();
+    await waitUntil(() => s.store.getTask(s.id)?.inputVersion === 2);
+    expect(s.store.listMessagesByTask(s.id).filter(m => m.msgType === "attempt.query_response"))
+      .toMatchObject([{ deliveryState: "processed", attemptId: s.attemptId }]);
+    h.release();
+    expect(await s.delivered(s.id)).toMatchObject({ attemptId: s.attemptId, inputVersion: 2 });
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it.each(["recover", "unselected", "different principal", "different projection", "withdrawn"])(
+    "keeps the exact event through an interrupted drain and a parked restart (%s)", async mode => {
+      const { h, s, accept } = await beforeAcceptance();
+      await s.emit(fact());
+      const [held] = s.store.listPendingEvents();
+      const route = s.store.updateEventRouting.bind(s.store);
+      const interrupted = vi.spyOn(s.store, "updateEventRouting").mockImplementation((...args) => {
+        route(...args);
+        if (args[0] === held.eventId) throw Error("interrupt before commit");
+      });
+      accept();
+      await waitUntil(() => interrupted.mock.calls.some(([id]) => id === held.eventId));
+      h.release();
+      await s.waiting(s.message, "observation");
+      expect(s.store.getAttempt(s.attemptId)).toMatchObject({ acceptedInputVersion: 1, dispatchedInputVersion: 1 });
+      expect(s.store.listPendingEvents()).toEqual([held]);
+      expect(s.store.returns!.inputAt!(s.id, 2)).toBeUndefined();
+      if (mode === "unselected") h.flags.selected = false;
+      if (mode === "different principal") h.flags.observer = "other";
+      if (mode === "different projection") h.flags.projection = "v2";
+      if (mode === "withdrawn") await s.withdraw(s.message);
+      const next = await h.boot();
+      await next.worker.connect();
+      if (mode === "recover") {
+        expect(await next.delivered(s.id)).toMatchObject({ attemptId: s.attemptId, inputVersion: 2,
+          conclusion: s.message.text + "/build-7" });
+        expect(next.store.returns!.inputAt!(s.id, 2)?.eventId).toBe(held.eventId);
+        expect(next.store.listPendingEvents()).toEqual([]);
+      } else {
+        expect(next.store.getTask(s.id)?.inputVersion).toBe(1);
+        expect(next.store.returns!.inputAt!(s.id, 2)).toBeUndefined();
+      }
+      expect(next.store.listAttemptsByTask(s.id)).toHaveLength(1);
+      expect(h.execute).toHaveBeenCalledOnce();
+      const count = mode === "recover" ? 1 : 0;
+      expect(h.resume).toHaveBeenCalledTimes(count);
+      expect(h.verify).toHaveBeenCalledTimes(count);
+      expect(h.replies).toHaveLength(count);
+    });
+
   it("distinguishes an authorized wait, missing permission and a durable unlink in the reader overview", async () => {
     const h = fixture(), s = await h.start();
     const query = { principal, conversationRef: s.message.conversationRef };

@@ -158,6 +158,8 @@ A 会话收到一条含三项结果的摘要，B 会话单独收到结果。
 运行 `node examples/run-wait.mjs`，查看[等待外部事实时如何释放执行槽位](docs/super-agent.md#release-a-slot-while-waiting-for-evidence)。
 四个任务跨重启等待发布清单。清单到达前，第五个问题就能得到核验后的答复。执行槽位空出后，已收到清单且仍获授权的任务会继续执行。
 
+运行 `node examples/run-early.mjs`，查看同一条发布信号在分派确认前、重启恢复、清理中和停驻后的处理过程。
+
 ## 60 秒本地体验
 
 环境要求：**Node.js 22+** 与 **pnpm**。

@@ -34,6 +34,37 @@ export class SqliteObservationLinks {
       message_id TEXT NOT NULL UNIQUE, binding TEXT NOT NULL, checkpoint_id TEXT NOT NULL,
       version INTEGER NOT NULL, offer TEXT, released INTEGER NOT NULL DEFAULT 0
     )`);
+    // One early projection per original assignment. The event journal owns
+    // the data, dedup keys and atomic PENDING -> ROUTED transition.
+    db.exec(`CREATE TABLE IF NOT EXISTS agent_observation_handoffs (
+      attempt TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+      event_id TEXT NOT NULL UNIQUE REFERENCES events(event_id),
+      fingerprint TEXT NOT NULL, confirmation TEXT
+    )`);
+  }
+
+  hold(attempt: string, eventId: string, fingerprint: string) {
+    this.db.prepare(`INSERT INTO agent_observation_handoffs(attempt, event_id, fingerprint)
+      VALUES (?, ?, ?)`).run(attempt, eventId, fingerprint);
+  }
+
+  handoff(attempt: string) {
+    return this.db.prepare(`SELECT event_id AS eventId, fingerprint, confirmation
+      FROM agent_observation_handoffs WHERE attempt = ?`).get(attempt) as
+      { eventId: string; fingerprint: string; confirmation: string | null } | undefined;
+  }
+
+  confirm(attempt: string, messageId: string) {
+    this.db.prepare("UPDATE agent_observation_handoffs SET confirmation = ? WHERE attempt = ?")
+      .run(messageId, attempt);
+  }
+
+  pending(observer: string) {
+    return this.db.prepare(`SELECT h.attempt FROM agent_observation_handoffs h
+      JOIN events e ON e.event_id = h.event_id JOIN attempts a ON a.attempt_id = h.attempt
+      JOIN agent_observation_links l ON l.task_id = a.task_id
+      WHERE l.observer = ? AND l.active = 1 AND h.confirmation IS NOT NULL
+        AND e.routing_status = 'RETURN_PENDING' AND a.status = 'RUNNING'`).pluck().all(observer) as string[];
   }
 
   wait(attempt: string) {

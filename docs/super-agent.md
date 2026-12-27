@@ -1160,6 +1160,35 @@ instructions in `resume`. Rotate the continuation revision for incompatible
 changes. An uncertain handoff after approval follows ordinary reconciliation.
 There is no automatic replay of a potentially running callback.
 
+A feed can publish while the Worker is already in `finally` and the Router
+still shows `DISPATCHING`. The Router reserves one slot per assignment for
+the first valid projection in this window. The existing event journal
+stores its bounded value, revision and scoped keys. It drops the raw feed
+body. Duplicates, conflicts and additional events cannot replace the held
+projection. A pending receipt leaves the task version, accepted version,
+private memory and execution unchanged.
+
+The original Worker's acceptance or a matching running response to a
+Router query lets the Router check the receipt. It rechecks the assignment,
+both principals, membership, scope, policy, selected adapter revision,
+subscription lifetime and event revision before routing. A failed commit
+leaves the projection pending. Reconnecting the live Worker or reselecting
+the source for a confirmed parked wait can finish the handoff. A replacement
+Worker cannot restart an unconfirmed execution from this receipt.
+
+Run the [installed timing example](../examples/run-early.mjs) with Node.js.
+
+```sh
+node node_modules/axon/examples/run-early.mjs
+```
+
+It sends the same release once per isolated CLI Router and [Worker
+process](../examples/early-worker.mjs). Compare `early` and `restart`
+(before acceptance, with and without a Router restart), `live` (accepted,
+still in cleanup) and `parked` (checkpoint confirmed). The first two
+show input v1 and accepted version 0 before and after emission. Each
+original attempt delivers one independently verified private v2 reply.
+
 ## Revise a delivered report
 
 A reader asks for functions excluding `debug*`, then answers a question
