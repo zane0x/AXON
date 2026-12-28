@@ -1,7 +1,17 @@
 import { isDeepStrictEqual as same } from "node:util";
 import type Database from "better-sqlite3";
+import { z } from "zod";
 import type { AgentAlertAction, AgentAlertEvent, AgentAlertOffer, AgentAlertProposal, AgentAlertValue } from "../../sdk/agent-alerts.js";
+import { safeReaderData } from "../../sdk/agent-reader-contract.js";
 import type { ReturnTarget } from "../../sdk/return-channel.js";
+import { token } from "../../sdk/return-keys.js";
+
+export const alertStamp = z.string().datetime({ offset: true }).refine(s => Number.isFinite(Date.parse(s)));
+export const alertRevision = z.number().int().safe().positive();
+export const alertValue = z.custom<AgentAlertValue>(v => safeReaderData(v, 1024));
+export const alertObservation = z.object({
+  feed: token, key: token, eventId: token, occurredAt: alertStamp, revision: alertRevision, value: alertValue,
+}).strict();
 
 export interface AlertRule {
   target: ReturnTarget;
@@ -39,6 +49,25 @@ export interface AlertRow extends AlertDraft {
   updatedAt: string;
 }
 
+export function validAdmittedObservation(row: AlertRow): boolean {
+  if (row.queuedAt !== undefined || row.checkedAt !== undefined || row.noticeId !== undefined ||
+      row.reservation !== undefined || row.checks !== 0) return false;
+  if (!row.confirmation || !row.confirmedAt || !row.change || !row.observedAt ||
+      !row.rule?.target || !row.rule?.proposal) return false;
+  if (!alertObservation.safeParse(row.change).success) return false;
+  if (!alertRevision.safeParse(row.rule.proposal.revision).success) return false;
+  if (!alertStamp.safeParse(row.observedAt).success || !alertStamp.safeParse(row.confirmedAt).success ||
+      !alertStamp.safeParse(row.rule.expiresAt).success) return false;
+  if (row.change.revision !== row.revision || row.change.revision <= row.rule.proposal.revision) return false;
+  if (row.change.feed !== row.rule.feed || row.change.key !== row.rule.proposal.key) return false;
+  if (!same(row.value, row.rule.proposal.when) || !same(row.change.value, row.rule.proposal.when)) return false;
+  if (row.change.occurredAt !== row.observedAt) return false;
+  const obsMs = Date.parse(row.change.occurredAt);
+  const confMs = Date.parse(row.confirmedAt);
+  const expMs = Date.parse(row.rule.expiresAt);
+  return obsMs >= confMs && obsMs < expMs;
+}
+
 // One rule per original receipt. Only confirmed change candidates and
 // ambiguous sends take part in a flush. Never scan dormant assignments.
 export class SqliteAgentAlerts {
@@ -69,16 +98,8 @@ export class SqliteAgentAlerts {
         try {
           const row: AlertRow = JSON.parse(record.body);
           if (row.offer?.offerId !== record.offer_id || row.state !== "checking" || row.generation !== record.generation) continue;
-          if (row.queuedAt !== undefined || row.checkedAt !== undefined || row.noticeId !== undefined ||
-              row.reservation !== undefined || row.checks !== 0) continue;
-          if (!row.confirmation || !row.confirmedAt || !row.change || !row.observedAt ||
-              !row.rule?.target || !row.rule?.proposal) continue;
-          if (!same(row.value, row.rule.proposal.when) || !same(row.change.value, row.rule.proposal.when)) continue;
-          if (row.change.revision !== row.revision || row.change.feed !== row.rule.feed ||
-              row.change.key !== row.rule.proposal.key || typeof row.change.eventId !== "string") continue;
-          const obsMs = Date.parse(row.observedAt), confMs = Date.parse(row.confirmedAt);
-          if (!Number.isFinite(obsMs) || !Number.isFinite(confMs) || obsMs < confMs) continue;
-          if (!seenStmt.get(row.rule.target.source, row.rule.feed, row.change.eventId)) continue;
+          if (!validAdmittedObservation(row)) continue;
+          if (!seenStmt.get(row.rule.target.source, row.rule.feed, row.change!.eventId)) continue;
           const next: AlertRow = { ...row, state: "admitted", admittedAt: row.observedAt, generation: row.generation + 1 };
           migrateStmt.run(next.generation, JSON.stringify(next), row.offer.offerId, row.generation);
         } catch { /* Leave unreadable or ambiguous rows fail-closed. */ }
@@ -133,6 +154,10 @@ export class SqliteAgentAlerts {
   // The empty feed is reserved for authenticated source actions.
   claim(source: string, feed: string, id: string, proof?: string) {
     return this.db.prepare("INSERT OR IGNORE INTO agent_alert_seen VALUES (?,?,?,?)").run(source, feed, id, proof ?? null).changes === 1;
+  }
+
+  seen(source: string, feed: string, id: string) {
+    return !!this.db.prepare("SELECT 1 FROM agent_alert_seen WHERE source = ? AND feed = ? AND event = ?").get(source, feed, id);
   }
 
   action(source: string, id: string) {

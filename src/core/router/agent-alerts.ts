@@ -1,24 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import { z } from "zod";
-import type { AgentAlertAction, AgentAlertEvent, AgentAlertGrant, AgentAlerts, AgentAlertValue } from "../../sdk/agent-alerts.js";
+import type { AgentAlertAction, AgentAlertEvent, AgentAlertGrant, AgentAlerts } from "../../sdk/agent-alerts.js";
 import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
-import { safeReaderData, snapshot } from "../../sdk/agent-reader-contract.js";
+import { snapshot } from "../../sdk/agent-reader-contract.js";
 import type { ReturnChannel, ReturnTarget } from "../../sdk/return-channel.js";
 import { token } from "../../sdk/return-keys.js";
 import { PrincipalSchema, runWithTimeout } from "../../sdk/super-agent-intake.js";
-import type { AlertDraft, AlertRow, AlertRule, SqliteAgentAlerts } from "../store/agent-alerts.js";
+import { alertObservation, alertRevision, alertStamp, alertValue, validAdmittedObservation,
+  type AlertDraft, type AlertRow, type AlertRule, type SqliteAgentAlerts } from "../store/agent-alerts.js";
 import { probeDue } from "../store/agent-digests.js";
 import { readReceipt } from "./agent-digests.js";
 
-const stamp = z.string().datetime({ offset: true }).refine(s => Number.isFinite(Date.parse(s)));
-const revision = z.number().int().safe().positive();
-const value = z.custom<AgentAlertValue>(v => safeReaderData(v, 1024));
 const line = z.string().min(1).max(450).refine(s => !!s.trim() && !/\p{Cc}/u.test(s));
-const proposal = z.object({ key: token, revision, value, when: value, prompt: line, notice: line }).strict();
+const proposal = z.object({ key: token, revision: alertRevision, value: alertValue, when: alertValue, prompt: line, notice: line }).strict();
 const action = z.object({ kind: z.enum(["confirm", "revoke"]), id: token, offerId: token,
-  principal: PrincipalSchema, conversationRef: token, occurredAt: stamp }).strict();
-const observation = z.object({ feed: token, key: token, eventId: token, occurredAt: stamp, revision, value }).strict();
+  principal: PrincipalSchema, conversationRef: token, occurredAt: alertStamp }).strict();
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 const button = (rule: AlertRule) => Object.freeze({ offerId: "offer:" + hash(rule), item: rule.target.deliveryId,
   prompt: rule.proposal.prompt, expiresAt: rule.expiresAt });
@@ -154,7 +151,7 @@ export class PrivateAlerts {
 
   async publish(input: AgentAlertEvent) {
     try {
-      const event = observation.parse(snapshot(input, 8192));
+      const event = alertObservation.parse(snapshot(input, 8192));
       if (!this.access.active() || event.feed !== this.policy.feed ||
           Date.parse(event.occurredAt) > Date.parse(this.access.now())) return;
       const candidates = this.db.transaction(() => this.observe(event));
@@ -172,9 +169,12 @@ export class PrivateAlerts {
     if (this.admitting.has(id) || !this.access.active()) return;
     this.admitting.add(id);
     try {
-      const valid = (r: AlertRow) => r.state === "admitted" && !r.queuedAt && !r.checkedAt && !r.noticeId && !r.reservation &&
-        !!r.change && same(r.value, r.rule.proposal.when) && same(r.change.value, r.rule.proposal.when) &&
-        r.change.revision === r.revision && (!r.admittedAt || Number.isFinite(Date.parse(r.admittedAt)));
+      const nowMs = Date.parse(this.access.now());
+      const valid = (r: AlertRow) => r.state === "admitted" && validAdmittedObservation(r) &&
+        Date.parse(r.change!.occurredAt) <= nowMs &&
+        (!r.admittedAt || (alertStamp.safeParse(r.admittedAt).success &&
+          Date.parse(r.admittedAt) >= Date.parse(r.confirmedAt!) && Date.parse(r.admittedAt) <= nowMs)) &&
+        this.db.seen(r.rule.target.source, r.rule.feed, r.change!.eventId);
       let eligible = false;
       try {
         eligible = valid(row) && !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&

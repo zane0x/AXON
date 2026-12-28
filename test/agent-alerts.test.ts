@@ -666,7 +666,14 @@ describe("alert admission recovery across Router process replacement", () => {
     await p2.stop();
   });
 
-  it("closes a tampered admitted row without verifying or delivering", async () => {
+  it.each([
+    "noticeId",
+    "change-future-mismatch",
+    "change-not-a-time",
+    "negative-revision",
+    "change-after-now",
+    "missing-claim",
+  ] as const)("closes a tampered/malformed admitted row (%s) without authorizing, verifying or delivering", async variant => {
     const h = fixture();
     await h.start();
     const change = h.fact("avail-2", 2);
@@ -684,14 +691,33 @@ describe("alert admission recovery across Router process replacement", () => {
 
     const db = new Database(h.dbPath);
     try {
-      expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.noticeId', 'tampered') WHERE state = 'admitted'")
-        .run().changes).toBe(1);
+      if (variant === "noticeId") {
+        expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.noticeId', 'tampered') WHERE state = 'admitted'")
+          .run().changes).toBe(1);
+      } else if (variant === "change-future-mismatch") {
+        expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.change.occurredAt', '2099-01-01T00:00:00Z') WHERE state = 'admitted'")
+          .run().changes).toBe(1);
+      } else if (variant === "change-not-a-time") {
+        expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.change.occurredAt', 'not-a-time') WHERE state = 'admitted'")
+          .run().changes).toBe(1);
+      } else if (variant === "negative-revision") {
+        expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.revision', -1, '$.change.revision', -1) WHERE state = 'admitted'")
+          .run().changes).toBe(1);
+      } else if (variant === "change-after-now") {
+        const later = new Date(baseMs + 5000).toISOString();
+        expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.observedAt', ?, '$.change.occurredAt', ?) WHERE state = 'admitted'")
+          .run(later, later).changes).toBe(1);
+      } else if (variant === "missing-claim") {
+        expect(db.prepare("DELETE FROM agent_alert_seen WHERE source = 'chat' AND feed = ? AND event = ?")
+          .run(feed, change.eventId).changes).toBe(1);
+      }
     } finally { db.close(); }
 
     const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100 });
     onTestFinished(() => p2.stop());
     await p2.ready;
     const stats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+    expect(stats.authorizeCalls).toBe(0);
     expect(stats.verifyCalls).toHaveLength(0);
     expect(stats.deliveries).toHaveLength(0);
     expect(readAlertRow(h.dbPath)!.state).toBe("closed");
@@ -908,8 +934,17 @@ describe("alert admission recovery across Router process replacement", () => {
       await p.stop();
     });
 
-  it.each(["queuedAt+noticeId", "checkedAt", "reservation", "unclaimed"] as const)(
-    "keeps an ambiguous alpha.61 checking row (%s) fail-closed during migration", async variant => {
+  it.each([
+    "queuedAt+noticeId",
+    "checkedAt",
+    "reservation",
+    "unclaimed",
+    "change-future-mismatch",
+    "change-not-a-time",
+    "negative-revision",
+    "baseline-revision",
+    "before-confirmation",
+  ] as const)("keeps an ambiguous or malformed alpha.61 checking row (%s) fail-closed during migration", async variant => {
       const h = fixture();
       await h.start();
       const change = h.fact("ambig-2", 2);
@@ -936,6 +971,20 @@ describe("alert admission recovery across Router process replacement", () => {
           row.checkedAt = change.occurredAt;
         } else if (variant === "reservation") {
           row.reservation = 3;
+        } else if (variant === "change-future-mismatch") {
+          row.change = { ...change, occurredAt: "2099-01-01T00:00:00Z" };
+        } else if (variant === "change-not-a-time") {
+          row.change = { ...change, occurredAt: "not-a-time" };
+        } else if (variant === "negative-revision") {
+          row.revision = -1;
+          row.change = { ...change, revision: -1 };
+        } else if (variant === "baseline-revision") {
+          row.revision = 1;
+          row.change = { ...change, revision: 1 };
+        } else if (variant === "before-confirmation") {
+          const earlier = new Date(Date.parse(body.confirmedAt) - 1000).toISOString();
+          row.observedAt = earlier;
+          row.change = { ...change, occurredAt: earlier };
         }
         if (variant !== "unclaimed") {
           db.prepare("INSERT OR IGNORE INTO agent_alert_seen VALUES (?,?,?,?)").run("chat", feed, change.eventId, null);
