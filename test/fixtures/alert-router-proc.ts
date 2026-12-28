@@ -11,6 +11,7 @@ function arg(name: string): string {
 const dbPath = arg("--db");
 const config = JSON.parse(arg("--config")) as {
   nowMs: number;
+  sourceRevision?: string;
   feed?: string;
   key?: string;
   prompt?: string;
@@ -49,6 +50,7 @@ const gate = {
   reminderOutcome: (config.reminderOutcome ?? "sent") as ReturnReceipt,
   armAuthorizeBarrier: false,
   armVerifyBarrier: false,
+  releaseAuthorize: undefined as (() => void) | undefined,
 };
 
 const stats = {
@@ -72,7 +74,7 @@ const host = defineSuperAgentHost({
     eventSource: "chat",
     principalId: "reader",
     selfActorId: "bot",
-    revision: "s1",
+    revision: config.sourceRevision ?? "s1",
     start(_fn, access) {
       inbox = access!;
     },
@@ -132,7 +134,9 @@ const host = defineSuperAgentHost({
     if (gate.armAuthorizeBarrier) {
       gate.armAuthorizeBarrier = false;
       process.send?.({ type: "authorize_barrier" });
-      await new Promise<void>(() => {});
+      await new Promise<void>(resolve => {
+        gate.releaseAuthorize = resolve;
+      });
     }
     return true;
   },
@@ -186,7 +190,10 @@ process.on("message", async (msg: {
     } else if (msg.type === "stats") {
       process.send?.({ id: msg.id, ok: true, stats, nowMs: ms });
     } else if (msg.type === "stop") {
-      await server.stop();
+      const stopPromise = server.stop();
+      // Release any held authorize barrier during teardown so graceful shutdown completes.
+      gate.releaseAuthorize?.();
+      await stopPromise;
       store.close();
       process.send?.({ id: msg.id, ok: true });
       process.exit(0);

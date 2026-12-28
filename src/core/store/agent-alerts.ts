@@ -1,3 +1,4 @@
+import { isDeepStrictEqual as same } from "node:util";
 import type Database from "better-sqlite3";
 import type { AgentAlertAction, AgentAlertEvent, AgentAlertOffer, AgentAlertProposal, AgentAlertValue } from "../../sdk/agent-alerts.js";
 import type { ReturnTarget } from "../../sdk/return-channel.js";
@@ -42,7 +43,8 @@ export interface AlertRow extends AlertDraft {
 // ambiguous sends take part in a flush. Never scan dormant assignments.
 export class SqliteAgentAlerts {
   constructor(private readonly db: Database.Database) {
-    db.transaction(() => db.exec(`
+    db.transaction(() => {
+      db.exec(`
       CREATE TABLE IF NOT EXISTS agent_alerts (
         offer_id TEXT PRIMARY KEY, item TEXT NOT NULL UNIQUE REFERENCES return_receipts(notification_id) ON DELETE CASCADE,
         digest_id TEXT NOT NULL, source TEXT NOT NULL, feed TEXT NOT NULL, subject TEXT NOT NULL,
@@ -55,7 +57,33 @@ export class SqliteAgentAlerts {
       CREATE TABLE IF NOT EXISTS agent_alert_seen (
         source TEXT NOT NULL, feed TEXT NOT NULL, event TEXT NOT NULL, proof TEXT, PRIMARY KEY(source,feed,event)
       ) WITHOUT ROWID;
-    `))();
+    `);
+      // Migrate alpha.61 pre-verification admissions recorded as 'checking' with
+      // no queue/check/notice/reservation metadata. Leave anything ambiguous fail-closed.
+      const legacy = db.prepare("SELECT offer_id, state, generation, body FROM agent_alerts WHERE state = 'checking'")
+        .all() as { offer_id: string; state: string; generation: number; body: string }[];
+      const seenStmt = db.prepare("SELECT 1 FROM agent_alert_seen WHERE source = ? AND feed = ? AND event = ?");
+      const migrateStmt = db.prepare(`UPDATE agent_alerts SET state = 'admitted', generation = ?, body = ?
+        WHERE offer_id = ? AND generation = ? AND state = 'checking'`);
+      for (const record of legacy) {
+        try {
+          const row: AlertRow = JSON.parse(record.body);
+          if (row.offer?.offerId !== record.offer_id || row.state !== "checking" || row.generation !== record.generation) continue;
+          if (row.queuedAt !== undefined || row.checkedAt !== undefined || row.noticeId !== undefined ||
+              row.reservation !== undefined || row.checks !== 0) continue;
+          if (!row.confirmation || !row.confirmedAt || !row.change || !row.observedAt ||
+              !row.rule?.target || !row.rule?.proposal) continue;
+          if (!same(row.value, row.rule.proposal.when) || !same(row.change.value, row.rule.proposal.when)) continue;
+          if (row.change.revision !== row.revision || row.change.feed !== row.rule.feed ||
+              row.change.key !== row.rule.proposal.key || typeof row.change.eventId !== "string") continue;
+          const obsMs = Date.parse(row.observedAt), confMs = Date.parse(row.confirmedAt);
+          if (!Number.isFinite(obsMs) || !Number.isFinite(confMs) || obsMs < confMs) continue;
+          if (!seenStmt.get(row.rule.target.source, row.rule.feed, row.change.eventId)) continue;
+          const next: AlertRow = { ...row, state: "admitted", admittedAt: row.observedAt, generation: row.generation + 1 };
+          migrateStmt.run(next.generation, JSON.stringify(next), row.offer.offerId, row.generation);
+        } catch { /* Leave unreadable or ambiguous rows fail-closed. */ }
+      }
+    })();
   }
 
   // Run in the same transaction as the digest transport reservation.

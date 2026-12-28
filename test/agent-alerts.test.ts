@@ -755,4 +755,202 @@ describe("alert admission recovery across Router process replacement", () => {
       expect(second.store.pending("chat")).toHaveLength(0);
     } finally { db2.close(); }
   });
+
+  it.each(["ready", "admitted"] as const)(
+    "closes an outdated %s alert on source identity rotation and never revives it on restoration", async stage => {
+      const h = fixture();
+      await h.start();
+      const change = h.fact("rot-2", 2);
+      const baseMs = h.nowMs();
+      await h.shutdown();
+
+      const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs, busy: stage === "ready", sourceRevision: "s1" });
+      onTestFinished(() => p1.killHard());
+      await p1.ready;
+      if (stage === "ready") {
+        await p1.call({ type: "publish_wait", event: change });
+        expect(readAlertRow(h.dbPath)!.state).toBe("ready");
+      } else {
+        await p1.call({ type: "arm_authorize_barrier" });
+        const atBarrier = p1.waitEvent("authorize_barrier");
+        await p1.call({ type: "publish", event: change });
+        await atBarrier;
+        expect(readAlertRow(h.dbPath)!.state).toBe("admitted");
+      }
+      await p1.killHard();
+
+      // Rotate source revision s1 -> s2: old confirmation must be closed immediately.
+      const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100, sourceRevision: "s2" });
+      onTestFinished(() => p2.stop());
+      await p2.ready;
+      const rotatedStats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+      expect(rotatedStats.verifyCalls).toHaveLength(0);
+      expect(rotatedStats.deliveries).toHaveLength(0);
+      expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+      await p2.stop();
+
+      // Restore source revision s1 without resubmission: closed row must never revive.
+      const p3 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 200, sourceRevision: "s1" });
+      onTestFinished(() => p3.stop());
+      await p3.ready;
+      const restoredStats = (await p3.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+      expect(restoredStats.verifyCalls).toHaveLength(0);
+      expect(restoredStats.deliveries).toHaveLength(0);
+      expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+      await p3.stop();
+    });
+
+  it("preserves an admitted alert across graceful Router shutdown and recovers it on restart", async () => {
+    const h = fixture();
+    await h.start();
+    const change = h.fact("graceful-2", 2);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs, sourceRevision: "s1" });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "arm_authorize_barrier" });
+    const atBarrier = p1.waitEvent("authorize_barrier");
+    await p1.call({ type: "publish", event: change });
+    await atBarrier;
+    expect(readAlertRow(h.dbPath)!.state).toBe("admitted");
+    await p1.stop();
+    expect(readAlertRow(h.dbPath)!.state).toBe("admitted");
+
+    const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100, sourceRevision: "s1" });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const stats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+    expect(stats.verifyCalls).toEqual([{ eventId: "graceful-2", revision: 2, value: available }]);
+    expect(stats.deliveries).toHaveLength(1);
+    expect(readAlertRow(h.dbPath)!.state).toBe("sent");
+    await p2.stop();
+  });
+
+  it.each(["positive", "revoked", "equal-newer"] as const)(
+    "migrates an alpha.61 pre-verification checking row safely (%s)", async mode => {
+      const h = fixture();
+      await h.start();
+      const change = h.fact("legacy-2", 2);
+      const newer = h.fact("legacy-3", 3);
+      const baseMs = h.nowMs();
+      await h.shutdown();
+
+      // Reproduce exact alpha.61 pre-verification shape: state='checking', no queuedAt/checkedAt/noticeId/reservation.
+      const db = new Database(h.dbPath);
+      try {
+        const rec = db.prepare("SELECT generation, body FROM agent_alerts").get() as { generation: number; body: string };
+        const body = JSON.parse(rec.body);
+        const legacyRow = {
+          ...body,
+          state: "checking",
+          generation: rec.generation + 1,
+          revision: 2,
+          value: available,
+          observedAt: change.occurredAt,
+          change,
+        };
+        delete legacyRow.admittedAt;
+        delete legacyRow.queuedAt;
+        delete legacyRow.checkedAt;
+        delete legacyRow.noticeId;
+        delete legacyRow.reservation;
+        db.prepare("INSERT OR IGNORE INTO agent_alert_seen VALUES (?,?,?,?)").run("chat", feed, change.eventId, null);
+        db.prepare("UPDATE agent_alerts SET state = 'checking', generation = ?, body = ? WHERE offer_id = ?")
+          .run(legacyRow.generation, JSON.stringify(legacyRow), legacyRow.offer.offerId);
+      } finally { db.close(); }
+
+      if (mode === "equal-newer") {
+        // Open store directly (migrating to admitted), publish equal rev3 before flush.
+        const dbMig = new Database(h.dbPath);
+        try {
+          const store = new SqliteAgentAlerts(dbMig);
+          const pending = store.pending("chat");
+          expect(pending).toHaveLength(1);
+          expect(pending[0].state).toBe("admitted");
+          const alerts = new PrivateAlerts(store, "chat",
+            { revision: "alerts-v1", feed, ttlMs: 90_000, offer: () => proposal, current: () => true, verify: h.verify },
+            { windowMs: 1000, maxChars: 200, decide: () => "hold", deliver: () => "sent" },
+            { active: () => true, occupied: () => false,
+              evidence: () => ({ scope: pending[0].rule.scope, binding: pending[0].rule.binding,
+                expiresAt: Date.parse(pending[0].rule.expiresAt), updatedAt: pending[0].confirmedAt!, conclusion: "On loan" }),
+              authorize: () => true, flush: async () => {}, now: () => new Date(baseMs + 50).toISOString() });
+          await alerts.publish(newer);
+        } finally { dbMig.close(); }
+      }
+
+      const p = spawnAlertRouter(h.dbPath, {
+        nowMs: baseMs + 100,
+        consent: mode !== "revoked",
+        ...(mode === "equal-newer" ? { verifyExpectedRevision: 3, verifyExpectedEventId: "legacy-3" } : {}),
+      });
+      onTestFinished(() => p.stop());
+      await p.ready;
+      const stats = (await p.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+      if (mode === "revoked") {
+        expect(stats.verifyCalls).toHaveLength(0);
+        expect(stats.deliveries).toHaveLength(0);
+        expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+      } else {
+        const expected = mode === "equal-newer"
+          ? { eventId: "legacy-3", revision: 3, value: available }
+          : { eventId: "legacy-2", revision: 2, value: available };
+        expect(stats.verifyCalls).toEqual([expected]);
+        expect(stats.deliveries).toHaveLength(1);
+        expect(readAlertRow(h.dbPath)!.state).toBe("sent");
+        await p.call({ type: "publish_wait", event: change });
+        await p.call({ type: "publish_wait", event: h.fact("legacy-4", 4) });
+        const after = (await p.call({ type: "flush", delay: 2000 })).stats as ProcStats;
+        expect(after.verifyCalls).toHaveLength(1);
+        expect(after.deliveries).toHaveLength(1);
+      }
+      await p.stop();
+    });
+
+  it.each(["queuedAt+noticeId", "checkedAt", "reservation", "unclaimed"] as const)(
+    "keeps an ambiguous alpha.61 checking row (%s) fail-closed during migration", async variant => {
+      const h = fixture();
+      await h.start();
+      const change = h.fact("ambig-2", 2);
+      const baseMs = h.nowMs();
+      await h.shutdown();
+
+      const db = new Database(h.dbPath);
+      try {
+        const rec = db.prepare("SELECT generation, body FROM agent_alerts").get() as { generation: number; body: string };
+        const body = JSON.parse(rec.body);
+        const row: Record<string, unknown> = {
+          ...body,
+          state: "checking",
+          generation: rec.generation + 1,
+          revision: 2,
+          value: available,
+          observedAt: change.occurredAt,
+          change,
+        };
+        if (variant === "queuedAt+noticeId") {
+          row.queuedAt = change.occurredAt;
+          row.noticeId = "reminder:existing";
+        } else if (variant === "checkedAt") {
+          row.checkedAt = change.occurredAt;
+        } else if (variant === "reservation") {
+          row.reservation = 3;
+        }
+        if (variant !== "unclaimed") {
+          db.prepare("INSERT OR IGNORE INTO agent_alert_seen VALUES (?,?,?,?)").run("chat", feed, change.eventId, null);
+        }
+        db.prepare("UPDATE agent_alerts SET state = 'checking', generation = ?, body = ? WHERE offer_id = ?")
+          .run(row.generation, JSON.stringify(row), body.offer.offerId);
+      } finally { db.close(); }
+
+      const p = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100 });
+      onTestFinished(() => p.stop());
+      await p.ready;
+      const stats = (await p.call({ type: "flush", delay: 5000 })).stats as ProcStats;
+      expect(stats.verifyCalls).toHaveLength(0);
+      expect(stats.deliveries).toHaveLength(0);
+      expect(readAlertRow(h.dbPath)!.state).toBe("checking");
+      await p.stop();
+    });
 });

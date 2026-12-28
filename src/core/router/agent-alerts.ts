@@ -169,7 +169,7 @@ export class PrivateAlerts {
   // interruption during independent verification.
   private async admit(row: AlertRow): Promise<AlertRow | undefined> {
     const id = row.offer.offerId;
-    if (this.admitting.has(id) || !this.access.active(row.rule.target)) return;
+    if (this.admitting.has(id) || !this.access.active()) return;
     this.admitting.add(id);
     try {
       const valid = (r: AlertRow) => r.state === "admitted" && !r.queuedAt && !r.checkedAt && !r.noticeId && !r.reservation &&
@@ -180,8 +180,9 @@ export class PrivateAlerts {
         eligible = valid(row) && !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&
           ["hold", "interrupt"].includes(this.attention.decide(row.rule.target));
       } catch { /* Keep a failed admission silent. */ }
-      // Never close a durable admitted candidate during Router shutdown.
-      if (!this.access.active(row.rule.target)) return;
+      // Never close a durable admitted candidate during Router shutdown, while still
+      // closing candidates invalidated by source identity rotation or grant loss.
+      if (!this.access.active()) return;
       const latest = this.db.read(id);
       if (!latest || latest.state !== "admitted") return;
       if (!valid(latest) || !same(latest.change!.value, row.change?.value)) {
@@ -215,7 +216,7 @@ export class PrivateAlerts {
     const read = (expected = pending.state) => {
       const row = this.db.read(id);
       if (!row || row.state !== expected || row.reservation !== pending.reservation) return;
-      if (!this.access.active(row.rule.target)) return;
+      if (!this.access.active()) return;
       const queuedAt = row.queuedAt ?? row.checkedAt;
       if (!row.change || !queuedAt || row.noticeId !== noticeId(row, queuedAt) ||
           !same(row.value, row.rule.proposal.when) || !this.grant(row)) {
