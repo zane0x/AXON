@@ -21,7 +21,7 @@ export interface AlertDraft {
 
 export interface AlertRow extends AlertDraft {
   digestId: string;
-  state: "offered" | "active" | "checking" | "ready" | "unknown" | "sent" | "closed";
+  state: "offered" | "active" | "admitted" | "checking" | "ready" | "unknown" | "sent" | "closed";
   generation: number;
   revision: number;
   value: AgentAlertValue;
@@ -29,6 +29,7 @@ export interface AlertRow extends AlertDraft {
   confirmedAt?: string;
   observedAt?: string;
   change?: AgentAlertEvent;
+  admittedAt?: string;
   queuedAt?: string;
   checkedAt?: string; // Previous builds queued an already checked candidate.
   noticeId?: string;
@@ -41,7 +42,7 @@ export interface AlertRow extends AlertDraft {
 // ambiguous sends take part in a flush. Never scan dormant assignments.
 export class SqliteAgentAlerts {
   constructor(private readonly db: Database.Database) {
-    db.exec(`
+    db.transaction(() => db.exec(`
       CREATE TABLE IF NOT EXISTS agent_alerts (
         offer_id TEXT PRIMARY KEY, item TEXT NOT NULL UNIQUE REFERENCES return_receipts(notification_id) ON DELETE CASCADE,
         digest_id TEXT NOT NULL, source TEXT NOT NULL, feed TEXT NOT NULL, subject TEXT NOT NULL,
@@ -49,11 +50,12 @@ export class SqliteAgentAlerts {
       );
       CREATE INDEX IF NOT EXISTS agent_alert_group ON agent_alerts(digest_id);
       CREATE INDEX IF NOT EXISTS agent_alert_feed ON agent_alerts(source,feed,subject) WHERE state NOT IN ('closed','sent');
-      CREATE INDEX IF NOT EXISTS agent_alert_pending ON agent_alerts(source) WHERE state IN ('ready','unknown');
+      DROP INDEX IF EXISTS agent_alert_pending;
+      CREATE INDEX agent_alert_pending ON agent_alerts(source) WHERE state IN ('admitted','ready','unknown');
       CREATE TABLE IF NOT EXISTS agent_alert_seen (
         source TEXT NOT NULL, feed TEXT NOT NULL, event TEXT NOT NULL, proof TEXT, PRIMARY KEY(source,feed,event)
       ) WITHOUT ROWID;
-    `);
+    `))();
   }
 
   // Run in the same transaction as the digest transport reservation.
@@ -93,7 +95,7 @@ export class SqliteAgentAlerts {
   }
 
   pending(source: string) {
-    return this.rows("source = ? AND state IN ('ready','unknown')", source);
+    return this.rows("source = ? AND state IN ('admitted','ready','unknown')", source);
   }
 
   linked(source: string, feed: string, key: string) {

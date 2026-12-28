@@ -1,6 +1,12 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
+import { PrivateAlerts } from "../src/core/router/agent-alerts.js";
+import { SqliteAgentAlerts } from "../src/core/store/agent-alerts.js";
 import { defineSuperAgentHost, defineSuperAgentWorker, type AgentAlertAction, type AgentAlerts, type AgentDigest,
   type AgentInbox, type AgentJob, type AgentReceive, type ReturnChannel, type ReturnReceipt,
   type SuperAgentHostOptions } from "../src/sdk/index.js";
@@ -87,7 +93,8 @@ function fixture() {
     return { ...s, action, confirmation, item, button };
   }
   return { ask, start, boot, settings, dbPath: tmp.dbPath, fact, gate, deliveries, verify, authorize,
-    direct, receipt, offer, current, propose, execute, accept };
+    direct, receipt, offer, current, propose, execute, accept, nowMs: () => ms,
+    shutdown: async () => { await close?.(); close = undefined; } };
 }
 
 describe("one private availability alert", () => {
@@ -402,5 +409,350 @@ describe("one private availability alert", () => {
     expect(s.digest.summary).toContain("On loan");
     await s.alerts.publish(h.fact("ready", 2));
     expect(h.verify).not.toHaveBeenCalled();
+  });
+});
+
+interface ProcStats {
+  authorizeCalls: number;
+  currentCalls: number;
+  verifyCalls: { eventId: string; revision: number; value: unknown }[];
+  deliveries: AgentDigest[];
+  receiptCalls: number;
+}
+
+function spawnAlertRouter(dbPath: string, config: Record<string, unknown>) {
+  const script = path.resolve(process.cwd(), "test/fixtures/alert-router-proc.ts");
+  const child: ChildProcess = spawn(process.execPath, [
+    "--import", "tsx", script, "--db", dbPath, "--config", JSON.stringify(config),
+  ], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let stderr = "";
+  child.stderr?.on("data", d => { stderr += d.toString(); });
+  let seq = 0;
+  const ready = new Promise<{ stats: ProcStats; nowMs: number }>((resolve, reject) => {
+    const onMsg = (m: Record<string, unknown>) => {
+      if (m.type === "ready") { child.off("message", onMsg); resolve(m as { stats: ProcStats; nowMs: number }); }
+    };
+    child.on("message", onMsg);
+    child.once("exit", code => reject(new Error(`alert-router-proc exited early (${code}): ${stderr}`)));
+  });
+  const waitEvent = (type: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const onMsg = (m: Record<string, unknown>) => {
+      if (m.type === type) { child.off("message", onMsg); resolve(m); }
+    };
+    child.on("message", onMsg);
+    child.once("exit", code => reject(new Error(`alert-router-proc exited waiting for ${type} (${code}): ${stderr}`)));
+  });
+  const call = (payload: Record<string, unknown>) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const id = ++seq;
+    const onMsg = (m: Record<string, unknown>) => {
+      if (m.id === id) { child.off("message", onMsg); m.ok ? resolve(m) : reject(new Error(String(m.error))); }
+    };
+    child.on("message", onMsg);
+    child.send({ id, ...payload });
+  });
+  let stopping: Promise<void> | undefined;
+  const killHard = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const done = once(child, "exit");
+    child.kill("SIGKILL");
+    await done;
+  };
+  const stop = () => stopping ??= (async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (!child.connected) { await killHard(); return; }
+    const exited = once(child, "exit");
+    try {
+      await Promise.race([
+        call({ type: "stop" }),
+        exited,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stop timeout")), 2000)),
+      ]);
+    } catch { await killHard(); }
+    await exited;
+  })();
+  return { child, ready, waitEvent, call, killHard, stop, stderr: () => stderr };
+}
+
+function readAlertRow(dbPath: string) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const row = db.prepare("SELECT state, generation, body FROM agent_alerts").get() as
+      { state: string; generation: number; body: string } | undefined;
+    return row ? { state: row.state, generation: row.generation, body: JSON.parse(row.body) } : undefined;
+  } finally { db.close(); }
+}
+
+describe("alert admission recovery across Router process replacement", () => {
+  it("recovers an admitted alert after SIGKILL at initial authorization without resubmission or worker", async () => {
+    const h = fixture();
+    await h.start();
+    const change = h.fact("avail-2", 2);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "arm_authorize_barrier" });
+    const atBarrier = p1.waitEvent("authorize_barrier");
+    await p1.call({ type: "publish", event: change });
+    await atBarrier;
+
+    const mid = readAlertRow(h.dbPath)!;
+    expect(mid.state).toBe("admitted");
+    expect(mid.body.queuedAt).toBeUndefined();
+    expect(mid.body.admittedAt).toEqual(expect.any(String));
+    const s1 = (await p1.call({ type: "stats" })).stats as ProcStats;
+    expect(s1.verifyCalls).toHaveLength(0);
+    expect(s1.deliveries).toHaveLength(0);
+    await p1.killHard();
+
+    // Fresh OS Router process with NO worker, NO feed polling, NO source resubmission.
+    const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100 });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const beforeWindow = (await p2.call({ type: "flush", delay: 0 })).stats as ProcStats;
+    expect(beforeWindow.verifyCalls).toHaveLength(0);
+    expect(beforeWindow.deliveries).toHaveLength(0);
+    expect(readAlertRow(h.dbPath)!.state).toBe("ready");
+
+    const afterWindow = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+    expect(afterWindow.verifyCalls).toEqual([{ eventId: "avail-2", revision: 2, value: available }]);
+    expect(afterWindow.deliveries).toHaveLength(1);
+    expect(afterWindow.deliveries[0]).toMatchObject({ reminder: true, summary: notice, items: [] });
+    expect(readAlertRow(h.dbPath)!.state).toBe("sent");
+
+    // Exact replay and subsequent equal/stale events produce zero extra reads or deliveries.
+    await p2.call({ type: "publish_wait", event: change });
+    await p2.call({ type: "publish_wait", event: h.fact("stale-1", 1) });
+    await p2.call({ type: "publish_wait", event: h.fact("equal-3", 3) });
+    const finalStats = (await p2.call({ type: "flush", delay: 5000 })).stats as ProcStats;
+    expect(finalStats.verifyCalls).toHaveLength(1);
+    expect(finalStats.deliveries).toHaveLength(1);
+    await p2.stop();
+  });
+
+  it("tracks a newer equal revision arriving while admitted and verifies only the freshest one", async () => {
+    const h = fixture();
+    await h.start();
+    const first = h.fact("avail-2", 2);
+    const newer = h.fact("avail-3", 3);
+    const stale = h.fact("stale-1", 1);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "arm_authorize_barrier" });
+    const atBarrier = p1.waitEvent("authorize_barrier");
+    await p1.call({ type: "publish", event: first });
+    await atBarrier;
+    // Equal newer revision updates the admitted candidate without invoking a duplicate verify/authorize.
+    await p1.call({ type: "publish_wait", event: newer });
+    await p1.call({ type: "publish_wait", event: stale });
+    const mid = readAlertRow(h.dbPath)!;
+    expect(mid.state).toBe("admitted");
+    expect(mid.body.change.eventId).toBe("avail-3");
+    expect(mid.body.change.revision).toBe(3);
+    await p1.killHard();
+
+    const p2 = spawnAlertRouter(h.dbPath, {
+      nowMs: baseMs + 100,
+      verifyExpectedRevision: 3,
+      verifyExpectedEventId: "avail-3",
+    });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const stats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+    expect(stats.verifyCalls).toEqual([{ eventId: "avail-3", revision: 3, value: available }]);
+    expect(stats.deliveries).toHaveLength(1);
+    await p2.stop();
+  });
+
+  it.each(["consent", "member", "policy", "scopes", "revoke", "expiry"])(
+    "closes an admitted alert across replacement when %s no longer permits it", async reason => {
+      const h = fixture();
+      const s = await h.start();
+      const change = h.fact("avail-2", 2);
+      const revoke = s.action("revoke", "stop-1");
+      const baseMs = h.nowMs();
+      await h.shutdown();
+
+      const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs });
+      onTestFinished(() => p1.killHard());
+      await p1.ready;
+      await p1.call({ type: "arm_authorize_barrier" });
+      const atBarrier = p1.waitEvent("authorize_barrier");
+      await p1.call({ type: "publish", event: change });
+      await atBarrier;
+      if (reason === "revoke") {
+        expect((await p1.call({ type: "respond", action: revoke })).result).toBe(true);
+      }
+      await p1.killHard();
+
+      const p2 = spawnAlertRouter(h.dbPath, {
+        nowMs: reason === "expiry" ? baseMs + 95_000 : baseMs + 100,
+        consent: reason !== "consent",
+        member: reason !== "member",
+        policy: reason === "policy" ? "p2" : "p1",
+        scopes: reason === "scopes" ? ["other"] : ["books"],
+      });
+      onTestFinished(() => p2.stop());
+      await p2.ready;
+      const stats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+      expect(stats.verifyCalls).toHaveLength(0);
+      expect(stats.deliveries).toHaveLength(0);
+      expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+      await p2.stop();
+    });
+
+  it("preserves busy hold across replacement after an interrupted initial authorization", async () => {
+    const h = fixture();
+    await h.start();
+    const change = h.fact("avail-2", 2);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs, busy: true });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "arm_authorize_barrier" });
+    const atBarrier = p1.waitEvent("authorize_barrier");
+    await p1.call({ type: "publish", event: change });
+    await atBarrier;
+    await p1.killHard();
+
+    const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100, busy: true });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const held = (await p2.call({ type: "flush", delay: 5000 })).stats as ProcStats;
+    expect(held.verifyCalls).toHaveLength(0);
+    expect(held.deliveries).toHaveLength(0);
+    expect(readAlertRow(h.dbPath)!.state).toBe("ready");
+
+    await p2.call({ type: "set_gate", patch: { busy: false } });
+    const sent = (await p2.call({ type: "flush", delay: 0 })).stats as ProcStats;
+    expect(sent.verifyCalls).toHaveLength(1);
+    expect(sent.deliveries).toHaveLength(1);
+    await p2.stop();
+  });
+
+  it("stays fail-closed when interrupted during independent verification (checking)", async () => {
+    const h = fixture();
+    await h.start();
+    const change = h.fact("avail-2", 2);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "publish_wait", event: change });
+    await p1.call({ type: "arm_verify_barrier" });
+    const atVerify = p1.waitEvent("verify_barrier");
+    void p1.call({ type: "flush", delay: 1000 });
+    await atVerify;
+    expect(readAlertRow(h.dbPath)!.state).toBe("checking");
+    await p1.killHard();
+
+    const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 2000 });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const stats = (await p2.call({ type: "flush", delay: 5000 })).stats as ProcStats;
+    expect(stats.verifyCalls).toHaveLength(0);
+    expect(stats.deliveries).toHaveLength(0);
+    expect(readAlertRow(h.dbPath)!.state).toBe("checking");
+    await p2.stop();
+  });
+
+  it("closes a tampered admitted row without verifying or delivering", async () => {
+    const h = fixture();
+    await h.start();
+    const change = h.fact("avail-2", 2);
+    const baseMs = h.nowMs();
+    await h.shutdown();
+
+    const p1 = spawnAlertRouter(h.dbPath, { nowMs: baseMs });
+    onTestFinished(() => p1.killHard());
+    await p1.ready;
+    await p1.call({ type: "arm_authorize_barrier" });
+    const atBarrier = p1.waitEvent("authorize_barrier");
+    await p1.call({ type: "publish", event: change });
+    await atBarrier;
+    await p1.killHard();
+
+    const db = new Database(h.dbPath);
+    try {
+      expect(db.prepare("UPDATE agent_alerts SET body = json_set(body, '$.noticeId', 'tampered') WHERE state = 'admitted'")
+        .run().changes).toBe(1);
+    } finally { db.close(); }
+
+    const p2 = spawnAlertRouter(h.dbPath, { nowMs: baseMs + 100 });
+    onTestFinished(() => p2.stop());
+    await p2.ready;
+    const stats = (await p2.call({ type: "flush", delay: 1000 })).stats as ProcStats;
+    expect(stats.verifyCalls).toHaveLength(0);
+    expect(stats.deliveries).toHaveLength(0);
+    expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+    await p2.stop();
+  });
+
+  it("direct reopen of PrivateAlerts/SqliteAgentAlerts recovers an admitted row with pending()=1", async () => {
+    const h = fixture();
+    await h.start();
+    const row = readAlertRow(h.dbPath)!;
+    const evidence = { scope: row.body.rule.scope, binding: row.body.rule.binding,
+      expiresAt: Date.parse(row.body.rule.expiresAt), updatedAt: row.body.confirmedAt, conclusion: "On loan" };
+    const change = h.fact("direct-2", 2);
+    await h.shutdown();
+
+    let ms = h.nowMs();
+    const now = () => new Date(ms).toISOString();
+    const make = (db: Database.Database, authorize: ReturnChannel["authorize"], flush: () => Promise<void>) => {
+      const store = new SqliteAgentAlerts(db);
+      const alerts = new PrivateAlerts(store, "chat",
+        { revision: "alerts-v1", feed, ttlMs: 90_000, offer: () => proposal, current: () => true, verify: h.verify },
+        { windowMs: 1000, maxChars: 200, decide: () => "interrupt", deliver: d => { h.deliveries.push(d); return "sent"; } },
+        { active: () => true, occupied: () => false, evidence: () => evidence, authorize, flush, now });
+      return { store, alerts };
+    };
+
+    let release!: (ok: boolean) => void;
+    let entered!: () => void;
+    const barrierHit = new Promise<void>(r => { entered = r; });
+    const gatePromise = new Promise<boolean>(r => { release = r; });
+    const reopenPath = h.dbPath + ".reopen";
+    onTestFinished(() => {
+      for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(reopenPath + suffix, { force: true });
+    });
+    const db1 = new Database(h.dbPath);
+    try {
+      const first = make(db1, () => { entered(); return gatePromise; }, async () => {});
+      const publishing = first.alerts.publish(change);
+      await barrierHit;
+      expect(first.store.pending("chat")).toHaveLength(1);
+      expect(first.store.pending("chat")[0].state).toBe("admitted");
+      await db1.backup(reopenPath);
+      release(false);
+      await publishing;
+    } finally { db1.close(); }
+
+    const db2 = new Database(reopenPath);
+    try {
+      const auth = vi.fn<ReturnChannel["authorize"]>(() => true);
+      const second = make(db2, auth, async () => {});
+      const pending = second.store.pending("chat");
+      expect(pending).toHaveLength(1);
+      expect(pending[0].state).toBe("admitted");
+      ms += 1000;
+      h.deliveries.length = 0;
+      h.verify.mockClear();
+      await second.alerts.send(pending[0]);
+      expect(h.verify).toHaveBeenCalledOnce();
+      expect(h.deliveries).toHaveLength(1);
+      expect(auth).toHaveBeenCalledTimes(3);
+      expect(second.store.pending("chat")).toHaveLength(0);
+    } finally { db2.close(); }
   });
 });
