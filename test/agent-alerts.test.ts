@@ -1002,4 +1002,93 @@ describe("alert admission recovery across Router process replacement", () => {
       expect(readAlertRow(h.dbPath)!.state).toBe("checking");
       await p.stop();
     });
+
+  it("evaluates the current clock after authorize await so a newer valid equal revision succeeds", async () => {
+    const h = fixture(), s = await h.start();
+    let release!: (ok: boolean) => void;
+    let entered!: () => void;
+    const hitBarrier = new Promise<void>(r => { entered = r; });
+    h.authorize.mockClear().mockImplementationOnce(() => {
+      entered();
+      return new Promise<boolean>(r => { release = r; });
+    });
+
+    const rev2 = h.fact("rev-2", 2);
+    const publishing = s.alerts.publish(rev2);
+    await hitBarrier;
+    const beforeAdvance = readAlertRow(h.dbPath)!;
+    expect(beforeAdvance.state).toBe("admitted");
+    const originalAdmittedAt = beforeAdvance.body.admittedAt;
+
+    // Advance the Router clock past the initial authorize timestamp, then publish valid equal rev3.
+    await s.flush(1500);
+    const rev3 = h.fact("forward-3", 3);
+    await s.alerts.publish(rev3);
+    expect(h.authorize).toHaveBeenCalledTimes(1);
+
+    release(true);
+    await publishing;
+    await s.flush(1000);
+
+    expect(h.verify.mock.calls.map(([c]) => [c.eventId, c.revision])).toEqual([["forward-3", 3]]);
+    expect(h.deliveries).toHaveLength(2);
+    const finalRow = readAlertRow(h.dbPath)!;
+    expect(finalRow.state).toBe("sent");
+    expect(finalRow.body.admittedAt).toBe(originalAdmittedAt);
+    expect(finalRow.body.queuedAt).toBe(originalAdmittedAt);
+  });
+
+  it("handles out-of-order equal revisions and reentrant flush during initial authorization", async () => {
+    const h = fixture(), s = await h.start();
+    let release!: (ok: boolean) => void;
+    let entered!: () => void;
+    const hitBarrier = new Promise<void>(r => { entered = r; });
+    h.authorize.mockClear().mockImplementationOnce(() => {
+      entered();
+      return new Promise<boolean>(r => { release = r; });
+    });
+
+    const rev2 = h.fact("e2", 2);
+    const publishing = s.alerts.publish(rev2);
+    await hitBarrier;
+
+    // Advance clock, send newer rev4 before delayed rev3, and reentrantly flush.
+    await s.flush(1500);
+    const rev4 = h.fact("e4", 4);
+    const rev3 = { ...h.fact("e3", 3), occurredAt: rev2.occurredAt };
+    await s.alerts.publish(rev4);
+    await s.alerts.publish(rev3);
+    await s.flush(0);
+    expect(h.authorize).toHaveBeenCalledTimes(1);
+
+    release(true);
+    await publishing;
+    await s.flush(1000);
+
+    expect(h.verify.mock.calls.map(([c]) => [c.eventId, c.revision])).toEqual([["e4", 4]]);
+    expect(h.deliveries).toHaveLength(2);
+    expect(readAlertRow(h.dbPath)!.state).toBe("sent");
+  });
+
+  it("closes an admitted alert when expiry is crossed while initial authorization awaits", async () => {
+    const h = fixture(), s = await h.start();
+    let release!: (ok: boolean) => void;
+    let entered!: () => void;
+    const hitBarrier = new Promise<void>(r => { entered = r; });
+    h.authorize.mockClear().mockImplementationOnce(() => {
+      entered();
+      return new Promise<boolean>(r => { release = r; });
+    });
+
+    const publishing = s.alerts.publish(h.fact("exp-2", 2));
+    await hitBarrier;
+    await s.flush(95_000);
+    release(true);
+    await publishing;
+    await s.flush(1000);
+
+    expect(h.verify).not.toHaveBeenCalled();
+    expect(h.deliveries).toHaveLength(1);
+    expect(readAlertRow(h.dbPath)!.state).toBe("closed");
+  });
 });

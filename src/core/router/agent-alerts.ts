@@ -169,12 +169,14 @@ export class PrivateAlerts {
     if (this.admitting.has(id) || !this.access.active()) return;
     this.admitting.add(id);
     try {
-      const nowMs = Date.parse(this.access.now());
-      const valid = (r: AlertRow) => r.state === "admitted" && validAdmittedObservation(r) &&
-        Date.parse(r.change!.occurredAt) <= nowMs &&
-        (!r.admittedAt || (alertStamp.safeParse(r.admittedAt).success &&
-          Date.parse(r.admittedAt) >= Date.parse(r.confirmedAt!) && Date.parse(r.admittedAt) <= nowMs)) &&
-        this.db.seen(r.rule.target.source, r.rule.feed, r.change!.eventId);
+      const valid = (r: AlertRow) => {
+        const nowMs = Date.parse(this.access.now());
+        return r.state === "admitted" && validAdmittedObservation(r) &&
+          Date.parse(r.change!.occurredAt) <= nowMs &&
+          (!r.admittedAt || (alertStamp.safeParse(r.admittedAt).success &&
+            Date.parse(r.admittedAt) >= Date.parse(r.confirmedAt!) && Date.parse(r.admittedAt) <= nowMs)) &&
+          this.db.seen(r.rule.target.source, r.rule.feed, r.change!.eventId);
+      };
       let eligible = false;
       try {
         eligible = valid(row) && !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&
