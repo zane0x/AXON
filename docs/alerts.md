@@ -63,7 +63,12 @@ adapter. Never expose them to the Worker, model output or free text.
 
 ## Verification and delivery
 
-The first matching change waits on the normal attention flush. Once the
+The first matching change is recorded as a pre-verification admission and
+waits on the normal attention flush. If the Router is replaced before initial
+authorization finishes, startup or a normal attention flush reconciles that
+admission with fresh grants; earlier pre-verification admissions lacking queue,
+check, notice, or reservation metadata are migrated safely on open, while
+interruption during `verify` itself remains fail-closed. Once the
 reader can be interrupted, the Router calls `verify` against the current
 source, even if the hold spanned a restart without another feed event.
 Reject a stale revision or changed value. Rejection, interruption during

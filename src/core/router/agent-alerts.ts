@@ -1,24 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import { z } from "zod";
-import type { AgentAlertAction, AgentAlertEvent, AgentAlertGrant, AgentAlerts, AgentAlertValue } from "../../sdk/agent-alerts.js";
+import type { AgentAlertAction, AgentAlertEvent, AgentAlertGrant, AgentAlerts } from "../../sdk/agent-alerts.js";
 import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
-import { safeReaderData, snapshot } from "../../sdk/agent-reader-contract.js";
+import { snapshot } from "../../sdk/agent-reader-contract.js";
 import type { ReturnChannel, ReturnTarget } from "../../sdk/return-channel.js";
 import { token } from "../../sdk/return-keys.js";
 import { PrincipalSchema, runWithTimeout } from "../../sdk/super-agent-intake.js";
-import type { AlertDraft, AlertRow, AlertRule, SqliteAgentAlerts } from "../store/agent-alerts.js";
+import { alertObservation, alertRevision, alertStamp, alertValue, validAdmittedObservation,
+  type AlertDraft, type AlertRow, type AlertRule, type SqliteAgentAlerts } from "../store/agent-alerts.js";
 import { probeDue } from "../store/agent-digests.js";
 import { readReceipt } from "./agent-digests.js";
 
-const stamp = z.string().datetime({ offset: true }).refine(s => Number.isFinite(Date.parse(s)));
-const revision = z.number().int().safe().positive();
-const value = z.custom<AgentAlertValue>(v => safeReaderData(v, 1024));
 const line = z.string().min(1).max(450).refine(s => !!s.trim() && !/\p{Cc}/u.test(s));
-const proposal = z.object({ key: token, revision, value, when: value, prompt: line, notice: line }).strict();
+const proposal = z.object({ key: token, revision: alertRevision, value: alertValue, when: alertValue, prompt: line, notice: line }).strict();
 const action = z.object({ kind: z.enum(["confirm", "revoke"]), id: token, offerId: token,
-  principal: PrincipalSchema, conversationRef: token, occurredAt: stamp }).strict();
-const observation = z.object({ feed: token, key: token, eventId: token, occurredAt: stamp, revision, value }).strict();
+  principal: PrincipalSchema, conversationRef: token, occurredAt: alertStamp }).strict();
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 const button = (rule: AlertRule) => Object.freeze({ offerId: "offer:" + hash(rule), item: rule.target.deliveryId,
   prompt: rule.proposal.prompt, expiresAt: rule.expiresAt });
@@ -43,6 +40,7 @@ interface Access {
 }
 
 export class PrivateAlerts {
+  private readonly admitting = new Set<string>();
   constructor(private readonly db: SqliteAgentAlerts, private readonly source: string,
       private readonly policy: AgentAlerts, private readonly attention: AgentAttention, private readonly access: Access) {}
 
@@ -138,14 +136,14 @@ export class PrivateAlerts {
         if (row.change && !row.reservation && (row.state === "ready" || row.state === "checking") && queuedAt &&
             row.noticeId === noticeId(row, queuedAt)) {
           this.db.update(row, { ...data, change: event, noticeId: noticeId({ ...row, change: event }, queuedAt) });
-        } else if (row.change && row.state === "checking" && !queuedAt) {
-          // Initial authorization can still be awaiting a host response.
-          this.db.update(row, { ...data, change: event });
+        } else if (row.change && row.state === "admitted" && !queuedAt && !row.noticeId && !row.reservation) {
+          // Initial authorization may still be awaiting a host response or recovery.
+          candidates.push(this.db.update(row, { ...data, change: event }));
         } else this.db.update(row, data);
       } else if (row.state !== "active") {
         this.db.update(row, { ...data, state: "closed" });
       } else if (same(event.value, row.rule.proposal.when)) {
-        candidates.push(this.db.update(row, { ...data, state: "checking", change: event }));
+        candidates.push(this.db.update(row, { ...data, state: "admitted", change: event, admittedAt: this.access.now() }));
       } else this.db.update(row, data);
     }
     return candidates;
@@ -153,30 +151,56 @@ export class PrivateAlerts {
 
   async publish(input: AgentAlertEvent) {
     try {
-      const event = observation.parse(snapshot(input, 8192));
+      const event = alertObservation.parse(snapshot(input, 8192));
       if (!this.access.active() || event.feed !== this.policy.feed ||
           Date.parse(event.occurredAt) > Date.parse(this.access.now())) return;
       const candidates = this.db.transaction(() => this.observe(event));
       if (!candidates.length) return;
-      const ready = await Promise.all(candidates.map(row => this.queue(row)));
+      const ready = await Promise.all(candidates.map(row => this.admit(row)));
       if (ready.some(Boolean)) await this.access.flush();
     } catch { /* Invalid or unlinked observations never fall through to ordinary intake. */ }
   }
 
-  // Record the candidate while the reader is busy. Save the independent
-  // source read for disclosure so a hold cannot make that read obsolete.
-  private async queue(row: AlertRow) {
-    let eligible = false;
+  // Record the candidate before awaiting initial authorization so process
+  // replacement can recover it with fresh grants, distinct from fail-closed
+  // interruption during independent verification.
+  private async admit(row: AlertRow): Promise<AlertRow | undefined> {
+    const id = row.offer.offerId;
+    if (this.admitting.has(id) || !this.access.active()) return;
+    this.admitting.add(id);
     try {
-      eligible = !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&
-        ["hold", "interrupt"].includes(this.attention.decide(row.rule.target));
-    } catch { /* Keep a failed admission silent. */ }
-    const latest = this.db.read(row.offer.offerId);
-    if (latest?.state !== "checking" || latest.queuedAt || latest.checkedAt || !latest.change ||
-        !same(latest.change.value, row.change?.value) || latest.change.revision !== latest.revision) return false;
-    const ready = eligible && !!this.grant(latest), queuedAt = this.access.now();
-    this.db.update(latest, ready ? { state: "ready", queuedAt, noticeId: noticeId(latest, queuedAt) } : { state: "closed" });
-    return ready;
+      const valid = (r: AlertRow) => {
+        const nowMs = Date.parse(this.access.now());
+        return r.state === "admitted" && validAdmittedObservation(r) &&
+          Date.parse(r.change!.occurredAt) <= nowMs &&
+          (!r.admittedAt || (alertStamp.safeParse(r.admittedAt).success &&
+            Date.parse(r.admittedAt) >= Date.parse(r.confirmedAt!) && Date.parse(r.admittedAt) <= nowMs)) &&
+          this.db.seen(r.rule.target.source, r.rule.feed, r.change!.eventId);
+      };
+      let eligible = false;
+      try {
+        eligible = valid(row) && !!this.grant(row) && await this.access.authorize(row.rule.target) === true &&
+          ["hold", "interrupt"].includes(this.attention.decide(row.rule.target));
+      } catch { /* Keep a failed admission silent. */ }
+      // Never close a durable admitted candidate during Router shutdown, while still
+      // closing candidates invalidated by source identity rotation or grant loss.
+      if (!this.access.active()) return;
+      const latest = this.db.read(id);
+      if (!latest || latest.state !== "admitted") return;
+      if (!valid(latest) || !same(latest.change!.value, row.change?.value)) {
+        this.db.update(latest, { state: "closed" });
+        return;
+      }
+      const ready = eligible && !!this.grant(latest) &&
+        ["hold", "interrupt"].includes(this.attention.decide(latest.rule.target));
+      const queuedAt = latest.admittedAt ?? this.access.now();
+      const next = this.db.update(latest, ready
+        ? { state: "ready", queuedAt, noticeId: noticeId(latest, queuedAt) }
+        : { state: "closed" });
+      return ready ? next : undefined;
+    } finally {
+      this.admitting.delete(id);
+    }
   }
 
   pending() { return this.db.pending(this.source); }
@@ -185,10 +209,16 @@ export class PrivateAlerts {
   // Verification never spends the notice. Reserve before transport and only
   // a definitive not_sent can release the same reservation for another try.
   async send(pending: AlertRow) {
+    if (pending.state === "admitted") {
+      const promoted = await this.admit(pending);
+      if (!promoted) return;
+      pending = promoted;
+    }
     const id = pending.offer.offerId;
     const read = (expected = pending.state) => {
       const row = this.db.read(id);
       if (!row || row.state !== expected || row.reservation !== pending.reservation) return;
+      if (!this.access.active()) return;
       const queuedAt = row.queuedAt ?? row.checkedAt;
       if (!row.change || !queuedAt || row.noticeId !== noticeId(row, queuedAt) ||
           !same(row.value, row.rule.proposal.when) || !this.grant(row)) {
