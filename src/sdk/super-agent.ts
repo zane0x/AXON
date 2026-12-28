@@ -591,6 +591,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
           const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
             payload: { route } }, trigger.thread.localThreadId);
+          if (target && receipt.routingStatus === "IGNORED") {
+            return { ...receipt, duplicate: false, taskId: null, eventId: event.eventId };
+          }
           if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
           return { ...receipt, eventId: event.eventId };
         }, local);

@@ -499,6 +499,169 @@ describe("answers while the private question is being delivered", () => {
     expect(s.store.listPendingEvents()).toHaveLength(0);
     expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
   });
+
+  it.each([
+    { optIn: true, missing: "inbox" as const },
+    { optIn: true, missing: "pendingQuestion" as const },
+    { optIn: false, missing: "inbox" as const },
+  ])("enforces deferred correction store capabilities (%j)", async ({ optIn, missing }) => {
+    const tmp = createTempDbPath();
+    const store = new SqliteStore(tmp.dbPath);
+    let close: (() => Promise<void>) | undefined;
+    onTestFinished(async () => { await close?.(); store.close(); tmp.cleanup(); });
+
+    const returns = store.returns!;
+    if (missing === "inbox") {
+      const origInbox = returns.inbox!;
+      const legacyInbox = {
+        transaction: origInbox.transaction.bind(origInbox),
+        references: origInbox.references.bind(origInbox),
+        read: origInbox.read.bind(origInbox),
+        answer: origInbox.answer?.bind(origInbox),
+        successor: origInbox.successor?.bind(origInbox),
+        pending: origInbox.pending.bind(origInbox),
+        work: origInbox.work?.bind(origInbox),
+        insert: origInbox.insert.bind(origInbox),
+        advance: origInbox.advance.bind(origInbox),
+        scans: origInbox.scans,
+        controls: origInbox.controls,
+      };
+      Object.defineProperty(returns, "inbox", { value: legacyInbox, configurable: true });
+    } else {
+      Object.defineProperty(returns, "pendingQuestion", { value: undefined, configurable: true });
+    }
+
+    let receive!: AgentReceive;
+    const host = defineSuperAgentHost({
+      name: "hours", execution: { revision: "v1", continuation: "days" }, ownership: "router", memory: {},
+      source: { kind: "desk", instanceId: "private", selfActorId: "bot", principalId: principal.actorId, revision: "s1",
+        start(fn) { receive = fn; } },
+      durableIntake: { ttlMs: 600_000, isMember: () => true },
+      readPolicy: () => ({ revision: "p1", sourceEnabled: true, principalAuthorized: true, allowedScopes: ["library"] }),
+      conversation: { name: "days", propose: () => ({ kind: "delegate" as const, scope: "library", summary: "Hours" }),
+        replies: {}, questions: {}, authorize: () => true, deliver: () => "sent" },
+      ...(optIn && { recoverAnswers: { accepts: (text: string, question: string) =>
+        question === prompt && [words, "Saturday"].includes(text) } }),
+      authorize: () => true, deliver: () => "sent",
+      verify: () => true,
+    });
+    const plugins = new PluginRegistry();
+    await plugins.use(host.plugin);
+    const router = new RouterService({ store, plugins, allowedWorkers: ["librarian"], returnChannels: host.channels });
+    const server = new HttpWsServer({ router, host: "127.0.0.1", port: 0, authToken: "fixture" });
+    close = () => server.stop();
+
+    if (optIn) {
+      await expect(server.start()).rejects.toThrow("Return channel startup failed");
+      expect(store.listPendingEvents()).toHaveLength(0);
+    } else {
+      await server.start();
+      const res = await receive(request("legacy-ok"));
+      expect(res.taskId).toBeTruthy();
+    }
+  });
+
+  it.each(["scope", "membership"] as const)(
+    "recovers a deferred correction after temporary %s denial is restored without latching", async denied => {
+      const { h, s, question, id } = await duringSend();
+      const correction = { ...request("direct-denied"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+        occurredAt: new Date(h.policy.now).toISOString() };
+      expect((await s.receive(correction)).taskId).toBeUndefined();
+
+      if (denied === "scope") h.policy.grant = false;
+      else h.policy.member = false;
+      h.settle("sent");
+      await waitUntil(() => !s.store.returns!.pending().length);
+      await s.router.flushPendingNotifications();
+      await s.router.tickSupervisor();
+      expect(s.store.getTask(id)).toMatchObject({ status: "WAITING_INPUT", inputVersion: 1 });
+      expect(h.resume).not.toHaveBeenCalled();
+
+      // Restore the same authority; normal flush must reconcile the original correction once.
+      if (denied === "scope") h.policy.grant = true;
+      else h.policy.member = true;
+      await s.router.flushPendingNotifications();
+      expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+      expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+      expect(h.verify.mock.calls).toEqual([["Saturday"]]);
+      expect(s.store.listPendingEvents()).toHaveLength(0);
+      expect(s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)).toBeUndefined();
+      expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+    });
+
+  it.each(["original-wins", "newer-wins", "race"] as const)(
+    "enforces monotonic deferred correction ordering after confirmed wait (%s)", async scenario => {
+      const { h, s, question, id } = await duringSend();
+      h.policy.now += 100;
+      const baseTs = h.policy.now;
+      const saturday = { ...request("sat"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+        occurredAt: new Date(baseTs).toISOString() };
+      expect((await s.receive(saturday)).taskId).toBeUndefined();
+
+      // Revoke membership during the sent callback so Saturday stays deferred after confirmation.
+      h.policy.member = false;
+      h.settle("sent");
+      await waitUntil(() => !s.store.returns!.pending().length);
+      await s.router.flushPendingNotifications();
+      expect(s.store.getTask(id)).toMatchObject({ status: "WAITING_INPUT", inputVersion: 1 });
+      expect(h.resume).not.toHaveBeenCalled();
+
+      // Restore membership after receipt is already confirmed.
+      h.policy.member = true;
+      const older = { ...request("old"), kind: "correction" as const, replyTo: "hours", text: "Monday",
+        occurredAt: new Date(baseTs - 50).toISOString() };
+      const equal = { ...request("eq"), kind: "correction" as const, replyTo: "hours", text: "MondayEq",
+        occurredAt: new Date(baseTs).toISOString() };
+
+      if (scenario === "race") {
+        const [oldRes] = await Promise.all([s.receive(older), s.router.flushPendingNotifications()]);
+        if (oldRes.disposition === "withheld") {
+          expect(oldRes).toMatchObject({ disposition: "withheld", reason: "stale_or_ignored_follow_up" });
+          expect(oldRes.taskId).toBeUndefined();
+          expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+          expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+          expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+        } else {
+          // flush committed Saturday at v2 before older arrived; verify Saturday won v2 strictly.
+          expect(s.store.returns!.inputAt!(id, 2)?.eventId).toBe(
+            s.store.listEventsByTask(id).find(e => e.rawText === "Saturday")?.eventId,
+          );
+          expect(s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)).toBeUndefined();
+        }
+        expect(s.store.listPendingEvents()).toHaveLength(0);
+        return;
+      } else {
+        const r1 = await s.receive(older);
+        expect(r1).toMatchObject({ disposition: "withheld", reason: "stale_or_ignored_follow_up" });
+        expect(r1.taskId).toBeUndefined();
+        const r2 = await s.receive(equal);
+        expect(r2).toMatchObject({ disposition: "withheld", reason: "stale_or_ignored_follow_up" });
+        expect(r2.taskId).toBeUndefined();
+        // Exact replay of ignored older correction keeps honest terminal receipt.
+        const r1Replay = await s.receive(older);
+        expect(r1Replay).toMatchObject({ disposition: "withheld", reason: "stale_or_ignored_follow_up" });
+        expect(r1Replay.taskId).toBeUndefined();
+        expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+        expect(h.resume).not.toHaveBeenCalled();
+
+        if (scenario === "original-wins") {
+          await s.router.flushPendingNotifications();
+          expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+          expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+        } else {
+          h.policy.now += 100;
+          const newer = { ...request("sun"), kind: "correction" as const, replyTo: "hours", text: "Sunday",
+            occurredAt: new Date(baseTs + 100).toISOString() };
+          const rNew = await s.receive(newer);
+          expect(rNew).toMatchObject({ disposition: "accepted_follow_up", taskId: id });
+          expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+          expect(h.resume.mock.calls).toEqual([["Check hours", "Sunday", 2]]);
+        }
+      }
+      expect(s.store.listPendingEvents()).toHaveLength(0);
+      expect(s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)).toBeUndefined();
+      expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+    });
 });
 
 describe("private suspended answers across a handoff", () => {

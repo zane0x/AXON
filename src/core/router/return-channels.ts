@@ -1,6 +1,6 @@
 import { PrivateAlerts } from "./agent-alerts.js";
 import { answerMailbox } from "./agent-answers.js";
-import type { AnswerBinding } from "../store/agent-inbox.js";
+import type { AnswerBinding, DeferredCorrection } from "../store/agent-inbox.js";
 import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
 import { parked, waitingFor } from "./agent-observation-wait.js";
@@ -63,6 +63,7 @@ export class ReturnHost {
   private readonly channels = new Map<string, Pinned>();
   private readonly started: Pinned[] = [];
   private readonly busy = new Map<string, Promise<void>>();
+  private readonly resumingDeferred = new Set<string>();
   private readonly intake = new Set<Promise<unknown>>();
   private readonly outbox: ReturnStore;
   readonly observations: ObservationLinks;
@@ -395,20 +396,28 @@ export class ReturnHost {
     return false;
   }
 
+  private reconcileDeferred(deferred: DeferredCorrection): Promise<void> | undefined {
+    const key = `${deferred.attemptId}:${deferred.inputVersion}`;
+    if (this.resumingDeferred.has(key)) return;
+    const c = this.channels.get(deferred.source);
+    if (!c?.answers || !this.active(c)) return;
+    this.resumingDeferred.add(key);
+    return this.track(c.answers.resumeDeferred(deferred, async record => {
+      const event = storedReturnEvent(record), origin = this.outbox.origin(record.eventId);
+      if (origin && sameOrigin(origin, this.outbox.destination(deferred.taskId)) &&
+          origin.agentPlugin === c.agent?.work.name && this.inspect(c, event, origin, true) === "pending") {
+        await this.ingest(event, origin);
+      }
+    }).finally(() => this.resumingDeferred.delete(key)));
+  }
+
   // Both the question delivery and the Worker wait must be confirmed.
   // Whichever commits last revisits the same immutable inbox entry or deferred correction.
   reconcileAnswer(attemptId: string, version: number) {
     try {
       const deferred = this.outbox.inbox?.deferredCorrection?.(attemptId, version);
       if (deferred) {
-        const c = this.channels.get(deferred.source);
-        if (c?.answers && this.active(c)) void this.track(c.answers.resumeDeferred(deferred, async record => {
-          const event = storedReturnEvent(record), origin = this.outbox.origin(record.eventId);
-          if (origin && sameOrigin(origin, this.outbox.destination(deferred.taskId)) &&
-              origin.agentPlugin === c.agent?.work.name && this.inspect(c, event, origin, true) === "pending") {
-            await this.ingest(event, origin);
-          }
-        }));
+        void this.reconcileDeferred(deferred);
         return;
       }
       const row = this.outbox.inbox?.answer?.(attemptId, version);
@@ -687,6 +696,10 @@ export class ReturnHost {
       this.intake.add(send);
       void send.then(() => this.intake.delete(send), () => this.intake.delete(send));
       work.push(send);
+    }
+    for (const deferred of this.outbox.inbox?.listDeferredCorrections?.() ?? []) {
+      const resume = this.reconcileDeferred(deferred);
+      if (resume) work.push(resume);
     }
     await Promise.all(work);
   }

@@ -25,7 +25,9 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
     agent: AgentAdapter, now: () => string, accepts: Callbacks[0], submit: Callbacks[1],
     inspect: (message: AgentMessage, keys: SuperAgentScopedKeys, answer: AnswerBinding) => AgentReceipt | undefined) {
   const returns = store.returns!, inbox = returns.inbox!;
-  if (!inbox.answer || !returns.sentQuestionTask) throw Error("Missing answer receipts");
+  if (!inbox.answer || !inbox.deferredCorrection || !inbox.setDeferredCorrection ||
+      !inbox.clearDeferredCorrection || !inbox.listDeferredCorrections ||
+      !returns.sentQuestionTask || !returns.pendingQuestion) throw Error("Missing answer receipts");
   const { source, revision, principalId } = channel;
   type Reservation = NonNullable<AnswerBinding["reservation"]>;
   // An unknown journal row on its own cannot admit a new quote. Only the
@@ -118,7 +120,8 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
     // The normal amendment checks have already authorized this explicit
     // correction. Keep its event pointer independently of any held quote,
     // never a second copy of its text.
-    deferCorrection(task: TaskRecord, event: EventRecord) {
+    deferCorrection(task: TaskRecord, event: EventRecord): "deferred" | "ignored" | false {
+      if (!inbox.deferredCorrection || !inbox.setDeferredCorrection || !inbox.clearDeferredCorrection) return false;
       if (!task.activeAttemptId || !task.pendingInputRequestJson || event.kind !== "super_agent.correction") return false;
       const attempt = store.getAttempt(task.activeAttemptId);
       if (!attempt || !durableAgent(store, task, attempt)) return false;
@@ -137,12 +140,32 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
         return false;
       }
       const fp = fingerprint(event);
-      const existing = inbox.deferredCorrection?.(task.activeAttemptId, task.inputVersion);
-      if (existing?.eventId === event.eventId) {
-        if (task.status === "WAITING_INPUT" && confirmedWait(store, host, task, attempt)) return false;
-        return existing.fingerprint === fp;
+      const existing = inbox.deferredCorrection(task.activeAttemptId, task.inputVersion);
+      const confirmed = task.status === "WAITING_INPUT" && !!confirmedWait(store, host, task, attempt);
+      if (existing) {
+        if (existing.eventId === event.eventId) {
+          if (confirmed) return false;
+          return existing.fingerprint === fp ? "deferred" : false;
+        }
+        const previous = store.getEventById(existing.eventId);
+        if (previous?.routingStatus !== "PENDING" || fingerprint(previous) !== existing.fingerprint ||
+            !sameOrigin(returns.origin(previous.eventId), returns.destination(task.taskId)) ||
+            JSON.parse(previous.payloadJson).route.taskId !== task.taskId) throw Error("Missing pending correction");
+        // A delayed or equally dated amendment cannot displace the current deferred correction,
+        // even after the question wait is confirmed.
+        if (!(Date.parse(event.occurredAt) > Date.parse(previous.occurredAt))) {
+          store.updateEventRouting(event.eventId, "IGNORED", null);
+          return "ignored";
+        }
+        if (confirmed) {
+          // Strictly newer correction on a confirmed wait: route immediately;
+          // router-service.ts atomically ignores `previous` and clears the deferred pointer.
+          return false;
+        }
+        store.updateEventRouting(previous.eventId, "IGNORED", null);
+      } else if (confirmed) {
+        return false;
       }
-      if (task.status === "WAITING_INPUT" && confirmedWait(store, host, task, attempt)) return false;
       if (!["WAITING_INPUT", "NEEDS_RECONCILE"].includes(task.status)) return false;
       const held = inbox.answer!(task.activeAttemptId, task.inputVersion);
       if (held) {
@@ -171,19 +194,7 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
           return false;
         }
       }
-      if (existing) {
-        const previous = store.getEventById(existing.eventId);
-        if (previous?.routingStatus !== "PENDING" || fingerprint(previous) !== existing.fingerprint ||
-            !sameOrigin(returns.origin(previous.eventId), returns.destination(task.taskId)) ||
-            JSON.parse(previous.payloadJson).route.taskId !== task.taskId) throw Error("Missing pending correction");
-        // A delayed or equally dated amendment cannot displace the known one.
-        if (!(Date.parse(event.occurredAt) > Date.parse(previous.occurredAt))) {
-          store.updateEventRouting(event.eventId, "IGNORED", null);
-          return true;
-        }
-        store.updateEventRouting(previous.eventId, "IGNORED", null);
-      }
-      inbox.setDeferredCorrection?.({
+      inbox.setDeferredCorrection({
         attemptId: task.activeAttemptId,
         inputVersion: task.inputVersion,
         taskId: task.taskId,
@@ -194,7 +205,7 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
       if (held) {
         inbox.advance(held, { state: "received", supersededBy: { eventId: event.eventId, fingerprint: fp } });
       }
-      return true;
+      return "deferred";
     },
     validDeferred(task: TaskRecord, deferred: DeferredCorrection) {
       if (deferred.source !== source || deferred.taskId !== task.taskId ||

@@ -76,6 +76,7 @@ export interface AgentInboxStore {
   deferredCorrection?(attemptId: string, version: number): DeferredCorrection | undefined;
   setDeferredCorrection?(record: DeferredCorrection): void;
   clearDeferredCorrection?(attemptId: string, version: number): void;
+  listDeferredCorrections?(): DeferredCorrection[];
   successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
   work?(source: string, revision: string, principal: string, room: string, now: number): string[];
@@ -169,6 +170,12 @@ export class SqliteAgentInbox implements AgentInboxStore {
   clearDeferredCorrection(attemptId: string, version: number): void {
     this.db.prepare("DELETE FROM agent_deferred_corrections WHERE attempt_id = ? AND input_version = ?")
       .run(attemptId, version);
+  }
+
+  listDeferredCorrections(): DeferredCorrection[] {
+    return this.db.prepare(`SELECT attempt_id AS attemptId, input_version AS inputVersion,
+        task_id AS taskId, source, event_id AS eventId, fingerprint
+      FROM agent_deferred_corrections ORDER BY rowid`).all() as DeferredCorrection[];
   }
 
   pending(source: string): string[] {

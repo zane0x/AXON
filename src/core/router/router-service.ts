@@ -1240,10 +1240,15 @@ export class RouterService {
             };
           }
 
-          if (agent && origin && latestEvt && proposal.action === "update_input" &&
-              this.returnHost!.deferCorrection(origin, freshTask, latestEvt)) {
+          const deferredOutcome = agent && origin && latestEvt && proposal.action === "update_input"
+            ? this.returnHost!.deferCorrection(origin, freshTask, latestEvt) : false;
+          if (deferredOutcome === "deferred") {
             return { alreadyFinalized: true as const, routingStatus: "PENDING" as const,
               taskId: null, conflict: false };
+          }
+          if (deferredOutcome === "ignored") {
+            return { alreadyFinalized: false as const, routingStatus: "IGNORED" as EventRoutingStatus,
+              taskId: null, trigger: null, conflict: false };
           }
 
           this.store.updateEventRouting(
