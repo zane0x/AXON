@@ -287,6 +287,218 @@ describe("answers while the private question is being delivered", () => {
     expect(s.store.returns!.inbox!.answer!(question.attemptId, 1)).toBeUndefined();
     expect(h.resume).not.toHaveBeenCalled();
   });
+
+  it.each(["live", "restart-before-retry", "restart-after-retry"] as const)(
+    "reconciles a deferred original-task correction after early quote not_sent (%s)", async mode => {
+      const { h, s, quote, question, id } = await duringSend();
+      expect(await s.receive(quote)).toEqual(pending);
+      h.policy.now += 100;
+      const correction = { ...request("update"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+        occurredAt: new Date(h.policy.now).toISOString() };
+      const deferred = await s.receive(correction);
+      expect(deferred).toMatchObject({ disposition: "unavailable", reason: "submission_outcome_uncertain" });
+      expect(deferred.taskId).toBeUndefined();
+      expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+      expect(s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)?.taskId).toBe(id);
+
+      h.settle("not_sent");
+      await waitUntil(() => !s.store.returns!.inbox!.answer!(question.attemptId, 1));
+      expect(s.store.returns!.pending()).toMatchObject([{ deliveryId: question.deliveryId, state: "ready" }]);
+      expect(s.store.getTask(id)).toMatchObject({ inputVersion: 1, status: "WAITING_INPUT" });
+      expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+      expect(h.resume).not.toHaveBeenCalled();
+
+      let current = s;
+      if (mode === "restart-before-retry") {
+        current = await h.boot();
+        await current.connect();
+      } else if (mode === "restart-after-retry") {
+        // Fresh Router #2 retries delivery to "sent" while no Worker is connected.
+        const mid = await h.boot();
+        await waitUntil(() => mid.store.returns!.sentQuestionTask!(question.deliveryId) === id);
+        expect(mid.store.getTask(id)).toMatchObject({ status: "NEEDS_RECONCILE", inputVersion: 1 });
+        expect(mid.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+        expect(h.resume).not.toHaveBeenCalled();
+        // Fresh Router #3 + Worker reconciles after retry already confirmed "sent".
+        current = await h.boot();
+        await current.connect();
+      } else {
+        h.policy.now += 100;
+        await s.router.flushPendingNotifications();
+        await s.delivered(id, "needs_input");
+      }
+
+      expect(await current.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+      expect(h.replies.map(r => r.deliveryId).slice(0, 2)).toEqual([question.deliveryId, question.deliveryId]);
+      expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+      expect(h.verify.mock.calls).toEqual([["Saturday"]]);
+      expect((await current.inbox.lookup(quote)).disposition).toBe("withheld");
+      expect((await current.receive(quote)).disposition).toBe("withheld");
+      expect(current.store.listPendingEvents()).toHaveLength(0);
+      expect(current.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)).toBeUndefined();
+      expect(current.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+    });
+
+  it.each(["live-sent", "unknown-probe-sent", "not-sent-retry-live", "not-sent-retry-restart"] as const)(
+    "reconciles a direct original-task correction without an early quote (%s)", async mode => {
+      const { h, s, question, id } = await duringSend();
+      const correction = { ...request("direct-update"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+        occurredAt: new Date(h.policy.now).toISOString() };
+      const deferred = await s.receive(correction);
+      expect(deferred).toMatchObject({ disposition: "unavailable", reason: "submission_outcome_uncertain" });
+      expect(deferred.taskId).toBeUndefined();
+      expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+      expect(s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)?.taskId).toBe(id);
+
+      let current = s;
+      if (mode === "live-sent") {
+        h.settle("sent");
+      } else if (mode === "unknown-probe-sent") {
+        h.settle("unknown");
+        current = await h.boot();
+        expect(current.store.getTask(id)).toMatchObject({ status: "NEEDS_RECONCILE", inputVersion: 1 });
+        expect(current.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+        expect(h.resume).not.toHaveBeenCalled();
+        h.policy.now += 5000;
+        h.probe.mockReturnValue("sent");
+        await current.router.flushPendingNotifications();
+        await current.connect();
+      } else {
+        h.settle("not_sent");
+        await waitUntil(() => s.store.returns!.pending()[0]?.state === "ready");
+        expect(s.store.getTask(id)).toMatchObject({ inputVersion: 1, status: "WAITING_INPUT" });
+        expect(h.resume).not.toHaveBeenCalled();
+        if (mode === "not-sent-retry-restart") {
+          current = await h.boot();
+          await current.connect();
+        } else {
+          h.policy.now += 100;
+          await s.router.flushPendingNotifications();
+        }
+      }
+
+      expect(await current.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+      expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+      expect(h.verify.mock.calls).toEqual([["Saturday"]]);
+      expect(current.store.listPendingEvents()).toHaveLength(0);
+      expect(current.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)).toBeUndefined();
+      expect(current.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+    });
+
+  it("handles unknown -> probe not_sent -> retry sent across restart without inferring send", async () => {
+    const { h, s, quote, question, id } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.policy.now += 100;
+    const correction = { ...request("update"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    expect((await s.receive(correction)).taskId).toBeUndefined();
+    h.settle("unknown");
+
+    const gap = await h.boot();
+    expect(h.probe).toHaveBeenCalledOnce();
+    expect(gap.store.getTask(id)).toMatchObject({ status: "NEEDS_RECONCILE", inputVersion: 1 });
+    expect(gap.store.listPendingEvents().map(e => e.rawText)).toEqual(["Saturday"]);
+    expect(h.resume).not.toHaveBeenCalled();
+
+    h.policy.now += 5000;
+    h.probe.mockReturnValue("not_sent");
+    await gap.router.flushPendingNotifications();
+    expect(gap.store.returns!.inbox!.answer!(question.attemptId, 1)).toBeUndefined();
+    expect(gap.store.returns!.pending()).toMatchObject([{ deliveryId: question.deliveryId, state: "ready" }]);
+    expect(h.replies).toHaveLength(1);
+    expect(h.resume).not.toHaveBeenCalled();
+
+    // Second flush delivers the retry; still no resume until Worker reconnect confirms WAITING_INPUT.
+    h.policy.now += 100;
+    await gap.router.flushPendingNotifications();
+    await waitUntil(() => h.replies.length === 2);
+    expect(h.resume).not.toHaveBeenCalled();
+    await gap.connect();
+    expect(await gap.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+    expect((await gap.inbox.lookup(quote)).disposition).toBe("withheld");
+    expect(gap.store.listPendingEvents()).toHaveLength(0);
+    expect(gap.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+  });
+
+  it.each(["withdraw", "scope", "membership", "expiry"] as const)(
+    "blocks stale execution of a deferred correction after %s before retry sent", async change => {
+      const { h, s, quote, question, id } = await duringSend();
+      expect(await s.receive(quote)).toEqual(pending);
+      h.policy.now += 100;
+      const correction = { ...request("update"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+        occurredAt: new Date(h.policy.now).toISOString() };
+      expect((await s.receive(correction)).taskId).toBeUndefined();
+      h.settle("not_sent");
+      await waitUntil(() => !s.store.returns!.inbox!.answer!(question.attemptId, 1));
+
+      if (change === "withdraw") {
+        expect(await s.receive({ kind: "withdraw", replyTo: "hours", id: "stop", principal, conversationRef: "desk",
+          occurredAt: new Date(h.policy.now).toISOString() })).toMatchObject({ disposition: "accepted" });
+      }
+      if (change === "scope") h.policy.grant = false;
+      if (change === "membership") h.policy.member = false;
+      if (change === "expiry") h.policy.now += 600_000;
+
+      h.policy.now += 100;
+      await s.router.flushPendingNotifications();
+      expect(s.store.getTask(id)?.inputVersion).toBe(1);
+      expect(s.store.listMessagesByTask(id).some(m => m.msgType === "attempt.append_input")).toBe(false);
+      expect(h.resume).not.toHaveBeenCalled();
+      expect(h.verify).not.toHaveBeenCalled();
+      if (change === "withdraw") {
+        await waitUntil(() => s.store.getTask(id)?.status === "CANCELLED");
+        expect(s.store.listPendingEvents().every(e => e.rawText !== "Saturday") ||
+          s.store.returns!.inbox!.deferredCorrection!(question.attemptId, 1)?.taskId === id).toBe(true);
+      }
+    });
+
+  it("handles superseding and delayed corrections after not_sent and rejects competing quoted replies", async () => {
+    const { h, s, quote, question, id } = await duringSend();
+    expect(await s.receive(quote)).toEqual(pending);
+    h.policy.now += 100;
+    const first = { ...request("c1"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    expect((await s.receive(first)).taskId).toBeUndefined();
+    h.settle("not_sent");
+    await waitUntil(() => !s.store.returns!.inbox!.answer!(question.attemptId, 1));
+
+    // Newer correction supersedes earlier deferred correction; delayed/equal is ignored.
+    h.policy.now += 100;
+    const newer = { ...request("c2"), kind: "correction" as const, replyTo: "hours", text: "Monday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    const delayed = { ...request("c0"), kind: "correction" as const, replyTo: "hours", text: "Tuesday",
+      occurredAt: new Date(h.policy.now - 50).toISOString() };
+    expect((await s.receive(newer)).taskId).toBeUndefined();
+    await s.receive(delayed);
+    expect(s.store.listPendingEvents().map(e => e.rawText)).toEqual(["Monday"]);
+
+    // Restore delivery; competing quoted reply must not displace or duplicate the correction.
+    h.policy.now += 100;
+    await s.router.flushPendingNotifications();
+    await s.delivered(id, "needs_input");
+    expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect((await s.receive({ ...quote, id: "rival-quote", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() })).disposition).toBe("withheld");
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Monday", 2]]);
+    expect(s.store.listPendingEvents()).toHaveLength(0);
+    expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+  });
+
+  it("rejects a competing quoted reply during send while a deferred correction is already stored", async () => {
+    const { h, s, question, id } = await duringSend();
+    const correction = { ...request("direct-first"), kind: "correction" as const, replyTo: "hours", text: "Saturday",
+      occurredAt: new Date(h.policy.now).toISOString() };
+    expect((await s.receive(correction)).taskId).toBeUndefined();
+    const rival = { ...request("late-quote"), text: words, inReplyTo: question.deliveryId,
+      occurredAt: new Date(h.policy.now).toISOString() };
+    expect((await s.receive(rival)).disposition).toBe("withheld");
+    h.settle("sent");
+    expect(await s.delivered(id, "result_ready")).toMatchObject({ attemptId: question.attemptId, inputVersion: 2 });
+    expect(h.resume.mock.calls).toEqual([["Check hours", "Saturday", 2]]);
+    expect(s.store.listPendingEvents()).toHaveLength(0);
+    expect(s.store.listMessagesByTask(id).filter(m => m.msgType === "attempt.append_input")).toHaveLength(1);
+  });
 });
 
 describe("private suspended answers across a handoff", () => {

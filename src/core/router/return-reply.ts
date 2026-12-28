@@ -4,6 +4,7 @@ import { AttemptRequestInputMessageSchema, AttemptResultPayloadSchema } from "..
 import type { NotificationPayload, ReturnReply, ReturnTarget } from "../../sdk/index.js";
 import type { PendingReturn } from "../store/return-channels.js";
 import type { NotificationStatus, PendingInputRequest, Store } from "../store/types.js";
+import { suspendedId } from "./agent-wait.js";
 import { sameOrigin } from "./return-intake.js";
 import type { VerificationFollowUps } from "./verification-follow-up.js";
 
@@ -63,7 +64,8 @@ export function currentReply(store: Store, row: Omit<PendingReturn, "state" | "g
       original.requestId !== requestId || original.kind !== questionKind ||
       original.prompt !== prompt || !isDeepStrictEqual(original.options, options)) return "expired";
   const recovering = allowSuspendedReceipt && (status === "sent" ||
-    (status === "pending" && "state" in row && row.state === "unknown")) &&
+    (status === "pending" && "state" in row && (row.state === "unknown" ||
+      (row.state === "ready" && suspendedId(requestId) && original.agentCheckpoint?.suspended === true)))) &&
     task.status === "NEEDS_RECONCILE" && attempt.status === "NEEDS_RECONCILE";
   if ((!recovering && (!["RUNNING", "WAITING_INPUT"].includes(task.status) || !["RUNNING", "WAITING_INPUT"].includes(attempt.status))) ||
       attempt.acceptedInputVersion !== inputVersion || store.listMessagesByTask(taskId).some(m =>

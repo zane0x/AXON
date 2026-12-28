@@ -1293,6 +1293,16 @@ export class RouterService {
               const inbox = this.store.returns?.inbox;
               const held = inbox?.answer?.(attempt.attemptId, freshTask.inputVersion);
               if (held) inbox!.advance(held, { state: "closed" });
+              const deferred = inbox?.deferredCorrection?.(attempt.attemptId, freshTask.inputVersion);
+              if (deferred) {
+                if (deferred.eventId !== event.eventId) {
+                  const stale = this.store.getEventById(deferred.eventId);
+                  if (stale?.routingStatus === "PENDING") {
+                    this.store.updateEventRouting(deferred.eventId, "IGNORED", null);
+                  }
+                }
+                inbox!.clearDeferredCorrection!(attempt.attemptId, freshTask.inputVersion);
+              }
             }
             if (agent?.memoryBytes) {
               const kind = observed ? "observation" : pending ? "answer" : "correction";

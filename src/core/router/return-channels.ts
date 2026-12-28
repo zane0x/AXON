@@ -376,18 +376,41 @@ export class ReturnHost {
     if (!attemptId || !task.pendingInputRequestJson) return false;
     const held = this.outbox.inbox?.answer?.(attemptId, inputVersion);
     const id = held?.message.inReplyTo;
-    if (!held?.answer?.reservation || !id || (deliveryId && deliveryId !== id) ||
-        !this.channels.get(held.source)?.answers || held.answer.taskId !== taskId) return false;
-    const delivery = this.outbox.questionReservation?.(id);
-    return delivery?.state === "unknown" && delivery.generation === held.answer.reservation.generation &&
-      delivery.taskId === taskId && delivery.attemptId === attemptId && delivery.inputVersion === inputVersion &&
-      delivery.phase === task.phase && delivery.question === task.pendingInputRequestJson;
+    if (held?.answer?.reservation && id && (!deliveryId || deliveryId === id) &&
+        this.channels.get(held.source)?.answers && held.answer.taskId === taskId) {
+      const delivery = this.outbox.questionReservation?.(id);
+      if (delivery?.state === "unknown" && delivery.generation === held.answer.reservation.generation &&
+          delivery.taskId === taskId && delivery.attemptId === attemptId && delivery.inputVersion === inputVersion &&
+          delivery.phase === task.phase && delivery.question === task.pendingInputRequestJson) return true;
+    }
+    const deferred = this.outbox.inbox?.deferredCorrection?.(attemptId, inputVersion);
+    if (deferred && deferred.taskId === taskId) {
+      const c = this.channels.get(deferred.source);
+      if (c?.answers && this.active(c) && c.answers.validDeferred(task, deferred)) {
+        const pendingQ = this.outbox.pendingQuestion?.(taskId, attemptId, inputVersion, task.phase);
+        return !!pendingQ && (!deliveryId || pendingQ.deliveryId === deliveryId) &&
+          pendingQ.question === task.pendingInputRequestJson;
+      }
+    }
+    return false;
   }
 
   // Both the question delivery and the Worker wait must be confirmed.
-  // Whichever commits last revisits the same immutable inbox entry.
+  // Whichever commits last revisits the same immutable inbox entry or deferred correction.
   reconcileAnswer(attemptId: string, version: number) {
     try {
+      const deferred = this.outbox.inbox?.deferredCorrection?.(attemptId, version);
+      if (deferred) {
+        const c = this.channels.get(deferred.source);
+        if (c?.answers && this.active(c)) void this.track(c.answers.resumeDeferred(deferred, async record => {
+          const event = storedReturnEvent(record), origin = this.outbox.origin(record.eventId);
+          if (origin && sameOrigin(origin, this.outbox.destination(deferred.taskId)) &&
+              origin.agentPlugin === c.agent?.work.name && this.inspect(c, event, origin, true) === "pending") {
+            await this.ingest(event, origin);
+          }
+        }));
+        return;
+      }
       const row = this.outbox.inbox?.answer?.(attemptId, version);
       const c = row && this.channels.get(row.source);
       if (row && c?.answers && this.active(c)) void this.track(c.answers.resume(row, async record => {
@@ -674,7 +697,7 @@ export class ReturnHost {
     const check = () => {
       // A restart may leave both the transport and the Worker uncertain.
       // Allow only a read-only probe of this already reserved question.
-      const task = row.kind === "needs_input" && row.state === "unknown" && this.store.getTask(taskId);
+      const task = row.kind === "needs_input" && (row.state === "unknown" || row.state === "ready") && this.store.getTask(taskId);
       const probeHeld = !!task && this.awaitingQuestionReceipt(task, row.deliveryId);
       const reply = currentReply(this.store, row, target, this.followUps, "pending", probeHeld);
       if (reply === "expired") this.outbox.resolve(row, reply, this.now());
@@ -721,7 +744,8 @@ export class ReturnHost {
         currentReply(this.store, row, target, this.followUps) === "expired";
       const resolved = this.outbox.resolve({ ...row, generation, state: "unknown" }, stale ? "expired" : outcome, this.now());
       if (resolved && outcome === "sent" && kind === "needs_input" && channel.answers) {
-        if (this.outbox.inbox?.answer?.(row.attemptId, row.inputVersion)?.answer?.reservation) {
+        if (this.outbox.inbox?.answer?.(row.attemptId, row.inputVersion)?.answer?.reservation ||
+            this.outbox.inbox?.deferredCorrection?.(row.attemptId, row.inputVersion)) {
           this.releaseWaitQuery(taskId, row.attemptId, row.inputVersion);
         }
         this.reconcileAnswer(row.attemptId, row.inputVersion);

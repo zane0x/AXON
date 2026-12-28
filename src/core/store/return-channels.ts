@@ -50,6 +50,8 @@ export interface ReturnStore {
   activeAgentTaskIds?(origin: ReturnOrigin): string[];
   sentQuestion?(taskId: string, attemptId: string, version: number, phase: string):
     { eventId: string; question: string; key: string } | undefined;
+  pendingQuestion?(taskId: string, attemptId: string, version: number, phase: string):
+    { deliveryId: string; eventId: string; question: string; key: string; state: "ready" | "unknown"; generation: number } | undefined;
   reserve(row: PendingReturn): boolean;
   resolve(row: PendingReturn, outcome: ReturnReceipt | "expired", now: string): boolean | void;
 }
@@ -154,6 +156,20 @@ export class SqliteReturns implements ReturnStore {
       WHERE n.task_id = ? AND n.attempt_id = ? AND r.input_version = ? AND r.phase = ?
         AND n.kind = 'needs_input' AND r.question IS NOT NULL AND n.status = 'sent' AND r.state = 'sent' LIMIT 2`)
       .all(taskId, attemptId, version, phase) as { eventId: string; question: string; key: string }[];
+    return rows.length === 1 ? rows[0] : undefined;
+  }
+
+  pendingQuestion(taskId: string, attemptId: string, version: number, phase: string) {
+    const rows = this.db.prepare(`SELECT n.notification_id AS deliveryId, r.origin_event_id AS eventId,
+        r.question, n.idempotency_key AS key, r.state, r.generation
+      FROM notifications n JOIN return_receipts r ON r.notification_id = n.notification_id
+      JOIN return_origins o ON o.event_id = r.origin_event_id AND o.task_id = n.task_id
+      WHERE n.task_id = ? AND n.attempt_id = ? AND r.input_version = ? AND r.phase = ?
+        AND n.kind = 'needs_input' AND r.question IS NOT NULL
+        AND n.status = 'return_pending' AND r.state IN ('ready','unknown') LIMIT 2`)
+      .all(taskId, attemptId, version, phase) as {
+        deliveryId: string; eventId: string; question: string; key: string; state: "ready" | "unknown"; generation: number;
+      }[];
     return rows.length === 1 ? rows[0] : undefined;
   }
 

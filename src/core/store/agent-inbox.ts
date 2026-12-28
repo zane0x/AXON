@@ -57,6 +57,15 @@ export interface AgentReferences {
   consumedBy(scope: string, deliveryId: string): { source: string; id: string } | undefined;
 }
 
+export interface DeferredCorrection {
+  attemptId: string;
+  inputVersion: number;
+  taskId: string;
+  source: string;
+  eventId: string;
+  fingerprint: string;
+}
+
 export interface AgentInboxStore {
   readonly scans?: SqliteAgentScans;
   readonly controls?: SqliteAgentControls;
@@ -64,6 +73,9 @@ export interface AgentInboxStore {
   references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
   answer?(attemptId: string, version: number): InboxEntry | undefined;
+  deferredCorrection?(attemptId: string, version: number): DeferredCorrection | undefined;
+  setDeferredCorrection?(record: DeferredCorrection): void;
+  clearDeferredCorrection?(attemptId: string, version: number): void;
   successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
   work?(source: string, revision: string, principal: string, room: string, now: number): string[];
@@ -97,6 +109,15 @@ export class SqliteAgentInbox implements AgentInboxStore {
         json_extract(input_json,'$.answer.attemptId'), json_extract(input_json,'$.answer.inputVersion'))
         WHERE state = 'received' AND json_type(input_json,'$.answer') = 'object';
       DROP INDEX IF EXISTS agent_inbox_answer;
+      CREATE TABLE IF NOT EXISTS agent_deferred_corrections (
+        attempt_id TEXT NOT NULL,
+        input_version INTEGER NOT NULL,
+        task_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        fingerprint TEXT NOT NULL,
+        PRIMARY KEY (attempt_id, input_version)
+      );
     `);
   }
 
@@ -129,6 +150,25 @@ export class SqliteAgentInbox implements AgentInboxStore {
         AND json_extract(input_json,'$.answer.inputVersion') = ?`).get(attemptId, version) as
       { source: string; id: string } | undefined;
     return row && this.read(row.source, row.id);
+  }
+
+  deferredCorrection(attemptId: string, version: number): DeferredCorrection | undefined {
+    return this.db.prepare(`SELECT attempt_id AS attemptId, input_version AS inputVersion,
+        task_id AS taskId, source, event_id AS eventId, fingerprint
+      FROM agent_deferred_corrections WHERE attempt_id = ? AND input_version = ?`).get(attemptId, version) as
+      DeferredCorrection | undefined;
+  }
+
+  setDeferredCorrection(record: DeferredCorrection): void {
+    this.db.prepare(`INSERT OR REPLACE INTO agent_deferred_corrections
+      (attempt_id, input_version, task_id, source, event_id, fingerprint)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(record.attemptId, record.inputVersion, record.taskId,
+        record.source, record.eventId, record.fingerprint);
+  }
+
+  clearDeferredCorrection(attemptId: string, version: number): void {
+    this.db.prepare("DELETE FROM agent_deferred_corrections WHERE attempt_id = ? AND input_version = ?")
+      .run(attemptId, version);
   }
 
   pending(source: string): string[] {
