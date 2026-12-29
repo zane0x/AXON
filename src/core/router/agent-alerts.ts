@@ -208,7 +208,7 @@ export class PrivateAlerts {
   // The existing digest flush owns timing and serializes the destination.
   // Verification never spends the notice. Reserve before transport and only
   // a definitive not_sent can release the same reservation for another try.
-  async send(pending: AlertRow, occupied: () => boolean) {
+  async send(pending: AlertRow, occupied: () => boolean = () => false) {
     if (pending.state === "admitted") {
       const promoted = await this.admit(pending);
       if (!promoted) return;
