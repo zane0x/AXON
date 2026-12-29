@@ -42,7 +42,7 @@ AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317 npm run github
 2. 首次启动读取最近更新的 10 条 PR 和 Issue。之后按指定秒数轮询，可设 60 到 86400 秒。编号、更新时间和状态相同的事件重启后仍会去重。日常变动保持静默，只有需人处理的摘要才通知。两次读取之间超过 10 条的更新可能漏掉。
 3. 输入“请先调用 mcp__axon__delegate，指定 runtimeId 为 github-snapshot，任务是只读核查快照第一条的状态和链接。请返回工具实际给出的 jobId，等待独立复核。” 在面板核对任务 ID。此 Worker 使用独立 Pi 会话，不接入 MCP。仅凭模型声称已派发不能判定成功。
 4. 可输入“修改任务 <jobId>，改查第一条的标题和链接，仍然只读”。核对回执沿用原任务 ID。也可在执行中按 Ctrl+C，使用相同配置重启。等待只读复核，再对照 GitHub 实际页面。
-5. 输入 `/exit`，等进程结束后用下方命令核对本机 SQLite。应看到触发器记录、`github-snapshot` 的退出码 0 和 `reviewed`。这只代表已复核，还要看实际结论。检查失败、无证据或未派发均不得算通过。
+5. 输入 `/exit`，等进程结束后用下方命令核对本机 SQLite。应看到触发器记录、`github-snapshot` 的退出码 0 和 `reviewed`。预检会核对快照结构，并要求 Worker 在回答里引用快照中的真实链接。对照 Worker 原文、快照和复核意见逐项验收。仅有复核状态或 Manager 总结不能算通过。
 
 ```sh
 node --input-type=module - <<'EOF'
@@ -52,6 +52,11 @@ import { thread } from './examples/github-assistant/github.mjs'
 const db = new Database(resolve(process.env.AXON_HOME ?? '.axon', encodeURIComponent(thread), 'axon.db'), {readonly:true})
 console.table(db.prepare("SELECT source,state,count(*) AS total FROM events_dedup GROUP BY source,state").all())
 console.table(db.prepare("SELECT id,runtimeId,state,json_extract(outcome,'$.exitCode') AS exitCode FROM worker_jobs ORDER BY seq DESC LIMIT 5").all())
+const last = db.prepare("SELECT outcome FROM worker_jobs WHERE runtimeId='github-snapshot' ORDER BY seq DESC LIMIT 1").get()
+if (last?.outcome) {
+  const { worker, verification, evidence } = JSON.parse(last.outcome)
+  console.log({ worker, verification, firstRow: evidence?.[0] && JSON.parse(evidence[0].result)[0] })
+}
 db.close()
 EOF
 ```
