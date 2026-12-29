@@ -16,6 +16,8 @@ node dist/cli.js
 
 [Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. Set `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` to monitor changes and inspect work at http://127.0.0.1:4317/. Reject comment proposals during testing. Approving one with a write-capable token posts it to GitHub. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
 
+For [M4 loops and reverse WebSocket workers](docs/m4.md), try `npm run github:loop` or `npm run github:ws` after building. Both commands analyze a public GitHub update with Pi, run a fixed local check, then exit at a persistent human checkpoint. The second starts the read-only node in a separate process. Follow the printed command to accept or reject the local result. Neither command can post a comment.
+
 ## Configure Pi
 
 Use `new PiRuntime({ binary, args, env, model })` or the following CLI environment variables.

@@ -16,6 +16,8 @@ node dist/cli.js
 
 [GitHub 助手本机验收](examples/github-assistant/README.md) 可通过 `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` 启动只读轮询和本机面板。验收时请拒绝评论申请，使用有写权限的令牌批准后会实际发布评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
 
+[M4 接入契约](docs/m4.md) 覆盖受控 IM、写前授权、隔离工作区取件、白名单脚本和独立只读节点。构建后用 `npm run github:loop` 运行声明式阶段链，用 `npm run github:ws` 在独立进程中执行反向 WS 环回。两条命令均仅读取公开 GitHub 数据，终端会打印人工验收命令。
+
 ## 配置 Pi
 
 可直接构造 `new PiRuntime({ binary, args, env, model })`，CLI 也支持下列变量。

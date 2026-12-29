@@ -3,6 +3,8 @@ export { Store, type Row, type Gate } from "./store.js";
 export { Memory } from "./memory.js";
 export { Harness } from "./harness.js";
 export { Dispatcher } from "./dispatcher.js";
+export { LoopRunner, type LoopOptions, type LoopRun } from "./loop-runner.js";
+export { WsNodeRuntime, connectWsNode } from "./ws-node-runtime.js";
 export type { ArtifactContext, WorkerOptions } from "./verification.js";
 export { EventHub } from "./event-hub.js";
 export { startPanel } from "./panel.js";

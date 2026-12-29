@@ -2,8 +2,9 @@ import type { Store, Row } from "./store.js";
 import type { ChannelPlugin, InboundMessage, NoticeLevel, TriggerEvent, TriggerPlugin } from "./types.js";
 import type { Reply } from "./mcp-server.js";
 import type { Dispatcher } from "./dispatcher.js";
+import type { LoopRunner } from "./loop-runner.js";
 
-type Handle = ((batch: Row[], signal: AbortSignal) => Promise<Reply>) & { dispatcher?: Dispatcher };
+type Handle = ((batch: Row[], signal: AbortSignal) => Promise<Reply>) & { dispatcher?: Dispatcher; loops?: LoopRunner };
 type Active = { abort: AbortController; background: boolean; task: Promise<void> };
 
 export class EventHub {
@@ -27,6 +28,7 @@ export class EventHub {
     this.store.retry();
     await this.channel.start(message => this.user(message));
     this.handle.dispatcher?.start(thread => this.wake(thread), this.report);
+    void this.handle.loops?.recover().catch(this.report);
     for (const trigger of triggers) await trigger.start(event => this.trigger(event, undefined, trigger.id));
     for (const thread of this.store.threads()) this.wake(thread);
   }
@@ -67,7 +69,7 @@ export class EventHub {
           await this.channel.send(thread, row.text, row.level);
         }
         this.store.finish(batch);
-      } else if (row.level === "L0_SILENT") {
+      } else if (row.level === "L0_SILENT" || this.handle.loops?.receipt(row, this.report)) {
         this.store.finish(batch);
       } else {
         const reply = await this.handle(batch, abort.signal);
@@ -94,7 +96,8 @@ export class EventHub {
   }
 
   async drain(signal?: AbortSignal) {
-    while (!signal?.aborted && (this.active.size || this.timers.size || this.handle.dispatcher?.busy)) {
+    while (!signal?.aborted && (this.active.size || this.timers.size ||
+        this.handle.dispatcher?.busy || this.handle.loops?.busy)) {
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   }
@@ -109,6 +112,7 @@ export class EventHub {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     for (const { abort } of this.active.values()) abort.abort();
+    await this.handle.loops?.stop();
     await this.handle.dispatcher?.stop();
     await Promise.all([...this.active.values()].map(job => job.task));
     await this.stopTriggers();

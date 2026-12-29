@@ -19,6 +19,7 @@ export type Scope = {
   onGate?: (gate: Proposal) => void;
   digest?: boolean;
   readsOnly?: boolean;
+  readOnly?: boolean;
   cancelRevision?: (id: string) => number;
   artifactsOnly?: boolean;
   evidence: { name: string; args: unknown; result: unknown }[];
@@ -39,10 +40,10 @@ const assignment = z.strictObject({
 export type Assignment = z.infer<typeof assignment>;
 
 function serverFor(gates: Gates, scope: Scope) {
-  const server = new Server({ name: "axon", version: "0.3.0-alpha.4" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "axon", version: "0.3.0-rc.1" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
   const allowed = [...gates.tools.values()].filter(t => {
-    if (t.name === "dispatch_worker") return false;
+    if (t.name === "dispatch_worker" || t.name === "loop_checkpoint") return false;
     if (t.name === "worker_status" || t.name === "cancel_worker") return role === "manager" && !!scope.cancelRevision;
     return t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write");
   });
@@ -150,7 +151,7 @@ export async function runTurn(
   gates: Gates, cwd: string, adapter: RuntimeAdapter, scope: Scope, prompt: string, sessionId?: string,
 ) {
   const { role, signal } = scope;
-  const readOnly = role !== "worker";
+  const readOnly = role !== "worker" || scope.readOnly === true;
   if (readOnly && !adapter.capabilities.sandboxReadOnly) throw new Error("Native read-only support required");
   const invoke = async (mcpEndpoint?: string): Promise<Reply> => {
     signal.throwIfAborted();

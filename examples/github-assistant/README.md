@@ -32,6 +32,23 @@ export AXON_PI_ENV='{"PI_OFFLINE":"1"}'
 export AXON_MODEL=provider/model
 ```
 
+## M4
+
+运行前完成上方的安装、构建和 Pi 配置。以下命令可独立运行，默认使用 `zane0x/AXON`。公开数据可匿名读取。请只选择允许发送给所用模型的仓库。
+
+```sh
+npm run github:loop
+npm run github:ws
+```
+
+两条命令都运行 [同一份模板](m4.mjs)。先取最近更新的一条公开 PR 或 Issue，由 Pi 只读分析，再由[本机白名单脚本](check-loop.mjs)核对状态和链接。第一条使用本机 Pi。第二条自动生成临时 Token 并启动独立子进程，节点通过回环 WebSocket 连接中心。两者使用不同的状态目录，均不注册评论工具。
+
+1. 检查原始 GitHub 行、Worker 引用的状态与 URL、脚本 `exitCode: 0` 和 `waiting_gate`。命令应自行退出。
+2. 原样再运行一次。应显示相同 runId 和 Gate ID，已完成的分析和脚本不会重跑。
+3. 核对实际结论后，复制终端打印的 `approve` 或 `reject` 命令。这里只确认或拒绝本机分析结果，不向 GitHub 写入。确认后应为 `completed`，拒绝后应为 `rejected`。若出现 `escalated`，先查看失败原因，确认已阅不会把失败改成成功。
+
+跨机时在两端安全注入相同的随机 `AXON_NODE_TOKEN`。按 [WS 契约](../../docs/m4.md) 配好 TLS 代理后，在中心运行 `AXON_NODE_PORT=9100 npm run github:ws`，并在 60 秒内从装有 Pi 的节点运行 `AXON_NODE_URL=wss://center.example.org/node npm run github:node`。将示例域名替换为实际地址。中心设置端口后不再自动启动子进程。测试结束用 Ctrl+C 停掉独立节点。
+
 ## M3 盯办与异步验收
 
 ```sh

@@ -1,6 +1,6 @@
 {
   "name": "axon",
-  "version": "0.3.0-alpha.4",
+  "version": "0.3.0-rc.1",
   "description": "Multi-Runtime 24h Super Work Harness",
   "license": "MIT",
   "type": "module",
@@ -19,6 +19,7 @@
   },
   "files": [
     "dist",
+    "docs",
     "examples/github-assistant",
     "README.zh-CN.md"
   ],
@@ -27,6 +28,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/check-budget.mjs && npm run build && node --test test/*.test.mjs",
     "github": "node examples/github-assistant/index.mjs",
+    "github:loop": "node examples/github-assistant/m4.mjs",
+    "github:ws": "node examples/github-assistant/m4.mjs --ws",
+    "github:node": "node examples/github-assistant/m4.mjs --node",
     "check-budget": "node scripts/check-budget.mjs"
   },
   "dependencies": {
@@ -38,6 +42,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
     "typescript": "~5.9.3"
   }
 }

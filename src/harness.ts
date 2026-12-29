@@ -2,6 +2,7 @@ import { Dispatcher } from "./dispatcher.js";
 import { z } from "zod";
 import { Gates } from "./gates.js";
 import { Memory } from "./memory.js";
+import { LoopRunner } from "./loop-runner.js";
 import { runTurn, type Scope } from "./mcp-server.js";
 import type { Store, Gate, Row } from "./store.js";
 import type { RuntimeAdapter, ToolPlugin } from "./types.js";
@@ -10,6 +11,7 @@ export class Harness {
   readonly gates: Gates;
   readonly memory: Memory;
   readonly dispatcher: Dispatcher;
+  readonly loops: LoopRunner;
   readonly handle;
 
   constructor(
@@ -34,7 +36,8 @@ export class Harness {
       execute: (args, ctx) => this.dispatcher.cancel(ctx, String(args.jobId), Number(args.revision)),
     }], notify);
     this.dispatcher = new Dispatcher(store, this.gates, verifier).register(worker);
-    this.handle = Object.assign(this.manage.bind(this), { dispatcher: this.dispatcher });
+    this.loops = new LoopRunner(store, this.gates);
+    this.handle = Object.assign(this.manage.bind(this), { dispatcher: this.dispatcher, loops: this.loops });
   }
 
   private async manage(batch: Row[], signal: AbortSignal) {
