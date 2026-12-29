@@ -15,6 +15,7 @@ import type { ReturnHost } from "./return-channels.js";
 import { privateTask } from "./return-intake.js";
 
 export const observationOffer = (id: string) => id.startsWith("observation_resume_");
+const superseded = "Observation offer superseded";
 
 export function parked(store: Store, att: AttemptRecord) {
   if (!privateTask(att.taskId)) return;
@@ -149,15 +150,37 @@ export function observationReceipt(store: Store, task: TaskRecord, att: AttemptR
 // original checkpoint, all admitted edits and the fact delivered with it.
 // This is historical evidence only and cannot resume a second execution.
 export function releasedObservation(store: Store, task: TaskRecord, att: AttemptRecord,
-    update: AttemptAppendInputMessage, previous: number) {
-  const wait = store.returns?.links?.wait(att.attemptId);
-  if (wait?.released !== 1 || wait.offer !== update.messageId || wait.version !== previous ||
+    update: AttemptAppendInputMessage, previous: number, retired: readonly MessageRecord[]) {
+  const links = store.returns?.links, wait = links?.wait(att.attemptId);
+  if (!links || wait?.released !== 1 || wait.offer !== update.messageId || wait.version !== previous ||
       update.inputVersion !== task.inputVersion || update.inputVersion !== att.acceptedInputVersion ||
       !update.substantive || update.inReplyToRequestId || update.agentObservationResume) return;
   const receipt = recordedWait(store, task, att, wait);
-  const fact = receipt?.current.observations?.at(-1);
-  if (receipt?.current.repair && fact && fact.inputVersion > previous &&
-      fact.revision === update.observationRevision && fact.value === update.content) return wait;
+  const facts = receipt?.current.observations, fact = facts?.at(-1);
+  if (!receipt?.current.repair || !facts || !fact || fact.inputVersion <= previous ||
+      fact.revision !== update.observationRevision || fact.value !== update.content) return;
+  // A superseded reservation conveyed no input. Only the final processed
+  // release can cover it, on the same ordinary checkpoint and assignment.
+  if (retired.length) {
+    if (receipt.transfer || links.transfers.from(att.attemptId) || links.transfers.to(att.attemptId)) return;
+    let version = previous;
+    for (const row of retired) {
+      const raw = JSON.parse(row.payloadJson);
+      const { inputVersion } = raw;
+      if (row.direction !== "outbound" || row.detail !== superseded ||
+          !/^observation_resume_[0-9a-f]{16}$/.test(row.messageId) || row.messageId === wait.offer ||
+          !Number.isSafeInteger(inputVersion) || inputVersion <= previous || inputVersion < version ||
+          inputVersion >= update.inputVersion || store.scopedInputs?.byOutbound(row.messageId)) return;
+      const prior = facts.findLast(item => item.inputVersion <= inputVersion);
+      if (!prior || prior.inputVersion <= previous || !isDeepStrictEqual(raw, {
+        type: "attempt.append_input", messageId: row.messageId, timestamp: row.createdAt,
+        taskId: task.taskId, attemptId: att.attemptId, inputVersion, substantive: true,
+        content: prior.value, observationRevision: prior.revision,
+      })) return;
+      version = inputVersion;
+    }
+  }
+  return wait;
 }
 
 function sourceWait(store: Store, task: TaskRecord, att: AttemptRecord, wait: ObservationWait,
@@ -340,6 +363,12 @@ export function retireOffer(store: Store, att: AttemptRecord, wait: ObservationW
   // A transferred offer is single-use. Missing acknowledgement leaves it
   // fenced for inspection, including after disconnect or restart.
   if (!wait.offer || store.returns?.links?.transfers.wait(att.attemptId)) return;
-  store.updateMessageDelivery(wait.offer, "rejected", "Observation offer superseded", now);
+  // A failed transport handoff never reached the Worker. Preserve any
+  // other failure, especially an unconfirmed Worker acknowledgement.
+  const row = store.getMessage(wait.offer);
+  if (row && ((row.detail === null && (row.deliveryState === "pending" || row.deliveryState === "sent")) ||
+      (row.deliveryState === "rejected" && row.detail === "Observation handoff unavailable"))) {
+    store.updateMessageDelivery(wait.offer, "rejected", superseded, now);
+  }
   store.returns!.links!.advance(att.attemptId, wait, null);
 }
