@@ -2,32 +2,42 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [中文](README.zh-CN.md)
 
-AXON gives a running CLI a durable inbox, memory outside the model window and a human checkpoint for writes. Codex CLI or Pi owns the conversation, tool calls and reasoning. The harness does not require model output to follow a schema.
+M1 uses Pi as its only agent runtime. Pi owns inference, natural-language replies, tool selection and conversation history. AXON adds durable event delivery, Markdown memory, one-level delegation, independent verification and a human checkpoint for writes.
 
-## Run
+## Run locally
 
-Use Node.js 22.18+ (22.x) or 24.2+ and pnpm 10 or 11. Install and authenticate a runtime separately. The GitHub example also needs `gh` with access to the selected repository.
+Use Node.js 22.18+ on 22.x or 24.2+, pnpm 10 or 11 and a Pi CLI with native HTTP MCP, explicit tool selection and session IDs. Tested with Pi 1.12.0.
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm build
+npm run build
 node dist/cli.js
-# Or run the GitHub assistant with a configured Pi installation
-AXON_RUNTIME=pi AXON_MODEL=provider/model pnpm github
 ```
 
-Set `AXON_RUNTIME` to `codex` (default) or `pi`. `AXON_MODEL` is optional. Use a Codex CLI that supports `exec --ignore-user-config --sandbox read-only` or Pi with native HTTP MCP and `--no-builtin-tools` (tested with Pi 1.12.0). Pi uses the provider configuration and credentials in its agent directory. Other extensions, project settings and built-in tools are disabled. Codex uses its own login and ignores user configuration.
+[Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. The example makes on-demand GET requests only. It never polls or posts comments. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
 
-Type a question, `/pending` to inspect approvals or `/exit` to drain and stop. Inspect **both the target and the exact arguments** displayed by the terminal before typing `/approve <id>`. Use `/reject <id>` to cancel. Never pipe untrusted text into the human channel.
+## Configure Pi
 
-[GitHub assistant and real-run procedure](examples/github-assistant/README.md) · [Plugin contracts](src/types.ts) · [Engineering constitution](AGENTS.md)
+Use `new PiRuntime({ binary, args, env, model })` or the following CLI environment variables.
 
-## Boundaries and recovery
+| Variable | Purpose |
+| --- | --- |
+| `AXON_PI_BINARY` | Executable name or absolute wrapper path, defaults to `pi` |
+| `AXON_PI_ARGS` | JSON string array of wrapper arguments, passed without a shell |
+| `AXON_PI_ENV` | JSON string map of child environment overrides |
+| `AXON_MODEL` | Pi provider/model ID |
+| `AXON_HOME` | Local state root, defaults to `.axon/` |
 
-- One process owns each thread directory under `AXON_HOME` (default `.axon/`). Keep it private. SQLite, Markdown and the runtime's own session files can contain sensitive plaintext. Back up the directory with the CLI stopped. Run the CLI under a supervisor with an open input stream for continuous use.
-- SQLite retains user text, delivery records, sessions, subscriptions and gate decisions. Identical event keys deduplicate per source and thread. Delivery is at least once across a crash. Failed turns are retried on restart. A pending write still needs a human decision. An interrupted external write is marked uncertain and requires manual reconciliation.
-- L0 is silent. L1 groups events per thread for two seconds. L2 is immediate and capped at 450 Unicode code points. User input preempts background work. A manager can delegate one level. A worker result needs a successful read and no pending action before a separate read-only verification turn.
-- Native runtime restrictions and a short-lived loopback MCP endpoint limit access. Only the host can approve a write. The verifier gets read tools only. Install trusted plugins since their implementations run in the host process.
-- A brief and preferences live in `brief.md` and `MEMORY.md` per thread. The verbatim log is searchable with the `verbatim` tool. Database triggers protect original user entries from normal updates or deletion. The local database owner can change the schema.
+Use a trusted wrapper that forwards Pi flags, stdin and JSONL stdout. AXON reserves the tool selection, extension and isolation flags. It gives Pi a private agent directory for each turn with access to the local model configuration and Pi login. The GitHub token stays in the host. Only AXON tools enumerated for the active role are allowed, with built-in tools and unrelated extensions disabled. Verifiers receive only read tools. A turn without an endpoint runs with both MCP and tools disabled.
 
-Run `pnpm typecheck` and `pnpm test`. The tests include the M1 line budget. The [archive](archive/v0.2/) is historical source. Check out `v0.2-legacy-archive` to build the old version with its original dependencies.
+## State and decisions
+
+- One process owns each thread directory. Keep standard input open for continuing operation. SQLite, Markdown and runtime sessions may contain sensitive plaintext. Back up the directory with the CLI stopped.
+- Events deduplicate by source and thread. User input preempts background inference. L0 stays silent, L1 batches for two seconds, and L2 is capped at 450 Unicode code points. Unacknowledged replies may be delivered again after a crash.
+- Approved preferences append to `MEMORY.md`. Approved goal summaries replace `brief.md`. The `verbatim` tool searches original user messages protected by database triggers.
+- A write stores its arguments and immediately returns `{ status: "pending_gate", gateId, summary }`. Check the full target and arguments before approving. A decision is bound to the originating user and thread. Approval executes a validated action once. A receipt wakes the stored session. Interrupted writes are marked uncertain for manual reconciliation.
+- A manager can delegate one level. A completed worker needs evidence from a successful read before a separate read-only verifier turn. Plugins run in the trusted host process.
+
+[Plugin contracts](src/types.ts) · [Engineering rules](AGENTS.md) · [v0.2 archive](archive/v0.2/)
+
+Run `npm test` and `node scripts/check-budget.mjs` before every push to main. The legacy Git tag and branch are `v0.2-legacy-archive` and `backup/v0.2-archive`.

@@ -1,19 +1,33 @@
 {
   "name": "axon",
-  "version": "0.3.0-alpha.1",
+  "version": "0.3.0-alpha.2",
   "description": "Multi-Runtime 24h Super Work Harness",
   "license": "MIT",
   "type": "module",
-  "repository": { "type": "git", "url": "git+https://github.com/zane0x/AXON.git" },
-  "engines": { "node": "^22.18.0 || >=24.2.0" },
-  "exports": { ".": "./dist/index.js" },
-  "bin": { "axon": "./dist/cli.js" },
-  "files": ["dist", "examples/github-assistant", "README.zh-CN.md"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zane0x/AXON.git"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.2.0"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "bin": {
+    "axon": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "examples/github-assistant",
+    "README.zh-CN.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
-    "test": "pnpm build && node --test test/*.test.mjs",
-    "github": "node examples/github-assistant/index.mjs"
+    "test": "node axon-spa-delivery/scripts/check-budget.mjs && npm run build && node --test test/*.test.mjs",
+    "github": "node examples/github-assistant/index.mjs",
+    "check-budget": "node scripts/check-budget.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

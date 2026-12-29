@@ -1,54 +1,70 @@
-import type { ZodObject } from "zod";
-
-export type Level = "L0_SILENT" | "L1_DIGEST" | "L2_INTERRUPT";
-export type Role = "manager" | "worker" | "verifier";
-export type Turn = {
-  role: Role;
-  threadId: string;
-  prompt: string;
-  sessionId?: string;
-  mcp: { url: string; token: string; readonly discovered?: boolean };
-  signal: AbortSignal;
-};
-export type Reply = { text: string; sessionId?: string };
+// 1. Agent Runtime adapter (zero custom agent loop)
+export interface RuntimeCapabilities {
+  mcp: boolean;              // supports direct AXON MCP connection (e.g. Pi=true, remote async worker=false)
+  resume: boolean;           // supports resuming an existing sessionId
+  sandboxReadOnly: boolean;  // supports native read-only sandbox or tool allowlist
+}
 
 export interface RuntimeAdapter {
-  readonly id: string;
-  readonly capabilities: { mcp: boolean; resume: boolean; sandboxReadOnly: boolean };
-  runTurn(turn: Turn): Promise<Reply>;
-  status?(sessionId: string): Promise<string>;
+  id: string;
+  capabilities: RuntimeCapabilities;
+  runTurn(input: {
+    sessionId?: string;
+    role: "manager" | "worker" | "verifier";
+    readOnly: boolean;
+    systemPrompt?: string;
+    prompt: string;          // AXON code injects verbatim user request & constraints for workers
+    cwd?: string;
+    mcpEndpoint?: string;    // AXON built-in MCP + gated business tools endpoint
+    skills?: string[];
+    signal?: AbortSignal;
+  }): Promise<{
+    sessionId: string;
+    reply: string;           // natural language output; never require rigid JSON-only replies
+    artifacts?: Array<{ label: string; uri: string }>;
+    status: "completed" | "waiting_gate" | "failed" | "aborted";
+  }>;
+  status?(sessionId: string): Promise<{ state: "running" | "idle" | "completed" | "failed"; summary?: string }>;
   cancel?(sessionId: string): Promise<void>;
 }
 
-export type Message = { threadId: string; text: string; dedupKey: string };
-export type TriggerEvent = Message & { level: Level };
-export type Emit<T> = (event: T) => void;
-
+// 2. Channel plugin (CLI / IM / chat)
+export type NoticeLevel = "L0_SILENT" | "L1_DIGEST" | "L2_INTERRUPT";
+export interface InboundMessage {
+  id: string; channelId: string; threadId: string; userId: string; text: string; timestamp: number;
+}
 export interface ChannelPlugin {
-  start(emit: Emit<Message>): void | Promise<void>;
-  stop(): void | Promise<void>;
-  send(threadId: string, text: string, level: Level): Promise<void>;
+  id: string;
+  start(onMessage: (msg: InboundMessage) => Promise<void>): Promise<void>;
+  stop(): Promise<void>;
+  send(threadId: string, text: string, level: NoticeLevel): Promise<{ messageId?: string }>;
 }
 
-export type ToolContext = { threadId: string; signal: AbortSignal };
-export interface ToolPlugin<Args = Record<string, unknown>> {
-  name: string;
-  description: string;
-  access: "read" | "write" | "forbidden";
-  parameters: ZodObject;
-  summarizeAction?(args: Args): string;
-  execute(args: Args, context: ToolContext): Promise<unknown>;
+// 3. Tool plugin (single safety boundary exposed via AXON MCP)
+export type ToolAccess = "read" | "write" | "forbidden";
+export interface ToolPlugin {
+  name: string; description: string; access: ToolAccess;
+  parameters: Record<string, unknown>;
+  summarizeAction?: (args: Record<string, unknown>) => string;
+  execute(args: Record<string, unknown>, ctx: { userId: string; threadId: string; goalId?: string }): Promise<unknown>;
 }
 
+// 4. Proactive trigger plugin (PR / issue / alert / cron)
+export interface TriggerEvent {
+  dedupKey: string; source: string; threadId?: string; goalHint?: string;
+  title: string; summary: string; payload: Record<string, unknown>;
+}
 export interface TriggerPlugin {
-  start(emit: Emit<TriggerEvent>): void | Promise<void>;
-  stop?(): void | Promise<void>;
+  id: string;
+  start(emit: (event: TriggerEvent) => Promise<void>): Promise<void>;
+  stop(): Promise<void>;
 }
 
-export interface LoopTemplate {
-  stages: readonly (
-    | { kind: "agent"; task: string; runtime?: string }
-    | { kind: "script"; command: string }
-    | { kind: "human_gate"; question: string }
-  )[];
+// 5. Lightweight declarative LOOP template (activated in Phase 3)
+export interface LoopStep {
+  id: string;
+  kind: "agent" | "script" | "human_gate";
+  runtimeId?: string; readOnly?: boolean; promptTemplate?: string;
+  command?: string; gateSummary?: string; onFail?: "rework_prev" | "escalate";
 }
+export interface LoopTemplate { id: string; description: string; steps: LoopStep[]; }

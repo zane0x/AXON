@@ -1,12 +1,13 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Level, Message, TriggerEvent } from "./types.js";
+import type { NoticeLevel } from "./types.js";
 
 export type Source = "user" | "trigger" | "gate" | "out";
-export type Row = TriggerEvent & { seq: number; source: Source; created: number };
+type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number };
+export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number };
 export type Gate = {
-  id: string; threadId: string; name: string; args: string; summary: string; state: string;
+  id: string; threadId: string; userId: string; name: string; args: string; summary: string; state: string;
 };
 
 // One running harness per data directory. No in-memory queue is authoritative.
@@ -31,13 +32,28 @@ export class Store {
       CREATE TABLE IF NOT EXISTS pending_gates(
         id TEXT PRIMARY KEY, threadId TEXT NOT NULL REFERENCES goals, name TEXT NOT NULL,
         args TEXT NOT NULL, summary TEXT NOT NULL, state TEXT NOT NULL, result TEXT);
-      CREATE UNIQUE INDEX IF NOT EXISTS one_pending
-        ON pending_gates(threadId,name,args) WHERE state='pending';
+
       CREATE TABLE IF NOT EXISTS events_dedup(
         seq INTEGER PRIMARY KEY, threadId TEXT NOT NULL REFERENCES goals, source TEXT NOT NULL,
         dedupKey TEXT NOT NULL, text TEXT NOT NULL, level TEXT NOT NULL, created INTEGER NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', UNIQUE(threadId,source,dedupKey));
       CREATE INDEX IF NOT EXISTS queue ON events_dedup(threadId,state,seq);
+    `);
+    // Upgrade alpha.1 directories without discarding sessions, receipts or pending work.
+    this.db.transaction(() => {
+      for (const table of ["pending_gates", "events_dedup"]) {
+        const hasUser = this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='userId'").get(table);
+        if (!hasUser) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN userId TEXT NOT NULL DEFAULT 'local'`);
+          if (table === "pending_gates") this.db.exec("DROP INDEX IF EXISTS one_pending");
+        }
+      }
+    })();
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS one_pending
+        ON pending_gates(threadId,userId,name,args) WHERE state='pending';
+      CREATE TRIGGER IF NOT EXISTS keep_author BEFORE UPDATE OF userId ON events_dedup
+        WHEN OLD.source='user' BEGIN SELECT RAISE(ABORT,'immutable verbatim log'); END;
       CREATE TRIGGER IF NOT EXISTS keep_original BEFORE UPDATE OF
         seq,threadId,source,dedupKey,text,level,created ON events_dedup WHEN OLD.source='user'
         BEGIN SELECT RAISE(ABORT,'immutable verbatim log'); END;
@@ -66,12 +82,12 @@ export class Store {
       .pluck().get(thread, runtime) as string | undefined;
   }
 
-  enqueue(source: Source, msg: Message, level: Level) {
+  enqueue(source: Source, msg: Message, level: NoticeLevel) {
     if (!msg.dedupKey.trim() || !msg.threadId.trim()) throw new Error("Missing event identity");
     this.goal(msg.threadId);
-    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created)
-      VALUES (?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
-      .run(msg.threadId, source, msg.dedupKey, msg.text, level, Date.now()).changes;
+    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created,userId)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
+      .run(msg.threadId, source, msg.dedupKey, msg.text, level, msg.timestamp ?? Date.now(), msg.userId ?? "local").changes;
   }
 
   failed(seq: number) {

@@ -25,7 +25,7 @@ export class Memory {
   tools(): ToolPlugin[] {
     const note = (name: string, file: "MEMORY.md" | "brief.md", description: string): ToolPlugin => ({
       name, description, access: "write",
-      parameters: z.strictObject({ markdown: z.string().trim().min(1).max(4000) }),
+      parameters: z.toJSONSchema(z.strictObject({ markdown: z.string().min(1).max(4000) })),
       execute: async ({ markdown }, { threadId }) => {
         const folder = this.folder(threadId);
         mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -43,7 +43,7 @@ export class Memory {
       {
         name: "verbatim", description: "Find exact user messages, newest first. Page by seq.",
         access: "read",
-        parameters: z.strictObject({ query: z.string(), before: z.number().int().positive().optional() }),
+        parameters: z.toJSONSchema(z.strictObject({ query: z.string(), before: z.number().int().positive().optional() })),
         execute: async ({ query, before }, { threadId }) =>
           this.store.verbatim(threadId, String(query), 20, before as number | undefined),
       },

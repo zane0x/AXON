@@ -1,18 +1,25 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
+import { z } from "zod";
 import { CliChannel } from "./cli-channel.js";
-import { CodexRuntime } from "./codex-runtime.js";
 import { EventHub } from "./event-hub.js";
 import { Harness } from "./harness.js";
-import { PiRuntime } from "./pi-runtime.js";
+import { PiRuntime, type PiOptions } from "./pi-runtime.js";
 import { Store } from "./store.js";
-import type { ToolPlugin, TriggerPlugin } from "./types.js";
+import type { ToolPlugin } from "./types.js";
 
-export async function cli(thread = "default", tools: ToolPlugin[] = [], watch?: TriggerPlugin) {
+export function settings(): PiOptions {
+  return {
+    binary: process.env.AXON_PI_BINARY,
+    args: z.array(z.string()).parse(JSON.parse(process.env.AXON_PI_ARGS ?? "[]")),
+    env: z.record(z.string(), z.string()).parse(JSON.parse(process.env.AXON_PI_ENV ?? "{}")),
+    model: process.env.AXON_MODEL,
+  };
+}
+
+export async function cli(thread = "default", tools: ToolPlugin[] = [], options = settings()) {
   const dir = resolve(process.env.AXON_HOME ?? ".axon", encodeURIComponent(thread));
-  const kind = process.env.AXON_RUNTIME ?? "codex";
-  if (kind !== "codex" && kind !== "pi") throw new Error("AXON_RUNTIME must be codex or pi");
-  const runtime = new (kind === "pi" ? PiRuntime : CodexRuntime)(dir, process.env.AXON_MODEL);
+  const runtime = new PiRuntime(options);
   const store = new Store(dir);
   const control = new AbortController();
   const report = (error: unknown) => {
@@ -20,20 +27,18 @@ export async function cli(thread = "default", tools: ToolPlugin[] = [], watch?: 
     process.exitCode = 1;
   };
   const channel: CliChannel = new CliChannel(thread, async (id, approve) => {
-    await harness.gates.decide(thread, id, approve, control.signal);
+    await harness.gates.decide(thread, id, approve);
     hub.wake(thread);
-  }, () => store.pending(thread), report);
+  }, () => store.pending(thread).filter(g => g.userId === "local"), report);
   const harness = new Harness(store, runtime, tools, gate => channel.show(gate));
   const hub = new EventHub(store, channel, runtime.id, harness.handle, report);
-  const interrupt = () => { control.abort(); channel.stop(); };
+  const interrupt = () => { control.abort(); void channel.stop(); };
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   try {
     harness.gates.recover();
-    if (watch && process.argv.includes("--watch")) store.subscribe(thread, "github", true);
-    if (watch && process.argv.includes("--unwatch")) store.subscribe(thread, "github", false);
-    console.error(`AXON · ${kind} · ${thread} · /pending /exit`);
-    await hub.start(watch && store.subscribed(thread, "github") ? [watch] : []);
+    console.error(`AXON · pi · ${thread} · /pending /exit`);
+    await hub.start();
     await channel.finished;
     if (!control.signal.aborted) await hub.drain(control.signal);
   } finally {

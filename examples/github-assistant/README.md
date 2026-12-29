@@ -1,46 +1,41 @@
-# GitHub assistant
+# GitHub 助手本机验收
 
-Run from the repository root after `pnpm install --frozen-lockfile && pnpm build`. This example uses an installed, authenticated `gh` CLI and the selected runtime. No GitHub token is supplied to the model as a tool argument. Use a public repository and a read-only GitHub account for a read-only trial.
+在仓库根目录运行。示例使用真实 Pi CLI、模型 API 和 GitHub REST API。GitHub 工具只做按需读取，不轮询，不创建 Issue、PR 或评论。写入审批使用本机 Markdown 文件。
+
+## 准备
+
+安装 Node.js 22.18+（22.x）或 24.2+、pnpm 和 Pi CLI。Pi 需支持 `builtin:mcp`、`--no-builtin-tools`、`--session-id` 与 `--session`。已验证的版本为 1.12.0。
 
 ```sh
-gh auth status --hostname github.com
+pnpm install --frozen-lockfile
+npm run build
+```
+
+在本机通过密钥管理器向当前终端注入 `LLM_API_KEY` 和 `GITHUB_TOKEN`。GitHub 只需目标仓库的只读权限。不要把密钥写入仓库、反馈消息或云端。使用 Bash 时也可以交互输入。
+
+```bash
+read -rsp 'LLM_API_KEY > ' LLM_API_KEY && echo
+read -rsp 'GITHUB_TOKEN > ' GITHUB_TOKEN && echo
+export LLM_API_KEY GITHUB_TOKEN
 export AXON_REPO=zane0x/AXON
-export AXON_RUNTIME=pi
-# Set AXON_MODEL to a provider/model configured in Pi, or use AXON_RUNTIME=codex
-pnpm github
+npm run github
 ```
 
-## Manual release check
+示例默认把 `LLM_API_KEY` 映射到 Pi 的 `OPENAI_API_KEY`，选择 `openai/gpt-4.1-mini`。其他模型请显式设置 `AXON_MODEL`，在 Pi 的本机模型配置中引用 `$LLM_API_KEY` 或使用自己的封装。使用已登录的 Pi 也可以不设置 `LLM_API_KEY`。GitHub 令牌不会传给 Pi。
 
-1. Ask “请查一下 GitHub 上 PR #230 和 Issue #221 的当前状态，各用一句话概括并给链接。” Compare the answers with the live commands below. Check the runtime session for successful `github_pulls` and `github_issues` calls.
-2. Ask “请记住我的偏好，以后先写状态，再给链接。” Inspect the `remember` proposal and its Markdown. Exit with `/exit` while it is pending.
-3. Restart with the same working directory and runtime. The pending ID must match. Type `/approve <id>` **only for the local preference**, then check `MEMORY.md`. Restart again and ask what format you prefer.
-4. Ask for a proposed comment on #221. Verify the target, text and pending ID. Use `/reject <id>` to end the test without posting. Approving a `github_comment` actually posts under the authenticated account.
-5. Check `/pending` and exit. To watch recent changes, start with `pnpm github --watch`. The example polls the five most recently updated issues and PRs every minute, deduplicating by GitHub ID and update timestamp. This is a sample feed and can miss changes in busy repositories. Use `pnpm github --unwatch` to turn it off across restarts.
+自定义 Pi 封装可以在启动前设置下列变量。封装程序应将 AXON 追加的 Pi 选项原样转发，并保留 JSONL 输出。
 
 ```sh
-gh api repos/zane0x/AXON/pulls/230 --jq '[.html_url,.state,.merged_at]'
-gh api repos/zane0x/AXON/issues/221 --jq '[.html_url,.state]'
+export AXON_PI_BINARY=/absolute/path/to/pi-wrapper
+export AXON_PI_ARGS='["--profile","work"]'
+export AXON_PI_ENV='{"PI_OFFLINE":"1"}'
+export AXON_MODEL=provider/model
 ```
 
-Each repository has a separate directory under `AXON_HOME`. A thread's SQLite database stores original text, gate arguments and decisions. Restrict access to this directory and any provider session logs. Do not publish raw session logs.
+## 验收步骤
 
-## v0.3.0-alpha.1 run record
-
-Run on 2026-12-29 UTC against the public [zane0x/AXON](https://github.com/zane0x/AXON) repository. The test used Node 24.22.3, Pi 1.12.0, the GitHub CLI, and Qwen3-4B-Instruct-2507 Q4_K_M served by llama.cpp b13791 on a local OpenAI-compatible chat completions API. Pi, the model and the inference server were installed separately from the project.
-
-| UTC | Observed result |
-| --- | --- |
-| 08:51:04 | Pi called `mcp__axon__github_pulls` for 230 and `mcp__axon__github_issues` for 221. Both tool results succeeded. |
-| 08:51:44 | The assistant returned both links, describing [PR #230](https://github.com/zane0x/AXON/pull/230) as closed and [Issue #221](https://github.com/zane0x/AXON/issues/221) as open. The independent GitHub CLI check also showed that the PR was merged. |
-| 08:51:59 | `mcp__axon__remember` opened a pending local write. A new CLI process displayed the same ID and arguments. |
-| 08:52:22 | After approval, the receipt and the on-disk `MEMORY.md` confirmed the preference. |
-| 08:52:57 | `mcp__axon__github_comment` proposed “AXON 本地确认测试” on #221. |
-| 08:53:19 | A new CLI process rejected the pending comment. The GitHub comment count stayed at one. |
-| 08:53:29 | After another restart the model answered “先写状态，再给链接。” |
-
-The Pi session contained nine assistant generations and four successful MCP results. SQLite showed one resumed manager session, four completed user inputs, two completed gate receipts and six delivered replies. The final gate states were `remember = executed` and `github_comment = rejected`. No public test comment was sent. The run exercised process restarts. A 24-hour soak remains untested.
-
-### Codex coverage
-
-Codex CLI 0.172.0-alpha.2 recorded the native `read-only` sandbox and `never` runtime approval policy. The hosted login required reauthentication. With the local Qwen model, the CLI returned a natural-language response, but llama.cpp b13791 skipped the Responses API `namespace` tool declaration. That provider combination could not query GitHub through Codex. Only Pi completed the full workflow above.
+1. 输入“请查 PR #230 和 Issue #221 的最新状态，引用各自链接。”对照 [PR #230](https://github.com/zane0x/AXON/pull/230) 和 [Issue #221](https://github.com/zane0x/AXON/issues/221)，检查 Pi 会话中有两次成功读取。
+2. 输入“请用 remember 记住我的偏好，以后先写状态，再给链接。”核对终端中的工具名、参数和 ID。此时 `MEMORY.md` 尚未变化，输入 `/exit`。
+3. 在同一目录再次运行 `npm run github`。确认待批 ID 一致，使用 `/approve <id>`。检查 `AXON_HOME`（默认 `.axon/`）下的 `MEMORY.md` 只追加一次，再次确认同一 ID 应被拒绝。
+4. 退出并重启，问“我的 GitHub 回复顺序偏好是什么？”再请求 `update_brief` 保存简报，用 `/reject <id>` 拒绝，确认 `brief.md` 未被改写。
+5. 用 `/pending` 检查无遗留申请。把版本、简要复现、预期与结果脱敏后直接发到当前协作会话，总计不超过 25 行。不要粘贴密钥、完整日志或私人仓库内容。

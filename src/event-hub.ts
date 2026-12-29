@@ -1,5 +1,6 @@
 import type { Store, Row } from "./store.js";
-import type { ChannelPlugin, Message, Reply, TriggerEvent, TriggerPlugin } from "./types.js";
+import type { ChannelPlugin, InboundMessage, NoticeLevel, TriggerEvent, TriggerPlugin } from "./types.js";
+import type { Reply } from "./mcp-server.js";
 
 type Handle = (batch: Row[], signal: AbortSignal) => Promise<Reply>;
 type Active = { abort: AbortController; background: boolean; task: Promise<void> };
@@ -24,19 +25,25 @@ export class EventHub {
     this.triggers = triggers;
     this.store.retry();
     await this.channel.start(message => this.user(message));
-    for (const trigger of triggers) await trigger.start(event => this.trigger(event));
+    for (const trigger of triggers) await trigger.start(event => this.trigger(event, "L1_DIGEST", trigger.id));
     for (const thread of this.store.threads()) this.wake(thread);
   }
 
-  user(message: Message) {
-    if (!this.store.enqueue("user", message, "L2_INTERRUPT")) return;
+  async user(message: InboundMessage) {
+    const dedupKey = JSON.stringify([message.channelId, message.id]);
+    if (!message.id.trim() || !message.userId.trim()) throw new Error("Missing message identity");
+    if (!this.store.enqueue("user", { ...message, dedupKey }, "L2_INTERRUPT")) return;
     const running = this.active.get(message.threadId);
     if (running?.background) running.abort.abort();
     this.wake(message.threadId);
   }
 
-  trigger(event: TriggerEvent) {
-    if (this.store.enqueue("trigger", event, event.level)) this.wake(event.threadId);
+  async trigger(event: TriggerEvent, level: NoticeLevel = "L1_DIGEST", plugin = event.source) {
+    if (!event.dedupKey.trim()) throw new Error("Missing trigger dedupKey");
+    const threadId = event.threadId ?? event.goalHint ?? "default";
+    const dedupKey = JSON.stringify([plugin, event.source, event.dedupKey]);
+    const text = JSON.stringify(event);
+    if (this.store.enqueue("trigger", { threadId, text, dedupKey }, level)) this.wake(threadId);
   }
 
   wake(thread: string) {
@@ -65,7 +72,8 @@ export class EventHub {
       } else {
         const reply = await this.handle(batch, abort.signal);
         abort.signal.throwIfAborted();
-        const text = row.level === "L2_INTERRUPT" ? [...reply.text].slice(0, 450).join("") : reply.text;
+        const body = reply.status === "waiting_gate" ? "" : reply.reply;
+        const text = row.level === "L2_INTERRUPT" ? [...body].slice(0, 450).join("") : body;
         this.store.finish(batch, text, this.runtime, reply.sessionId);
       }
     }).catch(error => {
@@ -99,7 +107,7 @@ export class EventHub {
     this.timers.clear();
     for (const { abort } of this.active.values()) abort.abort();
     await Promise.all([...this.active.values()].map(job => job.task));
-    for (const trigger of this.triggers) await trigger.stop?.();
+    for (const trigger of this.triggers) await trigger.stop();
     await this.channel.stop();
   }
 }

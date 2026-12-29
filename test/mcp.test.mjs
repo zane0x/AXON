@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { z } from "zod";
+
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { Store, Harness } from "axon";
+import { Store, Harness, EventHub } from "axon";
 
 const runtime = { id: "test", capabilities: { mcp: true, resume: true, sandboxReadOnly: true } };
+function done(reply) { return { reply, sessionId: "s", status: "completed" }; }
+const actor = { threadId: "A", userId: "local" };
 const signal = new AbortController().signal;
 const original = "  Original! 不要改写  \n第二行 😀  ";
 function fixture(t) {
@@ -22,15 +24,12 @@ function fixture(t) {
   return { store, batch, dir };
 }
 
-async function connect({ mcp }, fn) {
+async function connect({ mcpEndpoint }, fn) {
   const client = new Client({ name: "axon-test", version: "1" });
-  const transport = new StreamableHTTPClientTransport(new URL(mcp.url), {
-    requestInit: { headers: { Authorization: "Bearer " + mcp.token } },
-  });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpEndpoint));
   await client.connect(transport);
   try {
     const { tools } = await client.listTools();
-    assert.equal(mcp.discovered, true);
     return await fn(tools.map(t => t.name), (name, args = {}) =>
       client.callTool({ name, arguments: args }));
   } finally {
@@ -40,7 +39,7 @@ async function connect({ mcp }, fn) {
 
 const read = {
   name: "sample", access: "read", description: "Sample read",
-  parameters: z.strictObject({}), async execute() { return { count: 42 }; },
+  parameters: { type: "object", additionalProperties: false }, async execute() { return { count: 42 }; },
 };
 test("real MCP transport isolates manager, worker, verifier and passes original and evidence", async t => {
   const { store, batch } = fixture(t);
@@ -50,7 +49,8 @@ test("real MCP transport isolates manager, worker, verifier and passes original 
     ...runtime,
     async runTurn(turn) {
       seen.push(turn.role);
-      const denied = await fetch(turn.mcp.url, { method: "POST" });
+      assert.equal(turn.readOnly, turn.role !== "worker");
+      const denied = await fetch(new URL("/mcp", turn.mcpEndpoint), { method: "POST" });
       assert.equal(denied.status, 403);
       return connect(turn, async (tools, call) => {
         assert.ok(!tools.includes("drop"));
@@ -64,20 +64,20 @@ test("real MCP transport isolates manager, worker, verifier and passes original 
           const data = JSON.parse(res.content[0].text);
           assert.equal(data.verification, "verified");
           assert.equal(data.evidence[0].result.count, 42);
-          return { text: "natural reply" };
+          return done("natural reply");
         }
         if (turn.role === "worker") {
           assert.ok(turn.prompt.endsWith(original));
           assert.ok(!(await call("sample")).isError);
-          return { text: "forty-two" };
+          return done("forty-two");
         }
         assert.equal((await call("remember", { markdown: "bad" })).isError, true);
         assert.match(turn.prompt, /forty-two/);
-        return { text: "verified" };
+        return done("verified");
       });
     },
   }, [read, forbidden], assert.fail);
-  assert.equal((await harness.handle(batch, signal)).text, "natural reply");
+  assert.equal((await harness.handle(batch, signal)).reply, "natural reply");
   assert.deepEqual(seen, ["manager", "worker", "verifier"]);
 });
 
@@ -86,62 +86,96 @@ test("verified work requires a real read before spending verifier tokens", async
   const harness = new Harness(store, {
     ...runtime, async runTurn(turn) {
       assert.notEqual(turn.role, "verifier");
-      if (turn.role === "worker") return { text: "uncorroborated" };
+      if (turn.role === "worker") return done("uncorroborated");
       return connect(turn, async (_, call) => {
         const result = await call("delegate", { task: "investigate" });
         assert.equal(JSON.parse(result.content[0].text).verification, "skipped");
-        return { text: "inconclusive" };
+        return done("inconclusive");
       });
     },
   }, [], assert.fail);
   await harness.handle(batch, signal);
 });
 
-test("MCP proposes only, deduplicates, validates and persists. Only human decisions can write", async t => {
-  const { store, batch, dir } = fixture(t);
+test("MCP returns an exact pending receipt while notification is blocked, then resumes after restart", async t => {
+  const { store, dir } = fixture(t);
   const shown = [];
   const harness = new Harness(store, {
     ...runtime, runTurn: turn => connect(turn, async (_, call) => {
       assert.ok((await call("remember", { markdown: 1 })).isError);
-      for (const markdown of ["short replies", "short replies", "erase"]) {
-        const result = await call("remember", { markdown });
-        assert.equal(JSON.parse(result.content[0].text).state, "pending");
-      }
-      return { text: "waiting" };
+      const start = performance.now();
+      const result = await call("remember", { markdown: "short replies" });
+      assert.ok(performance.now() - start < 1000);
+      assert.deepEqual(JSON.parse(result.content[0].text), {
+        status: "pending_gate", gateId: shown[0].id, summary: shown[0].summary,
+      });
+      assert.deepEqual(result.structuredContent, JSON.parse(result.content[0].text));
+      assert.ok((await call("remember", { markdown: "late" })).isError);
+      return done("do not send any further text");
     }),
-  }, [], gate => shown.push(gate));
-  await harness.handle(batch, signal);
+  }, [], gate => { shown.push(gate); return new Promise(() => {}); });
+  const channel = { id: "im", async start() {}, async stop() {}, send: assert.fail };
+  const first = new EventHub(store, channel, runtime.id, harness.handle, assert.fail);
+  await first.start();
+  await first.drain();
+  await first.stop();
   assert.equal(harness.memory.read("A", "MEMORY.md"), "");
-  assert.equal(shown[0].id, shown[1].id);
-  assert.equal(store.pending("A").length, 2);
+  const [yes] = store.pending("A");
+  assert.equal(yes.id, shown[0].id);
+  assert.equal(store.session("A", "test"), "s");
   store.close();
+
   const reopened = new Store(dir);
-  const { gates, memory } = new Harness(reopened, runtime, [], assert.fail);
-  const [yes, no] = reopened.pending("A");
-  await assert.rejects(gates.decide("B", yes.id, true, signal));
-  const results = await Promise.allSettled([1, 2].map(() => gates.decide("A", yes.id, true, signal)));
+  const receipts = [];
+  const next = new Harness(reopened, {
+    ...runtime, async runTurn({ sessionId, prompt }) {
+      assert.equal(sessionId, "s");
+      assert.match(prompt, /"state":"executed"/);
+      return done("saved");
+    },
+  }, [], assert.fail);
+  const { gates, memory } = next;
+  await assert.rejects(gates.decide("B", yes.id, true));
+  await assert.rejects(gates.decide("A", yes.id, true, "other"));
+  const results = await Promise.allSettled([1, 2].map(() => gates.decide("A", yes.id, true)));
   assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
-  await gates.decide("A", no.id, false, signal);
   assert.equal(memory.read("A", "MEMORY.md"), "short replies\n");
   assert.equal(memory.read("B", "MEMORY.md"), "");
   assert.equal(reopened.pending("A").length, 0);
-  assert.equal(reopened.db.prepare("SELECT COUNT(*) FROM events_dedup WHERE source='gate'").pluck().get(), 2);
+  const second = new EventHub(reopened, { ...channel, async send(_, body) {
+    receipts.push(body); return {};
+  } }, runtime.id, next.handle, assert.fail);
+  await second.start();
+  await second.drain();
+  await second.stop();
+  assert.deepEqual(receipts, ["saved"]);
   reopened.close();
+});
+
+test("duplicate proposals collapse and rejection never executes", t => {
+  const { store } = fixture(t);
+  const plugin = { ...read, access: "write", execute: assert.fail };
+  const { gates } = new Harness(store, runtime, [plugin], () => {});
+  const a = gates.propose(actor, plugin, {});
+  const b = gates.propose(actor, plugin, {});
+  assert.equal(a.gateId, b.gateId);
+  assert.equal(store.pending("A").length, 1);
+  return gates.decide("A", a.gateId, false);
 });
 
 test("an interrupted write is never automatically replayed and changed policy fails closed", async t => {
   const { store } = fixture(t);
   const plugin = { ...read, access: "write", execute: assert.fail };
   const { gates } = new Harness(store, runtime, [plugin], () => {});
-  const { id } = gates.propose("A", plugin, {});
+  const { gateId: id } = gates.propose(actor, plugin, {});
   plugin.access = "forbidden";
-  await assert.rejects(gates.decide("A", id, true, signal), /access changed/);
+  await assert.rejects(gates.decide("A", id, true), /access changed/);
   store.db.prepare("UPDATE pending_gates SET state='running' WHERE id=?").run(id);
   gates.recover();
   gates.recover();
   assert.equal(store.db.prepare("SELECT state FROM pending_gates").pluck().get(), "uncertain");
   assert.equal(store.db.prepare("SELECT COUNT(*) FROM events_dedup WHERE source='gate'").pluck().get(), 1);
-  await assert.rejects(gates.decide("A", id, true, signal));
+  await assert.rejects(gates.decide("A", id, true));
 });
 
 test("refuse runtimes lacking native read-only controls", t => {
@@ -155,9 +189,9 @@ test("an approved brief is injected in a new runtime even without session resump
   const { store, batch, dir } = fixture(t);
   const first = new Harness(store, runtime, [], () => {});
   const tool = first.gates.tools.get("update_brief");
-  const { id } = first.gates.propose("A", tool, { markdown: "# Goal\nCheck the latest update" });
+  const { gateId: id } = first.gates.propose(actor, tool, { markdown: "# Goal\nCheck the latest update" });
   assert.equal(first.memory.read("A", "brief.md"), "");
-  await first.gates.decide("A", id, true, signal);
+  await first.gates.decide("A", id, true);
   store.close();
   const reopened = new Store(dir);
   const next = new Harness(reopened, {
@@ -165,9 +199,33 @@ test("an approved brief is injected in a new runtime even without session resump
     async runTurn({ prompt, sessionId }) {
       assert.equal(sessionId, undefined);
       assert.ok(prompt.includes("# Goal\nCheck the latest update"));
-      return { text: "ready" };
+      return done("ready");
     },
   }, [], assert.fail);
   await next.handle(batch, signal);
   reopened.close();
+});
+
+test("a worker without MCP gets verbatim input and returns artifacts without verifier calls", async t => {
+  const { store, batch } = fixture(t);
+  const artifacts = [{ label: "change", uri: "file:///work/report.md" }];
+  const worker = {
+    id: "external", capabilities: { mcp: false, resume: false, sandboxReadOnly: false },
+    async runTurn(input) {
+      assert.equal(input.role, "worker");
+      assert.equal(input.mcpEndpoint, undefined);
+      assert.ok(input.prompt.endsWith(original));
+      return { ...done("report"), artifacts };
+    },
+  };
+  const harness = new Harness(store, {
+    ...runtime, runTurn: turn => connect(turn, async (_, call) => {
+      const res = await call("delegate", { task: "review" });
+      assert.deepEqual(JSON.parse(res.content[0].text), {
+        worker: "report", status: "completed", artifacts, verification: "skipped",
+      });
+      return done("ok");
+    }),
+  }, [], assert.fail, worker);
+  await harness.handle(batch, signal);
 });

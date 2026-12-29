@@ -14,25 +14,31 @@ function fixture(t) {
   });
   const output = [];
   const channel = {
-    start(emit) { this.user = emit; },
-    stop() {},
-    async send(thread, text, level) { output.push({ thread, text, level }); },
+    id: "im", async start(emit) { this.user = emit; },
+    async stop() {},
+    async send(thread, text, level) { output.push({ thread, text, level }); return {}; },
   };
   return { store, dir, channel, output };
 }
-function message(text, level = "L1_DIGEST", threadId = "A") {
-  return { threadId, text, level, dedupKey: text };
+function message(text) {
+  return { id: text, threadId: "A", userId: "alex", channelId: "im", timestamp: Date.now(), text };
+}
+function event(title) {
+  return { dedupKey: title, source: "github", threadId: "A", title, summary: title, payload: {} };
+}
+function done(reply, sessionId = "s") {
+  return { reply, sessionId, status: "completed" };
 }
 
 test("five tables, append-only paged originals, subscriptions and durable dedup", t => {
   const { store, dir } = fixture(t);
   const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").pluck().all();
   assert.deepEqual(tables.sort(), ["events_dedup", "goals", "pending_gates", "sessions", "subscriptions"]);
-  const input = message(" 😀\n  发原文！  ");
+  const input = { dedupKey: "one", ...message(" 😀\n  发原文！  ") };
   const add = () => store.enqueue("user", input, "L2_INTERRUPT");
   assert.ok(add());
   assert.ok(!add());
-  store.enqueue("user", message("发原文2"), "L2_INTERRUPT");
+  store.enqueue("user", { ...message("发原文2"), dedupKey: "two" }, "L2_INTERRUPT");
   assert.deepEqual(store.verbatim("A", "发原文", 1, 2).map(r => r.text), [input.text]);
   assert.deepEqual(store.verbatim("B"), []);
   assert.throws(() => store.db.exec("UPDATE events_dedup SET text=''"), /immutable/);
@@ -49,17 +55,18 @@ test("one two-second digest per thread, user bypasses delay, L0 stays silent", a
   const { store, channel, output } = fixture(t);
   const batches = [];
   const hub = new EventHub(store, channel, "x", async batch => {
-    batches.push(batch.map(m => m.text));
-    return { text: batch[0].source === "user" ? "😀".repeat(451) : "digest" };
+    batches.push(batch.map(m => m.source === "user" ? m.text : JSON.parse(m.text).title));
+    return done(batch[0].source === "user" ? "😀".repeat(451) : "digest");
   });
-  const trigger = { start(emit) { this.fire = emit; }, stop() { this.stopped = true; } };
+  const trigger = { id: "github", async start(emit) { this.fire = emit; }, async stop() { this.stopped = true; } };
   await hub.start([trigger]);
   const start = Date.now();
-  trigger.fire(message("a"));
-  trigger.fire(message("b"));
-  trigger.fire(message("a"));
-  trigger.fire(message("c", "L0_SILENT"));
-  channel.user(message("user"));
+  await trigger.fire(event("a"));
+  await trigger.fire(event("b"));
+  await trigger.fire(event("a"));
+  await hub.trigger(event("c"), "L0_SILENT");
+  await channel.user(message("user"));
+  await channel.user(message("user"));
   await delay(30);
   assert.deepEqual(batches, [["user"]]);
   await hub.drain();
@@ -76,12 +83,13 @@ test("user aborts a live background turn and interrupted work is redelivered", a
   const { store, channel, output } = fixture(t);
   const seen = [];
   const hub = new EventHub(store, channel, "x", async ([row], signal) => {
-    seen.push(row.text);
+    const text = row.source === "user" ? row.text : JSON.parse(row.text).title;
+    seen.push(text);
     if (seen.length === 1) await delay(10000, null, { signal });
-    return { text: row.text, sessionId: "resumable" };
+    return done(text, "resumable");
   });
   await hub.start();
-  hub.trigger(message("alert", "L2_INTERRUPT"));
+  await hub.trigger(event("alert"), "L2_INTERRUPT");
   await delay(5);
   hub.user(message("question"));
   await hub.drain();
@@ -94,7 +102,7 @@ test("user aborts a live background turn and interrupted work is redelivered", a
 test("delivery survives shutdown between committed response and channel ACK", async t => {
   const { store, dir, channel, output } = fixture(t);
   const hub = new EventHub(store, { ...channel, async send() { throw Error("offline"); } },
-    "x", async () => ({ text: "receipt", sessionId: "s" }), () => {});
+    "x", async () => done("receipt"), () => {});
   await hub.start();
   hub.user(message("one"));
   await delay(10);
@@ -115,7 +123,7 @@ test("a failed turn cannot block later user input or start an automatic inferenc
   const errors = [];
   const hub = new EventHub(store, channel, "x", async ([row]) => {
     if (row.text === "bad") throw Error("offline");
-    return { text: row.text };
+    return done(row.text);
   }, error => errors.push(error));
   await hub.start();
   hub.user(message("bad"));
@@ -123,5 +131,22 @@ test("a failed turn cannot block later user input or start an automatic inferenc
   await hub.drain();
   assert.equal(errors.length, 1);
   assert.deepEqual(output.map(o => o.text), ["next"]);
+  await hub.stop();
+});
+
+test("inbound IDs deduplicate within a channel and the original user reaches the inbox", async t => {
+  const { store, channel } = fixture(t);
+  const seen = [];
+  const hub = new EventHub(store, channel, "x", async ([row]) => {
+    seen.push([row.userId, row.text]);
+    return done("ok");
+  });
+  await hub.start();
+  const input = message("original");
+  await channel.user(input);
+  await channel.user({ ...input, text: "duplicate" });
+  await channel.user({ ...input, channelId: "other", text: "independent" });
+  await hub.drain();
+  assert.deepEqual(seen, [["alex", "original"], ["alex", "independent"]]);
   await hub.stop();
 });

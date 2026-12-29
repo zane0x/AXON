@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createInterface, type Interface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import type { Gate } from "./store.js";
-import type { ChannelPlugin, Emit, Level, Message } from "./types.js";
+import type { ChannelPlugin, InboundMessage, NoticeLevel } from "./types.js";
 
 function safe(text: string) {
   return stripVTControlCharacters(text).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu,
@@ -10,6 +10,7 @@ function safe(text: string) {
 }
 
 export class CliChannel implements ChannelPlugin {
+  readonly id = "cli";
   private input?: Interface;
   private closed!: () => void;
   readonly finished = new Promise<void>(done => { this.closed = done; });
@@ -28,7 +29,7 @@ export class CliChannel implements ChannelPlugin {
     console.error(`/approve ${gate.id}   /reject ${gate.id}`);
   }
 
-  start(emit: Emit<Message>) {
+  async start(emit: (message: InboundMessage) => Promise<void>) {
     const input = this.input = createInterface({ input: process.stdin, output: process.stdout });
     const pending = () => this.list().forEach(gate => this.show(gate));
     pending();
@@ -41,15 +42,17 @@ export class CliChannel implements ChannelPlugin {
         this.decisions = this.decisions.then(() => this.decide(decision[2], decision[1] === "approve"))
           .catch(this.report);
       } else {
-        emit({ threadId: this.thread, dedupKey: randomUUID(), text });
+        void emit({ id: randomUUID(), channelId: this.id, threadId: this.thread,
+          userId: "local", timestamp: Date.now(), text }).catch(this.report);
       }
     });
     input.once("close", () => { void this.decisions.then(this.closed); });
   }
 
-  async send(_threadId: string, text: string, level: Level) {
+  async send(_threadId: string, text: string, level: NoticeLevel) {
     console.log(`[${level}] ${safe(text).replaceAll("\n", "\n  ")}`);
+    return {};
   }
 
-  stop() { this.input?.close(); }
+  async stop() { this.input?.close(); }
 }
