@@ -24,14 +24,15 @@ export class PiRuntime implements RuntimeAdapter {
       };
       writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: { axon } }));
       const args = [
-        "--print", "--mode", "json", "--no-approve", "--no-extensions", "--no-skills",
+        "--print", "--mode", "json", "--no-approve", "--no-extensions", "--extension", "builtin:mcp",
+        "--no-skills",
         "--no-prompt-templates", "--no-context-files", "--no-builtin-tools", "--tools", "mcp__axon__*",
         "--agent-dir", dir, "--session-dir", resolve(this.cwd, "pi-sessions"),
       ];
       if (this.model) args.push("--model", this.model);
       if (turn.role !== "manager") args.push("--no-session");
       if (turn.sessionId) args.push("--session", turn.sessionId);
-      return await invoke(this.bin, args, this.cwd, turn, (event, reply) => {
+      const result = await invoke(this.bin, args, this.cwd, turn, (event, reply) => {
         if (event.type === "session") reply.sessionId = String(event.id);
         if (event.type !== "message_end") return;
         const msg = event.message as {
@@ -41,6 +42,9 @@ export class PiRuntime implements RuntimeAdapter {
         if (msg.errorMessage) throw new Error(msg.errorMessage);
         reply.text = msg.content.filter(part => part.type === "text").map(part => part.text).join("");
       });
+      // Pi may continue with no tools after an MCP startup failure.
+      if (turn.mcp.discovered === false) throw new Error("Pi did not discover AXON tools");
+      return result;
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

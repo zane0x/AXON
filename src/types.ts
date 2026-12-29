@@ -7,7 +7,7 @@ export type Turn = {
   threadId: string;
   prompt: string;
   sessionId?: string;
-  mcp: { url: string; token: string };
+  mcp: { url: string; token: string; readonly discovered?: boolean };
   signal: AbortSignal;
 };
 export type Reply = { text: string; sessionId?: string };

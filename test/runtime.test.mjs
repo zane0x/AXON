@@ -45,8 +45,13 @@ if (pi) {
         assert.ok(argv.includes("--ignore-user-config"));
         assert.ok(argv.includes("mcp_servers.axon.required=true"));
       } else {
+        if (role === "manager") {
+          await assert.rejects(runtime.runTurn({ ...input, mcp: { ...input.mcp, discovered: false } }),
+            /did not discover AXON tools/);
+        }
         assert.ok(argv.includes("--no-builtin-tools"));
         assert.ok(argv.includes("--no-extensions"));
+        assert.equal(argv[argv.indexOf("--extension") + 1], "builtin:mcp");
         assert.equal(argv[argv.indexOf("--tools") + 1], "mcp__axon__*");
         assert.equal(JSON.parse(config).mcpServers.axon.url, input.mcp.url);
         assert.ok(!readdirSync(dir).some(name => name.startsWith("pi-")));

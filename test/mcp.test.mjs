@@ -30,6 +30,7 @@ async function connect({ mcp }, fn) {
   await client.connect(transport);
   try {
     const { tools } = await client.listTools();
+    assert.equal(mcp.discovered, true);
     return await fn(tools.map(t => t.name), (name, args = {}) =>
       client.callTool({ name, arguments: args }));
   } finally {
@@ -148,4 +149,25 @@ test("refuse runtimes lacking native read-only controls", t => {
   const dangerous = { ...runtime, capabilities: { ...runtime.capabilities, sandboxReadOnly: false } };
   assert.throws(() => new Harness(store, dangerous, [], assert.fail), /read-only/);
   assert.throws(() => new Harness(store, runtime, [], assert.fail, runtime, dangerous), /read-only/);
+});
+
+test("an approved brief is injected in a new runtime even without session resumption", async t => {
+  const { store, batch, dir } = fixture(t);
+  const first = new Harness(store, runtime, [], () => {});
+  const tool = first.gates.tools.get("update_brief");
+  const { id } = first.gates.propose("A", tool, { markdown: "# Goal\nCheck the latest update" });
+  assert.equal(first.memory.read("A", "brief.md"), "");
+  await first.gates.decide("A", id, true, signal);
+  store.close();
+  const reopened = new Store(dir);
+  const next = new Harness(reopened, {
+    ...runtime, id: "other", capabilities: { ...runtime.capabilities, resume: false },
+    async runTurn({ prompt, sessionId }) {
+      assert.equal(sessionId, undefined);
+      assert.ok(prompt.includes("# Goal\nCheck the latest update"));
+      return { text: "ready" };
+    },
+  }, [], assert.fail);
+  await next.handle(batch, signal);
+  reopened.close();
 });

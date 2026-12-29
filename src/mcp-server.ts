@@ -57,6 +57,7 @@ function serverFor(gates: Gates, scope: Scope) {
 // A fresh loopback endpoint and bearer capability bind each turn to one role and thread.
 export async function withMcp<T>(gates: Gates, scope: Scope, run: (mcp: Turn["mcp"]) => Promise<T>) {
   const token = randomBytes(32).toString("hex");
+  let discovered = false;
   const http = createServer(async (req, res) => {
     if (req.url !== "/mcp" || req.headers.authorization !== "Bearer " + token || req.headers.origin) {
       res.writeHead(403).end();
@@ -73,6 +74,11 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (mcp: Turn["mc
       });
       res.on("close", () => { void server.close(); });
       await server.connect(transport);
+      const dispatch = transport.onmessage!;
+      transport.onmessage = (message, extra) => {
+        if ("method" in message && ["tools/list", "tools/call"].includes(message.method)) discovered = true;
+        dispatch(message, extra);
+      };
       await transport.handleRequest(req, res);
     } catch {
       if (!res.headersSent) res.writeHead(500);
@@ -84,7 +90,7 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (mcp: Turn["mc
   try {
     const addr = http.address();
     if (!addr || typeof addr === "string") throw new Error("MCP port unavailable");
-    return await run({ url: `http://127.0.0.1:${addr.port}/mcp`, token });
+    return await run({ url: `http://127.0.0.1:${addr.port}/mcp`, token, get discovered() { return discovered; } });
   } finally {
     http.close();
     http.closeAllConnections();
