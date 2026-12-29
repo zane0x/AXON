@@ -119,6 +119,10 @@ test("async direct worker returns a receipt before completion, cannot redelegate
       assert.ok(result.jobId);
       return done("dispatched");
     }
+    if (turn.role !== "manager") {
+      const [{ id, runtimeId }] = rig.jobs();
+      assert.ok(turn.prompt.includes(JSON.stringify({ jobId: id, runtimeId })));
+    }
     await call("delegate", { task: "forbidden" }, true);
     if (turn.role === "worker") {
       assert.ok(turn.prompt.endsWith(original));

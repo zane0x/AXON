@@ -179,7 +179,12 @@ export class Dispatcher {
   private async execute(job: Job, worker: Worker, signal: AbortSignal, background: boolean) {
     const { threadId, userId, id, seq } = job;
     const ctx = { threadId, userId, goalId: threadId };
-    const prompt = job.prompt + (job.receipt ? "\nAction already executed, do not repeat it.\n" + job.receipt : "");
+    const dispatch = JSON.stringify({ jobId: id, runtimeId: job.runtimeId });
+    const prompt = [
+      "Actual dispatch receipt from AXON (manager already called delegate)", dispatch,
+      "This is the only valid jobId. No further delegation is possible.",
+      job.prompt,
+    ].join("\n") + (job.receipt ? "\nAction already executed, do not repeat it.\n" + job.receipt : "");
     let delivery: Delivery;
     if (job.delivery) {
       delivery = JSON.parse(job.delivery);
