@@ -38,6 +38,6 @@ node dist/cli.js
 - 写入先持久化参数，立即返回 `{ status: "pending_gate", gateId, summary }`。只有原用户在原线程确认后才会执行。审批回执唤醒已保存的会话。执行中断的写入标为结果不确定，需人工核对。
 - Manager 只能委派一层。Worker 完成任务且取得读取证据后才调用独立的只读 Verifier。插件在宿主进程内运行，只安装可信插件。
 
-[冻结接口](src/types.ts) · [工程宪法](AGENTS.md) · [旧版源码](archive/v0.2/)
+[冻结接口](src/types.ts) · [工程宪法](AGENTS.md) · [旧版源码](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 
 每次直推 main 前必须通过 `npm test` 和 `node scripts/check-budget.mjs`。旧版可从 `backup/v0.2-archive` 或 `v0.2-legacy-archive` 检出。

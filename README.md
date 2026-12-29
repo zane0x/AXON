@@ -38,6 +38,6 @@ Use a trusted wrapper that forwards Pi flags, stdin and JSONL stdout. AXON reser
 - A write stores its arguments and immediately returns `{ status: "pending_gate", gateId, summary }`. Check the full target and arguments before approving. A decision is bound to the originating user and thread. Approval executes a validated action once. A receipt wakes the stored session. Interrupted writes are marked uncertain for manual reconciliation.
 - A manager can delegate one level. A completed worker needs evidence from a successful read before a separate read-only verifier turn. Plugins run in the trusted host process.
 
-[Plugin contracts](src/types.ts) · [Engineering rules](AGENTS.md) · [v0.2 archive](archive/v0.2/)
+[Plugin contracts](src/types.ts) · [Engineering rules](AGENTS.md) · [v0.2 archive](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 
 Run `npm test` and `node scripts/check-budget.mjs` before every push to main. The legacy Git tag and branch are `v0.2-legacy-archive` and `backup/v0.2-archive`.

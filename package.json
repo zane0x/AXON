@@ -25,7 +25,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
-    "test": "node axon-spa-delivery/scripts/check-budget.mjs && npm run build && node --test test/*.test.mjs",
+    "test": "node scripts/check-budget.mjs && npm run build && node --test test/*.test.mjs",
     "github": "node examples/github-assistant/index.mjs",
     "check-budget": "node scripts/check-budget.mjs"
   },
