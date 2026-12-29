@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [English](README.md)
 
-Pi 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
+Pi 或 Codex CLI 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
 
 ## 本机启动
 
@@ -31,6 +31,21 @@ node dist/cli.js
 | `AXON_HOME` | 状态目录，默认 `.axon/` |
 
 封装程序须保留 Pi 的启动参数、标准输入和 JSONL 标准输出。工具、扩展与隔离选项由 AXON 管理。每轮使用独立的 Pi 配置目录，读取本机模型和认证配置。GitHub 令牌留在宿主侧。Pi 禁用内置工具和无关扩展，只逐项开放当前角色可用的 AXON 工具。Verifier 只读，无 MCP 端点的会话同时禁用 MCP 和工具。
+
+## 在 SDK 中使用 Codex CLI
+
+在本机安装并登录 [Codex CLI](https://developers.openai.com/codex/noninteractive/)。内置命令行仍使用 Pi。宿主已有存储、工具和通知回调时，可以让 Codex 担任大管家，也可以单独注册为 Worker。
+
+```js
+import { CodexRuntime, Harness } from "axon";
+
+const harness = new Harness(store, new CodexRuntime(), tools, notify);
+harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
+```
+
+可配置 `id`、`binary`（默认 `codex`）、`model`、可信封装程序的前置参数 `args`、`env` 和 `sandbox`。大管家与验收员始终只读。获准写代码时，用 `new CodexRuntime({ sandbox: "workspace-write" })` 调用 `runTurn({ role: "worker", readOnly: false, cwd, prompt })`，将 `cwd` 指向隔离的代码工作区。内置派发器传入的是存储目录，含可信状态时请保持该 Worker 只读。
+
+实测 Codex CLI 0.172.0-alpha.2。AXON 保留沙箱和配置参数，使用 `--ignore-user-config --ignore-rules`，仅为当前进程挂载本轮 AXON MCP。重启后沿用同一 `CODEX_HOME` 以保留登录信息、会话历史与 Worker ID 映射，传回上轮返回的 `sessionId` 即可续聊。
 
 ## 状态与审批
 

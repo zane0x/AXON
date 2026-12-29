@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [中文](README.zh-CN.md)
 
-Pi owns inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
+Pi or Codex CLI owns inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
 
 ## Run locally
 
@@ -31,6 +31,21 @@ Use `new PiRuntime({ binary, args, env, model })` or the following CLI environme
 | `AXON_HOME` | Local state root, defaults to `.axon/` |
 
 Use a trusted wrapper that forwards Pi flags, stdin and JSONL stdout. AXON reserves the tool selection, extension and isolation flags. It gives Pi a private agent directory for each turn with access to the local model configuration and Pi login. The GitHub token stays in the host. Only AXON tools enumerated for the active role are allowed, with built-in tools and unrelated extensions disabled. Verifiers receive only read tools. A turn without an endpoint runs with both MCP and tools disabled.
+
+## Use Codex CLI from the SDK
+
+Install and authenticate [Codex CLI](https://developers.openai.com/codex/noninteractive/) locally. The built-in CLI still uses Pi. In a host with a store, tools and a notification handler, use Codex as the manager or register it as a worker.
+
+```js
+import { CodexRuntime, Harness } from "axon";
+
+const harness = new Harness(store, new CodexRuntime(), tools, notify);
+harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
+```
+
+`CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env` and `sandbox`. Managers and verifiers are always read-only. To enable edits, use `new CodexRuntime({ sandbox: "workspace-write" })` with `runTurn({ role: "worker", readOnly: false, cwd, prompt })`. Choose an isolated checkout for `cwd`. The built-in dispatcher passes the store directory, so keep that worker read-only when the store contains trusted state.
+
+Tested with Codex CLI 0.172.0-alpha.2. AXON reserves sandbox and config flags, uses `--ignore-user-config --ignore-rules`, and supplies the AXON MCP server only for the current invocation. Keep the same `CODEX_HOME` across restarts for login, session history and worker ID mappings. Pass the returned `sessionId` to resume.
 
 ## State and decisions
 

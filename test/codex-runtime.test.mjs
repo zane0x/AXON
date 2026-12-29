@@ -1,0 +1,158 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { CodexRuntime, Harness, Store } from "axon";
+
+const base = { role: "worker", readOnly: false, prompt: " --flag\n你好 $HOME " };
+const thread = "01941331-0123-789a-abcd-0123456789ab";
+
+function fixture(t) {
+  mkdirSync(".axon", { recursive: true });
+  const cwd = mkdtempSync(resolve(".axon", "codex-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const home = join(cwd, "home");
+  mkdirSync(home);
+  writeFileSync(join(home, "config.toml"), "# unchanged");
+  const binary = join(cwd, "cli.mjs");
+  writeFileSync(binary, `
+import { readFileSync, appendFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+const args = process.argv.slice(2);
+const prompt = readFileSync(0, "utf8");
+const id = args.includes("resume") ? args[args.indexOf("resume")+1] : undefined;
+const env = process.env;
+appendFileSync("calls", JSON.stringify({args, prompt, flag: env.FLAG, token: !!env.GITHUB_TOKEN})+"\\n");
+const emit = event => console.log(JSON.stringify(event));
+if (id && id !== "${thread}") {
+  if (prompt === "already running") emit({type:"turn.started"});
+  console.error("no rollout found for thread id " + id);
+  process.exit(1);
+}
+if (prompt === "exit") { console.error("provider unreachable"); process.exit(7); }
+if (prompt === "bad") { console.log("{"); process.exit(0); }
+emit({type:"thread.started", thread_id:id ?? "${thread}"});
+emit({type:"turn.started"});
+emit({type:"item.completed",item:{type:"agent_message", text:"progress"}});
+if (prompt === "partial") process.exit(0);
+if (prompt === "long") await new Promise(resolve => setTimeout(resolve, 30000));
+const url = args.find(v => v.startsWith("mcp_servers.axon.url="));
+if (prompt === "error") {
+  emit({type:"turn.failed",error:{message:"model unavailable " + url + " " + env.CODEX_API_KEY}});
+  process.exit(1);
+}
+if (url) {
+  const client = new Client({name:"test",version:"1"});
+  await client.connect(new StreamableHTTPClientTransport(new URL(JSON.parse(url.slice(url.indexOf("=")+1)))));
+  await client.listTools();
+  const result = await client.callTool({name:"remember",arguments:{markdown:"English"}});
+  emit({type:"item.completed",item:{type:"mcp_tool_call",server:"axon",result:{structured_content:result.structuredContent}}});
+  await new Promise(resolve => setTimeout(resolve, 30000));
+}
+emit({type:"item.completed",item:{type:"agent_message",text:"最后一条自然语言回复"}});
+emit({type:"item.completed",item:{type:"reasoning",text:"ignore"}});
+emit({type:"turn.completed"});
+`);
+  const options = { binary: process.execPath, args: [binary, "--wrapper"], model: "local",
+    env: { FLAG: "ok", GITHUB_TOKEN: "hidden", CODEX_HOME: home, CODEX_API_KEY: "test-key" } };
+  const calls = () => readFileSync(join(cwd, "calls"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  return { cwd, options, calls, home };
+}
+
+test("Codex defaults to read-only and only opts in an authorized worker in its cwd", async t => {
+  const { cwd, options, calls } = fixture(t);
+  const router = new CodexRuntime(options);
+  assert.equal(router.id, "codex");
+  assert.deepEqual(router.capabilities, { mcp: true, resume: true, sandboxReadOnly: true });
+  const writer = new CodexRuntime({ ...options, id: "coder", sandbox: "workspace-write" });
+  assert.equal(writer.id, "coder");
+  await router.runTurn({ ...base, cwd });
+  for (const role of ["manager", "verifier", "worker"]) {
+    await writer.runTurn({ ...base, cwd, role, readOnly: role === "worker" });
+  }
+  const result = await writer.runTurn({ ...base, cwd });
+  assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
+  const log = calls();
+  assert.deepEqual(log.map(({args}) => args[args.indexOf("--sandbox")+1]),
+    ["read-only", "read-only", "read-only", "read-only", "workspace-write"]);
+  for (const { args, prompt, flag, token } of log) {
+    assert.equal(prompt, base.prompt);
+    assert.equal(token, false);
+    assert.equal(flag, "ok");
+    assert.equal(args[args.indexOf("--model")+1], "local");
+    assert.ok(["--wrapper", "exec", "--json", "--ignore-user-config", "--ignore-rules"].every(v => args.includes(v)));
+    assert.ok(!args.includes(prompt));
+  }
+  await assert.rejects(writer.runTurn(base), /explicit cwd/);
+});
+
+test("Codex mounts one live AXON endpoint, stops at a pending write and resumes without stale MCP", { timeout: 6000 }, async t => {
+  const { cwd, options, calls, home } = fixture(t);
+  const store = new Store(cwd);
+  t.after(() => store.close());
+  const harness = new Harness(store, new CodexRuntime(options), [], () => {});
+  store.enqueue("user", { threadId: "A", userId: "alice", text: "remember", dedupKey: "1" }, "L2_INTERRUPT");
+  const first = await harness.handle([store.next("A")], AbortSignal.timeout(4500));
+  assert.deepEqual(first, { status: "waiting_gate", sessionId: thread, reply: "" });
+  assert.equal(store.pending("A")[0].userId, "alice");
+  assert.equal(harness.memory.read("A", "MEMORY.md"), "");
+  const result = await new CodexRuntime(options).runTurn({ ...base, cwd, readOnly: true, sessionId: first.sessionId });
+  assert.equal(result.sessionId, first.sessionId);
+  assert.equal(result.status, "completed");
+  const [{ args }, { args: resumed }] = calls();
+  assert.ok(args.includes("mcp_servers.axon.required=true"));
+  assert.ok(args.includes('mcp_servers.axon.default_tools_approval_mode="approve"'));
+  assert.ok(!resumed.some(v => v.includes("mcp_servers.axon")));
+  assert.ok(resumed.includes("--sandbox") && resumed.indexOf("--sandbox") < resumed.indexOf("resume"));
+  assert.equal(resumed[resumed.indexOf("--sandbox")+1], "read-only");
+  assert.deepEqual(resumed.slice(-3), ["resume", thread, "-"]);
+  assert.equal(readFileSync(join(home, "config.toml"), "utf8"), "# unchanged");
+});
+
+test("preassigned worker ID binds once and recovers across instances, missing native threads fail closed", async t => {
+  const { cwd, options, calls } = fixture(t);
+  const input = { ...base, cwd, sessionId: randomUUID() };
+  for (let i = 0; i < 2; i++) assert.equal((await new CodexRuntime(options).runTurn(input)).sessionId, thread);
+  assert.deepEqual(calls().map(({args}) => args.includes("resume") && args.at(-2)), [input.sessionId, false, thread]);
+  const missing = await new CodexRuntime(options).runTurn({ ...input, sessionId: thread.slice(0, -1) + "c" });
+  assert.equal(missing.status, "failed");
+  assert.match(missing.reply, /no rollout/);
+  const active = await new CodexRuntime(options).runTurn({ ...input, sessionId: randomUUID(), prompt: "already running" });
+  assert.equal(active.status, "failed");
+  assert.equal(calls().length, 5);
+});
+
+test("Codex reports provider, process and stream failures without exposing credentials or progress", async t => {
+  const { cwd, options } = fixture(t);
+  const adapter = new CodexRuntime(options);
+  for (const [prompt, expected] of [["error", /model unavailable/], ["exit", /provider unreachable/],
+    ["bad", /Invalid Codex JSONL/], ["partial", /without a complete response/]]) {
+    const result = await adapter.runTurn({ ...base, cwd, prompt, mcpEndpoint: "http://127.0.0.1/mcp/private" });
+    assert.equal(result.status, "failed");
+    assert.match(result.reply, expected);
+    assert.doesNotMatch(result.reply, /private|test-key|progress/);
+  }
+  const missing = await new CodexRuntime({ binary: join(cwd, "missing") }).runTurn({ ...base, cwd });
+  assert.equal(missing.status, "failed");
+  assert.match(missing.reply, /ENOENT/);
+  assert.equal((await adapter.runTurn({ ...base, cwd, signal: AbortSignal.abort() })).status, "aborted");
+});
+
+test("aborting a running Codex process discards progress", { timeout: 5000 }, async t => {
+  const { cwd, options } = fixture(t);
+  const signal = AbortSignal.timeout(750);
+  const result = await new CodexRuntime(options).runTurn({ ...base, cwd, prompt: "long", signal });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.reply, "");
+});
+
+test("reserved options and session IDs cannot loosen Codex isolation", async () => {
+  for (const arg of ["--dangerously-bypass-approvals-and-sandbox", "-sdanger-full-access", "--full-auto",
+    "--yolo", "-c", "--config=x", "--sandbox=workspace-write", "--profile", "--add-dir", "-C", "--remote",
+    "--output-last-message", "-o"]) {
+    await assert.rejects(new CodexRuntime({ args: [arg] }).runTurn(base), /reserved/);
+  }
+  await assert.rejects(new CodexRuntime().runTurn({ ...base, sessionId: "--last" }), /Invalid Codex session/);
+});

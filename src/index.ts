@@ -11,4 +11,5 @@ export { EventHub } from "./event-hub.js";
 export { startPanel } from "./panel.js";
 export { CliChannel } from "./cli-channel.js";
 export { PiRuntime, type PiOptions } from "./pi-runtime.js";
+export { CodexRuntime, type CodexOptions } from "./codex-runtime.js";
 export { cli, settings } from "./cli.js";
