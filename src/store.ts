@@ -1,9 +1,10 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { NoticeLevel } from "./types.js";
+import type { NoticeLevel, TriggerEvent } from "./types.js";
 
-export type Source = "user" | "trigger" | "gate" | "out";
+export type Source = "user" | "trigger" | "gate" | "worker" | "out";
+type Subscription = { threadId: string; userId: string; enabled: number; level: NoticeLevel };
 type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number };
 export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number };
 export type Gate = {
@@ -41,12 +42,15 @@ export class Store {
     `);
     // Upgrade alpha.1 directories without discarding sessions, receipts or pending work.
     this.db.transaction(() => {
-      for (const table of ["pending_gates", "events_dedup"]) {
+      for (const table of ["pending_gates", "events_dedup", "subscriptions"]) {
         const hasUser = this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='userId'").get(table);
         if (!hasUser) {
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN userId TEXT NOT NULL DEFAULT 'local'`);
           if (table === "pending_gates") this.db.exec("DROP INDEX IF EXISTS one_pending");
         }
+      }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='level'").get()) {
+        this.db.exec("ALTER TABLE subscriptions ADD COLUMN level TEXT NOT NULL DEFAULT 'L1_DIGEST'");
       }
     })();
     this.db.exec(`
@@ -66,10 +70,34 @@ export class Store {
     this.db.prepare("INSERT OR IGNORE INTO goals VALUES (?,?)").run(thread, Date.now());
   }
 
-  subscribe(thread: string, name: string, enabled: boolean) {
+  subscribe(thread: string, name: string, enabled: boolean, level: NoticeLevel = "L1_DIGEST", userId = "local") {
+    if (!thread.trim() || !name.trim() || !userId.trim()) throw new Error("Missing subscription identity");
     this.goal(thread);
-    this.db.prepare("INSERT OR REPLACE INTO subscriptions VALUES (?,?,?)")
-      .run(thread, name, Number(enabled));
+    this.db.prepare("INSERT OR REPLACE INTO subscriptions(threadId,name,enabled,level,userId) VALUES (?,?,?,?,?)")
+      .run(thread, name, Number(enabled), level, userId);
+  }
+
+  // In M3 a goal's ID is its thread ID. Hints narrow a route and never invent a goal.
+  route(plugin: string, event: TriggerEvent, level?: NoticeLevel) {
+    if (!plugin.trim() || !event.source.trim() || !event.dedupKey.trim()) throw new Error("Missing trigger dedupKey or source");
+    const { threadId, goalHint } = event;
+    if (threadId !== undefined && goalHint !== undefined && threadId !== goalHint) return [];
+    const target = threadId ?? goalHint;
+    const routes = this.db.prepare("SELECT * FROM subscriptions WHERE name=?").all(plugin) as Subscription[];
+    if (!routes.length && (threadId || (goalHint && this.db.prepare("SELECT 1 FROM goals WHERE threadId=?").get(goalHint)))) {
+      routes.push({ threadId: target!, userId: "local", level: "L1_DIGEST", enabled: 1 });
+    }
+    const dedupKey = JSON.stringify([plugin, event.source, event.dedupKey]);
+    const text = JSON.stringify(event);
+    return this.db.transaction(() => {
+      const accepted: string[] = [];
+      for (const route of routes) {
+        if (!route.enabled || (target !== undefined && route.threadId !== target)) continue;
+        const msg = { threadId: route.threadId, userId: route.userId, text, dedupKey };
+        if (this.enqueue("trigger", msg, level ?? route.level)) accepted.push(route.threadId);
+      }
+      return accepted;
+    })();
   }
 
   subscribed(thread: string, name: string) {
@@ -111,8 +139,8 @@ export class Store {
 
   digest(row: Row) {
     return this.db.prepare(`SELECT * FROM events_dedup WHERE threadId=? AND state='queued'
-      AND source='trigger' AND level='L1_DIGEST' AND created<? ORDER BY seq`)
-      .all(row.threadId, row.created + 2000) as Row[];
+      AND source='trigger' AND userId=? AND level='L1_DIGEST' AND created<? ORDER BY seq`)
+      .all(row.threadId, row.userId, row.created + 2000) as Row[];
   }
 
   finish(rows: Row[], text?: string, runtime?: string, sessionId?: string) {

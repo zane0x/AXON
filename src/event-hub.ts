@@ -1,8 +1,9 @@
 import type { Store, Row } from "./store.js";
 import type { ChannelPlugin, InboundMessage, NoticeLevel, TriggerEvent, TriggerPlugin } from "./types.js";
 import type { Reply } from "./mcp-server.js";
+import type { Dispatcher } from "./dispatcher.js";
 
-type Handle = (batch: Row[], signal: AbortSignal) => Promise<Reply>;
+type Handle = ((batch: Row[], signal: AbortSignal) => Promise<Reply>) & { dispatcher?: Dispatcher };
 type Active = { abort: AbortController; background: boolean; task: Promise<void> };
 
 export class EventHub {
@@ -25,7 +26,8 @@ export class EventHub {
     this.triggers = triggers;
     this.store.retry();
     await this.channel.start(message => this.user(message));
-    for (const trigger of triggers) await trigger.start(event => this.trigger(event, "L1_DIGEST", trigger.id));
+    this.handle.dispatcher?.start(thread => this.wake(thread), this.report);
+    for (const trigger of triggers) await trigger.start(event => this.trigger(event, undefined, trigger.id));
     for (const thread of this.store.threads()) this.wake(thread);
   }
 
@@ -38,12 +40,8 @@ export class EventHub {
     this.wake(message.threadId);
   }
 
-  async trigger(event: TriggerEvent, level: NoticeLevel = "L1_DIGEST", plugin = event.source) {
-    if (!event.dedupKey.trim()) throw new Error("Missing trigger dedupKey");
-    const threadId = event.threadId ?? event.goalHint ?? "default";
-    const dedupKey = JSON.stringify([plugin, event.source, event.dedupKey]);
-    const text = JSON.stringify(event);
-    if (this.store.enqueue("trigger", { threadId, text, dedupKey }, level)) this.wake(threadId);
+  async trigger(event: TriggerEvent, level?: NoticeLevel, plugin = event.source) {
+    for (const thread of this.store.route(plugin, event, level)) this.wake(thread);
   }
 
   wake(thread: string) {
@@ -65,7 +63,9 @@ export class EventHub {
     const task = Promise.resolve().then(async () => {
       abort.signal.throwIfAborted();
       if (row.source === "out") {
-        await this.channel.send(thread, row.text, row.level);
+        if (this.handle.dispatcher?.currentReply(row) !== false) {
+          await this.channel.send(thread, row.text, row.level);
+        }
         this.store.finish(batch);
       } else if (row.level === "L0_SILENT") {
         this.store.finish(batch);
@@ -90,15 +90,18 @@ export class EventHub {
         this.wake(thread);
       }
     });
-    this.active.set(thread, { abort, background: row.source === "trigger", task });
+    this.active.set(thread, { abort, background: row.source === "trigger" || row.source === "worker", task });
   }
 
   async drain(signal?: AbortSignal) {
-    while (!signal?.aborted && (this.active.size || this.timers.size)) {
-      const jobs = [...this.active.values()].map(job => job.task);
-      if (jobs.length) await Promise.all(jobs);
-      else await new Promise(resolve => setTimeout(resolve, 50));
+    while (!signal?.aborted && (this.active.size || this.timers.size || this.handle.dispatcher?.busy)) {
+      await new Promise(resolve => setTimeout(resolve, 25));
     }
+  }
+
+  async stopTriggers() {
+    for (const trigger of this.triggers) await trigger.stop();
+    this.triggers = [];
   }
 
   async stop() {
@@ -106,8 +109,9 @@ export class EventHub {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     for (const { abort } of this.active.values()) abort.abort();
+    await this.handle.dispatcher?.stop();
     await Promise.all([...this.active.values()].map(job => job.task));
-    for (const trigger of this.triggers) await trigger.stop();
+    await this.stopTriggers();
     await this.channel.stop();
   }
 }

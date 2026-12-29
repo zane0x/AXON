@@ -3,7 +3,7 @@ import { z } from "zod";
 const repo = z.string().regex(/^[\w-]+\/[\w-][\w.-]*$/).parse(process.env.AXON_REPO ?? "zane0x/AXON");
 export const thread = "github/" + repo;
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers = { Accept: "application/vnd.github+json", "User-Agent": "AXON-github-assistant" };
   if (process.env.GITHUB_TOKEN) headers.Authorization = "Bearer " + process.env.GITHUB_TOKEN;
   if (body !== undefined) {
@@ -13,10 +13,18 @@ async function api(path, body) {
   const response = await fetch("https://api.github.com/repos/" + repo + "/" + path, {
     method: body === undefined ? "GET" : "POST",
     body: body === undefined ? undefined : JSON.stringify({ body }),
-    headers, redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
   });
   if (!response.ok) throw new Error(`GitHub HTTP ${response.status} for ${repo}`);
   return response.json();
+}
+
+// The GitHub issues endpoint includes pull requests. Only expose the read path here.
+export async function recent(signal) {
+  const items = await api("issues?state=all&sort=updated&direction=desc&per_page=10", undefined, signal);
+  return items.map(({ number, title, state, updated_at, html_url, pull_request }) => ({
+    kind: pull_request ? "PR" : "Issue", number, title, state, updated_at, html_url,
+  }));
 }
 
 function summary(item) {

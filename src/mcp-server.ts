@@ -14,7 +14,12 @@ export type Scope = {
   ctx: Context;
   role: Turn["role"];
   signal: AbortSignal;
-  delegate?: (task: string) => Promise<unknown>;
+  delegate?: (input: Assignment) => Promise<unknown>;
+  runtimes?: string[];
+  onGate?: (gate: Proposal) => void;
+  digest?: boolean;
+  readsOnly?: boolean;
+  artifactsOnly?: boolean;
   evidence: { name: string; args: unknown; result: unknown }[];
   pending?: Proposal;
   discoveries?: number;
@@ -25,13 +30,18 @@ function content(value: unknown) {
   return { content: [{ type: "text" as const, text }] };
 }
 
-const assignment = z.strictObject({ task: z.string().trim().min(1) });
+const assignment = z.strictObject({
+  task: z.string().trim().min(1),
+  runtimeId: z.string().min(1).optional(),
+  jobId: z.string().min(1).optional(),
+});
+export type Assignment = z.infer<typeof assignment>;
 
 function serverFor(gates: Gates, scope: Scope) {
-  const server = new Server({ name: "axon", version: "0.3.0-alpha.2" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "axon", version: "0.3.0-alpha.3" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
   const allowed = [...gates.tools.values()].filter(t =>
-    t.access === "read" || (role !== "verifier" && t.access === "write"));
+    t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write"));
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     scope.discoveries = (scope.discoveries ?? 0) + 1;
     const tools = allowed.map(tool => ({
@@ -41,8 +51,14 @@ function serverFor(gates: Gates, scope: Scope) {
       annotations: { readOnlyHint: tool.access === "read" },
     }));
     if (role === "manager" && delegate) tools.push({
-      name: "delegate", description: "Assign a task to one worker for independent verification.",
+      name: "delegate", description: "Assign work asynchronously. Returns the real jobId. Set jobId only to revise an assignment. Available runtimeId: " +
+        scope.runtimes?.join(", "),
       inputSchema: z.toJSONSchema(assignment), annotations: { readOnlyHint: false },
+    });
+    if (role === "manager" && scope.digest !== undefined) tools.push({
+      name: "request_attention", description: "Deliver this digest's final reply only if the user needs to act.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      annotations: { readOnlyHint: true },
     });
     return { tools };
   });
@@ -53,18 +69,22 @@ function serverFor(gates: Gates, scope: Scope) {
       if (scope.pending) throw new Error("Turn has ended for human confirmation");
       const args = params.arguments ?? {};
       if (params.name === "delegate" && role === "manager" && delegate) {
-        return content(await delegate(assignment.parse(args).task));
+        return content(await delegate(assignment.parse(args)));
+      }
+      if (params.name === "request_attention" && role === "manager" && scope.digest !== undefined) {
+        scope.digest = true;
+        return content("The final reply will be delivered as a digest.");
       }
       const tool = allowed.find(t => t.name === params.name);
       if (!tool) throw new Error("Access denied");
       if (tool.access === "write" && role !== "verifier") {
-        scope.pending = gates.propose(ctx, tool, args);
+        scope.pending = gates.propose(ctx, tool, args, scope.onGate);
         return { ...content(scope.pending), structuredContent: scope.pending };
       }
       if (tool.access !== "read") throw new Error("Access denied");
       gates.validate(tool, args);
       const result = await tool.execute(args, ctx);
-      if (result != null && result !== "") scope.evidence.push({ name: tool.name, args, result });
+      if (tool.name !== "verbatim" && result != null && result !== "") scope.evidence.push({ name: tool.name, args, result });
       return content(result);
     } catch (error) {
       return { ...content(String(error)), isError: true };
@@ -108,4 +128,35 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: str
     http.close();
     http.closeAllConnections();
   }
+}
+
+export async function runTurn(
+  gates: Gates, cwd: string, adapter: RuntimeAdapter, scope: Scope, prompt: string, sessionId?: string,
+) {
+  const { role, signal } = scope;
+  const readOnly = role !== "worker";
+  if (readOnly && !adapter.capabilities.sandboxReadOnly) throw new Error("Native read-only support required");
+  const invoke = async (mcpEndpoint?: string): Promise<Reply> => {
+    signal.throwIfAborted();
+    const turn = adapter.runTurn({
+      signal, role, readOnly, prompt, cwd,
+      ...(mcpEndpoint ? { mcpEndpoint } : {}),
+      ...(sessionId && (adapter.capabilities.resume || (role === "worker" && adapter.cancel)) ? { sessionId } : {}),
+    });
+    // A remote adapter may not observe AbortSignal. Fence its late resolution locally.
+    const result = await new Promise<Reply>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+      Promise.resolve(turn).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+    signal.throwIfAborted();
+    if (scope.pending) return { ...result, reply: "", status: "waiting_gate" };
+    if (result.status === "failed" || result.status === "aborted") throw new Error(result.reply || result.status);
+    if (mcpEndpoint && adapter.id === "pi" && (scope.discoveries ?? 0) < 2) {
+      throw new Error("Pi did not discover AXON tools");
+    }
+    return result;
+  };
+  return adapter.capabilities.mcp && !scope.artifactsOnly ? withMcp(gates, scope, invoke) : invoke();
 }

@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [中文](README.zh-CN.md)
 
-M1 uses Pi as its only agent runtime. Pi owns inference, natural-language replies, tool selection and conversation history. AXON adds durable event delivery, Markdown memory, one-level delegation, independent verification and a human checkpoint for writes.
+Pi owns inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
 
 ## Run locally
 
@@ -14,7 +14,7 @@ npm run build
 node dist/cli.js
 ```
 
-[Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. The example reads on demand. Reject comment proposals during testing. Approving one with a write-capable token posts it to GitHub. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
+[Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. Set `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` to monitor changes and inspect work at http://127.0.0.1:4317/. Reject comment proposals during testing. Approving one with a write-capable token posts it to GitHub. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
 
 ## Configure Pi
 
@@ -36,7 +36,7 @@ Use a trusted wrapper that forwards Pi flags, stdin and JSONL stdout. AXON reser
 - Events deduplicate by source and thread. User input preempts background inference. L0 stays silent, L1 batches for two seconds, and L2 is capped at 450 Unicode code points. Unacknowledged replies may be delivered again after a crash.
 - Approved preferences append to `MEMORY.md`. Approved goal summaries replace `brief.md`. The `verbatim` tool searches original user messages protected by database triggers.
 - A write stores its arguments and immediately returns `{ status: "pending_gate", gateId, summary }`. Check the full target and arguments before approving. A decision is bound to the originating user and thread. Approval executes a validated action once. A receipt wakes the stored session. Interrupted writes are marked uncertain for manual reconciliation.
-- A manager can delegate one level. A completed worker needs evidence from a successful read before a separate read-only verifier turn. Plugins run in the trusted host process.
+- The [M3 guide](docs/m3.md) describes subscriptions, worker registration, corrections and crash recovery. The verifier reviews captured evidence after the configured command passes. A review may reject the work. Plugins run in the trusted host process.
 
 [Plugin contracts](src/types.ts) · [Engineering rules](AGENTS.md) · [v0.2 archive](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 

@@ -17,7 +17,9 @@ export class Gates {
     private report: (error: unknown) => void = console.error,
   ) {
     for (const tool of plugins) {
-      if (this.tools.has(tool.name) || tool.name === "delegate") throw new Error("Reserved or duplicate tool");
+      if (this.tools.has(tool.name) || ["delegate", "request_attention"].includes(tool.name)) {
+        throw new Error("Reserved or duplicate tool");
+      }
       if (tool.access === "forbidden") continue;
       if (tool.parameters.type !== "object") throw new Error("Tool parameters must be an object JSON Schema");
       this.validator.getValidator(tool.parameters);
@@ -30,19 +32,23 @@ export class Gates {
     if (!result.valid) throw new Error(result.errorMessage);
   }
 
-  propose(ctx: Context, tool: ToolPlugin, input: Record<string, unknown>): Proposal {
+  propose(ctx: Context, tool: ToolPlugin, input: Record<string, unknown>, onGate?: (gate: Proposal) => void): Proposal {
     if (tool.access !== "write" || this.tools.get(tool.name) !== tool) throw new Error("Access denied");
     this.validate(tool, input);
     const { threadId, userId } = ctx;
     const args = JSON.stringify(input);
     const summary = tool.summarizeAction?.(input) ?? tool.description;
-    this.store.goal(threadId);
-    this.store.db.prepare(`INSERT OR IGNORE INTO pending_gates
-      (id,threadId,userId,name,args,summary,state) VALUES (?,?,?,?,?,?,'pending')`)
-      .run(randomUUID(), threadId, userId, tool.name, args, summary);
-    const gate = this.store.db.prepare(`SELECT * FROM pending_gates
-      WHERE threadId=? AND userId=? AND name=? AND args=? AND state='pending'`)
-      .get(threadId, userId, tool.name, args) as Gate;
+    const gate = this.store.db.transaction(() => {
+      this.store.goal(threadId);
+      this.store.db.prepare(`INSERT OR IGNORE INTO pending_gates
+        (id,threadId,userId,name,args,summary,state) VALUES (?,?,?,?,?,?,'pending')`)
+        .run(randomUUID(), threadId, userId, tool.name, args, summary);
+      const row = this.store.db.prepare(`SELECT * FROM pending_gates
+        WHERE threadId=? AND userId=? AND name=? AND args=? AND state='pending'`)
+        .get(threadId, userId, tool.name, args) as Gate;
+      onGate?.({ status: "pending_gate", gateId: row.id, summary: row.summary });
+      return row;
+    })();
     // Only enqueue delivery here. Even an offline channel must never hold an MCP request open.
     void Promise.resolve().then(() => this.notify(gate)).catch(this.report);
     return { status: "pending_gate", gateId: gate.id, summary: gate.summary };

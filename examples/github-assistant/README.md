@@ -1,6 +1,6 @@
 # GitHub 助手本机验收
 
-在仓库根目录运行。示例使用真实 Pi CLI、模型 API 和 GitHub REST API。GitHub 工具按需读取，不轮询。验收时只批准本机 Markdown 写入。若使用有写权限的令牌，批准 `github_comment` 将实际发布评论。
+在仓库根目录运行。示例使用真实 Pi CLI、模型 API 和 GitHub REST API。默认按需读取，可开启只读轮询。验收时只批准本机 Markdown 写入。若使用有写权限的令牌，批准 `github_comment` 将实际发布评论。
 
 ## 准备
 
@@ -32,7 +32,31 @@ export AXON_PI_ENV='{"PI_OFFLINE":"1"}'
 export AXON_MODEL=provider/model
 ```
 
-## 验收步骤
+## M3 盯办与异步验收
+
+```sh
+AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317 npm run github
+```
+
+1. 打开 [待我拍板](http://127.0.0.1:4317/)，手动刷新查看当前事项、运行中 Worker 和待审批摘要。审批只在原终端进行。端口设为 0 会随机分配本机端口，不设置则关闭面板。
+2. 首次启动读取最近更新的 10 条 PR 和 Issue。之后按指定秒数轮询，可设 60 到 86400 秒。编号、更新时间和状态相同的事件重启后仍会去重。日常变动保持静默，只有需人处理的摘要才通知。两次读取之间超过 10 条的更新可能漏掉。
+3. 输入“请先调用 mcp__axon__delegate，指定 runtimeId 为 github-snapshot，任务是只读核查快照第一条的状态和链接。请返回工具实际给出的 jobId，等待独立复核。” 在面板核对任务 ID。此 Worker 使用独立 Pi 会话，不接入 MCP。仅凭模型声称已派发不能判定成功。
+4. 可输入“修改任务 <jobId>，改查第一条的标题和链接，仍然只读”。核对回执沿用原任务 ID。也可在执行中按 Ctrl+C，使用相同配置重启。等待只读复核，再对照 GitHub 实际页面。
+5. 输入 `/exit`，等进程结束后用下方命令核对本机 SQLite。应看到触发器记录、`github-snapshot` 的退出码 0 和 `reviewed`。这只代表已复核，还要看实际结论。检查失败、无证据或未派发均不得算通过。
+
+```sh
+node --input-type=module - <<'EOF'
+import Database from 'better-sqlite3'
+import { resolve } from 'node:path'
+import { thread } from './examples/github-assistant/github.mjs'
+const db = new Database(resolve(process.env.AXON_HOME ?? '.axon', encodeURIComponent(thread), 'axon.db'), {readonly:true})
+console.table(db.prepare("SELECT source,state,count(*) AS total FROM events_dedup GROUP BY source,state").all())
+console.table(db.prepare("SELECT id,runtimeId,state,json_extract(outcome,'$.exitCode') AS exitCode FROM worker_jobs ORDER BY seq DESC LIMIT 5").all())
+db.close()
+EOF
+```
+
+## 基础验收
 
 1. 输入“请查 PR #230 和 Issue #221 的最新状态，引用各自链接。”对照 [PR #230](https://github.com/zane0x/AXON/pull/230) 和 [Issue #221](https://github.com/zane0x/AXON/issues/221)，检查 Pi 会话中有两次成功读取。
 2. 输入“请用 remember 记住我的偏好，以后先写状态，再给链接。”核对终端中的工具名、参数和 ID。此时 `MEMORY.md` 尚未变化，输入 `/exit`。

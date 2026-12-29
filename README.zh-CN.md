@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [English](README.md)
 
-M1 只接入 Pi。Pi 负责模型推理、多轮对话和工具调用，AXON 负责持久收发、窗口外记忆、单层委派、独立验证和人工写入审批。
+Pi 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
 
 ## 本机启动
 
@@ -14,7 +14,7 @@ npm run build
 node dist/cli.js
 ```
 
-[GitHub 助手本机验收](examples/github-assistant/README.md) 仅按需读取，不轮询。验收时请拒绝评论申请，使用有写权限的令牌批准后会实际发布评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
+[GitHub 助手本机验收](examples/github-assistant/README.md) 可通过 `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` 启动只读轮询和本机面板。验收时请拒绝评论申请，使用有写权限的令牌批准后会实际发布评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
 
 ## 配置 Pi
 
@@ -36,7 +36,7 @@ node dist/cli.js
 - 事件按线程和来源去重，用户输入抢占后台推理。L0 静默，L1 合批两秒，L2 最多 450 个 Unicode 码点。崩溃前未确认送达的回复可能再次投递。
 - 审批通过后，偏好追加至 `MEMORY.md`，事项简报写入 `brief.md`。工具 `verbatim` 可检索用户原话，数据库触发器阻止常规修改和删除。
 - 写入先持久化参数，立即返回 `{ status: "pending_gate", gateId, summary }`。只有原用户在原线程确认后才会执行。审批回执唤醒已保存的会话。执行中断的写入标为结果不确定，需人工核对。
-- Manager 只能委派一层。Worker 完成任务且取得读取证据后才调用独立的只读 Verifier。插件在宿主进程内运行，只安装可信插件。
+- [M3 接入说明](docs/m3.md) 介绍订阅、运行时注册、改口与重启恢复。只允许 Manager 直派一层。Worker 提交真实读取证据或可核验产物，通过预设命令检查后，由只读 Verifier 独立复核。复核结论可能为不通过。插件在宿主进程内运行，只安装可信插件。
 
 [冻结接口](src/types.ts) · [工程宪法](AGENTS.md) · [旧版源码](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 

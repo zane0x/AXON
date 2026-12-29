@@ -17,7 +17,7 @@ export interface PiOptions {
 
 // Plain built-in names in --tools do not restrict MCP. Enumerate only this turn's endpoint.
 async function names(endpoint: string, signal?: AbortSignal) {
-  const client = new Client({ name: "axon-pi", version: "0.3.0-alpha.2" });
+  const client = new Client({ name: "axon-pi", version: "0.3.0-alpha.3" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint)), { signal });
     const { tools } = await client.listTools({}, { signal });
@@ -65,7 +65,8 @@ export class PiRuntime implements RuntimeAdapter {
       if (model) args.push("--model", model);
       if (input.systemPrompt) args.push("--system-prompt", input.systemPrompt);
       for (const skill of input.skills ?? []) args.push("--skill", skill);
-      if (input.role !== "manager") args.push("--no-session");
+      if (input.role === "worker" && input.sessionId) args.push("--session-id", input.sessionId);
+      else if (input.role !== "manager") args.push("--no-session");
       else if (input.sessionId) args.push("--session", input.sessionId);
       else if (!args.some(arg => arg === "--session-id" || arg.startsWith("--session-id="))) {
         args.push("--session-id", randomUUID());
