@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Gates, Proposal } from "./gates.js";
-import { runTurn, type Assignment, type Scope } from "./mcp-server.js";
+import type { Context, Gates, Proposal } from "./gates.js";
+import { interruptible, runTurn, type Assignment, type Scope } from "./mcp-server.js";
 import type { Store, Row } from "./store.js";
 import type { RuntimeAdapter } from "./types.js";
 import { preflight, reviewPrompt, type Delivery, type WorkerOptions } from "./verification.js";
@@ -33,8 +33,11 @@ export class Dispatcher {
 
   register(adapter: RuntimeAdapter, options: WorkerOptions = {}) {
     if (!adapter.id.trim() || this.workers.has(adapter.id)) throw new Error("Missing or duplicate worker id");
-    const policy = createHash("sha256").update(JSON.stringify([adapter.capabilities, options])).digest("hex");
-    this.workers.set(adapter.id, { adapter, options: structuredClone(options), policy });
+    if (options.collect && !adapter.status) throw new Error("Remote collection requires runtime status");
+    const { collect, readArtifact, ...config } = options;
+    const policy = createHash("sha256").update(JSON.stringify([adapter.capabilities, options],
+      (_, value) => typeof value === "function" ? "host callback" : value)).digest("hex");
+    this.workers.set(adapter.id, { adapter, options: { ...structuredClone(config), collect, readArtifact }, policy });
     return this;
   }
 
@@ -53,10 +56,16 @@ export class Dispatcher {
   start(wake: (thread: string) => void, report: (error: unknown) => void) {
     this.wake = wake;
     this.report = report;
-    const jobs = this.db.prepare("SELECT * FROM worker_jobs WHERE state IN ('running','verifying')").all() as Job[];
+    this.db.exec("UPDATE worker_jobs SET state='uncertain' WHERE state='cancelling'");
+    const jobs = this.db.prepare("SELECT * FROM worker_jobs WHERE state IN ('running','verifying','remote','collecting')")
+      .all() as Job[];
     for (const job of jobs) {
       if (this.active.has(job.id)) continue;
       const worker = this.workers.get(job.runtimeId);
+      if (job.state === "running" && worker?.adapter.status && !worker.adapter.capabilities.mcp) {
+        this.finish(job, "interrupted", { verification: "skipped", reason: "Remote submission uncertain" }, true);
+        continue;
+      }
       if (job.state === "running" && worker && !worker.adapter.capabilities.resume) {
         if (worker.adapter.cancel) {
           const fresh = { ...job, sessionId: randomUUID() };
@@ -82,15 +91,58 @@ export class Dispatcher {
     return this.db.prepare("SELECT * FROM worker_jobs WHERE id=?").get(id) as Job | undefined;
   }
 
+  private owned(ctx: Context, id: string) {
+    const job = this.find(id);
+    if (!job || job.userId !== ctx.userId || job.threadId !== ctx.threadId) throw new Error("Unknown assignment");
+    return job;
+  }
+
+  revision(ctx: Context, id: string) {
+    const job = this.owned(ctx, id);
+    if (!["running", "remote", "collecting", "verifying"].includes(job.state)) throw new Error("Job is not active");
+    const worker = this.workers.get(job.runtimeId);
+    if (!worker || worker.policy !== job.policy) throw new Error("Worker unavailable");
+    if (job.state === "remote" && !worker.adapter.cancel) throw new Error("Remote cancellation unavailable");
+    if (job.state === "running" && !worker.adapter.capabilities.mcp && worker.adapter.status) {
+      throw new Error("Awaiting remote receipt");
+    }
+    return job.seq;
+  }
+
+  async cancel(ctx: Context, id: string, revision: number) {
+    if (this.revision(ctx, id) !== revision) throw new Error("Assignment changed");
+    const job = this.owned(ctx, id);
+    this.db.prepare("UPDATE worker_jobs SET state='cancelling' WHERE id=?").run(id);
+    this.active.get(id)?.abort.abort();
+    try {
+      if (job.state === "remote" || job.state === "running") {
+        const request = this.workers.get(job.runtimeId)!.adapter.cancel?.(job.sessionId);
+        if (request) await interruptible(request, AbortSignal.timeout(30_000));
+      }
+      this.db.prepare("UPDATE worker_jobs SET state='cancelled' WHERE id=?").run(id);
+      return { jobId: id, state: "cancelled" };
+    } catch (error) {
+      this.db.prepare("UPDATE worker_jobs SET state='uncertain' WHERE id=?").run(id);
+      throw error;
+    }
+  }
+
+  async status(ctx: Context, id: string) {
+    const job = this.owned(ctx, id);
+    if (job.state === "remote" && !this.active.has(id)) await this.launch(job, true);
+    const current = this.owned(ctx, id);
+    const progress = current.state === "remote" && current.outcome ? JSON.parse(current.outcome) : {};
+    return { jobId: id, runtimeId: job.runtimeId, state: current.state, ...progress };
+  }
+
   async dispatch(row: Row, input: Assignment, context: string, signal: AbortSignal, replay = false) {
     signal.throwIfAborted();
     const { threadId, userId, seq } = row;
-    const verbatim = this.db.prepare(`SELECT text FROM events_dedup
-      WHERE source='user' AND threadId=? AND userId=? AND seq=?`).pluck().get(threadId, userId, seq);
-    if (row.source !== "user" || typeof verbatim !== "string") throw new Error("Delegation requires a user instruction");
+    const verbatim = this.store.instruction(row);
+    if (!verbatim) throw new Error("Delegation requires a user instruction");
     const { jobId, task } = input;
     const prior = jobId ? this.find(jobId) : undefined;
-    if (jobId && (!prior || prior.threadId !== threadId || prior.userId !== userId ||
+    if (jobId && (row.source !== "user" || !prior || prior.threadId !== threadId || prior.userId !== userId ||
         prior.seq > seq)) throw new Error("Cannot revise this assignment");
     const runtimeId = input.runtimeId ?? prior?.runtimeId ?? this.runtimes[0];
     const worker = this.workers.get(runtimeId);
@@ -100,33 +152,42 @@ export class Dispatcher {
       .digest("hex").slice(0, 24);
     const existing = this.find(id);
     if (existing && existing.seq >= seq) {
-      return { jobId: id, status: existing.state, outcome: existing.outcome && JSON.parse(existing.outcome) };
+      return { jobId: id, runtimeId, status: existing.state };
     }
     if (replay) throw new Error("This turn already dispatched work. Check current assignments.");
-    if (prior?.state === "waiting_gate") throw new Error("Resolve the pending gate before revising");
+    if (prior && ["waiting_gate", "cancelling", "uncertain", "cancelled"].includes(prior.state)) {
+      throw new Error("Cannot revise a gated, uncertain or cancelled assignment");
+    }
+    const remote = !worker.adapter.capabilities.mcp && !!worker.adapter.status;
+    if (remote && prior?.state === "running") throw new Error("Awaiting remote receipt");
+    if (prior?.state === "remote" && !worker.adapter.capabilities.resume && !worker.adapter.cancel) {
+      throw new Error("Cannot revise this remote assignment");
+    }
     const original = prior ? prior.original + "\nVerbatim correction\n" + verbatim : verbatim;
     const prompt = [
       context, worker.options.constraints ?? "", "Assignment", task, "Verbatim user instruction", original,
     ].join("\n");
-    const sessionId = prior && worker.adapter.capabilities.resume ? prior.sessionId : randomUUID();
+    const sessionId = prior && worker.adapter.capabilities.resume ? prior.sessionId : remote ? "" : randomUUID();
     const job: Job = { id, threadId, userId, seq, task, original, prompt, runtimeId, sessionId,
       policy: worker.policy, state: "running" };
     const previous = this.active.get(id);
     // Keep a cancel-only worker's old ID durable until cancellation has actually settled.
-    const cancelling = previous && prior?.state === "running" && worker.adapter.cancel && !worker.adapter.capabilities.resume;
+    const replacing = prior?.state === "remote" && !worker.adapter.capabilities.resume;
+    const interrupt = previous && prior?.state === "running";
+    const cancelling = (replacing || interrupt) && worker.adapter.cancel && !worker.adapter.capabilities.resume;
     this.db.prepare(`INSERT OR REPLACE INTO worker_jobs
       (id,threadId,userId,seq,task,original,prompt,runtimeId,sessionId,policy,state)
       VALUES (@id,@threadId,@userId,@seq,@task,@original,@prompt,@runtimeId,@sessionId,@policy,@state)`)
-      .run(cancelling ? { ...job, sessionId: prior.sessionId } : job);
+      .run(cancelling ? { ...job, sessionId: prior!.sessionId } : job);
     previous?.abort.abort();
-    // Direct SDK calls without a hub retain synchronous delegation for the default worker.
-    const background = !!(this.wake || input.runtimeId || jobId);
-    const result = this.launch(job, background, previous && prior?.state === "running" ? prior : undefined,
+    // Only the embedded, unnamed MCP worker retains the original inline SDK behavior.
+    const background = !!(this.wake || input.runtimeId || jobId || !worker.adapter.capabilities.mcp);
+    const result = this.launch(job, background, replacing || interrupt ? prior : undefined,
       background ? undefined : signal);
     return background ? { jobId: id, runtimeId, status: "running" } : result;
   }
 
-  private launch(job: Job, background: boolean, prior?: Job, parent?: AbortSignal) {
+  private launch(job: Job, background: boolean, prior?: Job, parent?: AbortSignal): Promise<unknown> {
     const abort = new AbortController();
     const signal = parent ? AbortSignal.any([parent, abort.signal]) : abort.signal;
     const previous = this.active.get(job.id);
@@ -134,7 +195,8 @@ export class Dispatcher {
       const worker = this.workers.get(job.runtimeId);
       if (worker?.policy !== job.policy) throw new Error("Worker unavailable or verification policy changed");
       if (prior) {
-        await worker.adapter.cancel?.(prior.sessionId);
+        const cancel = worker.adapter.cancel?.(prior.sessionId);
+        if (cancel) await interruptible(cancel, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
         await previous?.task;
         signal.throwIfAborted();
         this.db.prepare("UPDATE worker_jobs SET sessionId=? WHERE id=? AND seq=?")
@@ -144,6 +206,10 @@ export class Dispatcher {
       return this.execute(job, worker, signal, background);
     }).catch(error => {
       if (signal.aborted || this.find(job.id)?.state === "waiting_gate") return;
+      if (this.find(job.id)?.state === "remote") {
+        this.report(error);
+        return;
+      }
       this.finish(job, "failed", { status: "failed", verification: "skipped" }, background);
       this.report(error);
       return { status: "failed", verification: "skipped" };
@@ -152,6 +218,21 @@ export class Dispatcher {
     });
     this.active.set(job.id, { abort, task });
     return task;
+  }
+
+  private async refresh(job: Job, worker: Worker, signal: AbortSignal) {
+    if (!worker.adapter.status) throw new Error("Remote status unavailable");
+    const progress = await interruptible(worker.adapter.status(job.sessionId),
+      AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+    signal.throwIfAborted();
+    if (progress.state === "failed") {
+      return this.finish(job, "failed", { verification: "skipped" }, true);
+    }
+    const state = progress.state === "completed" ? "collecting" : "remote";
+    const info = JSON.stringify({ remoteState: progress.state, summary: progress.summary });
+    const changed = this.db.prepare(`UPDATE worker_jobs SET state=?,outcome=?
+      WHERE id=? AND seq=? AND sessionId=? AND state='remote'`).run(state, info, job.id, job.seq, job.sessionId);
+    if (changed.changes && state === "collecting") this.launch({ ...job, state }, true);
   }
 
   private waitForGate(job: Job, gate: Proposal) {
@@ -177,6 +258,7 @@ export class Dispatcher {
   }
 
   private async execute(job: Job, worker: Worker, signal: AbortSignal, background: boolean) {
+    if (job.state === "remote") return this.refresh(job, worker, signal);
     const { threadId, userId, id, seq } = job;
     const ctx = { threadId, userId, goalId: threadId };
     const dispatch = JSON.stringify({ jobId: id, runtimeId: job.runtimeId });
@@ -188,6 +270,12 @@ export class Dispatcher {
     let delivery: Delivery;
     if (job.delivery) {
       delivery = JSON.parse(job.delivery);
+      if (job.state === "collecting" && worker.options.collect) {
+        const result = await interruptible(worker.options.collect(job.sessionId, signal), signal);
+        signal.throwIfAborted();
+        if (result.sessionId !== job.sessionId) throw new Error("Mismatched remote result");
+        delivery = { result, evidence: [] };
+      }
     } else {
       const scope: Scope = { ctx, role: "worker", signal, evidence: [], onGate: gate => this.waitForGate(job, gate) };
       const request = [
@@ -199,12 +287,23 @@ export class Dispatcher {
       signal.throwIfAborted();
       if (scope.pending) return scope.pending;
       delivery = { result, evidence: scope.evidence };
+      if (!worker.adapter.capabilities.mcp && worker.adapter.status) {
+        if (!result.sessionId.trim()) throw new Error("Missing remote session ID");
+        const saved = JSON.stringify(delivery);
+        this.db.prepare("UPDATE worker_jobs SET sessionId=?,delivery=?,state='remote' WHERE id=? AND seq=?")
+          .run(result.sessionId, saved, id, seq);
+        return this.refresh({ ...job, state: "remote", sessionId: result.sessionId, delivery: saved }, worker, signal);
+      }
+    }
+    if (job.state !== "verifying") {
       this.db.prepare(`UPDATE worker_jobs SET sessionId=?,delivery=?,state='verifying'
-        WHERE id=? AND seq=?`).run(result.sessionId || job.sessionId, JSON.stringify(delivery), id, seq);
+        WHERE id=? AND seq=?`).run(delivery.result.sessionId || job.sessionId, JSON.stringify(delivery), id, seq);
     }
     const { result, evidence } = delivery;
     const output = { worker: result.reply, status: result.status, artifacts: result.artifacts };
-    const test = await preflight(delivery, worker.options, signal);
+    const test = await interruptible(preflight(delivery, worker.options, signal, {
+      ...ctx, sessionId: result.sessionId, jobId: id,
+    }), signal);
     signal.throwIfAborted();
     const check = "exitCode" in test ? { exitCode: test.exitCode } : {};
     if (!test.ok) {
@@ -237,6 +336,11 @@ export class Dispatcher {
   current(row: Row) {
     const [id, seq] = row.dedupKey.split("/");
     return this.find(id)?.seq === Number(seq);
+  }
+
+  proactive(row: Row) {
+    const [, seq] = row.dedupKey.split("/");
+    return !!this.db.prepare("SELECT 1 FROM events_dedup WHERE seq=? AND source='trigger'").get(seq);
   }
 
   currentReply(row: Row) {

@@ -4,8 +4,8 @@ import { join } from "node:path";
 import type { NoticeLevel, TriggerEvent } from "./types.js";
 
 export type Source = "user" | "trigger" | "gate" | "worker" | "out";
-type Subscription = { threadId: string; userId: string; enabled: number; level: NoticeLevel };
-type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number };
+type Subscription = { threadId: string; userId: string; enabled: number; level: NoticeLevel; instructionSeq?: number };
+type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number; instructionSeq?: number };
 export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number };
 export type Gate = {
   id: string; threadId: string; userId: string; name: string; args: string; summary: string; state: string;
@@ -52,6 +52,11 @@ export class Store {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='level'").get()) {
         this.db.exec("ALTER TABLE subscriptions ADD COLUMN level TEXT NOT NULL DEFAULT 'L1_DIGEST'");
       }
+      for (const table of ["subscriptions", "events_dedup"]) {
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='instructionSeq'").get(table)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN instructionSeq INTEGER REFERENCES events_dedup(seq)`);
+        }
+      }
     })();
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS one_pending
@@ -70,11 +75,28 @@ export class Store {
     this.db.prepare("INSERT OR IGNORE INTO goals VALUES (?,?)").run(thread, Date.now());
   }
 
-  subscribe(thread: string, name: string, enabled: boolean, level: NoticeLevel = "L1_DIGEST", userId = "local") {
+  subscribe(thread: string, name: string, enabled: boolean, level: NoticeLevel = "L1_DIGEST",
+    userId = "local", instructionSeq?: number) {
     if (!thread.trim() || !name.trim() || !userId.trim()) throw new Error("Missing subscription identity");
+    if (instructionSeq !== undefined && !this.db.prepare(`SELECT 1 FROM events_dedup
+      WHERE source='user' AND threadId=? AND userId=? AND seq=?`).get(thread, userId, instructionSeq)) {
+      throw new Error("Subscription requires its owner's original instruction");
+    }
     this.goal(thread);
-    this.db.prepare("INSERT OR REPLACE INTO subscriptions(threadId,name,enabled,level,userId) VALUES (?,?,?,?,?)")
-      .run(thread, name, Number(enabled), level, userId);
+    this.db.prepare(`INSERT OR REPLACE INTO subscriptions(threadId,name,enabled,level,userId,instructionSeq)
+      VALUES (?,?,?,?,?,?)`).run(thread, name, Number(enabled), level, userId, instructionSeq ?? null);
+  }
+
+  // The trusted host can bind a subscription to a specific instruction. Never use a trigger's text as authority.
+  instruction(row: Row) {
+    if (row.source !== "user" && row.source !== "trigger") return;
+    return this.db.prepare(`SELECT original.text FROM events_dedup e JOIN events_dedup original
+      ON original.seq=CASE WHEN e.source='user' THEN e.seq ELSE e.instructionSeq END
+      AND original.source='user' AND original.threadId=e.threadId AND original.userId=e.userId
+      WHERE e.seq=? AND e.threadId=? AND e.userId=? AND e.source=?
+      AND (e.source='user' OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.threadId=e.threadId
+        AND s.userId=e.userId AND s.instructionSeq=e.instructionSeq AND s.name=json_extract(e.dedupKey,'$[0]')
+        AND s.enabled AND s.level!='L0_SILENT'))`).pluck().get(row.seq, row.threadId, row.userId, row.source) as string | undefined;
   }
 
   // In M3 a goal's ID is its thread ID. Hints narrow a route and never invent a goal.
@@ -93,7 +115,7 @@ export class Store {
       const accepted: string[] = [];
       for (const route of routes) {
         if (!route.enabled || (target !== undefined && route.threadId !== target)) continue;
-        const msg = { threadId: route.threadId, userId: route.userId, text, dedupKey };
+        const msg = { threadId: route.threadId, userId: route.userId, text, dedupKey, instructionSeq: route.instructionSeq };
         if (this.enqueue("trigger", msg, level ?? route.level)) accepted.push(route.threadId);
       }
       return accepted;
@@ -113,9 +135,10 @@ export class Store {
   enqueue(source: Source, msg: Message, level: NoticeLevel) {
     if (!msg.dedupKey.trim() || !msg.threadId.trim()) throw new Error("Missing event identity");
     this.goal(msg.threadId);
-    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created,userId)
-      VALUES (?,?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
-      .run(msg.threadId, source, msg.dedupKey, msg.text, level, msg.timestamp ?? Date.now(), msg.userId ?? "local").changes;
+    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created,userId,instructionSeq)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
+      .run(msg.threadId, source, msg.dedupKey, msg.text, level, msg.timestamp ?? Date.now(), msg.userId ?? "local",
+        source === "trigger" ? msg.instructionSeq ?? null : null).changes;
   }
 
   failed(seq: number) {
@@ -139,8 +162,8 @@ export class Store {
 
   digest(row: Row) {
     return this.db.prepare(`SELECT * FROM events_dedup WHERE threadId=? AND state='queued'
-      AND source='trigger' AND userId=? AND level='L1_DIGEST' AND created<? ORDER BY seq`)
-      .all(row.threadId, row.userId, row.created + 2000) as Row[];
+      AND source='trigger' AND userId=? AND instructionSeq IS ? AND level='L1_DIGEST' AND created<? ORDER BY seq`)
+      .all(row.threadId, row.userId, row.instructionSeq ?? null, row.created + 2000) as Row[];
   }
 
   finish(rows: Row[], text?: string, runtime?: string, sessionId?: string) {

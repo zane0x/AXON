@@ -4,11 +4,17 @@ import { open, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Reply, Scope } from "./mcp-server.js";
+import type { Context } from "./gates.js";
+
+type Artifact = NonNullable<Reply["artifacts"]>[number];
+export type ArtifactContext = Context & { sessionId: string; jobId: string };
 
 export type WorkerOptions = {
   constraints?: string;
   replaySafe?: boolean;
   artifactRoot?: string;
+  collect?: (sessionId: string, signal: AbortSignal) => Promise<Reply>;
+  readArtifact?: (artifact: Artifact, context: ArtifactContext, signal: AbortSignal) => Promise<string>;
   check?: { command: string; args?: string[]; cwd?: string; timeoutMs?: number };
 };
 export type Delivery = { result: Reply; evidence: Scope["evidence"] };
@@ -58,16 +64,20 @@ function check(config: NonNullable<WorkerOptions["check"]>, delivery: Delivery, 
   });
 }
 
-export async function preflight(delivery: Delivery, options: WorkerOptions, signal: AbortSignal) {
+export async function preflight(delivery: Delivery, options: WorkerOptions, signal: AbortSignal, ctx: ArtifactContext) {
   const { result, evidence } = delivery;
   const artifacts = result.artifacts ?? [];
   if (result.status !== "completed" || (!result.reply.trim() && !artifacts.length)) return { ok: false };
   if (artifacts.length) {
-    if (!options.artifactRoot || artifacts.length > 8) return { ok: false };
+    if (artifacts.length > 8) return { ok: false };
     for (const artifact of artifacts) {
       signal.throwIfAborted();
       try {
-        const data = await snapshot(options.artifactRoot, artifact.uri);
+        const data = options.readArtifact ? await options.readArtifact(artifact, ctx, signal)
+          : options.artifactRoot && await snapshot(options.artifactRoot, artifact.uri);
+        if (typeof data !== "string" || !data.trim() || Buffer.byteLength(data) > 65536 || data.includes("\0")) {
+          return { ok: false };
+        }
         evidence.push({ name: "artifact", args: artifact, result: data });
       } catch { return { ok: false }; }
     }

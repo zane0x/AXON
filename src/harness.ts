@@ -1,4 +1,5 @@
 import { Dispatcher } from "./dispatcher.js";
+import { z } from "zod";
 import { Gates } from "./gates.js";
 import { Memory } from "./memory.js";
 import { runTurn, type Scope } from "./mcp-server.js";
@@ -21,7 +22,17 @@ export class Harness {
   ) {
     if (!runtime.capabilities.sandboxReadOnly) throw new Error("Manager requires native read-only support");
     this.memory = new Memory(store);
-    this.gates = new Gates(store, [...this.memory.tools(), ...tools], notify);
+    const job = z.strictObject({ jobId: z.string().min(1) });
+    this.gates = new Gates(store, [...this.memory.tools(), ...tools, {
+      name: "worker_status", description: "Check the user's job and refresh remote progress once.",
+      access: "read", parameters: z.toJSONSchema(job),
+      execute: (args, ctx) => this.dispatcher.status(ctx, String(args.jobId)),
+    }, {
+      name: "cancel_worker", description: "Cancel the user's current worker assignment after confirmation.",
+      access: "write", parameters: z.toJSONSchema(job.extend({ revision: z.number().int().positive().optional() })),
+      summarizeAction: args => "Cancel job " + args.jobId + " at revision " + args.revision,
+      execute: (args, ctx) => this.dispatcher.cancel(ctx, String(args.jobId), Number(args.revision)),
+    }], notify);
     this.dispatcher = new Dispatcher(store, this.gates, verifier).register(worker);
     this.handle = Object.assign(this.manage.bind(this), { dispatcher: this.dispatcher });
   }
@@ -36,8 +47,10 @@ export class Harness {
     if (source === "worker" && !this.dispatcher.current(row)) {
       return { sessionId: "", reply: "", status: "completed" as const };
     }
-    const replay = source === "user" && this.dispatcher.dispatched(row.seq);
-    if (source === "user") {
+    if (source === "user") manager.cancelRevision = id => this.dispatcher.revision(ctx, id);
+    const instruction = this.store.instruction(row);
+    const replay = !!instruction && this.dispatcher.dispatched(row.seq);
+    if (instruction) {
       manager.runtimes = this.dispatcher.runtimes;
       manager.delegate = async input => {
         const result = await this.dispatcher.dispatch(row, input, context, signal, replay);
@@ -47,7 +60,8 @@ export class Harness {
         return result;
       };
     }
-    const digest = source === "trigger" && row.level === "L1_DIGEST";
+    const digest = row.level === "L1_DIGEST" &&
+      (source === "trigger" || (source === "worker" && this.dispatcher.proactive(row)));
     if (digest && this.runtime.capabilities.mcp) manager.digest = false;
     const sessionId = this.store.session(threadId, this.runtime.id);
     const events = batch.map(r => r.text).join("\n");
@@ -60,7 +74,8 @@ export class Harness {
         "If the user requests delegation, call the delegate tool FIRST. Leave the investigation to that worker.",
         "Only a successful delegate receipt proves dispatch. Never invent a jobId. Use the real jobId for corrections.",
       ].join(" ") : "",
-      "Running means dispatched only. Report independent findings faithfully. Skipped verification means unverified.",
+      "Running or remote means dispatched only. Report independent findings faithfully. Skipped verification means unverified.",
+      source === "trigger" && instruction ? "Authorized subscription instruction\n" + instruction : "",
       "A reviewed result may be negative. Never accept a worker's claim as proof.",
       digest ? "Routine monitoring is silent. Call request_attention only when the human needs to act." : "",
       context, "Assignments", JSON.stringify(this.dispatcher.list(threadId, userId)),

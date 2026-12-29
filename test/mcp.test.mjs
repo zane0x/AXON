@@ -222,13 +222,14 @@ test("an approved brief is injected in a new runtime even without session resump
   reopened.close();
 });
 
-test("a worker without MCP gets verbatim input and returns artifacts without verifier calls", async t => {
+test("a worker without MCP gets no local path and an unreadable artifact is never verified", async t => {
   const { store, batch } = fixture(t);
   const artifacts = [{ label: "change", uri: "file:///work/report.md" }];
   const worker = {
     id: "external", capabilities: { mcp: false, resume: false, sandboxReadOnly: false },
     async runTurn(input) {
       assert.equal(input.role, "worker");
+      assert.equal(Object.hasOwn(input, "cwd"), false);
       assert.equal(Object.hasOwn(input, "mcpEndpoint"), false);
       assert.equal(Object.hasOwn(input, "sessionId"), false);
       assert.ok(input.prompt.endsWith(original));
@@ -238,13 +239,20 @@ test("a worker without MCP gets verbatim input and returns artifacts without ver
   const harness = new Harness(store, {
     ...runtime, runTurn: turn => connect(turn, async (_, call) => {
       const res = await call("delegate", { task: "review" });
-      assert.deepEqual(JSON.parse(res.content[0].text), {
-        worker: "report", status: "completed", artifacts, verification: "skipped",
-      });
+      const receipt = JSON.parse(res.content[0].text);
+      assert.ok(receipt.jobId);
+      assert.equal(receipt.status, "running");
+      assert.equal(receipt.runtimeId, "external");
       return done("ok");
     }),
   }, [], assert.fail, worker);
   await harness.handle(batch, signal);
+  await harness.dispatcher.stop();
+  const job = store.db.prepare("SELECT state,outcome FROM worker_jobs").get();
+  assert.equal(job.state, "unverified");
+  assert.deepEqual(JSON.parse(job.outcome), {
+    worker: "report", status: "completed", artifacts, verification: "skipped",
+  });
 });
 
 test("GitHub comment uses the frozen receipt and can be rejected after restart without a POST", async t => {

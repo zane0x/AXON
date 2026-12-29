@@ -17,7 +17,7 @@ export interface PiOptions {
 
 // Plain built-in names in --tools do not restrict MCP. Enumerate only this turn's endpoint.
 async function names(endpoint: string, signal?: AbortSignal) {
-  const client = new Client({ name: "axon-pi", version: "0.3.0-alpha.3" });
+  const client = new Client({ name: "axon-pi", version: "0.3.0-alpha.4" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint)), { signal });
     const { tools } = await client.listTools({}, { signal });

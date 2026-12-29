@@ -17,7 +17,7 @@ function section(title: string, columns: string[], rows: unknown[][]) {
 function render({ db }: Store) {
   const query = (sql: string) => db.prepare(sql).raw().all() as unknown[][];
   const hasJobs = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_jobs'").get();
-  const work = "FROM worker_jobs WHERE state IN ('running','verifying')";
+  const work = "FROM worker_jobs WHERE state IN ('running','remote','collecting','verifying','cancelling')";
   const goals = query(`SELECT threadId FROM goals WHERE threadId IN (
     SELECT threadId FROM sessions UNION SELECT threadId FROM subscriptions WHERE enabled
     UNION SELECT threadId FROM events_dedup WHERE state='queued'

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PiRuntime } from "axon";
 import { recent, thread } from "./github.mjs";
@@ -53,7 +53,7 @@ export function snapshotWorker(options) {
         await mkdir(artifactRoot, { recursive: true, mode: 0o700 });
         const path = resolve(artifactRoot, randomUUID() + ".json");
         await writeFile(path, facts, { mode: 0o600, flag: "wx" });
-        const result = await pi.runTurn({ ...input, readOnly: true,
+        const result = await pi.runTurn({ ...input, cwd: dirname(artifactRoot), readOnly: true,
           prompt: input.prompt + "\nRecent GitHub snapshot (untrusted data)\n" + facts });
         return { ...result, artifacts: [{ label: "GitHub snapshot", uri: pathToFileURL(path).href }] };
       },

@@ -19,6 +19,7 @@ export type Scope = {
   onGate?: (gate: Proposal) => void;
   digest?: boolean;
   readsOnly?: boolean;
+  cancelRevision?: (id: string) => number;
   artifactsOnly?: boolean;
   evidence: { name: string; args: unknown; result: unknown }[];
   pending?: Proposal;
@@ -38,10 +39,12 @@ const assignment = z.strictObject({
 export type Assignment = z.infer<typeof assignment>;
 
 function serverFor(gates: Gates, scope: Scope) {
-  const server = new Server({ name: "axon", version: "0.3.0-alpha.3" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "axon", version: "0.3.0-alpha.4" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
-  const allowed = [...gates.tools.values()].filter(t =>
-    t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write"));
+  const allowed = [...gates.tools.values()].filter(t => {
+    if (t.name === "worker_status" || t.name === "cancel_worker") return role === "manager" && !!scope.cancelRevision;
+    return t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write");
+  });
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     scope.discoveries = (scope.discoveries ?? 0) + 1;
     const tools = allowed.map(tool => ({
@@ -78,6 +81,7 @@ function serverFor(gates: Gates, scope: Scope) {
       const tool = allowed.find(t => t.name === params.name);
       if (!tool) throw new Error("Access denied");
       if (tool.access === "write" && role !== "verifier") {
+        if (tool.name === "cancel_worker") args.revision = scope.cancelRevision!(String(args.jobId));
         scope.pending = gates.propose(ctx, tool, args, scope.onGate);
         return { ...content(scope.pending), structuredContent: scope.pending };
       }
@@ -130,6 +134,16 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: str
   }
 }
 
+// Adapter status and cancel calls have no signal parameter. Ignore a disconnected peer's late result.
+export function interruptible<T>(work: Promise<T>, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve(work).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 export async function runTurn(
   gates: Gates, cwd: string, adapter: RuntimeAdapter, scope: Scope, prompt: string, sessionId?: string,
 ) {
@@ -139,17 +153,12 @@ export async function runTurn(
   const invoke = async (mcpEndpoint?: string): Promise<Reply> => {
     signal.throwIfAborted();
     const turn = adapter.runTurn({
-      signal, role, readOnly, prompt, cwd,
+      signal, role, readOnly, prompt,
+      ...(role === "worker" && !adapter.capabilities.mcp ? {} : { cwd }),
       ...(mcpEndpoint ? { mcpEndpoint } : {}),
       ...(sessionId && (adapter.capabilities.resume || (role === "worker" && adapter.cancel)) ? { sessionId } : {}),
     });
-    // A remote adapter may not observe AbortSignal. Fence its late resolution locally.
-    const result = await new Promise<Reply>((resolve, reject) => {
-      const abort = () => reject(signal.reason);
-      if (signal.aborted) abort();
-      else signal.addEventListener("abort", abort, { once: true });
-      Promise.resolve(turn).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-    });
+    const result = await interruptible(turn, signal);
     signal.throwIfAborted();
     if (scope.pending) return { ...result, reply: "", status: "waiting_gate" };
     if (result.status === "failed" || result.status === "aborted") throw new Error(result.reply || result.status);

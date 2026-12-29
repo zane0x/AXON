@@ -3,7 +3,7 @@ export { Store, type Row, type Gate } from "./store.js";
 export { Memory } from "./memory.js";
 export { Harness } from "./harness.js";
 export { Dispatcher } from "./dispatcher.js";
-export type { WorkerOptions } from "./verification.js";
+export type { ArtifactContext, WorkerOptions } from "./verification.js";
 export { EventHub } from "./event-hub.js";
 export { startPanel } from "./panel.js";
 export { CliChannel } from "./cli-channel.js";
