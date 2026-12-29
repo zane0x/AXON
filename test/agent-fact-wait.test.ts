@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { selectSources, SourceHost } from "../src/cli/sources.js";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgentHost, defineSuperAgentWorker, observationSnapshotId, observeTaskProgress, type AgentContinuation, type AgentInbox, type AgentJob,
+import { defineSuperAgentHost, defineSuperAgentWorker, observationSnapshotId, observeTaskProgress, selectDigestItem, type AgentDigest, type AgentContinuation, type AgentInbox, type AgentJob,
   type AgentMessage, type AgentPlanningInput, type AgentReceive, type AgentSurface, type InboundEvent,
   type ReturnReply, type SuperAgentWorkerOptions } from "../src/sdk/index.js";
 import type { WorkerClientTransportHooks } from "../src/worker-sdk/index.js";
@@ -19,7 +19,9 @@ const fact = (eventId = "ready", revision = 7): InboundEvent => ({ eventId, sour
 const original = () => request("target", "  Check titles  ");
 const outcome = (job: AgentJob) => job.input + "/" + (job.observations?.at(-1)?.value ?? "-");
 
-function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = false, menu = false) {
+function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = false, menu = false, digest = false) {
+  const digests: AgentDigest[] = [], probes: AgentDigest[] = [];
+  const attention = { busy: true, outcome: "sent" as "sent" | "unknown", receipt: "unknown" as "sent" | "unknown" };
   const menus: import("../src/sdk/index.js").AgentConversationReply[] = [];
   const data = Buffer.from("approved catalog");
   const manifest = { name: "catalog", sha256: createHash("sha256").update(data).digest("hex") };
@@ -47,7 +49,13 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
     await close?.();
     let inbox!: AgentInbox, receive!: AgentReceive, emit!: (event: InboundEvent) => Promise<void>;
     const surface = (eventSource: string): AgentSurface => ({
-      overview: true,
+      overview: eventSource === "chat" ? true : undefined,
+      ...(digest && eventSource === "chat" && {
+        attention: { windowMs: 0, maxChars: 360, decide: () => attention.busy ? "hold" as const : "interrupt" as const,
+          deliver(d: AgentDigest) { digests.push(d); return attention.outcome; },
+          receipt(d: AgentDigest) { probes.push(d); return attention.receipt; } },
+        successor: { approve: () => true },
+      }),
       ...(transfer && eventSource === "chat" && {
         observationWait: { satisfies: (_, observation) => observation.revision >= 8 },
         transfers: { revision: "p1", grant: () => flags.granted ? { ...manifest, epoch: flags.epoch } : undefined },
@@ -61,7 +69,8 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
         ...(menu && eventSource === "chat" && { amendmentIntent: (m: AgentMessage) =>
           m.id === "menu-edit" ? "amend" as const : "ordinary" as const }),
         deliver(reply) { menus.push(reply); return "sent"; },
-        propose: () => ({ kind: "delegate", scope: "books", summary: "Check books" }) },
+        propose: ({ text }) => digest && text === "Status?" ? { kind: "overview" } :
+          { kind: "delegate", scope: "books", summary: "Check books" } },
       withdrawal: { classifyReply: () => "answer" },
       authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; },
     });
@@ -148,7 +157,8 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
     const attemptId = s.store.listAttemptsByTask(id)[0].attemptId;
     return { ...s, message, id, attemptId };
   }
-  return { boot, start, flags, replies, menus, release, execute, resume, planner, verify, onDecision, dbPath: tmp.dbPath };
+  return { boot, start, flags, replies, menus, release, execute, resume, planner, verify, onDecision, dbPath: tmp.dbPath,
+    attention, digests, probes };
 }
 
 // Pause the actual reliable acceptance on the Worker, after assignment.
@@ -193,7 +203,160 @@ it("exposes stable, name-bound observation identifiers through the public SDK", 
   }
 });
 
+describe("follow and digest on the same private source", () => {
+  const room = { principal, conversationRef: "target" };
+  const requestInRoom = (id: string, text: string) => ({ ...request(id, text), ...room });
+  const other = { ...link, thread: "weekly" };
+  const report = (inbox: AgentInbox, taskId: string) => inbox.report({ ...room, taskId });
+
+  it("follows two tasks, prioritizes status, confirms a correction separately and selects one delivered result", async () => {
+    const h = fixture(undefined, false, true, true, true), s = await h.boot();
+    const a = requestInRoom("one", "First"), b = requestInRoom("two", "Second");
+    const [one, two] = await Promise.all([s.inbox.follow!(a, link), s.inbox.follow!(b, other)]);
+    const id = one.taskId!, sibling = two.taskId!;
+    expect(one).toMatchObject({ disposition: "accepted", stage: "routed", following: true });
+    expect(two).toMatchObject({ disposition: "accepted", stage: "routed", following: true });
+    expect(id).not.toBe(sibling);
+    expect(await s.inbox.lookup(a)).toMatchObject({ disposition: "duplicate", taskId: id, following: true });
+    expect(await s.inbox.follow!(a, other)).not.toHaveProperty("taskId");
+    expect(await s.inbox.follow!(a, link)).toMatchObject({ taskId: id, following: true });
+    expect(s.inbox.observe(b)?.task.taskId).toBe(sibling);
+    await s.worker.connect();
+    await Promise.all([s.waiting(a, "observation"), s.waiting(b, "observation")]);
+    await s.worker.stop();
+    await s.connect("spare", "v1");
+    const select = (taskId: string, inputVersion: number, id: string) => {
+      const q = { ...room, taskId, inputVersion, fromWorkerId: "reader", toWorkerId: "spare" };
+      const version = s.inbox.transfers!.inspect(q)!;
+      expect(version).toMatch(/^[a-f0-9]{64}$/);
+      return { ...q, id, version, occurredAt: new Date().toISOString() };
+    };
+    const original = select(id, 1, "first");
+    expect(s.inbox.transfers!.confirm(original)).toBe(true);
+    expect(s.inbox.transfers!.confirm(select(sibling, 1, "second"))).toBe(true);
+    const edit = { ...requestInRoom("correction", "First corrected"), kind: "correction" as const, replyTo: a.id };
+    expect(await s.receive(edit)).toMatchObject({ disposition: "accepted_follow_up", taskId: id });
+    expect(await s.inbox.lookup(edit)).toMatchObject({ taskId: id, amendment: "routed", inputVersion: 2 });
+    expect(s.inbox.observe(a)?.waitingFor).toBe("reconfirmation");
+    expect(s.inbox.observe(b)?.waitingFor).toBe("observation");
+    expect(s.inbox.transfers!.lookup(original)).toBe("reconfirmation_required");
+    expect(await s.receive(requestInRoom("status", "Status?"))).toMatchObject({ stage: "replied" });
+    expect(h.menus[0]).toMatchObject({ kind: "progress" });
+    expect(h.menus[0].text).toContain("Confirm the corrected request");
+    expect(h.resume).not.toHaveBeenCalled();
+    const fresh = select(id, 2, "again");
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(false);
+    await s.emit(fact("first-evidence", 8));
+    await s.emit({ ...fact("second-evidence", 9), subscriptionKey: other.thread });
+    await waitUntil(async () => (await report(s.inbox, id))?.state === "ready" &&
+      (await report(s.inbox, sibling))?.state === "ready", 5000, 20, "two held results");
+    expect(h.resume).toHaveBeenCalledTimes(2);
+    expect(h.verify).toHaveBeenCalledTimes(2);
+    expect(h.digests).toHaveLength(0);
+    expect(h.replies).toHaveLength(0);
+    expect(await s.receive(requestInRoom("status-later", "Status?"))).toMatchObject({ stage: "replied" });
+    expect(h.menus).toHaveLength(2);
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    expect(await next.inbox.lookup(a)).toMatchObject({ taskId: id, following: true });
+    expect(await next.inbox.lookup(edit)).toMatchObject({ taskId: id, inputVersion: 2 });
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+    h.attention.busy = false;
+    await Promise.all([next.router.flushPendingNotifications(), next.router.flushPendingNotifications()]);
+    expect(h.digests).toHaveLength(1);
+    const d = h.digests[0];
+    expect(d.source).toBe("chat");
+    expect(d.items.map(i => i.taskId).sort()).toEqual([id, sibling].sort());
+    expect(d.summary).toContain("First corrected/build-8");
+    expect(d.summary).toContain("Second/build-9");
+    const button = selectDigestItem(d, d.items.find(i => i.taskId === id)!);
+    const revision = { ...room, ...button, kind: "revise" as const, text: "quick",
+      id: "select-one", occurredAt: new Date().toISOString() };
+    expect(await next.receive({ ...revision, conversationRef: "unauthorized" })).not.toHaveProperty("taskId");
+    const result = await next.receive(revision);
+    expect(result).toMatchObject({ disposition: "accepted", stage: "routed" });
+    await waitUntil(() => h.digests.length === 2);
+    const previous = h.execute.mock.calls.find(([job]) => job.taskId === result.taskId)?.[0].previous;
+    expect(previous).toEqual([{ inputVersion: 3, history: [
+      { kind: "request", inputVersion: 1, input: "First" },
+      { kind: "correction", inputVersion: 2, input: "First corrected" },
+      { kind: "observation", inputVersion: 3, input: "build-8" },
+    ] }]);
+    expect(await next.receive(revision)).toMatchObject({ taskId: result.taskId, disposition: "duplicate" });
+    expect(await next.receive({ ...revision, id: "again-now" })).not.toHaveProperty("taskId");
+    expect(h.resume).toHaveBeenCalledTimes(2);
+    expect(h.replies).toHaveLength(0);
+  });
+
+  it("reopens a group with an unknown receipt only to query its exact identity", async () => {
+    const h = fixture(undefined, false, true, false, true), s = await h.boot();
+    const a = requestInRoom("one", "First"), b = requestInRoom("two", "Second");
+    const [one, two] = await Promise.all([s.inbox.follow!(a, link), s.inbox.follow!(b, other)]);
+    await s.worker.connect();
+    await Promise.all([s.waiting(a, "observation"), s.waiting(b, "observation")]);
+    await s.emit(fact("one", 8));
+    await s.emit({ ...fact("two", 9), subscriptionKey: other.thread });
+    await waitUntil(async () => (await report(s.inbox, one.taskId!))?.state === "ready" &&
+      (await report(s.inbox, two.taskId!))?.state === "ready");
+    h.attention.outcome = "unknown";
+    h.attention.busy = false;
+    await s.router.flushPendingNotifications();
+    expect(h.digests).toHaveLength(1);
+    const digest = h.digests[0];
+    expect(digest.items).toHaveLength(2);
+    const button = selectDigestItem(digest, digest.items[1]);
+    const revision = { ...room, ...button, kind: "revise" as const, text: "quick",
+      id: "not-delivered", occurredAt: new Date().toISOString() };
+    expect(await s.receive(revision)).not.toHaveProperty("taskId");
+    const next = await h.boot();
+    await next.worker.connect();
+    await next.router.flushPendingNotifications();
+    expect(h.digests).toHaveLength(1);
+    expect(h.probes[0]).toEqual(digest);
+    h.attention.receipt = "sent";
+    h.flags.offset += 6000;
+    await Promise.all([next.router.flushPendingNotifications(), next.router.flushPendingNotifications()]);
+    expect(await report(next.inbox, one.taskId!)).toMatchObject({ state: "sent", digestId: digest.deliveryId });
+    expect(await report(next.inbox, two.taskId!)).toMatchObject({ state: "sent", digestId: digest.deliveryId });
+    expect(h.probes).toEqual([digest, digest]);
+    expect(h.digests).toHaveLength(1);
+    expect(h.replies).toHaveLength(0);
+    expect(h.resume).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("atomic private follow", () => {
+  it("pins a separate link without rewriting the private original or accepting invalid retries", async () => {
+    const h = fixture(), s = await h.boot();
+    const originalMessage = original(), selection = { ...link };
+    const post = s.inbox.follow!(originalMessage, selection);
+    selection.thread = "changed";
+    const receipt = await post;
+    expect(receipt).toMatchObject({ stage: "routed", following: true });
+    const taskId = receipt.taskId!;
+    expect(s.store.returns!.inbox!.read("chat", originalMessage.id)).toMatchObject({
+      message: originalMessage, follow: link, state: "routed", taskId,
+    });
+    expect(await s.receive(originalMessage)).not.toHaveProperty("taskId");
+    expect(await s.inbox.follow!(originalMessage, selection)).not.toHaveProperty("taskId");
+    const next = await h.boot();
+    expect(await next.inbox.lookup(originalMessage)).toMatchObject({ taskId, following: true });
+    expect(await next.inbox.lookup({ ...originalMessage, text: "Changed" })).not.toHaveProperty("taskId");
+    expect(await next.inbox.follow!(originalMessage, link)).toMatchObject({ disposition: "duplicate", taskId, following: true });
+    const invalid = { ...originalMessage, id: "bad" };
+    for (const bad of [undefined, { ...link, thread: "" }, { ...link, source: "chat" }, { ...link, extra: true }]) {
+      expect(await next.inbox.follow!(invalid, bad as typeof link)).not.toHaveProperty("taskId");
+    }
+    expect(await next.inbox.follow!({ ...invalid, follow: link }, link)).not.toHaveProperty("taskId");
+    expect(await next.inbox.follow!({ ...invalid, inReplyTo: "other" }, link)).not.toHaveProperty("taskId");
+    expect(next.store.returns!.inbox!.read("chat", invalid.id)).toBeUndefined();
+    expect(next.inbox.unsubscribe!(originalMessage, link)).toBe(true);
+    expect(await next.inbox.lookup(originalMessage)).not.toHaveProperty("following");
+    expect(await next.inbox.follow!(originalMessage, link)).not.toHaveProperty("following");
+    expect(h.execute).not.toHaveBeenCalled();
+  });
+
   it("binds the original, admitted task and private feed before an online Worker can start", async () => {
     const h = fixture(), s = await h.boot();
     await s.worker.connect();
@@ -206,7 +369,7 @@ describe("atomic private follow", () => {
     const taskId = receipt.taskId!;
     expect(s.store.returns!.inbox!.read("chat", message.id)).toMatchObject({ state: "routed", taskId, message: exact });
     expect(s.store.returns!.links!.resolve(link.source, link.thread)).toMatchObject({ taskId, active: 1 });
-    expect(await s.inbox.lookup(exact)).toMatchObject({ disposition: "duplicate", stage: "routed", taskId });
+    expect(await s.inbox.lookup(exact)).toMatchObject({ disposition: "duplicate", stage: "routed", taskId, following: true });
     expect(await s.receive(message)).not.toHaveProperty("taskId");
     expect(await s.inbox.lookup({ ...original(), occurredAt: exact.occurredAt })).not.toHaveProperty("taskId");
     await s.waiting(exact, "observation");

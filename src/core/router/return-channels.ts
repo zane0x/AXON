@@ -10,7 +10,7 @@ import { transferMaterial } from "../store/agent-transfers.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
 import type { PreviousReport, ReportRef } from "../../sdk/agent-access.js";
-import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
+import { clarifiedWords, digestPreviousSchema, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
 import { readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
@@ -319,7 +319,7 @@ export class ReturnHost {
   private admittedInputs(origin: ReturnOrigin, task: TaskRecord, follow: unknown) {
     const state = JSON.parse(task.contextJson).agent;
     if (state.route.surface && (state.repair && !this.followUps.bound(task) ||
-        !this.observations.permits(origin, task.taskId, state, follow !== undefined))) return false;
+        !this.observations.permits(origin, task.taskId, state, follow !== undefined, follow))) return false;
     const transfers = this.outbox.links?.transfers;
     const selected = state.route.surface && transfers?.forTask(task.taskId)?.choice;
     if (selected) {
@@ -679,7 +679,9 @@ export class ReturnHost {
           !ownsHistory(this.store, task.taskId, origin) ||
           !c.agent!.day.canRead(JSON.parse(task.contextJson), task.taskId, task.status !== "OPEN")) throw new Error();
     }
-    return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
+    const following = !answer && JSON.parse(row.payloadJson).follow !== undefined;
+    return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId,
+      ...(following && { following: true as const }) };
   }
 
   // A queued command can outlive its grant or its selected domain. Reuse
@@ -827,7 +829,8 @@ export class ReturnHost {
     const report = verifiedReport(this.store, record.row, this.followUps, "sent");
     if (!report || c.agent.attention?.decide(report.target) === "silent") return;
     const history = Array.from({ length: task.inputVersion }, (_, i) => original(this.store, task, i + 1));
-    const previous = previousSchema.parse([...earlier, { inputVersion: task.inputVersion, history,
+    const schema = route.surface && route.attention && digestId ? digestPreviousSchema : previousSchema;
+    const previous = schema.parse([...earlier, { inputVersion: task.inputVersion, history,
       ...clarifiedWords(state.request, route.clarificationOffset) }]);
     const fingerprint = createHash("sha256").update(JSON.stringify([
       "axon.agent.previous.v1", report, route, record.updatedAt, entry.expiresAt, previous,

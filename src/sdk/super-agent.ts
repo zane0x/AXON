@@ -12,7 +12,7 @@ import type { WorkerClient, WorkerClientOptions } from "../worker-sdk/index.js";
 import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext, WorkPluginEventProposal } from "./types.js";
 import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
 import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
-import { durableAccess, followKey, pinAttention, type AgentPorts } from "./agent-access.js";
+import { durableAccess, followKey, observationSelection, pinAttention, type AgentPorts } from "./agent-access.js";
 import { pinConversation, type AgentConversation } from "./agent-conversation.js";
 import { predecessor, successorAdmission, type AgentSuccessor } from "./agent-successor.js";
 import { createDurableInbox } from "./agent-inbox.js";
@@ -58,6 +58,8 @@ export type AgentAction = Pick<AgentMessage, "id" | "principal" | "conversationR
 );
 
 export interface AgentReceipt {
+  /** The exact requested subscription and its task are both routed and still authorized. */
+  readonly following?: true;
   /** Read-only evidence for an exact private correction. Pending has no version. */
   readonly amendment?: "pending" | "routed" | "accepted" | "verified";
   readonly inputVersion?: number;
@@ -618,7 +620,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
               control.input.kind !== "request" || control.input.inReplyTo !== route.answer ||
               control.input.text !== event.rawText || control.input.occurredAt !== event.occurredAt)) throw new Error();
           if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
-          const follow = target ? undefined : reservation?.message.follow;
+          const follow = target ? undefined : reservation?.follow ?? reservation?.message.follow;
           const receipt = await submit(choice, follow, { ...event, subscriptionKey: env.relationKey,
             payload: { route } }, trigger.thread.localThreadId);
           if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
@@ -684,7 +686,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         (message, root, live) => handle({ ...message, kind: "correction", replyTo: root },
           makeGate(undefined, live, { answer: message.inReplyTo })));
       if (accepts && !answers) throw Error("Missing private answer inbox");
-      const ordinary = async (message: AgentMessage, checked = false): Promise<AgentReceipt> => {
+      const ordinary = async (message: AgentMessage, checked = false, follow?: AgentMessage["follow"]): Promise<AgentReceipt> => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
         if (local && (message?.principal?.isBot || message?.kind === "observation")) {
           return { disposition: "denied", reason: "private_requests_only" };
@@ -715,7 +717,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
               }
             } catch { return { disposition: "withheld", reason: "invalid_reply_link" }; }
           }
-          return inbox.receive(message);
+          return inbox.receive(message, follow);
         }
         // Removing an opt-in cannot turn a journalled input into a new
         // assessment, or allow a correction to reuse its source ID.
@@ -729,7 +731,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         }
         return handle(message);
       };
-      const routeInput = async (input: AgentMessage | AgentAction, lookup: boolean): Promise<AgentReceipt> => {
+      const routeInput = async (input: AgentMessage | AgentAction, lookup: boolean,
+          follow?: AgentMessage["follow"]): Promise<AgentReceipt> => {
         const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
         try {
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
@@ -785,7 +788,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
             if (result) return result;
           }
           if (input.kind === "withdraw" || input.kind === "answer") return denied;
-          if (!lookup) return ordinary(input);
+          if (!lookup) return ordinary(input, false, follow);
           if (input.kind === "correction" && local && inbox) {
             const hidden: AgentReceipt = { disposition: "denied", reason: "no_current_authority" };
             try {
@@ -799,6 +802,17 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       };
       const receive: AgentReceive = message => routeInput(message, false);
       if (!attention && !durable) return start(receive);
+      const follow: NonNullable<AgentInbox["follow"]> = async (original, link) => {
+        try {
+          plain(original);
+          plain(link);
+          const input = structuredClone(original);
+          const selected = Object.freeze(observationSelection.parse(link));
+          if (!surface || !inbox || input.kind !== "request" || input.inReplyTo !== undefined ||
+              "follow" in input || selected.source === eventSource) throw Error("Invalid follow request");
+          return ports.track(routeInput(input, false, selected));
+        } catch { return { disposition: "withheld", reason: "invalid_follow_request" }; }
+      };
       const subscription = (drop: boolean): NonNullable<AgentInbox["subscribe"]> => (original, link) => {
         try {
           plain(original);
@@ -832,7 +846,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         ...(ports.day && { overview: ports.day.overview, detail: ports.day.detail }),
         ...(alerts && { alerts: ports.alerts }),
         ...(surface && ports.transfers && { transfers: ports.transfers }),
-        ...(surface && { subscribe: subscription(false), unsubscribe: subscription(true) }),
+        ...(surface && { follow, subscribe: subscription(false), unsubscribe: subscription(true) }),
         lookup: message => routeInput(message, true),
         report: ports.report,
         observe: message => {

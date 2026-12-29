@@ -125,7 +125,10 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
         (entry.successor.scope !== route.scope || entry.message.inReplyTo || !isDeepStrictEqual(
           store?.successor?.(entry.successor.deliveryId), { source, id: entry.id, binding: route.predecessor })))) return false;
     const m = entry.message;
-    if (event.payload.follow !== (m.follow && followKey(m.follow))) return false;
+    const link = entry.follow ?? m.follow;
+    if (entry.follow && (!multiSource || m.follow || m.inReplyTo || entry.successor ||
+        !observationSelection.safeParse(entry.follow).success)) return false;
+    if (event.payload.follow !== (link && followKey(link))) return false;
     if (m.inReplyTo) {
       const first = entry.clarificationId && store?.read(source, entry.clarificationId);
       if (!first || first.state !== "closed" || first.turn?.state !== "sent" ||

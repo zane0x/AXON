@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { selectSources, SourceHost } from "../src/cli/sources.js";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgentHost, defineSuperAgentWorker, type AgentAttention, type AgentInbox, type AgentJob, type AgentMessage,
+import { defineSuperAgentHost, defineSuperAgentWorker, selectDigestItem, type AgentAttention, type AgentDigest, type AgentInbox, type AgentJob, type AgentMessage,
   type AgentOriginal, type AgentPlanningInput, type AgentReceive, type AgentSource, type AgentSurface, type InboundEvent, type ReturnReply,
   type SourceAdapter, type SuperAgentPolicyQuery, type SuperAgentWorkerOptions } from "../src/sdk/index.js";
 import { createTempDbPath, waitUntil } from "./helpers.js";
@@ -81,7 +81,7 @@ function fixture(observationTtl = 120_000) {
     close = async () => { await sources.stop(); await worker.stop(); await server.stop(); store.close(); };
     if (selected) await sources.start(selectSources(["--source", "feed"], plugins), event => router.ingestEvent(event));
     if (connect) await worker.connect();
-    return { store, plugins, emit, worker, version: (id: string) => store.getTask(id)?.inputVersion,
+    return { store, plugins, emit, worker, router, version: (id: string) => store.getTask(id)?.inputVersion,
       post: (event: InboundEvent) => fetch(url + "/api/v1/events", { method: "POST", body: JSON.stringify(event),
         headers: { authorization: "Bearer " + authToken, "content-type": "application/json" } }),
       async settled(count: number) {
@@ -92,18 +92,59 @@ function fixture(observationTtl = 120_000) {
 }
 
 describe("explicit observations across private sources", () => {
-  it("rejects an attention policy before a multi-source host can silently bypass it", () => {
+  it("pins attention to its own surface and rejects a misplaced host-wide policy", () => {
     const shared = { name: "catalog", ownership: "router" as const, execution: { revision: "v1" }, memory: {}, verify: () => true };
     const attention: AgentAttention = { windowMs: 1000, maxChars: 128, decide: () => "hold", deliver: () => "sent" };
     const quiet = { ...surface("chat").options, attention };
     const peer = surface("feed").options;
     expect(defineSuperAgentHost({ ...shared, ...quiet }).channels).toHaveLength(1);
-    expect(() => defineSuperAgentHost({ ...shared, sources: [peer, quiet] })).toThrow(/attention/);
+    expect(defineSuperAgentHost({ ...shared, sources: [peer, quiet] }).channels).toHaveLength(2);
+    expect(() => defineSuperAgentHost({ ...shared, sources: [peer, { ...quiet, attention: null as never }] }))
+      .toThrow(/attention/);
 
     const normal = { ...shared, sources: [peer, { ...quiet, attention: undefined }] };
     expect(defineSuperAgentHost(normal).channels).toHaveLength(2);
     const misplaced = { ...normal, attention };
     expect(() => defineSuperAgentHost(misplaced)).toThrow(/attention/);
+  });
+
+  it("keeps equal private rooms, IDs, decisions, buttons and receipts on their own sources", async () => {
+    const h = fixture();
+    const deliveries: AgentDigest[] = [];
+    const settings = { chat: false, feed: false };
+    for (const name of ["chat", "feed"] as const) {
+      const attention: AgentAttention = {
+        windowMs: 0, maxChars: 256, decide: () => settings[name] ? "interrupt" : "hold",
+        deliver(digest) { deliveries.push(digest); return "sent"; },
+      };
+      Object.assign(h[name].options, { attention, successor: { approve: () => true } });
+    }
+    const s = await h.boot();
+    const a = request("same", "Private chat"), b = { ...a, text: "Unrelated feed" };
+    const [one, two] = await Promise.all([h.chat.open(a), h.feed.open(b)]);
+    const report = (inbox: AgentInbox, taskId: string) => inbox.report({ ...desk, taskId });
+    await waitUntil(async () => (await report(h.chat.inbox, one))?.state === "ready" &&
+      (await report(h.feed.inbox, two))?.state === "ready");
+    expect(await report(h.chat.inbox, two)).toBeUndefined();
+    expect(await report(h.feed.inbox, one)).toBeUndefined();
+    settings.chat = true;
+    await s.router.flushPendingNotifications();
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ source: "chat", items: [{ taskId: one }] });
+    expect(deliveries[0].summary).not.toContain("Unrelated feed");
+    const button = selectDigestItem(deliveries[0], deliveries[0].items[0]);
+    expect(await h.feed.receive({ ...request("quote"), ...button, kind: "revise" })).not.toHaveProperty("taskId");
+    settings.feed = true;
+    h.feed.grant.member = false;
+    await s.router.flushPendingNotifications();
+    expect(deliveries).toHaveLength(1);
+    h.feed.grant.member = true;
+    await s.router.flushPendingNotifications();
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries[1]).toMatchObject({ source: "feed", items: [{ taskId: two }] });
+    expect(deliveries[1].summary).not.toContain("Private chat");
+    expect(h.chat.replies).toEqual([]);
+    expect(h.feed.replies).toEqual([]);
   });
 
   it("updates running work while equal local IDs on another channel remain private", async () => {

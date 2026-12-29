@@ -8,9 +8,12 @@ Run this from a consumer that installed a package built from this tree.
 
 ```sh
 node node_modules/axon/examples/run-reconfirm.mjs
+node node_modules/axon/examples/run-reconfirm.mjs --digest
 ```
 
 The example uses the installed CLI, SQLite, WebSockets, two Worker identities and separate processes. The Router and replacement restart before confirmation, while waiting for evidence and after delivery. The script checks that both exact corrections can be recalled, the latest report is verified, and a replay cannot repeat execution or delivery. It creates and removes its own temporary database. The private chat, clicks, CI output, material, grant and delivery transport are local fixtures. There is no external delivery or model call. No cost is measured.
+
+With `--digest`, the same private room follows two CI threads concurrently. A private progress request gets an immediate answer while background delivery is on hold. The owner corrects one transferred task and confirms that task again. Both verified results wait until the owner is available, then travel in a single digest. The transport saves the envelope but loses its acknowledgement. After a restart the host checks the original receipt and asserts that neither task ran or sent twice. The owner then selects a single result to extract the short passing commit. The Worker receives only that item’s history and the owner retrieves the answer privately.
 
 ## Configure a trusted private adapter
 
@@ -19,9 +22,12 @@ Use `defineSuperAgentHost` with Router ownership, durable intake, memory and two
 Bind the authenticated observer and thread to a new direct request in one call.
 
 ```js
-const original = { ...request, kind: "request", follow: { source: "ci", thread: "release" } }
-const receipt = await receive(original)
-if (receipt.stage !== "routed" || !receipt.taskId) return
+const original = { ...request, kind: "request" }
+if (!inbox.follow) return
+const receipt = await inbox.follow(original, { source: "ci", thread: "release" })
+if (receipt.stage !== "routed" || !receipt.taskId || !receipt.following) return
+const admitted = await inbox.lookup(original)
+const progress = inbox.observe(original)
 const edit = { ...newMessage, kind: "correction", replyTo: original.id }
 await receive(edit)
 const proof = await inbox.lookup(edit)
@@ -29,9 +35,11 @@ const proof = await inbox.lookup(edit)
 
 Store the exact original and correction, including their own IDs and timestamps. A lookup is read-only. Only a routed receipt proves admission. The Router commits the task, link and inbox receipt together before any Worker can start. A missing grant or occupied thread cannot produce an unlinked task. The adapter chooses the link from authenticated metadata. Neither chat text nor a planner can add a subscription. Replaying with a different link, omitting it, using it on a correction or quoting a message cannot retarget the request.
 
+For a transport that includes its authenticated link in the original, `receive({ ...original, follow: link })` uses the same transaction. In that form retain the complete message including `follow` for lookup and replay. Choose one form per message. A live subscription yields `following: true` on admission and exact lookup. An uncertain response calls for an exact lookup. Never fall back to an unlinked request.
+
 The separate `inbox.subscribe(original, link)` interface remains available for requests that did not require a link at intake. Use `inbox.unsubscribe(original, link)` to retire the binding. For an atomic follow request this stops further work even before the first observation. The original thread stays reserved.
 
-Add these two options to the original chat surface. Keep an independently approved manifest on the host. The synchronous grant must check the authenticated scope, original room, task, checkpoint, both Worker IDs and requested input version. Return no grant on denial. Allow the Router to recheck every previously approved version for the same grant. Rotate the epoch on revocation, including changes while the Router is offline.
+Set `observationWait` and `transfers` on the original chat surface in `sources`. The observing surface retains independent authorization. The host-wide `observations` list registers and projects the feeds. Keep an independently approved manifest on the host. The synchronous grant must check the authenticated scope, original room, task, checkpoint, both Worker IDs and requested input version. Return no grant on denial. Allow the Router to recheck every previously approved version for the same grant. Rotate the epoch on revocation, including changes while the Router is offline.
 
 ```js
 const chat = {
@@ -80,6 +88,12 @@ const status = control.lookup(action)
 If the integration uses a [correction menu](amendment.md), a confirmed `amend` action selects the request and records its new words. Follow it with a separate prompt using `inbox.transfers` for the same task and pair. Reusing the menu click cannot grant permission to continue.
 
 Always authenticate the clicking human again. Use a unique source action ID and an ISO timestamp at or after the last task update, no later than Router time and at most five minutes old. Never refresh a permit under a previous click. A stale or repeated click returns `false`. After restart or a lost reply, look up the exact saved action on the newly authenticated inbox. An undefined lookup supplies no evidence of approval.
+
+## Group verified results in the same private room
+
+The original chat surface can also set `overview: true`, `attention` and optionally `successor.approve`. A progress request uses the conversation's `overview` proposal. Only verified result notices enter the digest. In `attention.decide`, return `"hold"` while busy and `"interrupt"` when ready. Grouping respects the source, principal, revision and room. An unrelated surface can keep its direct delivery or supply its own policy.
+
+Use `attention.deliver(digest)` to send the group and `attention.receipt(digest)` to query the exact reserved envelope after an unknown outcome. Keep both handles from [`selectDigestItem(digest, item)`](super-agent.md#revise-one-result-in-a-digest) for each authenticated button. Only a confirmed delivery can start a revision. A selected report retains its own earlier corrections and projected evidence with the `observation` label. Other items and their permissions stay separate.
 
 ## Read progress and receipts
 

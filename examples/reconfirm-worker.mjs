@@ -14,6 +14,16 @@ const options = {
   observationSnapshot: snapshot,
   planner: job => ({ goal: job.input, steps: ["Check the build"] }),
   execute(job, control) {
+    if (job.previous) {
+      assert.equal(workerId, "spare");
+      assert.equal(job.previous.length, 1);
+      const prior = job.previous[0].history;
+      assert.deepEqual(prior.map(row => row.kind), ["request", "observation", "correction", "correction", "observation"]);
+      assert.equal(prior[0].input, "Check the release after CI");
+      assert.equal(prior[4].input, "pass 9ab317f2");
+      process.send?.({ event: "revised" });
+      return prior[4].input.slice(5, 12);
+    }
     assert.equal(workerId, "primary");
     assert.equal(job.inputVersion, 1);
     assert.ok(control.waitForObservation);
@@ -26,6 +36,13 @@ const options = {
     async resume(job) {
       process.send?.({ event: "resumed", value: job.inputVersion });
       assert.equal(workerId, "spare");
+      if (job.request === "Check the second release after CI") {
+        assert.equal(job.inputVersion, 2);
+        assert.equal(job.input, job.request);
+        const latest = job.observations?.at(-1);
+        assert.ok(latest && latest.value === "pass 7f2ac873");
+        return read().toString() + " " + latest.value.slice(5, 12);
+      }
       assert.equal(job.inputVersion, 5);
       assert.equal(job.goal, job.input);
       const corrections = [];

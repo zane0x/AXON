@@ -56,7 +56,7 @@ export class ObservationLinks {
         !state.route.surface || state.route.ownership !== "router" || state.version !== 1) {
       throw Error("Missing private follow request");
     }
-    const requested = selection.parse(root.message.follow);
+    const requested = selection.parse(root.follow ?? root.message.follow);
     const link = { taskId, observer: requested.source, thread: requested.thread, openedAt: this.now(), active: 1, binding: "" };
     const binding = this.grant(origin, state, link);
     if (key !== followKey(requested) || !binding || !returns.links.add({ ...link, binding })) {
@@ -91,10 +91,12 @@ export class ObservationLinks {
 
   // Reauthorize use of accepted facts independently of receiving a new one.
   // Called after the ordinary admission checks, without recursing into them.
-  permits(origin: ReturnOrigin, taskId: string, state: AgentState, requireLink = false) {
+  permits(origin: ReturnOrigin, taskId: string, state: AgentState, requireLink = false, follow?: unknown) {
     if (!requireLink && !state.observations) return true;
     const link = this.store.returns?.links?.byTask(taskId);
-    return link?.active === 1 && link.binding === this.grant(origin, state, link);
+    return link?.active === 1 &&
+      (follow === undefined || follow === followKey({ source: link.observer, thread: link.thread })) &&
+      link.binding === this.grant(origin, state, link);
   }
 
   private target(link: ObservationLink, occurredAt: string, receiving = false) {

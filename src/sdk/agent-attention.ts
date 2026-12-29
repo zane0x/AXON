@@ -109,6 +109,8 @@ export interface AgentInbox {
   overview?(request: AgentOverviewRequest): Promise<AgentOverview>;
   detail?(request: AgentDetailRequest): Promise<AgentWorkDetail | undefined>;
   readonly alerts?: AgentAlertInbox;
+  /** Atomically admit a direct private request and its selected observer. Keep the original unchanged for lookup. */
+  follow?(original: AgentMessage, link: AgentSubscription): Promise<AgentReceipt>;
   /** Trusted source controls. Only the original authenticated request can select work. */
   subscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;
   unsubscribe?(original: AgentMessage | AgentRequestRef, link: AgentSubscription): boolean;

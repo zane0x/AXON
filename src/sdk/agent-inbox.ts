@@ -108,13 +108,14 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!proof?.taskId || proof.stage !== "routed" || (result.taskId && result.taskId !== proof.taskId)) {
         return uncertain("submission_outcome_uncertain");
       }
-      if (message.follow) {
+      if (message.follow || entry.follow) {
         // The Router commits this receipt with the root and observation link.
         const saved = store.read(source, message.id);
-        if (saved?.state !== "routed" || saved.taskId !== proof.taskId ||
-            !isDeepStrictEqual(saved.message, message)) return uncertain("inconsistent_routing_evidence");
+        if (!proof.following || saved?.state !== "routed" || saved.taskId !== proof.taskId ||
+            !isDeepStrictEqual(saved.message, message) ||
+            !isDeepStrictEqual(saved.follow, entry.follow)) return uncertain("inconsistent_routing_evidence");
       } else store.advance(entry, { state: "routed", taskId: proof.taskId });
-      return result.taskId ? { ...result, stage: "routed" } : proof;
+      return result.taskId ? { ...result, stage: "routed", ...(proof.following && { following: true as const }) } : proof;
     }
     if (entry.state === "assessing") return uncertain("assessment_uncertain");
     if (entry.state === "decided" && supplied && entry.proposal?.decision !== "accept") {
@@ -124,7 +125,8 @@ export function createDurableInbox(config: DurableInboxConfig) {
     return { ...result, stage: "received" };
   }
 
-  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", ref?: ReportRef): Promise<AgentReceipt> {
+  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", ref?: ReportRef,
+      follow?: AgentMessage["follow"]): Promise<AgentReceipt> {
     try {
       plain(input);
       const message = structuredClone(input);
@@ -145,7 +147,8 @@ export function createDurableInbox(config: DurableInboxConfig) {
         if (!row && mode === "receive") row = await config.successor(config, message, ref);
         if (!row?.successor || row.successor.deliveryId !== deliveryId || row.successor.digestId !== digestId) return denied();
       } else if (row?.successor) return denied();
-      if (row && !isDeepStrictEqual(row.message, message)) {
+      if (row && (!isDeepStrictEqual(row.message, message) ||
+          (mode === "receive" && !isDeepStrictEqual(row.follow, follow)))) {
         return ref?.digestId ? denied() : { disposition: "withheld", reason: "conflicting_source_message" };
       }
       if (row && (row.contract !== config.contract || row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
@@ -194,6 +197,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
         if (!Number.isSafeInteger(expiresAt) || !(Date.parse(now()) < expiresAt)) return denied();
         if (conversation && policy.assessmentEnabled === false) return denied();
         const input = { source, id, identity, message, name, attention, revision, policyRevision: policy.revision,
+          ...(follow && { follow }),
           ...(config.contract && { contract: config.contract }) };
         row = conversation && turns
           ? store.insert({ ...input, ...turns.prepare(message, policy.revision, expiresAt),
@@ -219,7 +223,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       const ref = item === undefined ? { deliveryId: inReplyTo } : { deliveryId: item, digestId: inReplyTo };
       return run({ ...request, kind: "request" }, lookup ? "lookup" : "receive", ref);
     },
-    receive: (message: AgentMessage) => run(message, "receive"),
+    receive: (message: AgentMessage, follow?: AgentMessage["follow"]) => run(message, "receive", undefined, follow),
     lookup: (message: AgentMessage) => run(message, "lookup"),
     async recover() {
       // One pass per startup. Keep direct intake independent of held decisions.

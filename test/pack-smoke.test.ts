@@ -126,7 +126,8 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         { cwd: repoRoot, timeout: 30_000 });
       // Each driver has a separate SQLite file and ephemeral port. Overlap
       // independent waits while keeping the per-process and suite deadlines.
-      const run = async (script: string, env = process.env) => (await promisify(execFile)(process.execPath, [script],
+      const run = async (script: string, env = process.env, ...args: string[]) =>
+        (await promisify(execFile)(process.execPath, [script, ...args],
         { cwd: consumerDir, env, encoding: "utf8", timeout: 20_000 })).stdout;
       const demo = (name: string, env = process.env) => run("node_modules/axon/examples/run-" + name + ".mjs", env);
       const axonBin = path.join(consumerDir, "node_modules/.bin/axon");
@@ -265,7 +266,18 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
           { cwd: repoRoot, timeout: 30_000 }),
       ]);
-      expect((await demo("reconfirm")).trim().split("\n")).toEqual([
+      const [single, combined] = await finishGroup([
+        demo("reconfirm"), run("node_modules/axon/examples/run-reconfirm.mjs", process.env, "--digest"),
+      ]);
+      expect(combined.trim().split("\n")).toEqual([
+        "Two private subscriptions. Progress answered before any result.",
+        "v4 needs confirmation. No work released.",
+        "Confirmed once. Waiting for a newer passing build.",
+        "Two results held while busy. One digest. Only its receipt queried after restart.",
+        "One selected item revised once. The other result stayed separate.",
+        "v5 verified and delivered once. v2.4.1 9ab317f",
+      ]);
+      expect(single.trim().split("\n")).toEqual([
         "v4 needs confirmation. No work released.",
         "Confirmed once. Waiting for a newer passing build.",
         "v5 verified and delivered once. v2.4.1 9ab317f",

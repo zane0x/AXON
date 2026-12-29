@@ -291,7 +291,7 @@ async function main(): Promise<void> {
       ...(dispatchRecoveryToken && dispatchRecoveryOperator ? { dispatchRecovery: {authToken:dispatchRecoveryToken,operatorId:dispatchRecoveryOperator} } : {}),
       ...(grantToken && grantOperator ? {capabilityGrants:{authToken:grantToken,operatorId:grantOperator}} : {}),
       ...(monetaryToken && monetaryOperator ? { monetaryBudget: { authToken: monetaryToken, operatorId: monetaryOperator } } : {}),
-      supervisorIntervalMs: (agent?.channels[0] as AgentChannel | undefined)?.[agentAdapter]?.attention ? 500 : 5000,
+      supervisorIntervalMs: agent?.channels.some(channel => (channel as AgentChannel)[agentAdapter]?.attention) ? 500 : 5000,
     });
 
     const adapterShutdown = new AbortController();

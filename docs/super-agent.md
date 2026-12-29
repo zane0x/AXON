@@ -1041,7 +1041,13 @@ export function link(inbox: AgentInbox, request: AgentRequestRef) {
 }
 ```
 
-Call `link` from the original source after `receive` confirms routing and
+For a task that needs its subscription from the start, use
+`await inbox.follow(original, { source: "feed", thread: "checklist" })`
+and require a routed task with `following: true`. Keep the same original
+for `inbox.lookup` and `inbox.observe`. See the [combined example](observation-transfer.md)
+for private progress, waiting, transfer, reconfirmation and digest delivery.
+
+For a later subscription, call `link` from the original source after `receive` confirms routing and
 the reader explicitly subscribes. Pass the original local `id`, authenticated
 `principal` and `conversationRef`. The Router resolves the task from its
 durable inbox. Each task can bind one thread, and that thread belongs to one
@@ -1073,8 +1079,11 @@ to be superseded, then selects an immutable local catalog from the projected
 version and reads its exports. The verifier opens its own copy. The example
 uses synthetic snapshots, checks both receipts after restart and exercises
 duplicate, stale, late, dropped and revoked updates. The multi-source host
-requires Router ownership and bounded memory. It does not support carrying
-over a delivered report or resuming an immutable scan.
+requires Router ownership and bounded memory. A private source can configure
+its own `attention` and `successor.approve` to [select a confirmed digest item](#revise-one-result-in-a-digest).
+No policy is shared automatically with other sources. Projected evidence in
+a selected predecessor stays tagged as `observation`. Immutable scans remain
+single-source.
 
 For [one corrective pass](#allow-one-corrective-pass), set
 `followUpRejected` on the shared host, register its independent verifier

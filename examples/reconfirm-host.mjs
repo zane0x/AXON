@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { defineSuperAgentHost } from "axon/sdk";
+import { readFileSync, writeFileSync } from "node:fs";
+import { defineSuperAgentHost, selectDigestItem } from "axon/sdk";
+
+const combined = process.env.AXON_EXAMPLE_DIGEST === "1";
+let busy = true, pullOnly = false;
+const followUp = "Show just the short passing commit";
 
 // Local IPC simulates a private adapter, its authenticated member and CI feed.
 /** @typedef {Parameters<import("axon/sdk").AgentTransferInbox["confirm"]>[0]} Click */
-/** @typedef {{op:"request"|"edit"|"lookupEdit"|"menu"|"amend"|"observe"|"fact"|"inspect"|"confirm"|"lookup"|"report",
- * original:import("axon/sdk").AgentMessage, id:string, taskId:string, text:string, version:number, occurredAt:string,
- * action:Click, amendment:import("axon/sdk").AmendmentAction, revision:number}} Command */
+/** @typedef {{op:"pair"|"revise"|"lookupRequest"|"available"|"request"|"edit"|"lookupEdit"|"menu"|"amend"|"observe"|"fact"|"inspect"|"confirm"|"lookup"|"report",
+ * original:import("axon/sdk").AgentMessage, second:import("axon/sdk").AgentMessage, id:string, taskId:string, text:string, version:number, occurredAt:string,
+ * button:import("axon/sdk").AgentDigestSelection, action:Click, amendment:import("axon/sdk").AmendmentAction, revision:number}} Command */
 const principal = { actorId: "reader", verified: true }, conversationRef = "desk";
 const manifest = { name: "release", sha256: createHash("sha256").update(readFileSync("release.txt")).digest("hex") };
 /** @type {(event:import("axon/sdk").InboundEvent) => Promise<void>} */
@@ -20,6 +24,26 @@ async function handle(receive, inbox, cmd) {
   const control = inbox.transfers;
   assert.ok(control);
   switch (op) {
+    case "pair": {
+      assert.ok(combined && inbox.follow);
+      const receipts = await Promise.all([
+        inbox.follow(original, { source: "ci", thread: "release" }),
+        inbox.follow(cmd.second, { source: "ci", thread: "second" }),
+      ]);
+      for (const receipt of receipts) {
+        assert.equal(receipt.stage, "routed");
+        assert.equal(receipt.following, true);
+      }
+      return receipts.map(r => r.taskId);
+    }
+    case "lookupRequest": return inbox.lookup(original);
+    case "revise":
+      pullOnly = true;
+      return receive({ principal, conversationRef, kind: "revise", id: cmd.id, occurredAt: cmd.occurredAt,
+        inReplyTo: cmd.button.inReplyTo, item: cmd.button.item, text: followUp });
+    case "available":
+      busy = false;
+      return true;
     case "request": {
       const receipt = await receive(original);
       assert.equal(receipt.disposition, "accepted");
@@ -39,7 +63,7 @@ async function handle(receive, inbox, cmd) {
       return op === "edit" ? receive(edit) : inbox.lookup(edit);
     }
     case "fact":
-      await publish({ source: "ci", kind: "build", subscriptionKey: "release",
+      await publish({ source: "ci", kind: "build", subscriptionKey: original.id === "other" ? "second" : "release",
         eventId: "build-" + revision, occurredAt: now(), payload: { revision, value: cmd.text } });
       return true;
     case "observe": return inbox.observe(original);
@@ -55,9 +79,31 @@ async function handle(receive, inbox, cmd) {
 function surface(source) {
   /** @param {{principalId:string, conversationRef?:string}} target */
   const member = target => target.principalId === principal.actorId &&
-    target.conversationRef === (source === "chat" ? conversationRef : "release");
+    (source === "chat" ? target.conversationRef === conversationRef :
+      target.conversationRef === "release" || (combined && target.conversationRef === "second"));
   return {
-    overview: true,
+    ...(source === "chat" && combined && {
+      attention: {
+        windowMs: 0, maxChars: 360, decide: () => busy ? "hold" : pullOnly ? "available" : "interrupt",
+        deliver(digest) {
+          // The transport accepted the envelope but its acknowledgement was lost.
+          writeFileSync("transport.json", JSON.stringify(digest), { flag: "wx" });
+          busy = true;
+          process.send?.({ event: "digest", value: { summary: digest.summary, id: digest.deliveryId,
+            buttons: digest.items.map(item => ({ taskId: item.taskId, ...selectDigestItem(digest, item) })) } });
+          return "unknown";
+        },
+        receipt(digest) {
+          assert.deepEqual(JSON.parse(readFileSync("transport.json", "utf8")), digest);
+          process.send?.({ event: "probe", value: digest.deliveryId });
+          return "sent";
+        },
+      },
+      successor: { approve: ({ scope, text, previous }) =>
+        scope === "builds" && text === followUp && previous.length === 1 &&
+        previous[0].history[0].input === "Check the release after CI" &&
+        previous[0].history.at(-1)?.kind === "observation" },
+    }),
     source: { kind: "library", eventSource: source, instanceId: source,
       principalId: principal.actorId, selfActorId: "bot", revision: "v1",
       start(receive, inbox) {
@@ -70,6 +116,7 @@ function surface(source) {
       },
     },
     ...(source === "chat" && {
+      overview: true,
       observationWait: { satisfies: (_, fact) => fact.revision >= 8 && fact.value.startsWith("pass ") },
       transfers: { revision: "v1", grant: q => q.principalId === principal.actorId &&
         q.conversationRef === conversationRef && q.scope === "builds" &&
@@ -78,13 +125,18 @@ function surface(source) {
     durableIntake: { ttlMs: 600000, isMember: member },
     readPolicy: target => ({ revision: "p1", sourceEnabled: true, principalAuthorized: member(target), allowedScopes: ["builds"] }),
     conversation: { name: "ci", replies: {}, questions: {}, authorize: member,
-      amendmentIntent: message => message.id === "edit2" ? "amend" : "ordinary",
+      amendmentIntent: source === "chat" ? message => message.id === "edit2" ? "amend" : "ordinary" : undefined,
       deliver(reply) {
+        if (reply.kind === "progress") {
+          process.send?.({ event: "progress", value: reply.text });
+          return "sent";
+        }
         assert.ok(reply.amendmentChoices?.length);
         process.send?.({ event: "menu", value: { id: reply.deliveryId, labels: reply.amendmentChoices } });
         return "sent";
       },
-      propose: () => ({ kind: "delegate", scope: "builds", summary: "Check release" }) },
+      propose: ({ text }) => text === "Status?" ? { kind: "overview" } :
+        { kind: "delegate", scope: "builds", summary: "Check release" } },
     authorize: member,
     deliver(reply) {
       assert.equal(reply.kind, "result_ready");
@@ -100,12 +152,21 @@ export default defineSuperAgentHost({
   sources: [surface("chat"), surface("ci")],
   observations: [{ revision: "v1", source: { name: "ci", start(emit) { publish = emit; } },
     authorize: q => q.source === "chat" && q.conversationRef === conversationRef &&
-      q.principalId === principal.actorId && q.scope === "builds" && q.thread === "release",
+      q.principalId === principal.actorId && q.scope === "builds" && (q.thread === "release" || (combined && q.thread === "second")),
     project: ({ kind, payload }) => kind === "build" && typeof payload.value === "string" &&
       typeof payload.revision === "number" ? { revision: payload.revision, value: payload.value } : null }],
   verify(job, text) {
+    if (job.previous) {
+      const selected = job.previous[0].history;
+      return combined && job.request === followUp && job.previous.length === 1 && selected.length === 5 &&
+        selected[0].input === "Check the release after CI" && selected[4].kind === "observation" &&
+        selected[4].input === "pass 9ab317f2" && text === "9ab317f";
+    }
     const latest = job.observations?.at(-1);
-    const valid = job.inputVersion === 5 && latest?.inputVersion === 5 && latest.revision === 8 &&
+    const valid = combined && job.request === "Check the second release after CI"
+      ? job.inputVersion === 2 && job.input === job.request && latest?.inputVersion === 2 &&
+        latest.revision === 9 && latest.value === "pass 7f2ac873" && text === readFileSync("release.txt", "utf8") + " 7f2ac87"
+      : job.inputVersion === 5 && latest?.inputVersion === 5 && latest.revision === 8 &&
       latest.value === "pass 9ab317f2" && job.input === "Only give me the version and short passing commit; no links" &&
       text === readFileSync("release.txt", "utf8") + " 9ab317f";
     process.send?.({ event: "verified", value: valid });

@@ -27,7 +27,7 @@ export interface AgentObservationSource {
 }
 
 export interface AgentSurface extends Pick<SuperAgentHostOptions, "source" | "readPolicy" | "authorize" | "deliver" |
-    "receipt" | "assessor" | "conversation" | "withdrawal" | "overview"> {
+    "receipt" | "assessor" | "conversation" | "withdrawal" | "overview" | "attention" | "successor"> {
   readonly durableIntake: NonNullable<SuperAgentHostOptions["durableIntake"]>;
   readonly observationWait?: AgentObservationWait;
   readonly transfers?: AgentTransferPolicy;
@@ -93,9 +93,11 @@ export function sourceHost(options: AgentSourceHostOptions,
   // A reused single-source surface can carry extra fields even in typed callers.
   const hasAlerts = (value: object) => "alerts" in value && value.alerts !== undefined;
   if (hasAlerts(options) || options.sources.some(hasAlerts)) throw Error("Alerts require a single private source");
-  const hasAttention = (value: object) => "attention" in value && value.attention !== undefined;
-  if (hasAttention(options) || options.sources.some(hasAttention)) {
-    throw Error("Multi-source hosts do not support attention. Use a single-source host for digest delivery.");
+  // Delivery and successor authority belong to a single authenticated surface.
+  // Never install a host-wide default or silently ignore a misplaced policy.
+  if (("attention" in options && options.attention !== undefined) ||
+      ("successor" in options && options.successor !== undefined)) {
+    throw Error("Configure attention and successor on the private source");
   }
   const feeds = new Map<string, ReturnType<typeof pin>>();
   for (const input of options.observations ?? []) {
@@ -109,7 +111,9 @@ export function sourceHost(options: AgentSourceHostOptions,
   const verify = options.verify.bind(options), preflight = options.preflight?.bind(options);
   const followUpRejected = options.followUpRejected?.bind(options);
   const channels = options.sources.map((item: AgentSurface) => {
-    const { source, conversation, withdrawal, assessor, durableIntake } = item;
+    const { source, conversation, withdrawal, assessor, durableIntake, attention, successor } = item;
+    if (attention !== undefined && !attention) throw Error("Invalid source attention");
+    if (successor !== undefined && (!successor || !attention)) throw Error("Multi-source successors require a confirmed digest");
     const label = source.eventSource ?? source.kind + ":" + source.instanceId;
     if (labels.has(label) || !durableIntake) throw Error("Duplicate or incomplete private source");
     if ("followUpRejected" in item && item.followUpRejected !== undefined) throw Error("Use one shared verifier policy");
@@ -117,7 +121,7 @@ export function sourceHost(options: AgentSourceHostOptions,
     const surface = createHash("sha256").update(JSON.stringify(["axon.surface.v1", label])).digest("hex");
     const host = configure({ source, name, execution, ownership, memory, followUpRejected, overview: item.overview, plan: plan?.bind(options), verify, preflight,
       readPolicy: item.readPolicy.bind(item), authorize: item.authorize.bind(item), deliver: item.deliver.bind(item),
-      receipt: item.receipt?.bind(item), conversation, withdrawal, assessor, durableIntake }, surface);
+      receipt: item.receipt?.bind(item), conversation, withdrawal, assessor, durableIntake, attention, successor }, surface);
     const channel = host.channels[0] as AgentChannel;
     domains.set(surface, channel[agentAdapter].work);
     return channel;

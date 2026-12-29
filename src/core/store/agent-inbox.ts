@@ -23,6 +23,8 @@ interface InboxInput {
   id: string;
   identity: SuperAgentSourceInstance;
   message: AgentMessage;
+  /** Authenticated link supplied separately to inbox.follow, outside the original message. */
+  follow?: import("../../sdk/agent-sources.js").AgentSubscription;
   name: string;
   attention: boolean;
   contract?: string;
