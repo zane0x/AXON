@@ -33,6 +33,7 @@ function processedInputs(store: Store, task: TaskRecord, rows: MessageRecord[], 
   if (packet.inputVersion >= dispatchedInputVersion || attempt.acceptedInputVersion !== dispatchedInputVersion) return;
   const inputs: AttemptAppendInputMessage[] = [];
   const receipts: string[] = [];
+  const retired: MessageRecord[] = [];
   let assignment: string | undefined, accepted: string | undefined;
   let version = packet.inputVersion;
   let release: ReturnType<typeof releasedObservation>;
@@ -40,7 +41,15 @@ function processedInputs(store: Store, task: TaskRecord, rows: MessageRecord[], 
     if (row.attemptId !== attemptId) continue;
     if (row.msgType === "attempt.cancel") return;
     if (!["attempt.assign", "attempt.accept", "attempt.append_input", "message.ack"].includes(row.msgType)) continue;
-    if (row.taskId !== taskId || row.workerId !== workerId || row.deliveryState !== "processed") return;
+    if (row.taskId !== taskId || row.workerId !== workerId) return;
+    if (row.deliveryState !== "processed") {
+      // Defer only an earlier rejected reservation until the actual release
+      // proves its history. Never count this row as input or as a receipt.
+      if (!accepted || release || !privateTask(taskId) || row.msgType !== "attempt.append_input" ||
+          row.deliveryState !== "rejected" || !observationOffer(row.messageId)) return;
+      retired.push(row);
+      continue;
+    }
     const raw = JSON.parse(row.payloadJson);
     if (raw.messageId !== row.messageId || raw.type !== row.msgType) return;
     if (row.msgType === "attempt.assign") {
@@ -55,8 +64,9 @@ function processedInputs(store: Store, task: TaskRecord, rows: MessageRecord[], 
     } else if (row.msgType === "attempt.append_input") {
       const update = AttemptAppendInputMessageSchema.parse(raw);
       if (privateTask(task.taskId) && observationOffer(update.messageId)) {
-        if (!accepted || release) return;
-        release = releasedObservation(store, task, attempt, update, version);
+        if (!accepted || release || (retired.length && (row.detail !== null ||
+            raw.timestamp !== row.createdAt || raw.agentQuestionCorrection || !isDeepStrictEqual(raw, update)))) return;
+        release = releasedObservation(store, task, attempt, update, version, retired);
         if (!release) return;
         version = update.inputVersion;
       } else version += Number(update.substantive);
@@ -76,7 +86,20 @@ function processedInputs(store: Store, task: TaskRecord, rows: MessageRecord[], 
     }
   }
   if (version !== dispatchedInputVersion || receipts.length !== inputs.length) return;
-  return { inputs, proof: digest([assignment, accepted, packet, inputs, receipts, ...(release ? [release] : [])]) };
+  if (retired.length) {
+    const parked = rows.findIndex(row => row.messageId === release?.messageId);
+    if (!release || parked < 0 || parked >= rows.indexOf(retired[0])) return;
+    // Also reject receipts filed under another attempt or missing an attempt ID.
+    const ids = new Set(retired.map(row => row.messageId));
+    for (const row of rows) {
+      if (row.msgType !== "message.ack") continue;
+      const ack = JSON.parse(row.payloadJson);
+      if (ids.has(ack.targetMessageId) || (ack.targetMessageId === release.offer &&
+          (row.attemptId !== attemptId || ack.stage !== "processed"))) return;
+    }
+  }
+  return { inputs, proof: digest([assignment, accepted, packet, inputs, receipts, ...(release ? [release] : []),
+    ...(retired.length ? [retired] : [])]) };
 }
 
 // Stored with the existing rework policy. Neither task context nor a notification

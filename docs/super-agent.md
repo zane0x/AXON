@@ -1103,6 +1103,13 @@ then authorize one fresh attempt on that exact version. It uses the
 corrected plan and observation without a second wait. A second rejection
 can prompt one private review. Missing evidence leaves the work unverified.
 
+An earlier observation offer can be superseded before the Worker acknowledges
+it. For a repair of the original assignment, the Router checks that the journal
+marks the older offer as superseded, that its contents match the indexed facts
+and that it has no receipt. The newer version still needs its own processed
+offer and acknowledgement. An uncertain outcome or a transfer cannot use this
+exception.
+
 ## Release a slot while waiting for evidence
 
 Four readers have already asked complete questions. Each needs a different
