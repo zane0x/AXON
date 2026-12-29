@@ -57,6 +57,9 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
           receipt(d: AgentDigest) { probes.push(d); return attention.receipt; } },
         successor: { approve: () => true },
       }),
+      ...(repair && digest && eventSource === "chat" && {
+        observationWait: { satisfies: ({ inputVersion }, latest) => latest.inputVersion === inputVersion },
+      }),
       ...(transfer && eventSource === "chat" && {
         observationWait: { satisfies({ taskId }, observation) {
           if (flags.unreadable.has(taskId)) throw Error("Material temporarily unavailable");
@@ -907,6 +910,157 @@ describe("private observation checkpoints", () => {
     expect(next.store.listDecisionsByTask(first.id).some(d => d.proposedAction === "rework")).toBe(false);
     expect(next.store.listAttemptsByTask(first.id)).toHaveLength(1);
     expect(h.replies).toHaveLength(0);
+  });
+
+  async function supersededOffer(digest = false) {
+    let old = "";
+    const h = fixture({ onBeforeReceive(m) {
+      // Force the disconnect window without racing a socket close against delivery.
+      if (m.type === "attempt.append_input" && m.agentObservationResume && m.inputVersion === 2) {
+        old = m.messageId;
+        return false;
+      }
+    } }, true, false, false, digest);
+    const s = await h.start();
+    const before = fact("before", 7);
+    await s.emit(before);
+    await waitUntil(() => !!old);
+    expect(s.store.getMessage(old)?.deliveryState).toBe("sent");
+    await s.worker.stop();
+    await waitUntil(() => !s.router.isConnectionActive("reader"));
+    const retired = s.store.getMessage(old)!;
+    expect(retired).toMatchObject({ deliveryState: "rejected", detail: "Observation offer superseded" });
+    const edit = { ...request("edit", "Count only"), conversationRef: s.message.conversationRef,
+      kind: "correction" as const, replyTo: s.message.id };
+    expect(await s.receive(edit)).toMatchObject({ disposition: "accepted_follow_up", taskId: s.id });
+    await s.emit(before);
+    expect(s.store.getTask(s.id)?.inputVersion).toBe(3);
+    return { h, s, retired };
+  }
+
+  it("repairs only the released version after a superseded offer, with a sibling held across restart", async () => {
+    const { h, s, retired } = await supersededOffer(true);
+    h.resume.mockReturnValueOnce("Wrong");
+    const spare = await s.connect("spare", "v1");
+    const sibling = await s.submit({ ...request("second", "quick"), conversationRef: s.message.conversationRef });
+    const ready = async (id: string) => (await s.inbox.report({ taskId: id, principal,
+      conversationRef: s.message.conversationRef }))?.state === "ready";
+    await waitUntil(() => ready(sibling));
+    await spare.stop();
+    await s.connect("reader", "v1");
+    await s.waiting(s.message, "observation");
+    expect(h.resume).not.toHaveBeenCalled();
+    await s.emit(fact("after", 8));
+    await waitUntil(() => !!s.store.getAttempt(s.attemptId)?.verificationJson);
+    expect(s.router.describeTaskRework(s.id).reworkBudget).toMatchObject({ used: 1, remaining: 0 });
+    await waitUntil(() => ready(s.id));
+    const first = s.store.getAttempt(s.attemptId)!;
+    expect(first).toMatchObject({ status: "COMPLETED", acceptedInputVersion: 4, dispatchedInputVersion: 4 });
+    expect(JSON.parse(first.verificationJson!)).toMatchObject({ status: "rejected", reasons: ["independent_check_failed"] });
+    expect(s.store.getMessage(retired.messageId)).toEqual(retired);
+    const wait = s.store.returns!.links!.wait(s.attemptId)!;
+    expect(wait.released).toBe(1);
+    const acks = s.store.listMessagesByTask(s.id).filter(row => row.msgType === "message.ack");
+    expect(acks.map(row => JSON.parse(row.payloadJson))).toMatchObject([
+      { targetMessageId: wait.offer, stage: "processed", inputVersion: 4 },
+    ]);
+    const repairs = h.execute.mock.calls.map(([job]) => job).filter(job => job.reworkInstructions);
+    expect(repairs).toMatchObject([
+      { taskId: s.id, inputVersion: 4, goal: "Count only", observations: [
+        { inputVersion: 2, revision: 7, value: "build-7" }, { inputVersion: 4, revision: 8, value: "build-8" },
+      ] },
+    ]);
+    expect(h.digests).toHaveLength(0);
+    const next = await h.boot();
+    await next.worker.connect();
+    await next.emit(fact("again", 9));
+    h.attention.busy = false;
+    await Promise.all([next.router.flushPendingNotifications(), next.router.flushPendingNotifications()]);
+    expect(h.digests).toHaveLength(1);
+    expect(h.digests[0].items.map(i => i.taskId).sort()).toEqual([s.id, sibling].sort());
+    expect(h.digests[0].summary).toContain("Count only/build-8");
+    expect(next.store.listAttemptsByTask(s.id)).toHaveLength(2);
+    expect(next.store.listAttemptsByTask(sibling)).toHaveLength(1);
+    expect(h.resume).toHaveBeenCalledOnce();
+  });
+
+  it.each(["detail", "pending", "ordinary", "changed", "ack", "stray", "current", "missing", "revoked"])(
+    "withholds repair on inconsistent evidence after a superseded offer (%s)", async mode => {
+      const { h, s, retired } = await supersededOffer();
+      let finish!: (text: string) => void;
+      h.resume.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+      await s.emit(fact("after", 8));
+      await s.connect("reader", "v1");
+      await waitUntil(() => h.resume.mock.calls.length === 1);
+      const current = s.store.returns!.links!.wait(s.attemptId)!.offer!;
+      const at = new Date().toISOString();
+      if (mode === "detail") s.store.updateMessageDelivery(retired.messageId, "rejected", "Unconfirmed observation continuation", at);
+      if (mode === "pending") s.store.updateMessageDelivery(retired.messageId, "pending", retired.detail, at);
+      if (mode === "current") s.store.updateMessageDelivery(current, "rejected", retired.detail, at);
+      if (mode === "ordinary" || mode === "changed") {
+        const payload = JSON.parse(retired.payloadJson);
+        if (mode === "ordinary") delete payload.observationRevision;
+        else payload.content = "changed";
+        const db = new Database(h.dbPath);
+        try { db.prepare("UPDATE messages SET payload_json = ? WHERE message_id = ?").run(JSON.stringify(payload), retired.messageId); }
+        finally { db.close(); }
+      }
+      const ack = s.store.listMessagesByTask(s.id).find(m => m.msgType === "message.ack")!;
+      if (mode === "missing") s.store.updateMessageDelivery(ack.messageId, "rejected", "missing", at);
+      if (mode === "ack" || mode === "stray") s.store.insertMessage({ ...ack,
+        attemptId: mode === "stray" ? null : ack.attemptId, messageId: "earlier", payloadJson: JSON.stringify({
+        ...JSON.parse(ack.payloadJson), messageId: "earlier", targetMessageId: retired.messageId, inputVersion: 2,
+      }) });
+      if (mode === "revoked") h.onDecision.mockImplementationOnce(() => { h.flags.authorized = false; });
+      finish("Wrong");
+      await waitUntil(() => !!s.store.getAttempt(s.attemptId)?.verificationJson);
+      expect(s.store.getTask(s.id)).toMatchObject({ status: "VERIFYING", inputVersion: 4, activeAttemptId: null });
+      expect(s.router.describeTaskRework(s.id).reworkBudget).toMatchObject({ used: 0, remaining: 1 });
+      expect(s.store.listAttemptsByTask(s.id)).toHaveLength(1);
+      expect(h.replies).toHaveLength(0);
+    });
+
+  it("does not relabel an unconfirmed Worker response as a superseded offer on disconnect", async () => {
+    const h = fixture(undefined, true), s = await h.start();
+    h.flags.revokeOnParse = true;
+    await s.emit(fact("before", 7));
+    const offer = s.store.returns!.links!.wait(s.attemptId)!.offer!;
+    await waitUntil(() => s.store.getMessage(offer)?.detail === "Unconfirmed observation continuation");
+    await s.worker.stop();
+    await waitUntil(() => !s.router.isConnectionActive("reader"));
+    expect(s.store.getMessage(offer)?.detail).toBe("Unconfirmed observation continuation");
+    h.flags.authorized = true;
+    h.flags.revokeOnParse = false;
+    h.resume.mockReturnValueOnce("Wrong");
+    await s.emit(fact("after", 8));
+    await s.connect("reader", "v1");
+    await waitUntil(() => !!s.store.getAttempt(s.attemptId)?.verificationJson);
+    expect(s.store.getTask(s.id)).toMatchObject({ status: "VERIFYING", inputVersion: 3 });
+    expect(s.router.describeTaskRework(s.id).reworkBudget?.used).toBe(0);
+    expect(h.onDecision).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("binds a queued repair to the superseded offer across restart (changed=%s)", async changed => {
+    const { h, s, retired } = await supersededOffer();
+    h.resume.mockReturnValueOnce("Wrong");
+    h.onDecision.mockImplementationOnce(() => s.store.setWorkerOnline("reader", false, new Date().toISOString()));
+    await s.emit(fact("after", 8));
+    await s.connect("reader", "v1");
+    await waitUntil(() => !!s.store.getAttempt(s.attemptId)?.verificationJson);
+    expect(s.store.getTask(s.id)).toMatchObject({ status: "OPEN", inputVersion: 4, activeAttemptId: null });
+    expect(s.router.describeTaskRework(s.id).reworkBudget?.used).toBe(1);
+    if (changed) {
+      const db = new Database(h.dbPath);
+      try { db.prepare("DELETE FROM messages WHERE message_id = ?").run(retired.messageId); }
+      finally { db.close(); }
+    }
+    const next = await h.boot();
+    await next.worker.connect();
+    next.router.schedulePendingTasks();
+    if (!changed) expect(await next.delivered(s.id)).toMatchObject({ inputVersion: 4, conclusion: "Count only/build-8" });
+    expect(next.store.listAttemptsByTask(s.id)).toHaveLength(changed ? 1 : 2);
+    expect(next.router.describeTaskRework(s.id).reworkBudget?.used).toBe(1);
+    expect(h.resume).toHaveBeenCalledOnce();
   });
 
   it("cannot repair on an unconfirmed observation receipt", async () => {
