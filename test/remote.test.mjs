@@ -13,6 +13,7 @@ import { Store, Harness, EventHub } from "axon";
 const owner = { userId: "alice", threadId: "pr/17" };
 const original = "  每次 PR 有新评论就查风险。\n禁止发评论。  ";
 const correction = "  更正：只查兼容性。  ";
+const body = (text, task = "investigate") => "Assignment\n" + task + "\nVerbatim user instruction\n" + text;
 const event = { source: "pr", dedupKey: "17/comment/31", title: "comment", summary: "new", payload: {} };
 const done = (reply, sessionId = "manager") => ({ reply, sessionId, status: "completed" });
 
@@ -116,7 +117,7 @@ async function fixture(t, collect = true, mode = "direct") {
             const check = turn.prompt.endsWith("status");
             const result = await client.callTool({
               name: cancel ? "cancel_worker" : check ? "worker_status" : "delegate",
-              arguments: cancel || check ? { jobId } : { runtimeId: "async", jobId, task: "investigate" },
+              arguments: cancel || check ? { jobId } : { runtimeId: "async", jobId, task: rig.task ?? "investigate" },
             });
             if (result.isError) return done("denied");
             if (mode === "native" && !check && !cancel) {
@@ -129,7 +130,7 @@ async function fixture(t, collect = true, mode = "direct") {
       };
       rig.harness = new Harness(store, manager, [sendTool], gate => { shown.push(gate); return new Promise(() => {}); });
       rig.harness.dispatcher.register(worker, collect ? {
-        requireApproval: mode === "native" || mode === "bad-session",
+        requireApproval: mode === "personal" ? undefined : mode === "native" || mode === "bad-session",
         ...options,
         collect: id => api("result", { id }),
         readArtifact: ({ uri }, ctx) => {
@@ -139,8 +140,9 @@ async function fixture(t, collect = true, mode = "direct") {
           return api("artifact", { id: ctx.sessionId });
         },
         check: { command: process.execPath, args: ["-e",
-          "process.exit(require('fs').readFileSync(0,'utf8').includes('Independent fact') ? 0 : 1)"] },
-      } : {});
+          "const {prompt,evidence}=JSON.parse(require('fs').readFileSync(0,'utf8'));" +
+          "process.exit(prompt.includes('Assignment') && evidence[0].result.includes('Independent fact') ? 0 : 1)"] },
+      } : { requireApproval: false });
       rig.hub = new EventHub(store, channel, manager.id, rig.harness.handle, e => errors.push(e));
       rig.harness.gates.recover();
       await rig.hub.start();
@@ -262,7 +264,7 @@ test("outbound approval sends only the exact preview, stages edits and collects 
   const preview = JSON.parse(first.args);
   assert.equal(first.name, "dispatch_worker");
   assert.equal(first.userId, owner.userId);
-  assert.equal(preview.prompt, original);
+  assert.equal(preview.prompt, body(original));
   assert.equal(first.id, rig.job().gateId);
   assert.equal(preview.jobId, rig.job().id);
   assert.equal(rig.job().state, "waiting_gate");
@@ -284,10 +286,12 @@ test("outbound approval sends only the exact preview, stages edits and collects 
   assert.equal(rig.job().sessionId, "upstream-07");
   assert.equal(rig.job().state, "remote");
   const before = await rig.api("calls");
+  rig.task = "Check affected API #68";
   await rig.send(correction);
   const edit = rig.shown.at(-1);
   const revised = JSON.parse(edit.args);
-  assert.ok(revised.prompt.startsWith(original) && revised.prompt.endsWith(correction));
+  assert.equal(revised.prompt, body(original + "\nVerbatim correction\n" + correction,
+    "investigate\nAssignment update\nCheck affected API #68"));
   assert.ok(!revised.prompt.includes("DO NOT SEND") && !revised.prompt.includes("LOCAL ONLY"));
   assert.equal(revised.sessionId, "upstream-07");
   assert.deepEqual(await rig.api("calls"), before);
@@ -304,16 +308,17 @@ test("outbound approval sends only the exact preview, stages edits and collects 
   assert.equal(rig.job().state, "reviewed");
   assert.equal(rig.reviews.length, 1);
   assert.ok(rig.reviews[0].includes("Independent fact from revised-09"));
+  assert.ok(rig.reviews[0].includes(revised.prompt) && !rig.reviews[0].includes("LOCAL ONLY"));
 });
 
 test("rejection and interrupted authorization never submit, poll or leak an unapproved turn", async t => {
   const rig = await fixture(t, true, "native");
   await rig.send("  不发送\n" + "😀".repeat(470));
-  assert.equal(JSON.parse(rig.shown[0].args).prompt, "  不发送\n" + "😀".repeat(470));
+  assert.equal(JSON.parse(rig.shown[0].args).prompt, body("  不发送\n" + "😀".repeat(470)));
   await rig.decide(rig.shown[0].id, false);
   assert.equal(rig.job().state, "rejected");
   await rig.send(original);
-  assert.equal(JSON.parse(rig.shown.at(-1).args).prompt, original);
+  assert.equal(JSON.parse(rig.shown.at(-1).args).prompt, body(original));
   rig.store.db.exec("UPDATE pending_gates SET state='running' WHERE state='pending'");
   await rig.stop();
   await rig.start();
@@ -328,7 +333,7 @@ test("a host waiting_gate receipt is bound to its gate and never used as a remot
   const first = rig.shown[0];
   assert.equal(rig.job().state, "waiting_gate");
   assert.equal(rig.job().gateId, first.id);
-  assert.equal(JSON.parse(first.args).prompt, original);
+  assert.equal(JSON.parse(first.args).prompt, body(original));
   await rig.stop();
   await rig.start();
   await rig.decide(first.id, false);
@@ -394,10 +399,61 @@ test("a changed worker policy invalidates approval even when the gate survived r
   await rig.start({ constraints: "Read only" });
   await rig.send(original);
   const gate = rig.shown[0];
-  assert.equal(JSON.parse(gate.args).prompt, "Read only\n" + original);
+  assert.equal(JSON.parse(gate.args).prompt, "Read only\n" + body(original));
   await rig.stop();
   await rig.start({ constraints: "Changed" });
   await rig.decide(gate.id, true);
   assert.equal(rig.job().state, "uncertain");
   assert.deepEqual(await rig.api("calls"), []);
+});
+
+test("the trusted owner's short follow-up carries the incident task and personal revisions and cancellation need no second prompt", async t => {
+  const rig = await fixture(t, true, "personal");
+  const note = rig.harness.memory.tools().find(tool => tool.name === "remember");
+  await note.execute({ markdown: "private preferences" }, owner);
+  const actions = [];
+  rig.harness.personal.allow({ ...owner, channelId: "im",
+    investigations: { async: ["dispatch", "revise", "cancel"] },
+    authorize(message, action) { actions.push([message.text, action.operation]); return true; },
+  });
+  rig.task = "  PR #68 failed CI after the upgrade. Check the Linux log.  ";
+  await rig.send("请查");
+  const first = body("请查", rig.task);
+  assert.equal(rig.job().prompt, first);
+  assert.equal(rig.job().sessionId, "upstream-07");
+  rig.task = "Narrow to Linux arm64.";
+  await rig.send(correction);
+  const second = rig.job().prompt;
+  assert.ok(second.includes("PR #68") && second.includes(rig.task) && second.endsWith(correction));
+  assert.ok(!second.includes("private preferences"));
+  await rig.send("cancel");
+  assert.equal(rig.job().state, "cancelled");
+  assert.deepEqual(actions, [["请查", "dispatch"], [correction, "revise"], ["cancel", "cancel"]]);
+  const calls = await rig.api("calls");
+  const turns = calls.filter(([path]) => path === "/start").map(([, turn]) => turn);
+  assert.deepEqual(turns.map(turn => turn.prompt), [first, second]);
+  assert.ok(turns.every(turn => turn.readOnly));
+  assert.deepEqual(calls.filter(([p]) => p === "/cancel"), [["/cancel", { id: "revised-09" }]]);
+  assert.equal(rig.shown.length, 0);
+});
+
+test("a personal dispatch grant cannot authorize a background coding task, a correction or a cancellation", async t => {
+  const rig = await fixture(t, true, "personal");
+  rig.harness.personal.allow({ ...owner, channelId: "im", investigations: { async: ["dispatch"] } });
+  rig.store.enqueue("user", { ...owner, text: original, dedupKey: "grant" }, "L2_INTERRUPT");
+  const row = rig.store.next(owner.threadId);
+  rig.store.finish([row]);
+  rig.store.subscribe(owner.threadId, "pr", true, "L1_DIGEST", owner.userId, row.seq);
+  rig.task = "Propose a code fix";
+  await rig.hub.trigger(event, "L2_INTERRUPT");
+  await rig.hub.drain();
+  assert.equal(rig.job().state, "waiting_gate");
+  assert.deepEqual(await rig.api("calls"), []);
+  await rig.decide(rig.shown[0].id, true);
+  await rig.send(correction);
+  assert.equal(rig.job().state, "waiting_gate");
+  await rig.decide(rig.shown[1].id, false);
+  await rig.send("cancel");
+  assert.equal(rig.shown[2].name, "cancel_worker");
+  assert.equal((await rig.api("calls")).filter(([p]) => p === "/cancel").length, 0);
 });

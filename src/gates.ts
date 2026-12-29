@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import type { Store, Gate } from "./store.js";
 import type { ToolPlugin } from "./types.js";
@@ -31,6 +31,34 @@ export class Gates {
   validate(tool: ToolPlugin, args: Record<string, unknown>) {
     const result = this.validator.getValidator(tool.parameters)(args);
     if (!result.valid) throw new Error(result.errorMessage);
+  }
+
+  // The host authorized this exact personal action. Persist the claim before invoking the tool.
+  async authorized(seq: number, ctx: Context, tool: ToolPlugin, input: Record<string, unknown>) {
+    if (tool.access !== "write" || this.tools.get(tool.name) !== tool) throw new Error("Access denied");
+    this.validate(tool, input);
+    const { threadId, userId } = ctx;
+    const args = JSON.stringify(input);
+    const id = "personal-" + createHash("sha256").update(JSON.stringify([seq, tool.name, args])).digest("hex");
+    const db = this.store.db;
+    const previous = db.prepare("SELECT state,result FROM pending_gates WHERE id=? AND threadId=? AND userId=?")
+      .get(id, threadId, userId) as { state: string; result: string } | undefined;
+    if (previous?.state === "executed") return JSON.parse(previous.result).result;
+    if (previous || this.store.pending(threadId).some(g => g.userId === userId && g.name === tool.name && g.args === args)) {
+      throw new Error("Action already pending or uncertain");
+    }
+    db.prepare(`INSERT INTO pending_gates (id,threadId,userId,name,args,summary,state)
+      VALUES (?,?,?,?,?,?,'running')`).run(id, threadId, userId, tool.name, args,
+      tool.summarizeAction?.(input) ?? tool.description);
+    const finish = db.prepare("UPDATE pending_gates SET state=?,result=? WHERE id=? AND state='running'");
+    try {
+      const result = await tool.execute(input, ctx);
+      finish.run("executed", JSON.stringify({ result }), id);
+      return result;
+    } catch (error) {
+      finish.run("uncertain", JSON.stringify({ result: String(error) }), id);
+      throw error;
+    }
   }
 
   propose(ctx: Context, tool: ToolPlugin, input: Record<string, unknown>, onGate?: (gate: Proposal) => void): Proposal {

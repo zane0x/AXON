@@ -75,7 +75,9 @@ async function center() {
     else {
       const [row] = await recent();
       if (!row) throw Error("No public GitHub update found");
-      const prompt = "Summarize this GitHub item and one review point. Include the exact state in English and html_url.\n" +
+      const prompt = "Summarize this GitHub item and suggest one concrete review point. Cite its exact html_url. " +
+        "Report the exact GitHub API state (open or closed) separately from whether a PR was merged. " +
+        "Use merged and merged_at for that outcome, never infer it from closed.\n" +
         JSON.stringify(row);
       run = await harness.loops.start(template.id, { threadId, userId: "local", prompt });
     }

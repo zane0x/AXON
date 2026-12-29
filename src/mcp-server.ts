@@ -7,6 +7,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { z } from "zod";
 import type { Gates, Proposal, Context } from "./gates.js";
 import type { RuntimeAdapter } from "./types.js";
+import type { PersonalTurn } from "./personal.js";
 
 export type Turn = Parameters<RuntimeAdapter["runTurn"]>[0];
 export type Reply = Awaited<ReturnType<RuntimeAdapter["runTurn"]>>;
@@ -21,6 +22,9 @@ export type Scope = {
   readsOnly?: boolean;
   readOnly?: boolean;
   cancelRevision?: (id: string) => number;
+  directCancel?: (id: string) => boolean;
+  personal?: PersonalTurn;
+  investigation?: boolean;
   artifactsOnly?: boolean;
   evidence: { name: string; args: unknown; result: unknown }[];
   pending?: Proposal;
@@ -33,7 +37,7 @@ function content(value: unknown) {
 }
 
 const assignment = z.strictObject({
-  task: z.string().trim().min(1),
+  task: z.string().min(1).refine(task => !!task.trim()),
   runtimeId: z.string().min(1).optional(),
   jobId: z.string().min(1).optional(),
 });
@@ -51,7 +55,7 @@ function serverFor(gates: Gates, scope: Scope) {
     scope.discoveries = (scope.discoveries ?? 0) + 1;
     const tools = allowed.map(tool => ({
       name: tool.name,
-      description: tool.access === "write" ? "Request human approval. " + tool.description : tool.description,
+      description: tool.access === "write" ? "Subject to host authorization. " + tool.description : tool.description,
       inputSchema: tool.parameters,
       annotations: { readOnlyHint: tool.access === "read" },
     }));
@@ -85,6 +89,11 @@ function serverFor(gates: Gates, scope: Scope) {
       if (!tool) throw new Error("Access denied");
       if (tool.access === "write" && role !== "verifier") {
         if (tool.name === "cancel_worker") args.revision = scope.cancelRevision!(String(args.jobId));
+        gates.validate(tool, args);
+        if (role === "manager" && scope.personal && (tool.name === "cancel_worker"
+          ? scope.directCancel?.(String(args.jobId)) : scope.personal.tool(tool, args))) {
+          return content(await gates.authorized(scope.personal.seq, ctx, tool, args));
+        }
         scope.pending = gates.propose(ctx, tool, args, scope.onGate);
         return { ...content(scope.pending), structuredContent: scope.pending };
       }
@@ -156,7 +165,7 @@ export async function runTurn(
   const invoke = async (mcpEndpoint?: string): Promise<Reply> => {
     signal.throwIfAborted();
     const turn = adapter.runTurn({
-      signal, role, readOnly, prompt,
+      signal, role, readOnly: readOnly || !!scope.investigation, prompt,
       ...(role === "worker" && !adapter.capabilities.mcp ? {} : { cwd }),
       ...(mcpEndpoint ? { mcpEndpoint } : {}),
       ...(sessionId && (adapter.capabilities.resume || (role === "worker" && adapter.cancel)) ? { sessionId } : {}),

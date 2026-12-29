@@ -266,9 +266,9 @@ test("a valid GitHub snapshot alone cannot turn an echoed delegation into a revi
   const url = "https://github.com/zane0x/AXON/pull/68";
   const proof = artifact(rig.dir, JSON.stringify([{
     position: 1, number: 68, kind: "PR", title: "fix", state: "closed",
-    updated_at: "2026-01-03T12:00:00Z", html_url: url,
+    updated_at: "2026-01-03T12:00:00Z", html_url: url, merged: true,
   }]));
-  const replies = ['mcp__axon__delegate{"task":"report status"}', "closed " + url + "1", "closed " + url];
+  const replies = ['mcp__axon__delegate{"task":"report status"}', "closed merged " + url + "1", "closed merged " + url];
   let reviews = 0;
   await rig.start(manager(turn => {
     assert.ok(turn.readOnly);

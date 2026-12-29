@@ -43,7 +43,7 @@ npm run github:ws
 
 两条命令都运行 [同一份模板](m4.mjs)。先取最近更新的一条公开 PR 或 Issue，由 Pi 只读分析，再由[本机白名单脚本](check-loop.mjs)核对状态和链接。第一条使用本机 Pi。第二条自动生成临时 Token 并启动独立子进程，节点通过回环 WebSocket 连接中心。两者使用不同的状态目录，均不注册评论工具。
 
-1. 检查原始 GitHub 行、Worker 引用的状态与 URL、脚本 `exitCode: 0` 和 `waiting_gate`。命令应自行退出。
+1. 检查原始 GitHub 行、Worker 引用的状态与 URL、脚本 `exitCode: 0` 和 `waiting_gate`。遇到 PR 时，单独核对 `merged` 与 `merged_at`。例如 [PR #68](https://github.com/zane0x/AXON/pull/68) 的 API 状态是 `closed`，同时已合并。`closed` 本身无法判断是否合并。预检会拦截常见的中英文矛盾表述，最终仍需人工核对事实。命令应自行退出。
 2. 原样再运行一次。应显示相同 runId 和 Gate ID，已完成的分析和脚本不会重跑。
 3. 核对实际结论后，复制终端打印的 `approve` 或 `reject` 命令。这里只确认或拒绝本机分析结果，不向 GitHub 写入。确认后应为 `completed`，拒绝后应为 `rejected`。若出现 `escalated`，先查看失败原因，确认已阅不会把失败改成成功。
 

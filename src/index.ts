@@ -2,6 +2,7 @@ export * from "./types.js";
 export { Store, type Row, type Gate } from "./store.js";
 export { Memory } from "./memory.js";
 export { Harness } from "./harness.js";
+export type { PersonalGrant } from "./personal.js";
 export { Dispatcher } from "./dispatcher.js";
 export { LoopRunner, type LoopOptions, type LoopRun } from "./loop-runner.js";
 export { WsNodeRuntime, connectWsNode } from "./ws-node-runtime.js";

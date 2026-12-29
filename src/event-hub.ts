@@ -36,7 +36,7 @@ export class EventHub {
   async user(message: InboundMessage) {
     const dedupKey = JSON.stringify([message.channelId, message.id]);
     if (!message.id.trim() || !message.userId.trim()) throw new Error("Missing message identity");
-    if (!this.store.enqueue("user", { ...message, dedupKey }, "L2_INTERRUPT")) return;
+    if (!this.store.enqueue("user", { ...message, dedupKey }, "L2_INTERRUPT", this.channel.id)) return;
     const running = this.active.get(message.threadId);
     if (running?.background) running.abort.abort();
     this.wake(message.threadId);

@@ -6,7 +6,7 @@ import type { NoticeLevel, TriggerEvent } from "./types.js";
 export type Source = "user" | "trigger" | "gate" | "worker" | "out";
 type Subscription = { threadId: string; userId: string; enabled: number; level: NoticeLevel; instructionSeq?: number };
 type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number; instructionSeq?: number };
-export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number };
+export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number; receivedVia?: string };
 export type Gate = {
   id: string; threadId: string; userId: string; name: string; args: string; summary: string; state: string;
 };
@@ -52,6 +52,9 @@ export class Store {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='level'").get()) {
         this.db.exec("ALTER TABLE subscriptions ADD COLUMN level TEXT NOT NULL DEFAULT 'L1_DIGEST'");
       }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('events_dedup') WHERE name='receivedVia'").get()) {
+        this.db.exec("ALTER TABLE events_dedup ADD COLUMN receivedVia TEXT");
+      }
       for (const table of ["subscriptions", "events_dedup"]) {
         if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='instructionSeq'").get(table)) {
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN instructionSeq INTEGER REFERENCES events_dedup(seq)`);
@@ -62,6 +65,8 @@ export class Store {
       CREATE UNIQUE INDEX IF NOT EXISTS one_pending
         ON pending_gates(threadId,userId,name,args) WHERE state='pending';
       CREATE TRIGGER IF NOT EXISTS keep_author BEFORE UPDATE OF userId ON events_dedup
+        WHEN OLD.source='user' BEGIN SELECT RAISE(ABORT,'immutable verbatim log'); END;
+      CREATE TRIGGER IF NOT EXISTS keep_channel BEFORE UPDATE OF receivedVia ON events_dedup
         WHEN OLD.source='user' BEGIN SELECT RAISE(ABORT,'immutable verbatim log'); END;
       CREATE TRIGGER IF NOT EXISTS keep_original BEFORE UPDATE OF
         seq,threadId,source,dedupKey,text,level,created ON events_dedup WHEN OLD.source='user'
@@ -132,13 +137,13 @@ export class Store {
       .pluck().get(thread, runtime) as string | undefined;
   }
 
-  enqueue(source: Source, msg: Message, level: NoticeLevel) {
+  enqueue(source: Source, msg: Message, level: NoticeLevel, receivedVia?: string) {
     if (!msg.dedupKey.trim() || !msg.threadId.trim()) throw new Error("Missing event identity");
     this.goal(msg.threadId);
-    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created,userId,instructionSeq)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
+    return !!this.db.prepare(`INSERT INTO events_dedup(threadId,source,dedupKey,text,level,created,userId,instructionSeq,receivedVia)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(threadId,source,dedupKey) DO NOTHING`)
       .run(msg.threadId, source, msg.dedupKey, msg.text, level, msg.timestamp ?? Date.now(), msg.userId ?? "local",
-        source === "trigger" ? msg.instructionSeq ?? null : null).changes;
+        source === "trigger" ? msg.instructionSeq ?? null : null, source === "user" ? receivedVia ?? null : null).changes;
   }
 
   failed(seq: number) {

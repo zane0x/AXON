@@ -7,6 +7,7 @@ export type Job = {
   id: string; seq: number; threadId: string; userId: string; runtimeId: string; task: string;
   sessionId: string; prompt: string; original: string; policy: string; state: string;
   delivery?: string; receipt?: string; outcome?: string; gateId?: string; outbound?: string;
+  investigation?: boolean;
 };
 
 const name = "dispatch_worker";
