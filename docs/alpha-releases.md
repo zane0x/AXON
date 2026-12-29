@@ -174,6 +174,13 @@ and reports failure after the normal checks if receipt generation failed, or
 CI was cancelled. Ordinary pushes and PRs intentionally skip only the receipt
 job, not verify. There is no new paid service or publishing permission.
 
+The publisher queries pull request CI by both the merged PR's head branch
+and its exact commit. Two different branches can share a commit. Both the
+initial query and the final recheck must return exactly one run. Multiple
+runs for that branch and commit, incomplete lists, a run created before the
+PR opened, or a changed attempt stop publication. Branch filtering alone
+cannot identify a PR or prove what base it tested.
+
 The publisher finds exactly one receipt job in the exact trusted CI run
 and attempt using GitHub's Jobs API, checks its step and timing before
 `verify`, and reads that job's GitHub-hosted log. It accepts one structured

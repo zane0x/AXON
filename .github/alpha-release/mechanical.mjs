@@ -109,6 +109,15 @@ export function mechanicalRules(pin, repo, branch, effective, ruleset) {
   return rules.some(recent) && rules.some(pullRequest);
 }
 
+// Different PR branches can point at the same commit. Scope both reads at GitHub,
+// then require a unique result and independently check its isolated PR receipt.
+export function premergeRunsPath(pr) {
+  const query = new URLSearchParams({
+    event: "pull_request", head_sha: pr.head.sha, branch: pr.head.ref, per_page: "100",
+  });
+  return "/actions/workflows/ci.yml/runs?" + query;
+}
+
 /** Premerge run for the identical head/tree and actual squash parent, not merely a green check label. */
 export function exactPremergeRun(run, { metadata, workflow, pr, parent, pin }) {
   const association = run?.pull_requests?.[0];
@@ -121,7 +130,8 @@ export function exactPremergeRun(run, { metadata, workflow, pr, parent, pin }) {
         association.head?.repo?.id === metadata.id && association.head.sha === pr.head.sha &&
         association.head.ref === pr.head.ref && association.base?.repo?.id === metadata.id &&
         association.base.ref === "main" && association.base.sha === parent)) &&
-    time(run.created_at) > time(pin.notBefore) && time(run.created_at) < time(pr.merged_at);
+    time(run.created_at) > time(pin.notBefore) && time(run.created_at) >= time(pr.created_at) &&
+    time(run.created_at) < time(pr.merged_at);
 }
 
 export function successfulPremergeJob(run, jobs, mergeAt, qualifies) {
