@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { realpathSync } from "node:fs";
 import { CliChannel } from "./cli-channel.js";
 import { CodexRuntime } from "./codex-runtime.js";
 import { EventHub } from "./event-hub.js";
@@ -46,6 +44,4 @@ export async function cli(thread = "default", tools: ToolPlugin[] = [], watch?: 
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  await cli();
-}
+if (import.meta.main) await cli();

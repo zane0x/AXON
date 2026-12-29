@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "repository": { "type": "git", "url": "git+https://github.com/zane0x/AXON.git" },
-  "engines": { "node": ">=22.18" },
+  "engines": { "node": "^22.18.0 || >=24.2.0" },
   "exports": { ".": "./dist/index.js" },
   "bin": { "axon": "./dist/cli.js" },
   "files": ["dist", "examples/github-assistant", "README.zh-CN.md"],

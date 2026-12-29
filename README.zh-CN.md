@@ -6,7 +6,7 @@ AXON 把会话与工具调用交给 Codex CLI 或 Pi，负责持续接收事件�
 
 ## 开始使用
 
-安装 Node.js 22.18+、pnpm 10 或 11，并单独配置好至少一个运行时。GitHub 示例还需能访问目标仓库的 `gh`。
+安装 Node.js 22.18+（22.x）或 24.2+、pnpm 10 或 11，并单独配置好至少一个运行时。GitHub 示例还需能访问目标仓库的 `gh`。
 
 ```sh
 pnpm install --frozen-lockfile

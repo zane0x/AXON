@@ -6,7 +6,7 @@ AXON gives a running CLI a durable inbox, memory outside the model window and a 
 
 ## Run
 
-Use Node.js 22.18+ and pnpm 10 or 11. Install and authenticate a runtime separately. The GitHub example also needs `gh` with access to the selected repository.
+Use Node.js 22.18+ (22.x) or 24.2+ and pnpm 10 or 11. Install and authenticate a runtime separately. The GitHub example also needs `gh` with access to the selected repository.
 
 ```sh
 pnpm install --frozen-lockfile

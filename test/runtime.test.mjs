@@ -1,4 +1,5 @@
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -72,4 +73,12 @@ test("source and test budgets are release constraints", () => {
   const core = count("src", 500);
   assert.ok(core <= 3500);
   assert.ok(count("test") <= core);
+});
+
+
+test("SDK can be imported from stdin without starting the interactive CLI", () => {
+  const output = execFileSync(process.execPath, ["--input-type=module", "-"], {
+    input: 'import { Store } from "axon"; console.log(Store.name);', encoding: "utf8",
+  });
+  assert.equal(output, "Store\n");
 });
