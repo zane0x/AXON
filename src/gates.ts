@@ -8,6 +8,7 @@ export type Context = Parameters<ToolPlugin["execute"]>[1];
 
 export class Gates {
   readonly tools = new Map<string, ToolPlugin>();
+  onDecision?: (gate: Gate, state: string, result: unknown) => void;
   private validator = new AjvJsonSchemaValidator();
 
   constructor(
@@ -90,6 +91,7 @@ export class Gates {
       const changed = this.store.db.prepare(`UPDATE pending_gates SET state=?, result=?
         WHERE id=? AND state=?`).run(state, text, id, state === "rejected" ? "pending" : "running");
       if (!changed.changes) throw new Error("Gate already handled");
+      this.onDecision?.(gate, state, result);
       this.store.enqueue("gate", { threadId, userId, dedupKey: id, text }, "L2_INTERRUPT");
     })();
   }

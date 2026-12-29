@@ -38,6 +38,7 @@ node dist/cli.js
 - 写入先持久化参数，立即返回 `{ status: "pending_gate", gateId, summary }`。只有原用户在原线程确认后才会执行。审批回执唤醒已保存的会话。执行中断的写入标为结果不确定，需人工核对。
 - [M3 接入说明](docs/m3.md) 介绍订阅、运行时注册、改口与重启恢复。只允许 Manager 直派一层。Worker 提交真实读取证据或可核验产物，通过预设命令检查后，由只读 Verifier 独立复核。复核结论可能为不通过。插件在宿主进程内运行，只安装可信插件。
 - 无 MCP 的远端 Worker 不接收本机工作目录。提供 `status` 时，首次受理返回的 `sessionId` 会持久化。用 `worker_status` 查进度，用 `delegate` 携带原 `jobId` 改口，`cancel_worker` 由本人在原线程确认。仅有受理回执不能交卷。[独立进程示例](test/remote.test.mjs) 涵盖个人订阅、重启、改口及远端产物读取。
+- 注册无 MCP 的 Worker 时设置 `requireApproval: true`，首次派发和每次改口都需本人确认。通道通过 `JSON.parse(gate.args).prompt` 查看完整外发正文，包含宿主明确配置的约束、用户原话和改口，排除本地记忆与 Manager 的任务描述。拒绝改口后保留原远端任务。宿主收到可信完成通知后，调用 `await harness.dispatcher.status({ threadId, userId }, jobId)` 触发取件和只读复核。
 
 [冻结接口](src/types.ts) · [工程宪法](AGENTS.md) · [旧版源码](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 

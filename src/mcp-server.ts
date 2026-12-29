@@ -42,6 +42,7 @@ function serverFor(gates: Gates, scope: Scope) {
   const server = new Server({ name: "axon", version: "0.3.0-alpha.4" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
   const allowed = [...gates.tools.values()].filter(t => {
+    if (t.name === "dispatch_worker") return false;
     if (t.name === "worker_status" || t.name === "cancel_worker") return role === "manager" && !!scope.cancelRevision;
     return t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write");
   });
@@ -72,7 +73,8 @@ function serverFor(gates: Gates, scope: Scope) {
       if (scope.pending) throw new Error("Turn has ended for human confirmation");
       const args = params.arguments ?? {};
       if (params.name === "delegate" && role === "manager" && delegate) {
-        return content(await delegate(assignment.parse(args)));
+        const result = await delegate(assignment.parse(args));
+        return scope.pending ? { ...content(scope.pending), structuredContent: scope.pending } : content(result);
       }
       if (params.name === "request_attention" && role === "manager" && scope.digest !== undefined) {
         scope.digest = true;

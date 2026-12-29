@@ -79,7 +79,8 @@ export class Harness {
       "A reviewed result may be negative. Never accept a worker's claim as proof.",
       digest ? "Routine monitoring is silent. Call request_attention only when the human needs to act." : "",
       context, "Assignments", JSON.stringify(this.dispatcher.list(threadId, userId)),
-      "Pending confirmations", JSON.stringify(this.store.pending(threadId).filter(g => g.userId === userId)),
+      "Pending confirmations", JSON.stringify(this.store.pending(threadId).filter(g => g.userId === userId)
+        .map(({ id, name, summary }) => ({ id, name, summary }))),
       { user: "User", gate: "Gate receipt", worker: "Worker delivery", trigger: "External events", out: "" }[source],
       events,
     ].join("\n");

@@ -10,6 +10,7 @@ type Artifact = NonNullable<Reply["artifacts"]>[number];
 export type ArtifactContext = Context & { sessionId: string; jobId: string };
 
 export type WorkerOptions = {
+  requireApproval?: boolean;
   constraints?: string;
   replaySafe?: boolean;
   artifactRoot?: string;
