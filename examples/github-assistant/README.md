@@ -40,3 +40,7 @@ Run on 2026-12-29 UTC against the public [zane0x/AXON](https://github.com/zane0x
 | 08:53:29 | After another restart the model answered “先写状态，再给链接。” |
 
 The Pi session contained nine assistant generations and four successful MCP results. SQLite showed one resumed manager session, four completed user inputs, two completed gate receipts and six delivered replies. The final gate states were `remember = executed` and `github_comment = rejected`. No public test comment was sent. The run exercised process restarts. A 24-hour soak remains untested.
+
+### Codex coverage
+
+Codex CLI 0.172.0-alpha.2 recorded the native `read-only` sandbox and `never` runtime approval policy. The hosted login required reauthentication. With the local Qwen model, the CLI returned a natural-language response, but llama.cpp b13791 skipped the Responses API `namespace` tool declaration. That provider combination could not query GitHub through Codex. Only Pi completed the full workflow above.
