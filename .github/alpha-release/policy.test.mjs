@@ -166,7 +166,7 @@ test("writer fails closed on occupancy, stale main, atomic claim race or failed 
   }
 });
 
-import { exactVersionBytes, mechanicalPin, mechanicalRules, successfulPremergeJob, uniquePremergeRun, visibleRulesFingerprint } from "./mechanical.mjs";
+import { exactVersionBytes, mechanicalPin, mechanicalRules, premergeRunsPath, successfulPremergeJob, uniquePremergeRun, visibleRulesFingerprint } from "./mechanical.mjs";
 
 const mvBefore = "0.2.0-alpha.32", mvAfter = "0.2.0-alpha.33";
 const mvDoc = version => `{\r\n  "name":"axon", "version" : "${version}", "scripts": {"version":"leave untouched compiler 💡"},\r\n  "dependencies": {}\r\n}\r\n`;
@@ -222,7 +222,7 @@ test("mechanical policy default off; owner-attested read-visible revision and Ap
 
 test("mechanical policy rejects cross-base, alternate CI source, ambiguity and postmerge success", () => {
   const ref = "release/v0.2.0-alpha.33", parent = P;
-  const pr = {id:10,number:42,head:{sha:H,ref,repo},base:{sha:parent,ref:"main",repo},merged_at:mvDate("20")};
+  const pr = {id:10,number:42,head:{sha:H,ref,repo},base:{sha:parent,ref:"main",repo},created_at:mvDate("03"),merged_at:mvDate("20")};
   const pre = {...run,id:11,head_branch:ref,event:"pull_request",pull_requests:[pr],
     created_at:mvDate("04"),updated_at:mvDate("12")};
   const ctx = {metadata:repo, workflow, pr, parent, pin:mvPin};
@@ -246,6 +246,38 @@ const rcInput = { schema:1, repositoryId:repo.id, prId:rcPR.id, prNumber:rcPR.nu
   baseSha:P, mergeSha:OTHER, runId:rcRun.id, attempt:rcRun.run_attempt };
 const rcLog = (obj = rcInput) => "2026-12-20T01:00:01.0000000Z AXON_ALPHA_PR_RECEIPT_V1 " +
   Buffer.from(JSON.stringify(obj)).toString("base64") + "\n";
+test("two PR branches share a commit, only the merged branch has the matching receipt", () => {
+  const pr = { ...rcPR, created_at: mvDate("05"), merged_at: mvDate("20") };
+  const ctx = { metadata: repo, workflow, parent: P, pin: mvPin, pr };
+  const release = { ...rcRun, event: "pull_request", pull_requests: [], created_at: mvDate("06") };
+  const earlier = { ...release, id: 99, head_branch: "topic/alpha", created_at: mvDate("04") };
+  const url = new URL(premergeRunsPath(pr), "https://api.github.com");
+  assert.equal(url.pathname, "/actions/workflows/ci.yml/runs");
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    event: "pull_request", head_sha: H, branch: pr.head.ref, per_page: "100",
+  });
+  const select = runs => uniquePremergeRun({ total_count: runs.length, workflow_runs: runs }, ctx);
+  for (const history of [[earlier, release], [release, earlier]]) {
+    const scoped = history.filter(r => r.head_branch === url.searchParams.get("branch") &&
+      r.head_sha === url.searchParams.get("head_sha") && r.event === url.searchParams.get("event"));
+    assert.equal(select(scoped), release);
+    assert.equal(select(history), null); // GitHub ignored a filter
+  }
+  assert.equal(matchesReceipt(parseReceiptLog(Buffer.from(rcLog())), ctx, release), true);
+  for (const change of [{ prId: 9 }, { prNumber: 95 }, { headRef: earlier.head_branch },
+    { runId: earlier.id }, { attempt: 2 }, { baseSha: OTHER }]) {
+    assert.equal(matchesReceipt({ ...rcInput, ...change }, ctx, release), false);
+  }
+  for (const other of [earlier, { ...release, created_at: earlier.created_at },
+    { ...release, head_branch: earlier.head_branch }, { ...release, head_repository: { id: 999 } },
+    { ...release, pull_requests: [{ ...pr, id: 9 }] }]) assert.equal(select([other]), null);
+  for (const conclusion of ["success", "failure", "cancelled"]) {
+    assert.equal(select([release, { ...release, id: 12, conclusion }]), null);
+  }
+  assert.equal(select([]), null);
+  assert.equal(uniquePremergeRun({ total_count: 2, workflow_runs: [release] }, ctx), null);
+});
+
 test("only one canonical bounded receipt from the exact job may bind a cleared PR association", () => {
   const input = parseReceiptLog(Buffer.from("2026-12-20T01:00:01Z console.log('AXON_ALPHA_PR_RECEIPT_V1')\n" + rcLog()));
   const ctx = {metadata:repo,pr:rcPR,parent:P};

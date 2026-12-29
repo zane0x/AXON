@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { downloadReceipt, matchesReceipt, qualifyingReceiptJob, testedMergeTree } from "./receipt.mjs";
 import {
-  exactPremergeRun, exactVersionBytes, mechanicalPath, mechanicalPin, mechanicalRules,
+  exactPremergeRun, exactVersionBytes, mechanicalPath, mechanicalPin, mechanicalRules, premergeRunsPath,
   successfulPremergeJob, uniquePremergeRun,
 } from "./mechanical.mjs";
 import {
@@ -127,7 +127,7 @@ async function verifyMechanical({ metadata, workflow, pr, commit, parent, files,
     check(mechanicalRules(pin, repo, ...joined), "cannot match the owner-certified ruleset revision, effective PR protection and strict required CI");
   };
   await checkRules();
-  const runList = () => api("/actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + pr.head.sha + "&per_page=100");
+  const runList = () => api(premergeRunsPath(pr));
   const [premerge, landed, compare, runs] = await Promise.all([
     api("/git/commits/" + pr.head.sha), api("/git/commits/" + commit),
     api("/compare/" + parent + "..." + pr.head.sha + "?per_page=1"), runList(),
@@ -143,6 +143,7 @@ async function verifyMechanical({ metadata, workflow, pr, commit, parent, files,
   check(candidate, "expected one unambiguous premerge CI run for the same PR head and actual squash base");
   const run = await api("/actions/runs/" + candidate.id);
   check(run.id === candidate.id && run.run_attempt === candidate.run_attempt &&
+    run.created_at === candidate.created_at && run.updated_at === candidate.updated_at &&
     exactPremergeRun(run, context), "premerge CI identity changed");
   const jobs = await api(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
   check(successfulPremergeJob(run, jobs, pr.merged_at, qualifyingVerifyJob),
@@ -156,7 +157,8 @@ async function verifyMechanical({ metadata, workflow, pr, commit, parent, files,
   check(!blocked(await pages(reviewPath)), "formal reviewer requested changes during validation");
   await checkRules();
   const latest = uniquePremergeRun(await runList(), context);
-  check(latest?.id === run.id && latest.run_attempt === run.run_attempt && latest.updated_at === run.updated_at &&
+  check(latest?.id === run.id && latest.run_attempt === run.run_attempt &&
+    latest.created_at === run.created_at && latest.updated_at === run.updated_at &&
     latest.status === "completed" && latest.conclusion === "success", "premerge CI changed during validation");
   console.log(`Mechanical release proof (not agent approval): PR #${pr.number}, head ${pr.head.sha}, base ${parent}, CI ${run.id} attempt ${run.run_attempt}`);
   return true;
