@@ -1,8 +1,7 @@
-// 1. Agent Runtime adapter (zero custom agent loop)
 export interface RuntimeCapabilities {
-  mcp: boolean;              // supports direct AXON MCP connection (e.g. Pi=true, remote async worker=false)
-  resume: boolean;           // supports resuming an existing sessionId
-  sandboxReadOnly: boolean;  // supports native read-only sandbox or tool allowlist
+  mcp: boolean;              // Pi/Codex/CC=true，外部异步 Worker=false
+  resume: boolean;           // 是否支持按 sessionId 续接/改口
+  sandboxReadOnly: boolean;  // 是否支持原生只读物理隔离
 }
 
 export interface RuntimeAdapter {
@@ -13,14 +12,14 @@ export interface RuntimeAdapter {
     role: "manager" | "worker" | "verifier";
     readOnly: boolean;
     systemPrompt?: string;
-    prompt: string;          // AXON code injects verbatim user request & constraints for workers
+    prompt: string;
     cwd?: string;
-    mcpEndpoint?: string;    // AXON built-in MCP + gated business tools endpoint
+    mcpEndpoint?: string;
     skills?: string[];
     signal?: AbortSignal;
   }): Promise<{
     sessionId: string;
-    reply: string;           // natural language output; never require rigid JSON-only replies
+    reply: string;
     artifacts?: Array<{ label: string; uri: string }>;
     status: "completed" | "waiting_gate" | "failed" | "aborted";
   }>;
@@ -28,7 +27,6 @@ export interface RuntimeAdapter {
   cancel?(sessionId: string): Promise<void>;
 }
 
-// 2. Channel plugin (CLI / IM / chat)
 export type NoticeLevel = "L0_SILENT" | "L1_DIGEST" | "L2_INTERRUPT";
 export interface InboundMessage {
   id: string; channelId: string; threadId: string; userId: string; text: string; timestamp: number;
@@ -40,7 +38,6 @@ export interface ChannelPlugin {
   send(threadId: string, text: string, level: NoticeLevel): Promise<{ messageId?: string }>;
 }
 
-// 3. Tool plugin (single safety boundary exposed via AXON MCP)
 export type ToolAccess = "read" | "write" | "forbidden";
 export interface ToolPlugin {
   name: string; description: string; access: ToolAccess;
@@ -49,7 +46,6 @@ export interface ToolPlugin {
   execute(args: Record<string, unknown>, ctx: { userId: string; threadId: string; goalId?: string }): Promise<unknown>;
 }
 
-// 4. Proactive trigger plugin (PR / issue / alert / cron)
 export interface TriggerEvent {
   dedupKey: string; source: string; threadId?: string; goalHint?: string;
   title: string; summary: string; payload: Record<string, unknown>;
@@ -60,7 +56,6 @@ export interface TriggerPlugin {
   stop(): Promise<void>;
 }
 
-// 5. Lightweight declarative LOOP template (activated in Phase 3)
 export interface LoopStep {
   id: string;
   kind: "agent" | "script" | "human_gate";

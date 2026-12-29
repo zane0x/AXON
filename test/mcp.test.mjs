@@ -185,6 +185,22 @@ test("refuse runtimes lacking native read-only controls", t => {
   assert.throws(() => new Harness(store, runtime, [], assert.fail, runtime, dangerous), /read-only/);
 });
 
+test("native read-only support is independent of MCP and session resumption", async t => {
+  const { store, batch } = fixture(t);
+  const standalone = {
+    id: "standalone",
+    capabilities: { mcp: false, resume: false, sandboxReadOnly: true },
+    async runTurn(input) {
+      assert.equal(input.readOnly, true);
+      assert.equal(Object.hasOwn(input, "mcpEndpoint"), false);
+      assert.equal(Object.hasOwn(input, "sessionId"), false);
+      return done("answer");
+    },
+  };
+  const harness = new Harness(store, standalone, [], assert.fail);
+  assert.deepEqual(await harness.handle(batch, signal), done("answer"));
+});
+
 test("an approved brief is injected in a new runtime even without session resumption", async t => {
   const { store, batch, dir } = fixture(t);
   const first = new Harness(store, runtime, [], () => {});
@@ -213,7 +229,8 @@ test("a worker without MCP gets verbatim input and returns artifacts without ver
     id: "external", capabilities: { mcp: false, resume: false, sandboxReadOnly: false },
     async runTurn(input) {
       assert.equal(input.role, "worker");
-      assert.equal(input.mcpEndpoint, undefined);
+      assert.equal(Object.hasOwn(input, "mcpEndpoint"), false);
+      assert.equal(Object.hasOwn(input, "sessionId"), false);
       assert.ok(input.prompt.endsWith(original));
       return { ...done("report"), artifacts };
     },
@@ -228,4 +245,35 @@ test("a worker without MCP gets verbatim input and returns artifacts without ver
     }),
   }, [], assert.fail, worker);
   await harness.handle(batch, signal);
+});
+
+test("GitHub comment uses the frozen receipt and can be rejected after restart without a POST", async t => {
+  const { store, batch, dir } = fixture(t);
+  const { tools } = await import("../examples/github-assistant/github.mjs");
+  const comment = tools.find(tool => tool.name === "github_comment");
+  const execute = t.mock.method(comment, "execute", assert.fail);
+  const args = { number: 221, body: "offline proposal" };
+  let gateId;
+  const harness = new Harness(store, {
+    ...runtime, runTurn: turn => connect(turn, async (_, call) => {
+      const result = await call("github_comment", args);
+      gateId = result.structuredContent.gateId;
+      assert.deepEqual(result.structuredContent, {
+        status: "pending_gate", gateId, summary: comment.summarizeAction(args),
+      });
+      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+      return done("");
+    }),
+  }, tools, () => {});
+  assert.equal((await harness.handle(batch, signal)).status, "waiting_gate");
+  assert.equal(store.pending("A")[0].id, gateId);
+  store.close();
+
+  const reopened = new Store(dir);
+  try {
+    const next = new Harness(reopened, runtime, tools, assert.fail);
+    await next.gates.decide("A", gateId, false);
+    assert.equal(reopened.pending("A").length, 0);
+    assert.equal(execute.mock.callCount(), 0);
+  } finally { reopened.close(); }
 });

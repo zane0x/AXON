@@ -1,6 +1,6 @@
 # GitHub 助手本机验收
 
-在仓库根目录运行。示例使用真实 Pi CLI、模型 API 和 GitHub REST API。GitHub 工具只做按需读取，不轮询，不创建 Issue、PR 或评论。写入审批使用本机 Markdown 文件。
+在仓库根目录运行。示例使用真实 Pi CLI、模型 API 和 GitHub REST API。GitHub 工具按需读取，不轮询。验收时只批准本机 Markdown 写入。若使用有写权限的令牌，批准 `github_comment` 将实际发布评论。
 
 ## 准备
 
@@ -37,5 +37,5 @@ export AXON_MODEL=provider/model
 1. 输入“请查 PR #230 和 Issue #221 的最新状态，引用各自链接。”对照 [PR #230](https://github.com/zane0x/AXON/pull/230) 和 [Issue #221](https://github.com/zane0x/AXON/issues/221)，检查 Pi 会话中有两次成功读取。
 2. 输入“请用 remember 记住我的偏好，以后先写状态，再给链接。”核对终端中的工具名、参数和 ID。此时 `MEMORY.md` 尚未变化，输入 `/exit`。
 3. 在同一目录再次运行 `npm run github`。确认待批 ID 一致，使用 `/approve <id>`。检查 `AXON_HOME`（默认 `.axon/`）下的 `MEMORY.md` 只追加一次，再次确认同一 ID 应被拒绝。
-4. 退出并重启，问“我的 GitHub 回复顺序偏好是什么？”再请求 `update_brief` 保存简报，用 `/reject <id>` 拒绝，确认 `brief.md` 未被改写。
+4. 退出并重启，问“我的 GitHub 回复顺序偏好是什么？”再请求 `github_comment` 提交评论申请。确认出现待批 ID 后退出并重启，用 `/reject <id>` 拒绝，确认没有发布评论。
 5. 用 `/pending` 检查无遗留申请。把版本、简要复现、预期与结果脱敏后直接发到当前协作会话，总计不超过 25 行。不要粘贴密钥、完整日志或私人仓库内容。

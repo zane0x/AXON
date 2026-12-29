@@ -19,8 +19,8 @@ export class Harness {
     this.memory = new Memory(store);
     this.gates = new Gates(store, [...this.memory.tools(), ...tools], notify);
     for (const adapter of [runtime, verifier]) {
-      if (!adapter.capabilities.mcp || !adapter.capabilities.sandboxReadOnly) {
-        throw new Error(`${adapter.id} requires MCP and native read-only support`);
+      if (!adapter.capabilities.sandboxReadOnly) {
+        throw new Error(`${adapter.id} requires native read-only support`);
       }
     }
   }
@@ -36,11 +36,15 @@ export class Harness {
       const invoke = async (mcpEndpoint?: string) => {
         signal.throwIfAborted();
         const result = await adapter.runTurn({
-          signal, role: tools.role, readOnly: tools.role !== "worker", mcpEndpoint, prompt, sessionId, cwd: this.store.dir,
+          signal, role: tools.role, readOnly: tools.role !== "worker", prompt, cwd: this.store.dir,
+          ...(mcpEndpoint ? { mcpEndpoint } : {}),
+          ...(sessionId ? { sessionId } : {}),
         });
         if (tools.pending) return { ...result, reply: "", status: "waiting_gate" as const };
         if (result.status === "failed" || result.status === "aborted") throw new Error(result.reply || result.status);
-        if (adapter.id === "pi" && (tools.discoveries ?? 0) < 2) throw new Error("Pi did not discover AXON tools");
+        if (mcpEndpoint && adapter.id === "pi" && (tools.discoveries ?? 0) < 2) {
+          throw new Error("Pi did not discover AXON tools");
+        }
         return result;
       };
       return adapter.capabilities.mcp ? withMcp(this.gates, tools, invoke) : invoke();

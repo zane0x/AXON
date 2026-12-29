@@ -14,7 +14,7 @@ npm run build
 node dist/cli.js
 ```
 
-[GitHub 助手本机验收](examples/github-assistant/README.md) 使用按需 GET 请求，不轮询、不发评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
+[GitHub 助手本机验收](examples/github-assistant/README.md) 仅按需读取，不轮询。验收时请拒绝评论申请，使用有写权限的令牌批准后会实际发布评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
 
 ## 配置 Pi
 

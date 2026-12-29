@@ -14,7 +14,7 @@ npm run build
 node dist/cli.js
 ```
 
-[Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. The example makes on-demand GET requests only. It never polls or posts comments. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
+[Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. The example reads on demand. Reject comment proposals during testing. Approving one with a write-capable token posts it to GitHub. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
 
 ## Configure Pi
 
