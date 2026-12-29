@@ -12,12 +12,14 @@ import { agentJob, checkedPlan, planningInput, runPlanner, scopeFor, stateSchema
 import { token } from "./return-keys.js";
 import type { AgentConnection, SuperAgentOptions } from "./super-agent.js";
 import { createAgentWorker } from "./super-agent-worker.js";
+import { pinSnapshot, type AgentObservationSnapshot } from "./agent-observation-snapshot.js";
 import { pinSchedule, PlannerSlot, type AgentPlannerSchedule } from "./agent-schedule.js";
 
 type ExecutionOptions<State> = Pick<SuperAgentOptions<State>,
   "name" | "planner" | "plannerTimeoutMs" | "continuation" | "execute" | "memory"> & {
     readonly repair?: boolean;
     readonly progress?: AgentWorkerProgress;
+    readonly observationSnapshot?: AgentObservationSnapshot;
     /** Group corrections only. Requires split, Router-owned private planning with memory. */
     readonly plannerSchedule?: AgentPlannerSchedule;
     readonly allowance?: AgentAllowance;
@@ -83,6 +85,10 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
   const scope = split?.scope;
   if (options.progress && (!split || repair)) throw Error("Progress requires split execution without repair");
   const progress = options.progress && workerProgress(options.progress);
+  const snapshot = options.observationSnapshot && pinSnapshot(options.observationSnapshot);
+  if (snapshot && (!split || !continuation || !memory || repair || progress || schedule || roles)) {
+    throw Error("Observation transfer requires a split read-only continuation with memory");
+  }
   const resource = split && executionResource(name, split.scope, split.revision, !!planner,
     continuation?.revision, budget, repair, progress?.revision, schedule, roles?.binding);
 
@@ -154,6 +160,6 @@ export function executionWorker<State>(options: ExecutionOptions<State>, split?:
         reads ? reads.view(input) : input, signal, timeout);
       if (confirm) await reads!.confirmObjective(input.input);
       return { ...plan, inputVersion: state.planVersion };
-    }, memory, { resource, compatible, progress, repair,
+    }, memory, { resource, compatible, progress, repair, snapshot,
       plannerSlot: schedule && (() => new PlannerSlot(schedule, timeout)) });
 }

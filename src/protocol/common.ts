@@ -29,6 +29,9 @@ export const WorkerCapabilitiesSchema = z.object({
   supportsResume: z.boolean(),
   /** Accept a reserved observation continuation on the registered socket. */
   supportsObservationWait: z.literal(true).optional(),
+  agentObservationSnapshot: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  /** Can retire a question and reprocess a corrected objective on the same attempt. */
+  supportsQuestionCorrection: z.literal(true).optional(),
   /** Process incarnation of an opt-in, read-only scan Worker. */
   agentInstanceId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/).optional(),
   inputAckGranularity: InputAckStageSchema,

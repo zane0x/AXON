@@ -5,6 +5,7 @@ import { readerRevision } from "../../sdk/agent-reader-progress.js";
 import { deriveSuperAgentScopedKeys, type SuperAgentExistingWorkRef } from "../../sdk/super-agent-intake.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { PendingInputRequest, Store, TaskRecord } from "../store/types.js";
+import { observationReceipt, recordedWait, transferAck } from "./agent-observation-wait.js";
 import { completeOriginals, original } from "./agent-originals.js";
 import { returnTarget } from "./agent-reports.js";
 import { currentReply } from "./return-reply.js";
@@ -13,7 +14,7 @@ import { privateTask, sameOrigin, scopedKey } from "./return-intake.js";
 
 type Owner = Pick<ReturnOrigin, "source" | "principalId" | "revision"> & { agentPlugin: string };
 
-// An audited, bounded repair is the only supported second assignment.
+// The only second attempts are an audited repair or a selected continuation.
 // This only proves ownership. VerificationFollowUps still checks its full
 // decision proof and the current principal before dispatch and delivery.
 function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previous: unknown, history: boolean): boolean {
@@ -36,6 +37,18 @@ function consistentAttempt(store: Store, task: TaskRecord, route: unknown, previ
         decision.inputVersion !== inputVersion || !context.reworkInstructions ||
         !isDeepStrictEqual(context.reworkPlan, JSON.parse(prior.resultJson!).metadata?.agentPlan)) return false;
     if (!attempts.length) return status === "OPEN" && !activeAttemptId && !pendingInputRequestJson;
+  }
+  if (attempts.length === 2 && !repair && context.agent.route.surface) {
+    const [old, next] = attempts;
+    const wait = store.returns?.links?.transfers.wait(next.attemptId);
+    if (!wait) return false;
+    const receipt = (wait.released ? recordedWait : observationReceipt)(store, task, next, wait);
+    if (!receipt?.transfer || receipt.transfer.anchor.attemptId !== old.attemptId) return false;
+    if (!wait.released) return true;
+    if (next.executionHandle !== next.attemptId || next.acceptedInputVersion !== inputVersion ||
+        !transferAck(store.listMessagesByTask(taskId), taskId, wait, receipt.transfer.choice, inputVersion,
+          receipt.current.observations ?? [])) return false;
+    attempts.shift();
   }
   const [attempt] = attempts;
   const reviewing = repair && attempt && rejected(task, attempt);

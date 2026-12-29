@@ -83,6 +83,8 @@ export interface AppendInputPayload {
   content: string;
   substantive: boolean;
   inReplyToRequestId?: string;
+  /** Retire the correlated question without treating the new input as its answer. */
+  agentQuestionCorrection?: true;
   /** A subscribed observation is evidence, never an answer or correction. */
   observationRevision?: number;
   /** Optional on manual/test literals for backward compatibility; always present as a

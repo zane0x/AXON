@@ -44,18 +44,25 @@ const originalText = z.string().min(1).max(4000).refine(s => !!s.trim() && !s.in
 const previousTask = z.object({
   inputVersion: z.number().int().positive().max(128),
   history: z.array(z.object({
-    inputVersion: z.number().int().positive(), input: originalText, kind: z.enum(["request", "correction", "answer"]),
+    inputVersion: z.number().int().positive(), input: originalText, kind: z.enum(["request", "correction", "answer", "observation"]),
   }).strict().readonly()).min(1).max(128).readonly(),
   clarification: z.object({ request: originalText, answer: originalText }).strict().readonly().optional(),
 }).strict().refine(({ inputVersion, history, clarification }) =>
   history.length === inputVersion && history.every((row, i) =>
-    row.inputVersion === i + 1 && (row.kind === "request") === (i === 0)) &&
+    row.inputVersion === i + 1 && (row.kind === "request") === (i === 0) &&
+      (row.kind !== "observation" || row.input.length <= 1024)) &&
+  history.filter(row => row.kind === "observation").length <= 8 &&
   (!clarification || history[0]?.input === clarification.request + "\n" + clarification.answer)).readonly();
 
 // Always retain the complete chain. Never trim earlier constraints to fit.
-export const previousSchema: z.ZodType<readonly AgentPrevious[], z.ZodTypeDef, unknown> = z.preprocess(
+export const digestPreviousSchema: z.ZodType<readonly AgentPrevious[], z.ZodTypeDef, unknown> = z.preprocess(
   boundedList, z.array(previousTask).min(1).max(4).refine(tasks =>
     tasks.reduce((sum, task) => sum + task.history.length, 0) <= 128).readonly());
+
+// Only an authorized multi-source digest can carry a projected fact as evidence.
+const humanHistory = (tasks: readonly AgentPrevious[]) =>
+  tasks.every(task => task.history.every(row => row.kind !== "observation"));
+export const previousSchema = digestPreviousSchema.refine(humanHistory);
 
 export interface AgentPlanningInput extends AgentRevision {
   readonly request: string;
@@ -92,7 +99,7 @@ export const routeSchema = z.object({
 }).strict();
 export const stateSchema = z.object({
   memory: z.object({ maxBytes: z.number().int(), softFraction: z.number(), hardFraction: z.number() }).strict().optional(),
-  previous: previousSchema.optional(),
+  previous: digestPreviousSchema.optional(),
   observations: observationsSchema.optional(),
   progressRevision: token.optional(), continuationRevision: token.optional(), repair: z.literal(true).optional(),
   // An amendment or new evidence advances the asynchronous planning version.
@@ -101,7 +108,7 @@ export const stateSchema = z.object({
 }).strict().refine(({ previous, route, memory, observations, version, planVersion, progressRevision, continuationRevision }) =>
   !!previous === !!route.predecessor &&
   (!(previous || route.surface) || (!!memory && route.ownership === "router" && !!route.execution && route.durable && !route.isBot)) &&
-  (!route.surface || (!previous && !progressRevision)) &&
+  (route.surface ? !progressRevision && (!previous || route.attention === true) : !previous || humanHistory(previous)) &&
   (!observations || (route.surface && observations.every(row => row.inputVersion <= version &&
     (!planVersion || row.inputVersion <= planVersion || !!continuationRevision)))));
 export type Route = z.infer<typeof routeSchema>;

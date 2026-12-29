@@ -12,7 +12,7 @@ import type { WorkerClient, WorkerClientOptions } from "../worker-sdk/index.js";
 import type { AxonPlugin, InboundEvent, TaskPlan, WorkPlugin, WorkPluginContext, WorkPluginEventProposal } from "./types.js";
 import type { ReturnChannel, ReturnIntake } from "./return-channel.js";
 import { defineReturnCommands, type ReturnCommandOptions } from "./return-commands.js";
-import { durableAccess, pinAttention, type AgentPorts } from "./agent-access.js";
+import { durableAccess, followKey, observationSelection, pinAttention, type AgentPorts } from "./agent-access.js";
 import { pinConversation, type AgentConversation } from "./agent-conversation.js";
 import { predecessor, successorAdmission, type AgentSuccessor } from "./agent-successor.js";
 import { createDurableInbox } from "./agent-inbox.js";
@@ -39,6 +39,8 @@ export interface AgentMessage {
   readonly conversationRef: string;
   readonly text: string;
   readonly kind: "request" | "observation" | "correction";
+  /** Authenticated direct request only. Bind the observation at task admission. */
+  readonly follow?: import("./agent-sources.js").AgentSubscription;
   /** Original source-local request ID, required for corrections. */
   readonly replyTo?: string;
   /** Authenticated transport metadata, identifying a delivered assistant reply. */
@@ -51,10 +53,16 @@ export type AgentAction = Pick<AgentMessage, "id" | "principal" | "conversationR
   | { readonly kind: "withdraw"; readonly inReplyTo: string; readonly replyTo?: never }
   | ({ readonly kind: "revise"; readonly text: string; readonly replyTo?: never } &
       (AgentDigestSelection | { readonly inReplyTo: string; readonly item?: never }))
+  | import("./agent-turn.js").AmendmentAction
   | { readonly kind: "answer"; readonly inReplyTo: string; readonly replyTo?: never }
 );
 
 export interface AgentReceipt {
+  /** The exact requested subscription and its task are both routed and still authorized. */
+  readonly following?: true;
+  /** Read-only evidence for an exact private correction. Pending has no version. */
+  readonly amendment?: "pending" | "routed" | "accepted" | "verified";
+  readonly inputVersion?: number;
   /** A withdrawal is durable even when the execution outcome is unknown. */
   readonly withdrawal?: "pending" | "stopped" | "unknown";
   /** Durable intake evidence. A conversational reply is distinct from a verified work result. */
@@ -187,6 +195,8 @@ export interface AgentAdapter {
   alerts?: AgentAlerts;
   eventId(localEventId: string, localThreadId: string): string;
   observer?: ObservationPort;
+  transfers?: ReturnType<typeof import("./agent-transfers.js").pinTransfers>;
+  satisfiesObservation?: import("./agent-observation-snapshot.js").AgentObservationWait["satisfies"];
   observerGrant?(thread: string, scope: string, occurredAt: string): string | undefined;
   work: WorkPlugin;
   attention?: AgentAttention;
@@ -295,6 +305,9 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   }
   const roles = bindAllowance(options.allowance, name, { principalId });
   const conversation = options.conversation && pinConversation(options.conversation, !!roles);
+  if (conversation?.amendmentIntent && (!local || !options.overview || roles || progress?.[readerProgress])) {
+    throw Error("Amendment prompts require a private overview with editable requests");
+  }
   if (roles && (!local || !execution || !memory || !conversation || conversation.reconcile ||
       options.plan || progress || continuation || surface || options.alerts || options.successor)) {
     throw Error("Role profiles require a split private conversation with a Worker planner and memory");
@@ -340,7 +353,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
   // an assessor has selected a scope or a task exists.
   const contract = local || execution ? JSON.stringify([ownership, resource("*"), ...(classifyReply ? ["withdraw.v1"] : []), ...(surface ? [surface] : [])]) : undefined;
   const durable = options.durableIntake && durableAccess(options.durableIntake, identity, name,
-    principalId, revision, readPolicy, conversation?.name, local, contract);
+    principalId, revision, readPolicy, conversation?.name, local, contract, !!surface);
 
   // Reconstruct the trusted query from the admitted route, never from a
   // planner proposal. A recovered pending event has to pass the same check.
@@ -565,8 +578,19 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
     async start(intake, lookup, ports) {
       if (local && owner?.active()) throw new Error("Already bound to another Router");
       if (local) owner = ports;
+      type Choice = Extract<import("./agent-turn.js").AmendmentSelection, { mode: "claimed" }>;
+      // A choice is live only during this submit. Keep follow metadata out of
+      // the route passed to planners, Workers and subsequent corrections.
+      const submit = async (choice: Choice | undefined, follow: AgentMessage["follow"], input: InboundEvent, ref: string) => {
+        const release = choice && ports.choiceEvents?.arm(choice.message, choice.live);
+        if (choice && !release) throw Error("Amendment unavailable");
+        try {
+          if (follow) input.payload.follow = followKey(follow);
+          return await intake.submit(input, ref);
+        } finally { release?.(); }
+      };
       const makeGate = (assessor?: SuperAgentAssessor, beforeSubmit?: () => boolean,
-          link: Pick<Route, "answer" | "clarificationOffset" | "predecessor"> = {}) =>
+          link: Pick<Route, "answer" | "clarificationOffset" | "predecessor"> = {}, choice?: Choice) =>
         createThreadIntake({ readPolicy, assessor }, async (event, _signal, trigger) => {
           const env = readSuperAgentInboundEnvelope(event)!;
           const target = trigger.attributedWork;
@@ -583,13 +607,21 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           };
           // Recheck the shared source ID after asynchronous assessment. Only
           // a consumed choice may submit its originally held words as input.
-          if (ports.alertAction?.(trigger.localEventId)) throw new Error();
+          if (choice && (event.kind !== "super_agent.correction" || route.answer !== undefined ||
+              choice.message.id !== trigger.localEventId || choice.message.text !== event.rawText ||
+              choice.message.occurredAt !== event.occurredAt || choice.message.conversationRef !== trigger.thread.localThreadId ||
+              choice.binding.taskId !== target?.taskId || choice.binding.root !== target?.localWorkKey ||
+              !await choice.reauthorize())) throw Error("Stale amendment");
+          const reservation = ports.store?.read(eventSource, trigger.localEventId);
+          if (!!reservation?.amendmentChoice !== !!choice || reservation?.amendmentPrompt !== undefined ||
+              ports.alertAction?.(trigger.localEventId)) throw new Error();
           const control = ports.store?.controls?.read(eventSource, trigger.localEventId);
           if (control && (!control.confirmed || !control.consumed || control.taskId !== target?.taskId ||
               control.input.kind !== "request" || control.input.inReplyTo !== route.answer ||
               control.input.text !== event.rawText || control.input.occurredAt !== event.occurredAt)) throw new Error();
           if (!current(route, target?.taskId) || (beforeSubmit && !beforeSubmit())) throw new Error();
-          const receipt = await intake.submit({ ...event, subscriptionKey: env.relationKey,
+          const follow = target ? undefined : reservation?.follow ?? reservation?.message.follow;
+          const receipt = await submit(choice, follow, { ...event, subscriptionKey: env.relationKey,
             payload: { route } }, trigger.thread.localThreadId);
           if (receipt.routingStatus !== "ROUTED" || (target && target.taskId !== receipt.taskId)) throw new Error();
           return { ...receipt, eventId: event.eventId };
@@ -640,7 +672,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const inbox = durable && createDurableInbox({
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
-        conversation, roles, progress: ports.progress, describe: ports.describe, day: ports.day,
+        conversation, roles, progress: ports.progress, describe: ports.describe, day: ports.day, foreground: ports.foreground,
         successor: approve && successorAdmission(ports.previous, authorize, approve),
         check: (message, stage, scope) => ports.active() ? durable.check(message, ports.now(), stage, scope) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
@@ -654,7 +686,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         (message, root, live) => handle({ ...message, kind: "correction", replyTo: root },
           makeGate(undefined, live, { answer: message.inReplyTo })));
       if (accepts && !answers) throw Error("Missing private answer inbox");
-      const ordinary = async (message: AgentMessage, checked = false): Promise<AgentReceipt> => {
+      const ordinary = async (message: AgentMessage, checked = false, follow?: AgentMessage["follow"]): Promise<AgentReceipt> => {
         if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
         if (local && (message?.principal?.isBot || message?.kind === "observation")) {
           return { disposition: "denied", reason: "private_requests_only" };
@@ -685,7 +717,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
               }
             } catch { return { disposition: "withheld", reason: "invalid_reply_link" }; }
           }
-          return inbox.receive(message);
+          return inbox.receive(message, follow);
         }
         // Removing an opt-in cannot turn a journalled input into a new
         // assessment, or allow a correction to reuse its source ID.
@@ -699,12 +731,46 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         }
         return handle(message);
       };
-      const routeInput = async (input: AgentMessage | AgentAction, lookup: boolean): Promise<AgentReceipt> => {
+      const routeInput = async (input: AgentMessage | AgentAction, lookup: boolean,
+          follow?: AgentMessage["follow"]): Promise<AgentReceipt> => {
         const denied: AgentReceipt = { disposition: "withheld", reason: "invalid_private_action" };
         try {
           if (!ports.active()) return { disposition: "withheld", reason: "source_inactive" };
+          if (lookup) {
+            plain(input);
+            input = structuredClone(input);
+          }
+          if ("follow" in input && (!surface || input.kind !== "request" || input.inReplyTo !== undefined ||
+              !input.follow)) return denied;
           const validId = token.safeParse(input.id).success;
           if (validId && ports.alertAction?.(input.id)) return denied;
+          if (input.kind === "amend") {
+            const events = ports.choiceEvents;
+            if (!validId || !local || !conversation?.amendmentIntent || !events || !inbox?.selectAmendment) return denied;
+            const keys = (m: AgentMessage) => deriveSuperAgentScopedKeys({ source: identity,
+              localEventId: m.id, localThreadId: m.conversationRef, localWorkKey: m.replyTo });
+            const selected = await inbox.selectAmendment(input, lookup, m => events.reserve(m, keys(m)));
+            if (!selected || !ports.active()) return denied;
+            const { message, binding } = selected;
+            const uncertain: AgentReceipt = { disposition: "unavailable", stage: "uncertain", reason: "submission_outcome_uncertain" };
+            let result: AgentReceipt | undefined;
+            try {
+              // Only the transaction winner may enter the correction gate, even
+              // if the process stops before it can observe a Router receipt.
+              if (selected.mode === "claimed") {
+                if (lookup || !selected.live()) return denied;
+                result = await handle(message, makeGate(undefined, selected.live, {}, selected));
+              }
+              const proof = events.inspect(message, keys(message));
+              if (!proof) return uncertain;
+              if (proof.amendment === "pending") return proof;
+              if (proof.stage !== "routed" || proof.taskId !== binding.taskId ||
+                  proof.inputVersion !== binding.inputVersion + 1) return uncertain;
+              return result?.disposition === "accepted_follow_up" && result.taskId === proof.taskId
+                ? { ...proof, disposition: result.disposition, reason: result.reason } : proof;
+            } catch { return uncertain; }
+          }
+          if (validId && ports.store?.read(eventSource, input.id)?.amendmentChoice) return denied;
           if (validId && ports.store?.read(eventSource, input.id)?.answer) {
             plain(input);
             if (!answers || input.kind !== "request") return denied;
@@ -722,12 +788,45 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
             if (result) return result;
           }
           if (input.kind === "withdraw" || input.kind === "answer") return denied;
-          if (!lookup) return ordinary(input);
+          if (!lookup) return ordinary(input, false, follow);
+          if (input.kind === "correction" && local && inbox) {
+            const hidden: AgentReceipt = { disposition: "denied", reason: "no_current_authority" };
+            try {
+              const keys = deriveSuperAgentScopedKeys({ source: identity, localEventId: input.id,
+                localThreadId: input.conversationRef, localWorkKey: input.replyTo });
+              return ports.inspect(input, keys) ?? hidden;
+            } catch { return hidden; }
+          }
           return inbox ? inbox.lookup(input) : { disposition: "withheld", reason: "no_durable_intake" };
         } catch { return denied; }
       };
-      const receive: AgentReceive = message => routeInput(message, false);
+      const receive = async (message: AgentMessage | AgentAction, link?: AgentMessage["follow"]): Promise<AgentReceipt> => {
+        const run = () => routeInput(message, false, link);
+        if (!conversation || !ports.foreground) return run();
+        // Cover the whole private turn, including any asynchronous choice
+        // before ordinary intake. Lookups and observer events take no slot.
+        try {
+          plain(message);
+          const { principal, conversationRef } = message;
+          if (message.kind !== "observation" && principal.verified === true && !principal.isBot &&
+              principal.actorId === principalId && token.safeParse(conversationRef).success) {
+            return ports.foreground(conversationRef, run);
+          }
+        } catch { return { disposition: "withheld", reason: "invalid_private_action" }; }
+        return run();
+      };
       if (!attention && !durable) return start(receive);
+      const follow: NonNullable<AgentInbox["follow"]> = async (original, link) => {
+        try {
+          plain(original);
+          plain(link);
+          const input = structuredClone(original);
+          const selected = Object.freeze(observationSelection.parse(link));
+          if (!surface || !inbox || input.kind !== "request" || input.inReplyTo !== undefined ||
+              "follow" in input || selected.source === eventSource) throw Error("Invalid follow request");
+          return ports.track(receive(input, selected));
+        } catch { return { disposition: "withheld", reason: "invalid_follow_request" }; }
+      };
       const subscription = (drop: boolean): NonNullable<AgentInbox["subscribe"]> => (original, link) => {
         try {
           plain(original);
@@ -760,7 +859,8 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
         ...(progress?.recheck && { recheckProgress }),
         ...(ports.day && { overview: ports.day.overview, detail: ports.day.detail }),
         ...(alerts && { alerts: ports.alerts }),
-        ...(surface && { subscribe: subscription(false), unsubscribe: subscription(true) }),
+        ...(surface && ports.transfers && { transfers: ports.transfers }),
+        ...(surface && { follow, subscribe: subscription(false), unsubscribe: subscription(true) }),
         lookup: message => routeInput(message, true),
         report: ports.report,
         observe: message => {

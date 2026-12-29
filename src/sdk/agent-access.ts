@@ -11,7 +11,7 @@ import type { AgentAction, AgentMessage, AgentReceipt } from "./super-agent.js";
 import { deriveSuperAgentScopedKeys, PolicySnapshotSchema, PrincipalSchema, TriggerSchema,
   type SuperAgentExistingWorkRef, type SuperAgentPolicyQuery, type SuperAgentPolicySnapshot, type SuperAgentScopedKeys,
   type SuperAgentSourceInstance } from "./super-agent-intake.js";
-import { deriveReturnEventId, scopedKey, token } from "./return-keys.js";
+import { deriveReturnEventId, returnKey, scopedKey, token } from "./return-keys.js";
 import type { InboundEvent } from "./types.js";
 
 export type ReportRef = Pick<AgentReport, "deliveryId" | "digestId">;
@@ -27,6 +27,7 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  foreground?<T>(ref: string, run: () => T | Promise<T>): Promise<T>;
   answers?(
     accepts: (message: AgentMessage, prompt: string) => boolean,
     submit: (message: AgentMessage, root: string, live: () => boolean) => Promise<AgentReceipt>,
@@ -37,7 +38,14 @@ export interface AgentPorts {
     visible(ref: string, items: AgentProgressItem[]): Promise<AgentProgressItem[]>;
   };
   alerts?: AgentInbox["alerts"];
+  transfers?: AgentInbox["transfers"];
   alertAction?(id: string): boolean;
+  /** Internal Router facilities. A durable reservation alone cannot authorize submission. */
+  choiceEvents?: {
+    reserve(message: AgentMessage, keys: SuperAgentScopedKeys): { eventId: string; dedupKey: string } | undefined;
+    arm(message: AgentMessage, live: () => boolean): (() => void) | undefined;
+    inspect(message: AgentMessage, keys: SuperAgentScopedKeys): AgentReceipt | undefined;
+  };
   subscription?(message: AgentMessage, link: AgentSubscription, drop: boolean): boolean;
   publish?(event: InboundEvent): Promise<void>;
   observerSelected?(): Promise<void>;
@@ -65,7 +73,13 @@ export function pinAttention(input: AgentAttention): AgentAttention {
   });
 }
 
+export const observationSelection = z.object({ source: token, thread: token }).strict();
+
+// Bind the Router event to the original choice without sending the observer's thread to a Worker.
+export const followKey = (link: AgentSubscription) => returnKey(["axon.follow.v1", link.source, link.thread]);
+
 const request = z.object({
+  follow: observationSelection.optional(),
   id: token, conversationRef: token, principal: PrincipalSchema, kind: z.literal("request"), inReplyTo: token.optional(),
   occurredAt: z.string().datetime({ offset: true }), text: z.string().min(1).max(4000),
 }).strict();
@@ -74,7 +88,7 @@ const request = z.object({
 // exists. It cannot create an event, call a model or choose a destination.
 export function durableAccess(options: AgentDurableIntake, identity: SuperAgentSourceInstance, name: string,
     principalId: string, revision: string, readPolicy: (q: SuperAgentPolicyQuery) => SuperAgentPolicySnapshot,
-    conversation?: string, privateRoom = false, contract?: string) {
+    conversation?: string, privateRoom = false, contract?: string, multiSource = false) {
   const ttlMs = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).parse(options.ttlMs);
   const isMember = options.isMember.bind(options);
   const source = identity.eventSource!;
@@ -84,7 +98,8 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
   }
   function check(message: AgentMessage, now: string, stage: SuperAgentPolicyQuery["stage"] = "pre_gate", scope?: string) {
     const parsed = request.safeParse(message);
-    if (!parsed.success || (parsed.data.inReplyTo && !conversation)) return;
+    if (!parsed.success || (parsed.data.inReplyTo && !conversation) ||
+        (parsed.data.follow && (!multiSource || parsed.data.inReplyTo || parsed.data.follow.source === source))) return;
     const { id, principal, conversationRef, text, occurredAt } = parsed.data;
     if ((privateRoom && principal.isBot) || !principal.verified || principal.actorId !== principalId || principalId === identity.selfActorId ||
         !text.trim() || !TriggerSchema.safeParse({ source: identity, thread: { localThreadId: conversationRef },
@@ -111,6 +126,10 @@ export function durableAccess(options: AgentDurableIntake, identity: SuperAgentS
         (entry.successor.scope !== route.scope || entry.message.inReplyTo || !isDeepStrictEqual(
           store?.successor?.(entry.successor.deliveryId), { source, id: entry.id, binding: route.predecessor })))) return false;
     const m = entry.message;
+    const link = entry.follow ?? m.follow;
+    if (entry.follow && (!multiSource || m.follow || m.inReplyTo || entry.successor ||
+        !observationSelection.safeParse(entry.follow).success)) return false;
+    if (event.payload.follow !== (link && followKey(link))) return false;
     if (m.inReplyTo) {
       const first = entry.clarificationId && store?.read(source, entry.clarificationId);
       if (!first || first.state !== "closed" || first.turn?.state !== "sent" ||

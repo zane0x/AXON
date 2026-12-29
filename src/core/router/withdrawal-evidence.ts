@@ -1,4 +1,4 @@
-import { observationReceipt, parked } from "./agent-observation-wait.js";
+import { observationReceipt, parked, recordedWait, transferAck } from "./agent-observation-wait.js";
 import { isDeepStrictEqual } from "node:util";
 import { AttemptCancelAckMessageSchema, AttemptCancelMessageSchema, AttemptQueryMessageSchema,
   AttemptQueryResponseMessageSchema, AttemptResultPayloadSchema } from "../../protocol/index.js";
@@ -78,6 +78,22 @@ export function withdrawalEvidence(store: Store, proof: WithdrawalProof): Eviden
       const cancelled = task.status === "CANCELLED" && task.activeAttemptId === null;
       if (attemptId === undefined) return cancelled && !attempts.length && !held &&
         workerId === undefined && cancelId === undefined ? "stopped" : "unknown";
+      if (attempts.length === 2) {
+        const [old, next] = attempts;
+        const wait = store.returns?.links?.transfers.wait(next.attemptId);
+        if (!wait || next.attemptId !== attemptId || next.workerId !== workerId) return "unknown";
+        const receipt = recordedWait(store, task, next, wait);
+        if (receipt?.transfer?.anchor.attemptId !== old.attemptId) return "unknown";
+        const rows = store.listMessagesByTask(taskId);
+        if (!wait.released) {
+          return cancelled && !cancelId && !held && wait.offer === null && next.status === "CANCELLED" &&
+            next.executionHandle === null && next.acceptedInputVersion === 0 && !next.error &&
+            !next.verificationJson && !next.resultJson && !rows.some(m => m.attemptId === attemptId) ? "stopped" : "unknown";
+        }
+        if (!transferAck(rows, taskId, wait, receipt.transfer.choice, inputVersion,
+            receipt.current.observations ?? [])) return "unknown";
+        attempts.shift();
+      }
       const [attempt] = attempts;
       if (!attemptId || !workerId || attempts.length !== 1 || attempt.taskId !== taskId ||
           attempt.attemptId !== attemptId || attempt.workerId !== workerId || attempt.phase !== task.phase ||

@@ -24,6 +24,7 @@ export interface DurableInboxConfig {
   now(): string;
   conversation?: AgentConversation;
   day?: AgentPorts["day"];
+  foreground?: AgentPorts["foreground"];
   progress: AgentPorts["progress"];
   describe: AgentPorts["describe"];
   successor?: ReturnType<typeof successorAdmission>;
@@ -52,6 +53,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
   // supplies a proposal, never a mandate. Both assessment and read-only
   // reconciliation run under the gate's deadline and abort signal.
   async function process(entry: InboxEntry): Promise<AgentReceipt> {
+    if (entry.amendmentChoice !== undefined) return denied();
     if (entry.successor && (!entry.assessor || entry.proposal?.decision !== "accept" ||
         entry.successor.scope !== entry.proposal.scope)) return denied();
     if (turns && !entry.proposal) {
@@ -59,6 +61,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if ("disposition" in result) return result;
       entry = result;
     }
+    if (entry.amendmentPrompt !== undefined) return denied();
     const { message, policyRevision } = entry;
     const current = () => {
       const policy = check(message);
@@ -106,8 +109,14 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!proof?.taskId || proof.stage !== "routed" || (result.taskId && result.taskId !== proof.taskId)) {
         return uncertain("submission_outcome_uncertain");
       }
-      store.advance(entry, { state: "routed", taskId: proof.taskId });
-      return result.taskId ? { ...result, stage: "routed" } : proof;
+      if (message.follow || entry.follow) {
+        // The Router commits this receipt with the root and observation link.
+        const saved = store.read(source, message.id);
+        if (!proof.following || saved?.state !== "routed" || saved.taskId !== proof.taskId ||
+            !isDeepStrictEqual(saved.message, message) ||
+            !isDeepStrictEqual(saved.follow, entry.follow)) return uncertain("inconsistent_routing_evidence");
+      } else store.advance(entry, { state: "routed", taskId: proof.taskId });
+      return result.taskId ? { ...result, stage: "routed", ...(proof.following && { following: true as const }) } : proof;
     }
     if (entry.state === "assessing") return uncertain("assessment_uncertain");
     if (entry.state === "decided" && supplied && entry.proposal?.decision !== "accept") {
@@ -117,16 +126,19 @@ export function createDurableInbox(config: DurableInboxConfig) {
     return { ...result, stage: "received" };
   }
 
-  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", ref?: ReportRef): Promise<AgentReceipt> {
+  async function run(input: AgentMessage, mode: "lookup" | "receive" | "recover", ref?: ReportRef,
+      follow?: AgentMessage["follow"]): Promise<AgentReceipt> {
     try {
       plain(input);
       const message = structuredClone(input);
       Object.freeze(message.principal);
+      if (message.follow) Object.freeze(message.follow);
       Object.freeze(message);
       const policy = check(message);
       if (!policy || message.kind !== "request" || message.principal.actorId !== principalId) return denied();
       const { id } = message;
       let row = store.read(source, id);
+      if (row?.amendmentChoice !== undefined) return denied();
       if (row?.answer) return denied(); // Revisit only on question delivery or Worker confirmation.
       if (ref) {
         const { deliveryId, digestId } = ref;
@@ -136,7 +148,8 @@ export function createDurableInbox(config: DurableInboxConfig) {
         if (!row && mode === "receive") row = await config.successor(config, message, ref);
         if (!row?.successor || row.successor.deliveryId !== deliveryId || row.successor.digestId !== digestId) return denied();
       } else if (row?.successor) return denied();
-      if (row && !isDeepStrictEqual(row.message, message)) {
+      if (row && (!isDeepStrictEqual(row.message, message) ||
+          (mode === "receive" && !isDeepStrictEqual(row.follow, follow)))) {
         return ref?.digestId ? denied() : { disposition: "withheld", reason: "conflicting_source_message" };
       }
       if (row && (row.contract !== config.contract || row.name !== name || row.conversation !== conversation?.name || row.attention !== attention ||
@@ -185,6 +198,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
         if (!Number.isSafeInteger(expiresAt) || !(Date.parse(now()) < expiresAt)) return denied();
         if (conversation && policy.assessmentEnabled === false) return denied();
         const input = { source, id, identity, message, name, attention, revision, policyRevision: policy.revision,
+          ...(follow && { follow }),
           ...(config.contract && { contract: config.contract }) };
         row = conversation && turns
           ? store.insert({ ...input, ...turns.prepare(message, policy.revision, expiresAt),
@@ -194,14 +208,19 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (row.state === "received" && row.assessor !==
           (policy.assessmentEnabled === false ? undefined : conversation?.name ?? assessor?.name)) return denied();
       active.add(id);
-      try { return await process({ ...row, message }); }
-      finally { active.delete(id); }
+      try {
+        const entry = { ...row, message };
+        // Pending turns restored at startup bypass the live source callback.
+        return await (mode === "recover" && conversation && config.foreground && !message.principal.isBot
+          ? config.foreground(message.conversationRef, () => process(entry)) : process(entry));
+      } finally { active.delete(id); }
     } catch {
       return ref?.digestId ? denied() : { disposition: "unavailable", reason: "intake_unavailable" };
     }
   }
 
   return {
+    selectAmendment: turns?.selectAmendment,
     revise(input: Extract<AgentAction, { kind: "revise" }>, lookup: boolean) {
       plain(input);
       const { inReplyTo, item, ...request } = structuredClone(input);
@@ -209,7 +228,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       const ref = item === undefined ? { deliveryId: inReplyTo } : { deliveryId: item, digestId: inReplyTo };
       return run({ ...request, kind: "request" }, lookup ? "lookup" : "receive", ref);
     },
-    receive: (message: AgentMessage) => run(message, "receive"),
+    receive: (message: AgentMessage, follow?: AgentMessage["follow"]) => run(message, "receive", undefined, follow),
     lookup: (message: AgentMessage) => run(message, "lookup"),
     async recover() {
       // One pass per startup. Keep direct intake independent of held decisions.

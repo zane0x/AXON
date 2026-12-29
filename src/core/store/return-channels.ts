@@ -178,10 +178,16 @@ export class SqliteReturns implements ReturnStore {
     }
     return !this.db.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND direction = 'outbound'
         AND msg_type = 'attempt.cancel' AND message_id IS NOT ? LIMIT 1`).get(taskId, privateStop ?? null) &&
-      !this.db.prepare(`SELECT 1 FROM attempts a WHERE a.task_id = ? AND NOT EXISTS (
+      // A selected continuation has the predecessor's real assignment and
+      // no assignment of its own. consistentAttempt checks both packets.
+      !this.db.prepare(`SELECT 1 FROM attempts a WHERE a.task_id = ? AND CASE WHEN EXISTS (
+        SELECT 1 FROM agent_observation_transfers t WHERE t.task = a.task_id AND t.successor = a.attempt_id)
+        THEN EXISTS (SELECT 1 FROM messages m WHERE m.attempt_id = a.attempt_id
+          AND m.task_id = a.task_id AND m.msg_type IN ('attempt.assign','attempt.accept'))
+        ELSE NOT EXISTS (
         SELECT 1 FROM messages m WHERE m.task_id = a.task_id AND m.attempt_id = a.attempt_id
           AND m.direction = 'outbound' AND m.msg_type = 'attempt.assign'
-        GROUP BY m.attempt_id HAVING COUNT(*) = 1 AND MAX(m.worker_id) = a.worker_id)`).get(taskId);
+        GROUP BY m.attempt_id HAVING COUNT(*) = 1 AND MAX(m.worker_id) = a.worker_id) END`).get(taskId);
   }
 
   activeAgentTaskIds(origin: ReturnOrigin) {

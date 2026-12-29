@@ -953,6 +953,7 @@ export class WorkerClient {
       }
       if (
         !this.adapter.capabilities.supportsAppendInput ||
+        (msg.agentQuestionCorrection && !this.adapter.capabilities.supportsQuestionCorrection) ||
         !this.adapter.appendInput
       ) {
         const ack: WorkerToRouterMessage = {
@@ -987,6 +988,7 @@ export class WorkerClient {
           content: msg.content,
           substantive: msg.substantive,
           inReplyToRequestId: msg.inReplyToRequestId,
+          ...(msg.agentQuestionCorrection && { agentQuestionCorrection: true as const }),
           ...(msg.observationRevision !== undefined && { observationRevision: msg.observationRevision }),
           resultSubmitter,
         } as DeliveredAppendInputPayload;

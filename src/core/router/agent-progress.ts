@@ -1,4 +1,4 @@
-import { waitingFor } from "./agent-observation-wait.js";
+import { parked, waitingFor } from "./agent-observation-wait.js";
 import { inspectTaskAttention } from "../../sdk/task-attention.js";
 import type { ReturnOrigin } from "../store/return-channels.js";
 import type { Store, TaskRecord } from "../store/types.js";
@@ -14,6 +14,7 @@ export interface AgentProgressItem {
   status: string;
   inputVersion: number;
   attemptId?: string;
+  parkedObservation?: true;
   question?: { deliveryId: string; prompt: string; requestId: string };
 }
 
@@ -41,7 +42,7 @@ export function questionFor(store: Store, origin: ReturnOrigin, task: TaskRecord
 }
 
 export function agentProgress(store: Store, origin: ReturnOrigin,
-    allowed: (taskId: string) => boolean): AgentProgressItem[] | undefined {
+    allowed: (taskId: string) => boolean, check?: Parameters<typeof waitingFor>[3]): AgentProgressItem[] | undefined {
   const returns = store.returns;
   if (!returns || !origin.agentPlugin) return;
   try {
@@ -73,8 +74,10 @@ export function agentProgress(store: Store, origin: ReturnOrigin,
         }
         let question;
         try { question = questionFor(store, origin, task); } catch { /* Keep the task visible without a link. */ }
-        const waiting = attempt && waitingFor(store, task, attempt);
+        const waiting = attempt && waitingFor(store, task, attempt, check);
         return { taskId, localWorkKey, title, phase, status: waiting ? "WAITING_" + waiting.toUpperCase() : status, inputVersion,
+          ...(check && waiting && attempt && parked(store, attempt)?.offer === null &&
+            { parkedObservation: true as const }),
           ...(activeAttemptId && { attemptId: activeAttemptId }), ...(question && { question }) };
       });
     });
@@ -98,12 +101,13 @@ export function describeProgress(items: readonly AgentProgressItem[], language?:
   const [item] = items;
   if (zh) {
     const labels: Record<string, string> = { WAITING_OBSERVATION: "等待外部信息", WAITING_CAPACITY: "等待空闲执行资源",
-      WAITING_INPUT: item.question ? "等你回答" : "等待中", NEEDS_RECONCILE: "待确认", OPEN: "待执行",
+      WAITING_RECONFIRMATION: "更正后请重新确认转交", WAITING_INPUT: item.question ? "等你回答" : "等待中", NEEDS_RECONCILE: "待确认", OPEN: "待执行",
       DISPATCHING: "正在分派", RUNNING: "执行中", VERIFYING: "核验中" };
     return { kind: "progress", text: progressLabel(item) + " · " + (labels[item.status] ?? "状态待确认") +
       (item.question ? "\n" + item.question.prompt : "") };
   }
   const state = item.status === "WAITING_OBSERVATION" ? "waiting for a subscribed observation" :
+    item.status === "WAITING_RECONFIRMATION" ? "confirm the corrected request for the selected Worker" :
     item.status === "WAITING_CAPACITY" ? "waiting for execution capacity" :
     item.status === "WAITING_INPUT" ? item.question ? "waiting for input" : "waiting" :
     item.status === "NEEDS_RECONCILE" ? "awaiting confirmation" : item.status.toLowerCase();

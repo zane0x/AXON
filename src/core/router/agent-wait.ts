@@ -1,4 +1,4 @@
-import { parked } from "./agent-observation-wait.js";
+import { observationReceipt, parked } from "./agent-observation-wait.js";
 import { appendRecent } from "../../sdk/agent-history.js";
 import type { AgentOriginal } from "../../sdk/agent-memory.js";
 import { completeOriginals } from "./agent-originals.js";
@@ -86,7 +86,7 @@ function readWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, 
         store.returns?.inbox?.scans?.get(attemptId)?.markerId)) return;
     if (original.memory) {
       const history = (packet.context.subscriptionEvents ?? []) as AgentOriginal[];
-      const expected = answer ? appendRecent(history, { kind: "answer", inputVersion: version + 1,
+      const expected = answer ? appendRecent(history, { kind: answer.agentQuestionCorrection ? "correction" : "answer", inputVersion: version + 1,
         input: answer.content }, live.memory.maxBytes) : history;
       if (!isDeepStrictEqual(expected, subscriptionEvents) || !completeOriginals(store, task) ||
           ((original.planVersion || original.repair) && checkpoint.plan?.inputVersion !== (original.planVersion ?? 1))) return;
@@ -102,7 +102,8 @@ function readWait(store: Store, host: ReturnHost | undefined, task: TaskRecord, 
       if ((task.status !== "RUNNING" && !(checkpoint.suspended && task.status === "NEEDS_RECONCILE")) ||
           task.pendingInputRequestJson || task.inputVersion !== version + 1 ||
           !answer.substantive || answer.inReplyToRequestId !== requestId || answer.inputVersion !== task.inputVersion ||
-          !isDeepStrictEqual(live, { ...original, version: version + 1, input: answer.content })) return;
+          !isDeepStrictEqual(live, { ...original, version: version + 1, input: answer.content,
+            ...(answer.agentQuestionCorrection && original.planVersion !== undefined && { planVersion: version + 1 }) })) return;
     } else if (!["NEEDS_RECONCILE", "WAITING_INPUT"].includes(task.status) || task.inputVersion !== version ||
         task.pendingInputRequestJson !== sent.question || !isDeepStrictEqual(live, original)) return;
 
@@ -151,7 +152,8 @@ export function occupiesSlot(store: Store, att: AttemptRecord) {
   const task = store.getTask(att.taskId);
   if (!task) return true;
   const wait = parked(store, att);
-  if (wait && att.lastCheckpointId === wait.checkpointId && att.acceptedInputVersion === wait.version) {
+  if (wait && ((att.lastCheckpointId === wait.checkpointId && att.acceptedInputVersion === wait.version) ||
+      (att.status === "DISPATCHING" && observationReceipt(store, task, att, wait)?.transfer))) {
     // Only a live preparation holds capacity. A rejected offer stays fenced
     // until the input changes or a replacement reconnects.
     return !!wait.offer && store.getMessage(wait.offer)?.deliveryState !== "rejected";

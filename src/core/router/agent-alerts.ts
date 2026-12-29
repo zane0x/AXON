@@ -208,7 +208,7 @@ export class PrivateAlerts {
   // The existing digest flush owns timing and serializes the destination.
   // Verification never spends the notice. Reserve before transport and only
   // a definitive not_sent can release the same reservation for another try.
-  async send(pending: AlertRow) {
+  async send(pending: AlertRow, occupied: () => boolean = () => false) {
     if (pending.state === "admitted") {
       const promoted = await this.admit(pending);
       if (!promoted) return;
@@ -246,7 +246,7 @@ export class PrivateAlerts {
     let current = read();
     if (!current) return;
     if (authorized !== true) { this.db.update(current, { state: "closed" }); return; }
-    if (!interrupt) return;
+    if (!interrupt || occupied()) return;
     if (!probe) {
       const grant = this.grant(current);
       if (!grant) return;
@@ -268,7 +268,7 @@ export class PrivateAlerts {
       const choice = this.attention.decide(target);
       // A successful read of the older revision cannot verify the new
       // candidate. Keep it for the next normal flush, without a send.
-      if (choice !== "interrupt" || current.noticeId !== checking.noticeId) {
+      if (choice !== "interrupt" || current.noticeId !== checking.noticeId || occupied()) {
         this.db.update(current, { state: choice === "hold" || choice === "interrupt" ? "ready" : "closed" });
         return;
       }

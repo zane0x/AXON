@@ -180,6 +180,9 @@ Run `node examples/run-wait.mjs` to [release a slot while waiting for evidence](
 Four assignments wait through a restart. The fifth gets a verified answer before
 any checklist arrives. Queued observations resume as capacity returns.
 
+Run `node examples/run-reconfirm.mjs` to [confirm a correction after selecting another Worker](docs/observation-transfer.md).
+The private request survives restarts and resumes once on a newer passing build.
+
 Run `node examples/run-early.mjs` to trace one release through dispatch, recovery, live cleanup and a parked wait.
 
 ## 60-Second Quickstart

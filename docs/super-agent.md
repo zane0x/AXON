@@ -4,6 +4,9 @@ For a working two-process setup with one validated tool, start with the
 [private assistant quickstart](assistant.md). It covers two domains, process
 replacement, corrections, quiet delivery and an authorized follow-up.
 
+For a private edit that needs an explicit button click, see
+[Confirm a correction](amendment.md). The example repeats the click across a Router restart.
+
 The [catalog host](../examples/super-agent.mjs) imports only `defineSuperAgent` from
 `axon/sdk`. The [driver](../examples/run-super-agent.mjs) plays two conversations
 over a local IPC pipe. It starts the installed CLI with a temporary SQLite file
@@ -452,6 +455,13 @@ authorization. Continue to enforce recipient access at transport time.
 | `available` | Allow a private read without sending anything. |
 | `hold` | Leave the report readable and reconsider it on later flushes. |
 | `interrupt` | Bundle ready reports for that exact source, principal, revision and conversation. |
+
+In a private conversation, an authenticated human turn takes priority over
+background digests. If the user becomes available during a progress reply,
+the Router waits for every overlapping turn and its live reply transport to
+settle. Other rooms and sources continue independently. A flush rechecks the
+room after asynchronous authorization, immediately before reserving a digest.
+This does not cancel a send that has already crossed the transport boundary.
 
 A flush can send once the oldest eligible result has waited `windowMs`
 (0–60000). The CLI uses the existing supervisor every 500 ms in attention
@@ -1038,7 +1048,13 @@ export function link(inbox: AgentInbox, request: AgentRequestRef) {
 }
 ```
 
-Call `link` from the original source after `receive` confirms routing and
+For a task that needs its subscription from the start, use
+`await inbox.follow(original, { source: "feed", thread: "checklist" })`
+and require a routed task with `following: true`. Keep the same original
+for `inbox.lookup` and `inbox.observe`. See the [combined example](observation-transfer.md)
+for private progress, waiting, transfer, reconfirmation and digest delivery.
+
+For a later subscription, call `link` from the original source after `receive` confirms routing and
 the reader explicitly subscribes. Pass the original local `id`, authenticated
 `principal` and `conversationRef`. The Router resolves the task from its
 durable inbox. Each task can bind one thread, and that thread belongs to one
@@ -1070,8 +1086,11 @@ to be superseded, then selects an immutable local catalog from the projected
 version and reads its exports. The verifier opens its own copy. The example
 uses synthetic snapshots, checks both receipts after restart and exercises
 duplicate, stale, late, dropped and revoked updates. The multi-source host
-requires Router ownership and bounded memory. It does not support carrying
-over a delivered report or resuming an immutable scan.
+requires Router ownership and bounded memory. A private source can configure
+its own `attention` and `successor.approve` to [select a confirmed digest item](#revise-one-result-in-a-digest).
+No policy is shared automatically with other sources. Projected evidence in
+a selected predecessor stays tagged as `observation`. Immutable scans remain
+single-source.
 
 For [one corrective pass](#allow-one-corrective-pass), set
 `followUpRejected` on the shared host, register its independent verifier

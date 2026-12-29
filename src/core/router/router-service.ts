@@ -698,6 +698,7 @@ export class RouterService {
           intervalMs: this.progressStallTimeoutMs, heartbeatMaxAgeMs: this.heartbeatTimeoutMs,
           noWorker: task => !this.store.listWorkers().some(w => w.online && this.workerMatchesTaskRequirements(w, task)),
         }, (id, owner, instance) => this.recheckProgress(id, owner, instance),
+        { compatible: (id, task) => this.observationCapacity(id, task) > 0, nextId: () => newId("att") },
         (taskId, attemptId, version) => this.releaseWaitQuery(taskId, attemptId, version));
     }
     this.continuationMonotonicNow = opts.continuationMonotonicNow ?? (() => performance.now());
@@ -897,6 +898,8 @@ export class RouterService {
     for (const row of pending) {
       try {
         const origin = this.store.returns?.origin(row.eventId);
+        // A confirmed choice can submit only in its original, authorized flight.
+        if (this.store.returns?.inbox?.amendmentEvent?.(row.eventId)) continue;
         if ((origin?.commandPlugin || origin?.agentPlugin) && this.store.getEventById(row.eventId)?.routingStatus === "PENDING") {
           await this.ingest(storedReturnEvent(row), origin);
         }
@@ -1186,7 +1189,9 @@ export class RouterService {
             !this.returnHost!.permitsAnswer(event, origin!, task.taskId))) {
           throw new Error("Unexpected agent subscription");
         }
-        const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson) : plugin?.onEvent
+        const selection = agent && this.store.returns?.inbox?.amendmentEvent?.(event.eventId)?.amendmentChoice;
+        const replacesQuestion = !!selection?.question;
+        const proposal = agent ? agent.amend(ctx, event, !!task.pendingInputRequestJson && !replacesQuestion) : plugin?.onEvent
           ? await plugin.onEvent(ctx, event)
           : { action: "attach_evidence" as const, summary: event.rawText };
 
@@ -1295,13 +1300,17 @@ export class RouterService {
               if (held) inbox!.advance(held, { state: "closed" });
             }
             if (agent?.memoryBytes) {
-              const kind = observed ? "observation" : pending ? "answer" : "correction";
+              const kind = observed ? "observation" : pending && !replacesQuestion ? "answer" : "correction";
               indexOriginal(this.store, event.eventId, freshTask.taskId, nextVersion, kind);
               mergedContext.subscriptionEvents = appendRecent(subEvents as AgentOriginal[],
                 { inputVersion: nextVersion, input: event.rawText!, kind }, agent.memoryBytes);
             }
             const attempt = agent && freshTask.activeAttemptId && this.store.getAttempt(freshTask.activeAttemptId);
             const wait = attempt && parked(this.store, attempt);
+            // An issued transfer cannot accept a new human objective or
+            // bypass consent through the ordinary live-append path.
+            if (attempt && this.store.returns?.links?.transfers.to(attempt.attemptId) &&
+                (!wait || wait.offer !== null)) throw Error("Observation transfer already offered");
             if (wait && attempt) {
               if (pending || !observationReceipt(this.store, freshTask, attempt, wait)) throw Error("Invalid parked input");
               retireOffer(this.store, attempt, wait, now);
@@ -1324,6 +1333,7 @@ export class RouterService {
               const prepared = this.prepareOutboundInputForActiveAttempt(
                 this.store.getTask(freshTask.taskId)!, nextVersion, proposal.summary ?? JSON.stringify(event.payload),
                 substantive, pending?.requestId, now, observed ? event.payload.revision as number : undefined,
+                replacesQuestion,
               );
               outboundToPush = prepared.outbound;
               targetWorkerId = prepared.workerId;
@@ -1709,6 +1719,10 @@ export class RouterService {
           active: true,
           createdAt: now,
         });
+      }
+
+      if (agent?.routerOwned && event.payload.follow !== undefined) {
+        this.returnHost!.observations.admit(candidateTaskId, event.payload.follow);
       }
 
       // A candidate ID alone proves nothing. Resolve ownership only after
@@ -7250,6 +7264,7 @@ export class RouterService {
     replyToRequestId: string | undefined,
     now: string,
     observationRevision?: number,
+    replacesQuestion = false,
   ): {
     inputVersion: number;
     outbound: AttemptAppendInputMessage | null;
@@ -7286,6 +7301,9 @@ export class RouterService {
       ? safeParseJson<WorkerCapabilities | null>(worker.capabilitiesJson, null)
       : null;
 
+    if (replacesQuestion && (!replyToRequestId || !caps?.supportsAppendInput || !caps.supportsQuestionCorrection)) {
+      throw Error("Worker cannot supersede this question");
+    }
     if (!caps || !caps.supportsAppendInput) {
       // Honest capability reporting: persist on Task, NEVER send or fake delivery!
       return {
@@ -7307,6 +7325,7 @@ export class RouterService {
       content,
       substantive,
       inReplyToRequestId: replyToRequestId,
+      ...(replacesQuestion && { agentQuestionCorrection: true as const }),
       ...(observationRevision !== undefined && { observationRevision }),
     };
 
@@ -10116,6 +10135,8 @@ export class RouterService {
           this.store.returns!.links!.advance(att.attemptId, wait, msg.targetMessageId, true);
           this.store.updateMessageDelivery(msg.targetMessageId, "processed", null, now);
           this.store.updateAttempt(att.attemptId, { acceptedInputVersion: task.inputVersion, lastHeartbeatAt: now,
+            ...(this.store.returns!.links!.transfers.to(att.attemptId) &&
+              { status: "RUNNING" as const, executionHandle: att.attemptId }),
             lastProgressAt: now, lastCheckpointId: null, updatedAt: now });
         }
         if (this.activeConnections.get(workerId) !== connection) throw Error("Worker connection changed");

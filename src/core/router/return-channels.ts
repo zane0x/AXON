@@ -1,13 +1,16 @@
+import { correctionRequest, correctionVersion, correctionAccepted } from "./agent-amendments.js";
 import { PrivateAlerts } from "./agent-alerts.js";
 import { answerMailbox } from "./agent-answers.js";
 import type { AnswerBinding } from "../store/agent-inbox.js";
 import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
-import { parked, waitingFor } from "./agent-observation-wait.js";
+import { observationReceipt, observationVerdict, parked, recordedWait, transferAck, waitingFor, type RecordedTransfer } from "./agent-observation-wait.js";
+import { privateTransfers, transferEpoch, type TransferPort } from "./agent-transfers.js";
+import { transferMaterial } from "../store/agent-transfers.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
 import type { PreviousReport, ReportRef } from "../../sdk/agent-access.js";
-import { clarifiedWords, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
+import { clarifiedWords, digestPreviousSchema, previousSchema, stateSchema, type AgentState } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
 import { readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
@@ -38,6 +41,12 @@ type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; a
   answers?: ReturnType<typeof answerMailbox> };
 const unknown = (): ReturnRoutingReceipt => ({ routingStatus: "UNKNOWN" });
 type Inspection = Exclude<ReturnRoutingReceipt, { routingStatus: "UNKNOWN" }> | "pending" | undefined;
+
+// Freshness controls disclosure, independently of the original admission,
+// actor and artifact checks that are also mandatory for receipt lookups.
+function freshResult(agent: AgentAdapter, taskId: string, state: AgentState) {
+  return !state.observations?.length || observationVerdict(taskId, state, agent.satisfiesObservation);
+}
 
 function pin(list: readonly ReturnChannel[], channel: ReturnChannel, index: number): Pinned {
   const { source, principalId, revision, start, stop, authorize, deliver, receipt } = channel;
@@ -78,6 +87,7 @@ export class ReturnHost {
       private readonly cancelPrivate: CancelPrivate, private readonly serverInstanceId: string,
       private readonly health: DayHealth,
       private readonly recheckProgress: (taskId: string, ownerId: string, instanceId: string) => boolean,
+      private readonly transferPort: TransferPort,
       private readonly releaseWaitQuery: (taskId: string, attemptId: string, version: number) => void) {
     if (!store.returns) throw new Error("Return channels require durable bindings and receipts");
     this.outbox = store.returns;
@@ -86,7 +96,7 @@ export class ReturnHost {
       return c && this.active(c) ? c.agent : undefined;
     }, ingest);
     if (this.outbox.digests) {
-      this.digests = new AgentDigests(this.outbox.digests, now, row => this.currentResult(row),
+      this.digests = new AgentDigests(this.outbox.digests, now, (row, purpose) => this.currentResult(row, "pending", purpose),
         async target => this.channels.get(target.source)!.authorize(target));
     }
     try {
@@ -141,13 +151,15 @@ export class ReturnHost {
         if (c.agent) {
           if (c.agent.boundedReceipts && !this.digests) throw new Error();
           const rules = this.outbox.digests?.alerts;
+          const occupied = (id: string, ref: string) => !!this.outbox.inbox?.read(c.source, id) ||
+            !!this.outbox.inbox?.controls?.read(c.source, id) ||
+            !!this.store.getEventById(deriveReturnEventId(c, c.agent!.eventId(id, ref)));
           if (c.agent.alerts) {
             if (!rules || !c.agent.attention) throw Error("Missing private alert store");
             c.alerts = new PrivateAlerts(rules, c.source, c.agent.alerts, c.agent.attention, {
               now: this.now, active: target => this.active(c) && (!target || this.configured(target)),
               authorize: c.authorize, flush: () => this.flush(),
-              occupied: (id, ref) => !!this.outbox.inbox?.read(c.source, id) || !!this.outbox.inbox?.controls?.read(c.source, id) ||
-                !!this.store.getEventById(deriveReturnEventId(c, c.agent!.eventId(id, ref))),
+              occupied,
               evidence: (target, digestId) => this.alertEvidence(c, target, digestId),
             });
           }
@@ -173,7 +185,10 @@ export class ReturnHost {
               report: (ref, taskId) => this.readReport(c, ref, taskId, false, true),
             }),
             // Previously consumed IDs remain reserved even after removing the opt-in.
-            alertAction: c.alerts || rules?.hasActions(c.source) ? id => !!rules?.action(c.source, id) : undefined,
+            alertAction: c.alerts || c.agent.transfers || rules?.hasActions(c.source)
+              ? id => !!rules?.action(c.source, id) : undefined,
+            transfers: c.agent.transfers && privateTransfers(this.store, this, c.agent.transfers,
+              this.transferPort, this.now, () => this.active(c), occupied),
             alerts: c.alerts && Object.freeze({
               respond: (input: AgentAlertAction) => track(c.alerts!.respond(input)),
               publish: (event: AgentAlertEvent) => track(c.alerts!.publish(event)),
@@ -192,6 +207,7 @@ export class ReturnHost {
             publish: event => track(this.observations.publish(c.source, event)),
             observerSelected: () => track(this.observations.selected(c.source)),
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
+            foreground: c.agent.attention ? (ref, run) => this.digests!.prioritize(c, ref, run) : undefined,
             binding: (query, allowCompleted) => this.store.transaction(() => {
               const { taskId } = query;
               if (!taskId || !this.active(c) || !this.permitsAgent(taskId)) return;
@@ -205,7 +221,27 @@ export class ReturnHost {
               return routerBinding(this.store, taskId, { source, principalId, revision, agentPlugin: c.agent!.work.name }, allowCompleted);
             }),
             previous: (ref, report, count) => this.store.transaction(() => this.previous(c, ref, report, count)),
-            inspect: (message, keys) => this.inspectRequest(c, message, keys),
+            choiceEvents: c.agent?.routerOwned && this.outbox.inbox?.amendmentEvent ? {
+              reserve: (message, keys) => {
+                if (!this.active(c) || !c.agent || message.kind !== "correction" ||
+                    !correctionRequest.safeParse(message).success || keys.sourceLabel !== c.source ||
+                    keys.eventId !== c.agent.eventId(message.id, message.conversationRef) ||
+                    rules?.action(c.source, message.id) || !message.replyTo) return;
+                const root = this.outbox.inbox!.read(c.source, message.replyTo);
+                const task = root?.taskId && this.store.getTask(root.taskId);
+                if (!task || !this.editableChoice(c, task)) return;
+                const eventId = deriveReturnEventId(c, keys.eventId);
+                const dedupKey = deriveReturnEventId(c, keys.dedupKey);
+                if (!this.freeChoiceKeys(eventId, dedupKey) ||
+                    this.outbox.inbox!.amendmentEvent!(eventId, dedupKey)) return;
+                return { eventId, dedupKey };
+              },
+              arm: (message, live) => this.armChoice(c, message, live),
+              inspect: (message, keys) => this.store.transaction(() => this.inspectCorrection(c, message, keys, true)),
+            } : undefined,
+            inspect: (message, keys) => message.kind === "correction"
+              ? this.store.transaction(() => this.inspectCorrection(c, message, keys))
+              : this.inspectRequest(c, message, keys),
             report: request => track(this.report(c, request)),
             observe: message => this.observe(c, message),
             progress: ref => this.progress(c, ref), describe: describeProgress,
@@ -270,14 +306,37 @@ export class ReturnHost {
       const agent = this.agent(origin);
       return !!agent && agent.matchesRoot(event, task.contextJson, task.inputVersion, task.authScopeJson, task.goal) &&
         agent.access(event, origin.conversationRef, this.outbox.inbox, this.now(), taskId) &&
-        (!agent.memoryBytes || this.admittedInputs(origin, task));
+        (!agent.memoryBytes || this.admittedInputs(origin, task, event.payload.follow));
     } catch { return false; }
   }
 
-  private admittedInputs(origin: ReturnOrigin, task: TaskRecord) {
+  permitsTransfer(task: TaskRecord, moved: RecordedTransfer, checkpoint: string, online: boolean) {
+    const origin = this.outbox.destination(task.taskId);
+    const policy = origin && this.agent(origin)?.transfers;
+    const { choice, anchor } = moved;
+    if (!origin || !policy || policy.source !== origin.source || policy.principalId !== origin.principalId ||
+        task.taskId !== anchor.taskId || !this.agent(origin)?.satisfiesObservation ||
+        !transferEpoch(this.store, policy, origin.conversationRef, moved, checkpoint)) return false;
+    const worker = this.store.getWorker(choice.target);
+    return !!worker && (!online || this.transferPort.compatible(choice.target, task)) &&
+      isDeepStrictEqual(transferMaterial(worker.capabilitiesJson), choice.material) &&
+      isDeepStrictEqual(this.outbox.links?.transfers.decisions(choice.successor)?.current, choice);
+  }
+
+  private admittedInputs(origin: ReturnOrigin, task: TaskRecord, follow: unknown) {
     const state = JSON.parse(task.contextJson).agent;
     if (state.route.surface && (state.repair && !this.followUps.bound(task) ||
-        !this.observations.permits(origin, task.taskId, state))) return false;
+        !this.observations.permits(origin, task.taskId, state, follow !== undefined, follow))) return false;
+    const transfers = this.outbox.links?.transfers;
+    const selected = state.route.surface && transfers?.forTask(task.taskId)?.choice;
+    if (selected) {
+      const att = this.store.getAttempt(selected.successor), wait = transfers!.wait(selected.successor);
+      if (!att || !wait) return false;
+      const receipt = recordedWait(this.store, task, att, wait);
+      if (!receipt?.transfer || !this.permitsTransfer(task, receipt.transfer, receipt.checkpoint.json, false)) return false;
+      if (wait.released && !transferAck(this.store.listMessagesByTask(task.taskId), task.taskId, wait,
+          receipt.transfer.choice, task.inputVersion, receipt.current.observations ?? [])) return false;
+    }
     return (!state.route.surface && !["COMPLETED", "DISPATCHING"].includes(task.status)) ||
       completeOriginals(this.store, task);
   }
@@ -295,6 +354,19 @@ export class ReturnHost {
       const task = this.store.getTask(msg.taskId);
       if (!task) return false;
       const context = JSON.parse(task.contextJson);
+      const eventId = context.agent?.memory ? this.outbox.inputAt?.(task.taskId, msg.inputVersion)?.eventId :
+        context.subscriptionEvents?.[msg.inputVersion - 2]?.eventId;
+      const entry = eventId ? this.outbox.inbox?.amendmentEvent?.(eventId) : undefined;
+      const binding = entry?.amendmentChoice;
+      if (!!binding?.question !== !!msg.agentQuestionCorrection) return false;
+      if (binding && (binding.taskId !== task.taskId || binding.inputVersion + 1 !== msg.inputVersion ||
+          binding.attemptId !== msg.attemptId || binding.question?.requestId !== msg.inReplyToRequestId ||
+          entry?.message.text !== msg.content || !msg.substantive || msg.observationRevision !== undefined)) return false;
+      if (msg.agentQuestionCorrection) {
+        const attempt = this.store.getAttempt(msg.attemptId);
+        const worker = attempt && this.store.getWorker(attempt.workerId);
+        if (!worker || JSON.parse(worker.capabilitiesJson).supportsQuestionCorrection !== true) return false;
+      }
       if (!context.agent?.memory) {
         const origin = this.outbox.destination(task.taskId);
         const agent = origin && this.agent(origin);
@@ -307,7 +379,7 @@ export class ReturnHost {
       if (fact) return row.kind === "observation" && !msg.inReplyToRequestId &&
         msg.observationRevision === fact.revision && row.input === msg.content;
       return msg.observationRevision === undefined && row.input === msg.content &&
-        row.kind === (msg.inReplyToRequestId ? "answer" : "correction");
+        row.kind === (msg.inReplyToRequestId && !msg.agentQuestionCorrection ? "answer" : "correction");
     } catch { return false; }
   }
 
@@ -344,7 +416,8 @@ export class ReturnHost {
       const att = activeAttemptId && this.store.getAttempt(activeAttemptId);
       const deferred = status === "UNKNOWN" && !!c.agent.progress?.recheck;
       if (!deferred && !c.agent.current(context, row.taskId, true)) return null;
-      const waiting = att && waitingFor(this.store, row, att);
+      const waiting = att && waitingFor(this.store, row, att, c.agent.satisfiesObservation);
+      const pendingTransfer = waiting && att && att.status === "DISPATCHING" && att.acceptedInputVersion === 0;
       const evidence = att ? scanEvidence(this.store, this, row, att, deferred) : undefined;
       // Reader journal steps include reservations, not just completed work.
       const units: number | undefined = evidence?.marker && evidence.domain[readerProgress]
@@ -353,7 +426,8 @@ export class ReturnHost {
           !(deferred ? evidence?.marker && evidence.authorized() : c.agent.current(context, taskId, true))) return null;
       return { authorized: true, scope: context.agent.route.scope, serverInstanceId: this.serverInstanceId,
         observedAtMs: Date.parse(this.now()), task: { taskId, activeAttemptId, inputVersion, phase, status },
-        pendingInput: !!row.pendingInputRequestJson, ...(waiting && { waitingFor: waiting }), units: typeof units === "number" ? units : null,
+        pendingInput: !!row.pendingInputRequestJson, ...(waiting && { waitingFor: waiting }),
+        ...(pendingTransfer && { pendingTransfer: true as const }), units: typeof units === "number" ? units : null,
         attempt: att ? { taskId, attemptId: att.attemptId, acceptedInputVersion: att.acceptedInputVersion,
           phase: att.phase, status: att.status, lastHeartbeatAt: att.lastHeartbeatAt,
           lastProgressAt: att.lastProgressAt, lastCheckpointId: att.lastCheckpointId } : null };
@@ -364,11 +438,113 @@ export class ReturnHost {
     if (!c.agent || !this.active(c)) return;
     const { source, principalId, revision } = c;
     return agentProgress(this.store, { source, principalId, revision, conversationRef, agentPlugin: c.agent.work.name },
-      id => this.permitsAgent(id) && c.agent!.current(JSON.parse(this.store.getTask(id)!.contextJson), id, true));
+      id => this.permitsAgent(id) && c.agent!.current(JSON.parse(this.store.getTask(id)!.contextJson), id, true),
+      c.agent.satisfiesObservation);
+  }
+
+  // Process-local authorization is deliberately non-recoverable. A replacement
+  // Router may inspect an uncertain action but cannot recreate its submission.
+  private readonly choiceFlights = new Map<string, {
+    channel: Pinned;
+    held: import("../store/agent-inbox.js").InboxEntry;
+    live: () => boolean;
+  }>();
+
+  private editableChoice(c: Pinned, task: TaskRecord) {
+    if (!task.activeAttemptId) return task.status === "OPEN" && !task.pendingInputRequestJson;
+    if (c.agent?.progress) return false;
+    const attempt = this.store.getAttempt(task.activeAttemptId);
+    const worker = attempt && this.store.getWorker(attempt.workerId);
+    if (!attempt || !worker || attempt.taskId !== task.taskId) return false;
+    const wait = this.outbox.links?.transfers.wait(attempt.attemptId);
+    if (wait) {
+      // Menu selection only records a correction on a dormant successor.
+      // The transfer inbox still requires a separate, version-bound action.
+      if (!c.agent?.transfers || wait.offer !== null ||
+          !observationReceipt(this.store, task, attempt, wait)?.transfer ||
+          this.store.listMessagesByTask(task.taskId).some(row => row.attemptId === attempt.attemptId)) return false;
+    } else if (attempt.status !== task.status || parked(this.store, attempt)?.offer) return false;
+    const caps = JSON.parse(worker.capabilitiesJson);
+    return caps.supportsAppendInput === true && (!task.pendingInputRequestJson || caps.supportsQuestionCorrection === true);
+  }
+
+  private freeChoiceKeys(eventId: string, dedupKey: string) {
+    return !this.store.getEventById(eventId) && !this.store.getEventById(dedupKey) &&
+      !this.store.getEventByDedupKey(eventId) && !this.store.getEventByDedupKey(dedupKey);
+  }
+
+  private armChoice(c: Pinned, message: AgentMessage, live: () => boolean) {
+    const inbox = this.outbox.inbox;
+    const held = inbox?.read(c.source, message.id);
+    const pair = held?.amendmentEvent;
+    if (!inbox?.amendmentEvent || !held?.amendmentChoice || !pair || !c.agent?.routerOwned ||
+        held.state !== "closed" || held.revision !== c.revision || held.name !== c.agent.work.name ||
+        !this.active(c) || !isDeepStrictEqual(held.message, message) ||
+        !isDeepStrictEqual(inbox.amendmentEvent(pair.eventId, pair.dedupKey), held) ||
+        !correctionRequest.safeParse(message).success ||
+        pair.eventId !== deriveReturnEventId(c, c.agent.eventId(message.id, message.conversationRef)) ||
+        inbox.controls?.read(c.source, message.id) || this.outbox.digests?.alerts?.action(c.source, message.id) ||
+        this.choiceFlights.has(pair.eventId) || !this.freeChoiceKeys(pair.eventId, pair.dedupKey) || !live()) return;
+    const flight = { channel: c, held, live };
+    this.choiceFlights.set(pair.eventId, flight);
+    return () => {
+      if (this.choiceFlights.get(pair.eventId) === flight) this.choiceFlights.delete(pair.eventId);
+    };
+  }
+
+  private permitsChoice(event: InboundEvent, origin: ReturnOrigin, task: TaskRecord,
+      held: import("../store/agent-inbox.js").InboxEntry) {
+    const flight = this.choiceFlights.get(event.eventId);
+    const c = this.channels.get(origin.source);
+    const binding = held.amendmentChoice, pair = held.amendmentEvent, message = held.message;
+    const bound = this.outbox.origin(event.eventId);
+    if (!flight || !c || flight.channel !== c || !this.active(c) || !c.agent?.routerOwned ||
+        !binding || !pair || !isDeepStrictEqual(held, flight.held) ||
+        pair.eventId !== event.eventId || pair.dedupKey !== event.dedupKey ||
+        event.kind !== "super_agent.correction" || event.source !== c.source ||
+        event.rawText !== message.text || event.occurredAt !== message.occurredAt ||
+        message.kind !== "correction" || message.replyTo !== binding.root ||
+        message.conversationRef !== origin.conversationRef || message.principal.actorId !== c.principalId ||
+        !message.principal.verified || message.principal.isBot || !bound || bound.rootTaskId ||
+        bound.commandPlugin || !isDeepStrictEqual(bound, origin) ||
+        origin.agentPlugin !== c.agent.work.name || !sameOrigin(origin, this.outbox.destination(task.taskId)) ||
+        task.taskId !== binding.taskId || task.inputVersion !== binding.inputVersion || !this.editableChoice(c, task) ||
+        task.phase !== binding.phase || task.status !== binding.status ||
+        (task.activeAttemptId ?? undefined) !== binding.attemptId ||
+        this.outbox.inbox?.controls?.withdrawn(task.taskId) ||
+        this.outbox.inbox?.controls?.read(c.source, message.id) ||
+        this.outbox.digests?.alerts?.action(c.source, message.id)) return false;
+    const route = event.payload.route as { answer?: string; taskId?: string; localWorkKey?: string;
+      policyRevision?: string; scope?: string; isBot?: boolean };
+    const context = JSON.parse(task.contextJson);
+    const actual = stateSchema.parse(context.agent).route;
+    if (context.reworkPlan || route.answer !== undefined || route.taskId !== task.taskId ||
+        route.localWorkKey !== binding.root || actual.localWorkKey !== binding.root ||
+        route.scope !== actual.scope || route.policyRevision !== held.policyRevision ||
+        actual.policyRevision !== held.policyRevision || route.isBot !== false ||
+        !this.permitsAgent(task.taskId) ||
+        !ownsHistory(this.store, task.taskId, { ...origin, agentPlugin: c.agent.work.name })) return false;
+    if (binding.attemptId &&
+        this.outbox.inbox?.answer?.(binding.attemptId, binding.inputVersion)?.state === "received") return false;
+    if (!!task.pendingInputRequestJson !== !!binding.question) return false;
+    if (binding.question) {
+      const current = this.progress(c, origin.conversationRef)?.find(item => item.taskId === task.taskId);
+      if (!current || current.inputVersion !== binding.inputVersion || current.attemptId !== binding.attemptId ||
+          current.question?.deliveryId !== binding.question.deliveryId ||
+          current.question?.requestId !== binding.question.requestId) return false;
+    }
+    return flight.live() && this.active(c) && isDeepStrictEqual(task, this.store.getTask(task.taskId));
   }
 
   deferCorrection(origin: ReturnOrigin, task: TaskRecord, event: EventRecord) {
-    return this.channels.get(origin.source)?.answers?.deferCorrection(task, event);
+    const mailbox = this.channels.get(origin.source)?.answers;
+    // A menu choice can only take effect in the live confirmation call. Never
+    // enqueue it for the explicit original-message correction recovery path.
+    if (this.outbox.inbox?.amendmentEvent?.(event.eventId)) {
+      if (mailbox?.busy(task)) throw Error("Conflicting amendment custody");
+      return false;
+    }
+    return mailbox?.deferCorrection(task, event);
   }
 
   awaitingQuestionReceipt(task: TaskRecord, deliveryId?: string) {
@@ -404,13 +580,73 @@ export class ReturnHost {
   // including if a pending correction is recovered after a Router restart.
   permitsAnswer(event: InboundEvent, origin: ReturnOrigin, taskId: string) {
     const answer = (event.payload.route as { answer?: string }).answer;
-    if (answer === undefined) return true;
     const c = this.channels.get(origin.source);
     const task = this.store.getTask(taskId);
+    const choice = this.outbox.inbox?.amendmentEvent?.(event.eventId, event.dedupKey ?? undefined);
+    if (!choice && this.choiceFlights.has(event.eventId)) return false;
+    if (choice && (!task || !this.permitsChoice(event, origin, task, choice))) return false;
+    if (answer === undefined) return true;
     const row = task?.activeAttemptId && this.outbox.inbox?.answer?.(task.activeAttemptId, task.inputVersion);
     if (row) return c?.answers?.matches(row, event) === true;
     return !!c && this.progress(c, origin.conversationRef)?.some(t => t.taskId === taskId &&
       t.question?.deliveryId === answer) === true;
+  }
+
+  private inspectCorrection(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys, selected = false): AgentReceipt | undefined {
+    const { source, revision, principalId, agent } = c;
+    const { id, principal, replyTo, conversationRef, occurredAt, text } = correctionRequest.parse(message);
+    const inbox = this.outbox.inbox;
+    const held = inbox?.read(source, id);
+    if (!agent?.routerOwned || !inbox || !principal.verified || principal.isBot || principal.actorId !== principalId ||
+        (selected ? !held?.amendmentChoice : !!held) || inbox.controls?.read(source, id) ||
+        this.outbox.digests?.alerts?.action(source, id)) return;
+    if (held && (held.state !== "closed" || held.revision !== revision || held.name !== agent.work.name ||
+        held.amendmentChoice?.root !== replyTo || !isDeepStrictEqual(held.message, message) ||
+        !isDeepStrictEqual(held.amendmentEvent, { eventId: deriveReturnEventId(c, keys.eventId),
+          dedupKey: deriveReturnEventId(c, keys.dedupKey) }) ||
+        !isDeepStrictEqual(inbox.amendmentEvent?.(held.amendmentEvent!.eventId, held.amendmentEvent!.dedupKey), held))) return;
+    const root = inbox.read(source, replyTo);
+    if (root?.state !== "routed" || !root.taskId || root.answer || root.message.kind !== "request" ||
+        root.message.conversationRef !== conversationRef || root.revision !== revision ||
+        !(Date.parse(occurredAt) >= Date.parse(root.message.occurredAt))) return;
+    const { taskId } = root;
+    const task = this.store.getTask(taskId);
+    const origin = { source, revision, principalId, conversationRef, agentPlugin: agent.work.name };
+    if (!task || !sameOrigin(origin, this.outbox.destination(taskId)) || !this.permitsAgent(taskId) ||
+        !ownsHistory(this.store, taskId, origin)) return;
+    const context = JSON.parse(task.contextJson);
+    const { route } = stateSchema.parse(context.agent);
+    if (route.localWorkKey !== replyTo || route.relationKey !== keys.relationKey ||
+        route.threadKey !== keys.threadKey || keys.sourceLabel !== source) return;
+    const { clarificationOffset, predecessor, ...base } = route;
+    const event: InboundEvent = {
+      eventId: deriveReturnEventId(c, keys.eventId), dedupKey: deriveReturnEventId(c, keys.dedupKey),
+      source, occurredAt, rawText: text, kind: "super_agent.correction",
+      subscriptionKey: scopedKey(origin, keys.relationKey),
+      payload: { route: { ...base, taskId, summary: text.trim().slice(0, 500) } },
+    };
+    const live = () => this.active(c) && agent.access(event, conversationRef, inbox, this.now(), taskId) &&
+      agent.canRead(context, taskId, true) && this.permitsAgent(taskId) && this.active(c);
+    if (!live() || this.outbox.origin(event.eventId)?.rootTaskId) return;
+    const proof = this.inspect(c, event, origin, true);
+    if (proof === "pending") {
+      if (!["OPEN", "DISPATCHING", "RUNNING", "WAITING_INPUT", "NEEDS_RECONCILE"].includes(task.status) ||
+          context.reworkPlan) return;
+      return { disposition: "unavailable", stage: "received", reason: "correction_pending", amendment: "pending" };
+    }
+    if (proof?.routingStatus !== "ROUTED" || proof.taskId !== taskId) return;
+    const inputVersion = correctionVersion(this.store, task, event, !!agent.memoryBytes);
+    if (!inputVersion || (held?.amendmentChoice && (held.amendmentChoice.taskId !== taskId ||
+        inputVersion !== held.amendmentChoice.inputVersion + 1))) return;
+    const accepted = correctionAccepted(this.store, task, inputVersion, text);
+    const report = accepted && task.status === "COMPLETED" && task.inputVersion === inputVersion &&
+      this.outbox.digests?.report(taskId);
+    const verified = report && report.row.taskId === taskId && report.row.inputVersion === inputVersion &&
+      sameOrigin(origin, report.row) && this.currentResult(report.row, report.state === "sent" ? "sent" :
+        report.state === "available" || report.state === "silent" ? "suppressed" : "pending");
+    if (!live() || !isDeepStrictEqual(task, this.store.getTask(taskId))) return;
+    return { disposition: "duplicate", stage: "routed", reason: "already_routed", taskId, inputVersion,
+      amendment: verified ? "verified" : accepted ? "accepted" : "routed" };
   }
 
   private inspectRequest(c: Pinned, message: AgentMessage, keys: SuperAgentScopedKeys, answer?: AnswerBinding): AgentReceipt | undefined {
@@ -450,7 +686,9 @@ export class ReturnHost {
           !ownsHistory(this.store, task.taskId, origin) ||
           !c.agent!.day.canRead(JSON.parse(task.contextJson), task.taskId, task.status !== "OPEN")) throw new Error();
     }
-    return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId };
+    const following = !answer && JSON.parse(row.payloadJson).follow !== undefined;
+    return { disposition: "duplicate", reason: "already_routed", stage: "routed", taskId: proof.taskId,
+      ...(following && { following: true as const }) };
   }
 
   // A queued command can outlive its grant or its selected domain. Reuse
@@ -543,13 +781,18 @@ export class ReturnHost {
     };
   }
 
-  private currentResult(row: PendingReturn, status: NotificationStatus = "pending") {
+  private currentResult(row: PendingReturn, status: NotificationStatus = "pending",
+      purpose: "publish" | "receipt" = "publish") {
     try {
       if (!this.configured(row) || !this.permitsAgent(row.taskId)) return;
       const task = this.store.getTask(row.taskId)!;
       const agent = this.channels.get(row.source)?.agent;
-      if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention, true)) return;
-      return verifiedReport(this.store, row, this.followUps, status);
+      const context = JSON.parse(task.contextJson);
+      if (!agent?.current(context, row.taskId, !!agent.attention, true)) return;
+      const report = verifiedReport(this.store, row, this.followUps, status);
+      if (!report || purpose === "receipt") return report;
+      const fresh = freshResult(agent, row.taskId, context.agent);
+      return fresh === true ? report : fresh;
     } catch { return; }
   }
 
@@ -594,11 +837,13 @@ export class ReturnHost {
     const entry = this.outbox.inbox?.read(c.source, route.localWorkKey);
     // Router ownership requires the live binding, including admission,
     // withdrawal, exact original inputs, membership and policy at this hop.
-    if (entry?.state !== "routed" || entry.taskId !== taskId || !c.agent.current(context, taskId, true, true)) return;
+    if (entry?.state !== "routed" || entry.taskId !== taskId || !c.agent.current(context, taskId, true, true) ||
+        !freshResult(c.agent, taskId, state)) return;
     const report = verifiedReport(this.store, record.row, this.followUps, "sent");
     if (!report || c.agent.attention?.decide(report.target) === "silent") return;
     const history = Array.from({ length: task.inputVersion }, (_, i) => original(this.store, task, i + 1));
-    const previous = previousSchema.parse([...earlier, { inputVersion: task.inputVersion, history,
+    const schema = route.surface && route.attention && digestId ? digestPreviousSchema : previousSchema;
+    const previous = schema.parse([...earlier, { inputVersion: task.inputVersion, history,
       ...clarifiedWords(state.request, route.clarificationOffset) }]);
     const fingerprint = createHash("sha256").update(JSON.stringify([
       "axon.agent.previous.v1", report, route, record.updatedAt, entry.expiresAt, previous,
@@ -687,8 +932,10 @@ export class ReturnHost {
     const permitted = () => {
       if (!agent) return true;
       const task = this.store.getTask(taskId);
-      return !!task && this.permitsAgent(taskId) && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
-        agent.current(JSON.parse(task.contextJson), taskId, false, kind === "result_ready");
+      if (!task || !this.permitsAgent(taskId) || (this.followUps.enabled(taskId) && !this.followUps.verificationBound(task))) return false;
+      const context = JSON.parse(task.contextJson);
+      return agent.current(context, taskId, false, kind === "result_ready") &&
+        (kind !== "result_ready" || row.state === "unknown" || freshResult(agent, taskId, context.agent));
     };
     if (!permitted()) return;
     const channel = this.channels.get(source)!;

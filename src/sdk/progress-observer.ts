@@ -11,7 +11,8 @@ const detail = z.object({
   task: z.object({
     taskId: id, activeAttemptId: id.nullable(), inputVersion: positive, phase: id, status: id,
   }),
-  waitingFor: z.enum(["observation", "capacity"]).optional(),
+  waitingFor: z.enum(["observation", "capacity", "reconfirmation"]).optional(),
+  pendingTransfer: z.literal(true).optional(),
   pendingInput: z.boolean(), paused: z.boolean().optional(),
   attempt: z.object({
     taskId: id, attemptId: id, acceptedInputVersion: count, phase: id, status: id,
@@ -58,7 +59,7 @@ export interface ProgressObserverOptions {
 
 export interface ProgressObservation {
   readonly router: "reachable" | "unavailable" | "unknown";
-  readonly activity: "running" | "waiting_input" | "waiting_observation" | "waiting_capacity" | "paused" | "cancelling" | "inactive" | "unknown";
+  readonly activity: "running" | "waiting_input" | "waiting_observation" | "waiting_reconfirmation" | "waiting_capacity" | "paused" | "cancelling" | "inactive" | "unknown";
   readonly heartbeat: "recent" | "overdue" | "unknown";
   readonly progress: "first" | "unchanged" | "advanced" | "unknown";
   readonly checkpoint: ProgressAssessmentView["checkpoint"] | "unknown";
@@ -105,6 +106,12 @@ export function compare(d: ProgressDetail, now: number, opts: Limits, previous?:
   }
   if (!attempt || task.activeAttemptId !== attempt.attemptId || task.taskId !== attempt.taskId ||
       task.phase !== attempt.phase) return base;
+  if (d.pendingTransfer || d.waitingFor === "reconfirmation") {
+    if (!d.pendingTransfer || !d.waitingFor || d.pendingInput || task.status !== "RUNNING" ||
+        attempt.status !== "DISPATCHING" || attempt.acceptedInputVersion !== 0) return base;
+    if (d.waitingFor === "reconfirmation") return { ...base, activity: "waiting_reconfirmation", nextStep: "inspect_work" };
+    return { ...base, activity: d.waitingFor === "observation" ? "waiting_observation" : "waiting_capacity", nextStep: "wait" };
+  }
   if (d.waitingFor && !d.pendingInput && task.status === "RUNNING" && attempt.status === "RUNNING" &&
       attempt.acceptedInputVersion > 0 && attempt.acceptedInputVersion <= task.inputVersion) {
     return { ...base, activity: d.waitingFor === "observation" ? "waiting_observation" : "waiting_capacity", nextStep: "wait" };
