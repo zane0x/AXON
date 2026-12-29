@@ -113,7 +113,8 @@ function receipts(store: Store, task: TaskRecord, attempt: AttemptRecord, add: A
 }
 
 /** Only for a freshly authorized owner. Question and report require their own live proofs. */
-export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Omit<AgentWorkDetail, "ref" | "title"> | undefined {
+export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence,
+    check?: Parameters<typeof waitingFor>[3]): Omit<AgentWorkDetail, "ref" | "title"> | undefined {
   const { taskId, inputVersion, status, activeAttemptId } = task;
   const { question, report, link, progress, units } = evidence;
   const attempt = store.listAttemptsByTask(taskId).at(-1);
@@ -159,7 +160,14 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
   if (status === "UNKNOWN" || status === "NEEDS_RECONCILE" || attempt?.status === "UNKNOWN" ||
       attempt?.status === "NEEDS_RECONCILE") return facts("reconciling");
   if (!activeAttemptId && status === "OPEN") return facts(evidence.noWorker ? "no_worker" : "idle");
-  if (!attempt || !activeAttemptId || attempt.status !== status) return facts("unknown");
+  if (!attempt || !activeAttemptId) return facts("unknown");
+  if (status === "RUNNING" && parked(store, attempt)) {
+    const dependency = waitingFor(store, task, attempt, check);
+    if (!dependency || !link) return facts("unknown");
+    if (link === "inactive") return facts("unlinked");
+    return facts(dependency, dependency === "reconfirmation" ? "you" : "blocked");
+  }
+  if (attempt.status !== status) return facts("unknown");
   if (task.pendingInputRequestJson || status === "WAITING_INPUT") {
     if (store.returns?.inbox?.answer?.(activeAttemptId, inputVersion)?.state === "received") return facts("input_queued");
     if (!question) return facts("waiting");
@@ -167,10 +175,6 @@ export function dayFacts(store: Store, task: TaskRecord, evidence: Evidence): Om
     return { ...facts("answer", "you"), question: question.prompt };
   }
   if (status !== "RUNNING") return facts("unknown");
-  if (parked(store, attempt)) {
-    const dependency = waitingFor(store, task, attempt);
-    return facts(!dependency || !link ? "unknown" : link === "inactive" ? "unlinked" : dependency);
-  }
   if (pendingAnswer(store, attempt)) return facts("input_queued");
   if (history?.plannerUnconfirmed) return facts("planner_unconfirmed");
   if (history?.waiting) return facts("waiting");

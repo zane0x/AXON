@@ -2,7 +2,7 @@ import type { SuperAgentPrincipal } from "./super-agent-intake.js";
 
 export type AgentLanguage = "en" | "zh-CN";
 export type AgentWorkReason = "answer" | "stop_pending" | "execution_failed" | "retry_pending" | "verification_failed" | "reconciling" |
-  "admission_pending" | "not_admitted" | "observation" | "unlinked" | "capacity" | "no_worker" |
+  "admission_pending" | "not_admitted" | "reconfirmation" | "observation" | "unlinked" | "capacity" | "no_worker" |
   "input_queued" | "planner_unconfirmed" | "disconnected" | "waiting" | "idle" | "unknown" | "unchanged" | "stalled" |
   "advancing" | "verified";
 
@@ -55,6 +55,7 @@ const reasons: Record<AgentWorkReason, [string, string]> = {
   reconciling: ["Prior execution unconfirmed", "执行情况待确认"],
   admission_pending: ["Admission unconfirmed", "尚未确认是否受理"],
   not_admitted: ["Request was not admitted", "请求未受理"],
+  reconfirmation: ["Confirm the corrected request for the selected Worker", "更正后请重新确认转交"],
   observation: ["Waiting for outside evidence", "等待外部信息"],
   unlinked: ["Evidence source unlinked", "外部信息来源已解除关联"],
   capacity: ["Waiting for capacity", "等待空闲执行资源"],

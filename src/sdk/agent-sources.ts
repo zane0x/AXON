@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { pinTransfers, type AgentTransferPolicy } from "./agent-transfers.js";
+import type { AgentObservationWait } from "./agent-observation-snapshot.js";
 import type { AgentPorts } from "./agent-access.js";
 import { stateSchema } from "./agent-planning.js";
 import { token } from "./return-keys.js";
@@ -27,6 +29,8 @@ export interface AgentObservationSource {
 export interface AgentSurface extends Pick<SuperAgentHostOptions, "source" | "readPolicy" | "authorize" | "deliver" |
     "receipt" | "assessor" | "conversation" | "withdrawal" | "overview"> {
   readonly durableIntake: NonNullable<SuperAgentHostOptions["durableIntake"]>;
+  readonly observationWait?: AgentObservationWait;
+  readonly transfers?: AgentTransferPolicy;
 }
 
 export interface AgentSourceHostOptions extends Pick<SuperAgentHostOptions,
@@ -140,10 +144,16 @@ export function sourceHost(options: AgentSourceHostOptions,
     ctx.registerWorkPlugin(work);
     for (const feed of feeds.values()) ctx.registerSource(feed.adapter);
   } };
-  const paired: AgentChannel[] = channels.map((channel: AgentChannel) => {
+  const paired: AgentChannel[] = channels.map((channel: AgentChannel, index) => {
     const agent = channel[agentAdapter], feed = feeds.get(channel.source);
+    const { observationWait, transfers } = options.sources[index];
+    if (transfers !== undefined && (!observationWait || !execution.continuation || !feeds.size || followUpRejected)) {
+      throw Error("Transfer requires an observation predicate, subscription and read-only continuation without repair");
+    }
     return Object.freeze({ ...channel, [agentAdapter]: Object.freeze({
       ...agent, work, observer: feed?.port,
+      satisfiesObservation: observationWait?.satisfies.bind(observationWait),
+      transfers: transfers && pinTransfers(channel.source, channel.principalId, transfers),
       start(...args: Parameters<typeof agent.start>) {
         feed?.attach(args[2]);
         return agent.start(...args);

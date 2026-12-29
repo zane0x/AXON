@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { SqliteObservationTransfers } from "./agent-transfers.js";
 
 export interface ObservationLink {
   taskId: string;
@@ -23,6 +24,7 @@ export interface ObservationWait {
 // One private task and one source-local thread. The row survives removal
 // so an old subscribe call or a replay cannot silently retarget the feed.
 export class SqliteObservationLinks {
+  readonly transfers: SqliteObservationTransfers;
   constructor(private readonly db: Database.Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS agent_observation_links (
       task_id TEXT PRIMARY KEY REFERENCES tasks(task_id), observer TEXT NOT NULL, thread TEXT NOT NULL,
@@ -34,6 +36,7 @@ export class SqliteObservationLinks {
       message_id TEXT NOT NULL UNIQUE, binding TEXT NOT NULL, checkpoint_id TEXT NOT NULL,
       version INTEGER NOT NULL, offer TEXT, released INTEGER NOT NULL DEFAULT 0
     )`);
+    this.transfers = new SqliteObservationTransfers(db);
     // One early projection per original assignment. The event journal owns
     // the data, dedup keys and atomic PENDING -> ROUTED transition.
     db.exec(`CREATE TABLE IF NOT EXISTS agent_observation_handoffs (
@@ -79,6 +82,7 @@ export class SqliteObservationLinks {
   }
 
   advance(attempt: string, prior: ObservationWait, offer: string | null, release = false) {
+    if (this.transfers.wait(attempt)) return this.transfers.advance(attempt, prior, offer, release);
     const result = this.db.prepare(`UPDATE agent_observation_waits SET offer = ?, released = ?
       WHERE attempt = ? AND message_id = ? AND offer IS ? AND released = 0`)
       .run(offer, Number(release), attempt, prior.messageId, prior.offer);

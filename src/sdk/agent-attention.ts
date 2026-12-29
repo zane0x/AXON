@@ -57,7 +57,7 @@ export type AgentPrivateReply = AgentConversationReply | ReturnReply | AgentDige
 
 export interface AgentPrivateDelivery extends Pick<AgentDurableIntake, "ttlMs" | "isMember"> {
   deliver(reply: AgentPrivateReply): ReturnReceipt | Promise<ReturnReceipt>;
-  readonly conversation: Pick<AgentConversation, "name" | "replies" | "questions" | "propose" | "language">;
+  readonly conversation: Pick<AgentConversation, "name" | "replies" | "questions" | "propose" | "language" | "amendmentIntent">;
   readonly attention: Pick<AgentAttention, "windowMs" | "maxChars" | "decide" | "language">;
 }
 
@@ -67,6 +67,7 @@ export function privateAgentDelivery(options: AgentPrivateDelivery) {
   // Do not override a more specific policy or drop a receipt checker.
   if (!optionFields(options, ["ttlMs", "isMember", "deliver", "conversation", "attention"]) ||
       !optionFields(options.conversation, ["name", "replies", "questions", "propose",
+        ...(Object.hasOwn(options.conversation, "amendmentIntent") ? ["amendmentIntent"] : []),
         ...(Object.hasOwn(options.conversation, "language") ? ["language"] : [])]) ||
       !optionFields(options.attention, ["windowMs", "maxChars", "decide",
         ...(Object.hasOwn(options.attention, "language") ? ["language"] : [])])) {
@@ -100,6 +101,8 @@ export interface AgentReport {
 
 /** Private capability valid only for the lifetime of the selected source. */
 export interface AgentInbox {
+  /** Private, authenticated consent for a selected observation continuation. */
+  readonly transfers?: import("./agent-transfers.js").AgentTransferInbox;
   /** Trusted supervisor only. True means a fresh check was sent, never permission to run. */
   recheckProgress?(request: AgentRequestRef & { readonly ownerId: string; readonly instanceId: string }): boolean;
   /** Authenticated private reads only. No admission or notification effects. */

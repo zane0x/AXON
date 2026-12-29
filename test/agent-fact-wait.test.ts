@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { selectSources, SourceHost } from "../src/cli/sources.js";
 import { HttpWsServer, PluginRegistry, RouterService, SqliteStore } from "../src/core/index.js";
-import { defineSuperAgentHost, defineSuperAgentWorker, observeTaskProgress, type AgentContinuation, type AgentInbox, type AgentJob,
+import { defineSuperAgentHost, defineSuperAgentWorker, observationSnapshotId, observeTaskProgress, type AgentContinuation, type AgentInbox, type AgentJob,
   type AgentMessage, type AgentPlanningInput, type AgentReceive, type AgentSurface, type InboundEvent,
   type ReturnReply, type SuperAgentWorkerOptions } from "../src/sdk/index.js";
 import type { WorkerClientTransportHooks } from "../src/worker-sdk/index.js";
@@ -18,14 +19,17 @@ const fact = (eventId = "ready", revision = 7): InboundEvent => ({ eventId, sour
 const original = () => request("target", "  Check titles  ");
 const outcome = (job: AgentJob) => job.input + "/" + (job.observations?.at(-1)?.value ?? "-");
 
-function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
+function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = false, menu = false) {
+  const menus: import("../src/sdk/index.js").AgentConversationReply[] = [];
+  const data = Buffer.from("approved catalog");
+  const manifest = { name: "catalog", sha256: createHash("sha256").update(data).digest("hex") };
   const tmp = createTempDbPath(), replies: ReturnReply[] = [];
   let close: (() => Promise<void>) | undefined, release!: () => void;
   const cleanup = new Promise<void>(resolve => { release = resolve; });
   onTestFinished(async () => { release(); await close?.(); tmp.cleanup(); });
   const flags = { paused: false, cleaning: false, reader: true, member: true, authorized: true, revokeOnParse: false,
     observer: "reader", policy: "p1", scope: "books", projection: "v1", selected: true,
-    offset: 0, heartbeatIntervalMs: 5000 };
+    offset: 0, heartbeatIntervalMs: 5000, epoch: "epoch1", granted: true, changedBytes: false };
   const onDecision = vi.fn<() => void>();
   const planner = vi.fn((job: AgentPlanningInput) => ({ goal: job.input.trim(), steps: ["Read"] }));
   const verify = vi.fn((job: AgentJob, text: string) => text === outcome(job));
@@ -33,7 +37,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
   const execute = vi.fn<SuperAgentWorkerOptions<string>["execute"]>(async (job, control) => {
     if (job.request.startsWith("busy")) return await control.ask("Title?", job.request) + "/-";
     if (job.request === "quick" || job.observations?.length) return outcome(job);
-    try { return control.waitForObservation!("cursor/" + job.request); }
+    try { return control.waitForObservation!(transfer ? manifest.name : "cursor/" + job.request); }
     finally {
       if (flags.paused) { flags.cleaning = true; await cleanup; flags.cleaning = false; }
     }
@@ -44,12 +48,19 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
     let inbox!: AgentInbox, receive!: AgentReceive, emit!: (event: InboundEvent) => Promise<void>;
     const surface = (eventSource: string): AgentSurface => ({
       overview: true,
+      ...(transfer && eventSource === "chat" && {
+        observationWait: { satisfies: (_, observation) => observation.revision >= 8 },
+        transfers: { revision: "p1", grant: () => flags.granted ? { ...manifest, epoch: flags.epoch } : undefined },
+      }),
       source: { eventSource, kind: "library", instanceId: eventSource,
         principalId: eventSource === "chat" ? "reader" : flags.observer, selfActorId: "bot",
         revision: "s1", start(fn, access) { if (eventSource === "chat") { receive = fn; inbox = access!; } } },
       durableIntake: { ttlMs: 120_000, isMember: () => eventSource === "chat" ? flags.reader : flags.member },
       readPolicy: () => ({ sourceEnabled: true, principalAuthorized: true, revision: flags.policy, allowedScopes: [flags.scope] }),
-      conversation: { name: "desk", replies: {}, questions: {}, authorize: () => true, deliver: () => "sent",
+      conversation: { name: "desk", replies: {}, questions: {}, authorize: () => true,
+        ...(menu && eventSource === "chat" && { amendmentIntent: (m: AgentMessage) =>
+          m.id === "menu-edit" ? "amend" as const : "ordinary" as const }),
+        deliver(reply) { menus.push(reply); return "sent"; },
         propose: () => ({ kind: "delegate", scope: "books", summary: "Check books" }) },
       withdrawal: { classifyReply: () => "answer" },
       authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; },
@@ -75,6 +86,8 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
     const connection = { routerUrl: url, authToken, autoReconnect: false, hooks };
     const create = (workerId: string, revision: string) => defineSuperAgentWorker<string>({
       name: "catalog", revision, memory: {}, scope: "books", ...(repair && { repair: true as const }),
+      ...(transfer && { observationSnapshot: { ...manifest,
+        read: () => flags.changedBytes ? Buffer.from("changed") : data } }),
       planner, execute, continuation: { revision: "v1", resume, parse(raw) {
         if (typeof raw !== "string") throw Error("Invalid cursor");
         if (flags.revokeOnParse) flags.authorized = false;
@@ -124,7 +137,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
       expect(await receive(stop)).toMatchObject({ disposition: "accepted" });
       await waitUntil(async () => (await inbox.lookup(stop)).withdrawal === "stopped");
     };
-    return { emit, receive, inbox, worker, store, submit, delivered, waiting, withdraw, connect, router };
+    return { emit, receive, inbox, worker, store, submit, delivered, waiting, withdraw, connect, router, url };
   }
 
   async function start() {
@@ -135,7 +148,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false) {
     const attemptId = s.store.listAttemptsByTask(id)[0].attemptId;
     return { ...s, message, id, attemptId };
   }
-  return { boot, start, flags, replies, release, execute, resume, planner, verify, onDecision, dbPath: tmp.dbPath };
+  return { boot, start, flags, replies, menus, release, execute, resume, planner, verify, onDecision, dbPath: tmp.dbPath };
 }
 
 // Pause the actual reliable acceptance on the Worker, after assignment.
@@ -166,6 +179,148 @@ async function beforeAcceptance(onBeforeReceive?: WorkerClientTransportHooks["on
   pending();
   return { h, s, pending, accept };
 }
+
+it("exposes stable, name-bound observation identifiers through the public SDK", () => {
+  const sha256 = createHash("sha256").update("approved catalog").digest("hex");
+  const id = observationSnapshotId("catalog", sha256);
+  expect(id).toMatch(/^[a-f0-9]{64}$/);
+  expect(observationSnapshotId("catalog", sha256)).toBe(id);
+  expect(observationSnapshotId("other", sha256)).not.toBe(id);
+  expect(observationSnapshotId("catalog", "0".repeat(64))).not.toBe(id);
+  expect(() => observationSnapshotId(" ", sha256)).toThrow();
+  for (const bad of [sha256 + "\n", sha256.toUpperCase(), "g".repeat(64), sha256.slice(1)]) {
+    expect(() => observationSnapshotId("catalog", bad)).toThrow();
+  }
+});
+
+describe("atomic private follow", () => {
+  it("binds the original, admitted task and private feed before an online Worker can start", async () => {
+    const h = fixture(), s = await h.boot();
+    await s.worker.connect();
+    const message = { ...original(), follow: { ...link } };
+    const post = s.receive(message);
+    message.follow.thread = "different";
+    const exact = { ...message, follow: link };
+    const receipt = await post;
+    expect(receipt).toMatchObject({ disposition: "accepted", stage: "routed" });
+    const taskId = receipt.taskId!;
+    expect(s.store.returns!.inbox!.read("chat", message.id)).toMatchObject({ state: "routed", taskId, message: exact });
+    expect(s.store.returns!.links!.resolve(link.source, link.thread)).toMatchObject({ taskId, active: 1 });
+    expect(await s.inbox.lookup(exact)).toMatchObject({ disposition: "duplicate", stage: "routed", taskId });
+    expect(await s.receive(message)).not.toHaveProperty("taskId");
+    expect(await s.inbox.lookup({ ...original(), occurredAt: exact.occurredAt })).not.toHaveProperty("taskId");
+    await s.waiting(exact, "observation");
+    const att = s.store.listAttemptsByTask(taskId)[0];
+    expect(att.packetJson).not.toContain(link.thread);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    await s.emit(fact());
+    await s.delivered(taskId);
+    expect(h.resume).toHaveBeenCalledTimes(1);
+    expect(h.verify).toHaveBeenCalledTimes(1);
+    const next = await h.boot();
+    expect(await next.receive(exact)).toMatchObject({ taskId, disposition: "duplicate" });
+    await next.worker.connect();
+    await next.emit(fact());
+    expect(next.store.listAttemptsByTask(taskId)).toHaveLength(1);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.resume).toHaveBeenCalledTimes(1);
+    expect(h.replies).toHaveLength(1);
+  });
+
+  it("rolls back the task, link and receipt together on a lost inbox write", async () => {
+    const h = fixture(), s = await h.boot();
+    const message = { ...original(), follow: link };
+    const db = new Database(h.dbPath);
+    try {
+      db.exec(`CREATE TRIGGER interrupt_follow BEFORE UPDATE ON agent_inbox
+        WHEN NEW.source = 'chat' AND NEW.state = 'routed'
+        BEGIN SELECT RAISE(ABORT, 'interrupt'); END`);
+      await s.worker.connect();
+      expect(await s.receive(message)).not.toHaveProperty("taskId");
+      expect(db.prepare("SELECT COUNT(*) FROM tasks").pluck().get()).toBe(0);
+      expect(db.prepare("SELECT COUNT(*) FROM agent_observation_links").pluck().get()).toBe(0);
+      expect(s.store.returns!.inbox!.read("chat", message.id)?.state).toBe("submitting");
+      expect(h.execute).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("permits only one task to claim a thread across parallel admissions, replays and restart", async () => {
+    const h = fixture(), s = await h.boot();
+    const inputs = Array.from({ length: 12 }, (_, i) => ({ ...request("ask" + i), follow: link }));
+    const receipts = await Promise.all(inputs.map(m => s.receive(m)));
+    const accepted = receipts.filter(r => r.taskId);
+    expect(accepted).toHaveLength(1);
+    const taskId = accepted[0].taskId!;
+    const message = inputs[receipts.indexOf(accepted[0])];
+    const a = await h.boot();
+    expect(await a.inbox.lookup(message)).toMatchObject({ taskId, stage: "routed" });
+    const replays = await Promise.all(inputs.map(m => a.receive(m)));
+    expect(replays.filter(r => r.taskId)).toEqual([expect.objectContaining({ taskId, disposition: "duplicate" })]);
+    await a.worker.connect();
+    await a.waiting(message, "observation");
+    await a.emit(fact());
+    await a.delivered(taskId);
+    const db = new Database(h.dbPath, { readonly: true });
+    try {
+      expect(db.prepare("SELECT COUNT(*) FROM tasks").pluck().get()).toBe(1);
+      expect(db.prepare("SELECT COUNT(*) FROM agent_observation_links").pluck().get()).toBe(1);
+    } finally { db.close(); }
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.resume).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["member", "authorized", "selected"] as const)("refuses an unavailable observer (%s) without dispatch", async flag => {
+    const h = fixture();
+    h.flags[flag] = false;
+    const s = await h.boot();
+    await s.worker.connect();
+    const message = { ...original(), follow: link };
+    expect(await s.receive(message)).not.toHaveProperty("taskId");
+    expect(await s.inbox.lookup(message)).not.toHaveProperty("taskId");
+    expect(s.store.returns!.links!.resolve(link.source, link.thread)).toBeFalsy();
+    expect(h.execute).not.toHaveBeenCalled();
+    const db = new Database(h.dbPath, { readonly: true });
+    try { expect(db.prepare("SELECT COUNT(*) FROM tasks").pluck().get()).toBe(0); }
+    finally { db.close(); }
+  });
+
+  it("checks the feed before first dispatch and after restart, including an explicit unsubscribe", async () => {
+    const h = fixture(), s = await h.boot();
+    const message = { ...original(), follow: link };
+    const taskId = await s.submit(message);
+    expect(s.inbox.unsubscribe!(message, link)).toBe(true);
+    expect(s.inbox.subscribe!(message, link)).toBe(false);
+    const a = await h.boot();
+    await a.worker.connect();
+    await a.emit(fact());
+    expect(await a.receive(message)).not.toHaveProperty("taskId");
+    expect(a.inbox.observe(message)).toBeNull();
+    expect(a.store.listAttemptsByTask(taskId)).toHaveLength(0);
+    expect(h.execute).not.toHaveBeenCalled();
+    expect(h.replies).toHaveLength(0);
+  });
+
+  it("accepts follow only on a direct authenticated request and rejects malformed links", async () => {
+    const h = fixture(), s = await h.boot();
+    for (const follow of [{ source: "chat", thread: "other" }, { ...link, thread: "" },
+      { ...link, taskId: "ignored" }, { ...link, source: " feed" }]) {
+      expect(await s.receive({ ...original(), follow })).not.toHaveProperty("taskId");
+    }
+    const message = { ...original(), follow: link };
+    expect(await s.receive({ ...message, inReplyTo: "quote" })).not.toHaveProperty("taskId");
+    const taskId = await s.submit(message);
+    const edit = { ...request("change"), conversationRef: message.conversationRef, kind: "correction" as const, replyTo: message.id };
+    expect(await s.receive({ ...edit, follow: link })).not.toHaveProperty("taskId");
+    expect(s.store.getTask(taskId)?.inputVersion).toBe(1);
+    expect(await s.receive(edit)).toMatchObject({ taskId, disposition: "accepted_follow_up" });
+    const exact = { taskId, inputVersion: 2, disposition: "duplicate", amendment: "routed" };
+    expect(await s.inbox.lookup(edit)).toMatchObject(exact);
+    const a = await h.boot();
+    expect(await a.inbox.lookup(edit)).toMatchObject(exact);
+    expect(await a.inbox.lookup({ ...edit, text: "other" })).not.toHaveProperty("taskId");
+    expect(a.store.getTask(taskId)?.inputVersion).toBe(2);
+  });
+});
 
 describe("private observation checkpoints", () => {
   it("holds a one-shot subscription event during DISPATCHING until the real Worker accepts", async () => {
@@ -609,5 +764,475 @@ describe("private observation checkpoints", () => {
     }
     expect(h.resume.mock.calls.filter(([job]) => job.taskId === id)).toHaveLength(expected ? 1 : 0);
     expect(s.store.listAttemptsByTask(id)).toHaveLength(1);
+  });
+});
+
+
+describe("explicit observation transfer confirmation", () => {
+  const firstEdit = "Only report the latest passing build";
+  const secondEdit = "Only give me the version and short passing commit; no links";
+  const query = (taskId: string, inputVersion: number) => ({ principal, conversationRef: "target",
+    taskId, inputVersion, fromWorkerId: "reader", toWorkerId: "spare" });
+  const click = (inbox: AgentInbox, id: string, taskId: string, version: number) => {
+    const q = query(taskId, version);
+    const permit = inbox.transfers!.inspect(q);
+    expect(permit).toMatch(/^[0-9a-f]{64}$/);
+    return { ...q, id, version: permit!, occurredAt: new Date().toISOString() };
+  };
+  async function correct(receive: AgentReceive, id: string, taskId: string, text: string) {
+    const message = { ...request(id, text), kind: "correction" as const, conversationRef: "target", replyTo: "target" };
+    expect(await receive(message)).toMatchObject({ disposition: "accepted_follow_up", taskId });
+    return message;
+  }
+  async function selected(hooks?: WorkerClientTransportHooks) {
+    const h = fixture(hooks, false, true), s = await h.start();
+    await s.worker.stop();
+    await s.emit(fact("old", 6));
+    await correct(s.receive, "edit1", s.id, firstEdit);
+    await s.connect("spare", "v1");
+    const action = click(s.inbox, "select", s.id, 3);
+    expect(s.inbox.transfers!.confirm(action)).toBe(true);
+    expect(s.inbox.transfers!.lookup(action)).toBe("selected");
+    const successor = s.store.getTask(s.id)!.activeAttemptId!;
+    expect(successor).not.toBe(s.attemptId);
+    return { h, s, successor, action };
+  }
+
+  it("requires fresh owner consent across restarts, proves both exact edits and releases once", async () => {
+    const offers: number[] = [];
+    const { h, s, successor, action } = await selected({ onBeforeReceive(msg) {
+      if (msg.type === "attempt.append_input" && msg.agentObservationResume) offers.push(msg.inputVersion);
+    } });
+    const { id, message } = s;
+    const before = s.store.getAttempt(successor)!;
+    const correction = await correct(s.receive, "edit2", id, secondEdit);
+    expect(s.inbox.transfers!.lookup(action)).toBe("reconfirmation_required");
+    expect(s.inbox.observe(message)).toMatchObject({ pendingTransfer: true, waitingFor: "reconfirmation",
+      task: { inputVersion: 4, activeAttemptId: successor }, attempt: { acceptedInputVersion: 0 } });
+    expect(await s.inbox.overview!({ principal, conversationRef: "target" }))
+      .toMatchObject({ items: [{ reason: "reconfirmation", group: "you" }] });
+    const sample = await observeTaskProgress({ scope: "books", taskId: id, intervalMs: 60000, heartbeatMaxAgeMs: 30000,
+      async readHealth(signal) { return { ...await (await fetch(s.url + "/health", { signal })).json(), observedAtMs: Date.now() }; },
+      readDetail: () => s.inbox.observe(message) });
+    expect(sample.activity).toBe("waiting_reconfirmation");
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    const control = next.inbox.transfers!;
+    expect(control.confirm(action)).toBe(false);
+    expect(control.lookup(action)).toBe("reconfirmation_required");
+    expect(offers).toEqual([]);
+    const fresh = click(next.inbox, "again", id, 4);
+    const clicks = await Promise.all(Array.from({ length: 16 }, async (_, i) =>
+      control.confirm(i % 2 ? { ...fresh, id: "race-" + i } : fresh)));
+    expect(clicks.filter(Boolean)).toHaveLength(1);
+    expect(control.lookup(action)).toBe("superseded");
+    expect(control.lookup(fresh)).toBe("selected");
+    expect(control.inspect(query(id, 4))).toBeUndefined();
+    expect(next.store.getAttempt(successor)!.packetJson).toBe(before.packetJson);
+    expect(next.store.listAttemptsByTask(id)).toHaveLength(2);
+    await next.waiting(message, "observation");
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(offers).toEqual([]);
+    const a = await h.boot();
+    await a.connect("spare", "v1");
+    expect(a.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(a.inbox.transfers!.lookup(fresh)).toBe("selected");
+    expect(await a.receive(correction)).not.toMatchObject({ disposition: "accepted_follow_up" });
+    expect(a.store.getTask(id)?.inputVersion).toBe(4);
+    const latest = fact("latest", 8);
+    await a.emit(latest);
+    await a.emit(latest);
+    expect(await a.delivered(id)).toMatchObject({ taskId: id, attemptId: successor, inputVersion: 5,
+      conclusion: secondEdit + "/build-8" });
+    expect(a.inbox.transfers!.lookup(action)).toBe("superseded");
+    expect(a.inbox.transfers!.lookup(fresh)).toBe("processed");
+    const last = await h.boot();
+    await last.connect("spare", "v1");
+    await last.worker.connect();
+    await last.emit(latest);
+    expect(last.inbox.transfers!.lookup(fresh)).toBe("processed");
+    expect(last.inbox.transfers!.lookup(action)).toBe("superseded");
+    expect(last.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(last.store.listAttemptsByTask(id)).toMatchObject([{ status: "CANCELLED", acceptedInputVersion: 1 },
+      { attemptId: successor, status: "COMPLETED", acceptedInputVersion: 5 }]);
+    expect(offers).toEqual([5]);
+    expect(h.resume).toHaveBeenCalledOnce();
+    expect(h.execute).toHaveBeenCalledOnce();
+    expect(h.verify).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
+    expect(h.resume.mock.calls[0][0].history).toEqual([
+      { inputVersion: 1, kind: "request", input: message.text },
+      { inputVersion: 3, kind: "correction", input: firstEdit },
+      { inputVersion: 4, kind: "correction", input: secondEdit },
+    ]);
+  });
+
+  it("leaves a fact-only advance on the original selection", async () => {
+    const { h, s, action, successor } = await selected();
+    await s.emit(fact("still-waiting", 7));
+    expect(s.inbox.transfers!.inspect(query(s.id, 4))).toBeUndefined();
+    expect(s.inbox.transfers!.lookup(action)).toBe("selected");
+    await s.waiting(s.message, "observation");
+    expect(h.resume).not.toHaveBeenCalled();
+    await s.emit(fact("more", 8));
+    expect(await s.delivered(s.id)).toMatchObject({ inputVersion: 5 });
+    expect(s.inbox.transfers!.lookup(action)).toBe("processed");
+    expect(s.store.returns!.links!.transfers.decisions(successor)?.history).toHaveLength(1);
+    expect(h.resume).toHaveBeenCalledOnce();
+    expect(h.replies[0]).toMatchObject({ conclusion: firstEdit + "/build-8" });
+  });
+
+  it("never exposes an unconfirmed correction even when matching evidence arrives first", async () => {
+    const views: string[] = [];
+    const { h, s, action, successor } = await selected({ onBeforeReceive(msg) {
+      if (msg.type === "attempt.append_input" || msg.type === "attempt.assign") views.push(JSON.stringify(msg));
+    } });
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const obsolete = click(s.inbox, "old-click", s.id, 4);
+    await s.emit(fact("new", 8));
+    expect(s.store.getTask(s.id)?.inputVersion).toBe(5);
+    expect(s.inbox.transfers!.confirm(obsolete)).toBe(false);
+    expect(s.inbox.transfers!.lookup(action)).toBe("reconfirmation_required");
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    await next.worker.connect();
+    next.router.schedulePendingTasks();
+    expect(next.inbox.observe(s.message)).toMatchObject({ waitingFor: "reconfirmation" });
+    expect(next.store.listMessagesByTask(s.id).filter(m => m.attemptId === successor)).toEqual([]);
+    expect(() => next.router.getWorkerOriginal("spare", s.id, successor, 5, 4)).toThrow();
+    expect(views.some(view => view.includes(secondEdit))).toBe(false);
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(h.replies).toEqual([]);
+    const live = click(next.inbox, "approve-latest", s.id, 5);
+    expect(next.inbox.transfers!.confirm(live)).toBe(true);
+    next.router.schedulePendingTasks();
+    expect(next.inbox.observe(s.message)?.waitingFor).toBe("observation");
+    expect(h.resume).not.toHaveBeenCalled();
+    await next.emit(fact("newer", 9));
+    expect(await next.delivered(s.id)).toMatchObject({ inputVersion: 6, conclusion: secondEdit + "/build-9" });
+    expect(h.resume).toHaveBeenCalledOnce();
+  });
+
+  it("refuses wrong owner, pair, room, input, policy, reused IDs and stale permits without consuming consent", async () => {
+    const { h, s, successor, action } = await selected();
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const control = s.inbox.transfers!, q = query(s.id, 4);
+    const fresh = click(s.inbox, "approve", s.id, 4);
+    for (const change of [{ principal: { ...principal, actorId: "other" } },
+      { principal: { ...principal, verified: false } }, { principal: { ...principal, isBot: true } },
+      { conversationRef: "elsewhere" }, { fromWorkerId: "another" }, { toWorkerId: "reader" },
+      { toWorkerId: "unselected" }, { taskId: "unknown" }, { inputVersion: 3 }]) {
+      expect(control.inspect({ ...q, ...change })).toBeUndefined();
+      expect(control.confirm({ ...fresh, ...change })).toBe(false);
+    }
+    for (const change of [{ id: action.id }, { id: "edit2" }, { id: "edit1" }, { id: s.message.id },
+      { version: action.version }, { occurredAt: "2020-01-01T00:00:00Z" }, { occurredAt: "2100-01-01T00:00:00Z" }]) {
+      expect(control.confirm({ ...fresh, ...change })).toBe(false);
+    }
+    for (const key of ["reader", "member", "authorized", "granted"] as const) {
+      h.flags[key] = false;
+      expect(control.inspect(q)).toBeUndefined();
+      expect(control.confirm(fresh)).toBe(false);
+      expect(control.lookup(action)).toBeUndefined();
+      h.flags[key] = true;
+    }
+    h.flags.epoch = "epoch2";
+    expect(control.inspect(q)).toBeUndefined();
+    expect(control.confirm(fresh)).toBe(false);
+    h.flags.epoch = "epoch1";
+    const links = s.store.returns!.links!;
+    const claims = s.store.returns!.digests!.alerts!;
+    vi.spyOn(claims, "claim").mockReturnValueOnce(false);
+    expect(control.confirm(fresh)).toBe(false);
+    expect(links.transfers.decisions(successor)?.history).toHaveLength(1);
+    expect(control.lookup(action)).toBe("reconfirmation_required");
+    expect(control.confirm(fresh)).toBe(true);
+    expect(control.lookup({ ...fresh, conversationRef: "elsewhere" })).toBeUndefined();
+    expect(control.lookup({ ...fresh, version: action.version })).toBeUndefined();
+    expect(control.lookup({ ...fresh, principal: { ...principal, actorId: "other" } })).toBeUndefined();
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(links.transfers.decisions(successor)?.history).toHaveLength(2);
+  });
+
+  it("does not infer consent from identical words or repeated action IDs on a later correction", async () => {
+    const { h, s, successor, action } = await selected();
+    await correct(s.receive, "first-repeat", s.id, firstEdit);
+    const once = click(s.inbox, "approved-once", s.id, 4);
+    expect(s.inbox.transfers!.confirm(once)).toBe(true);
+    await correct(s.receive, "second-repeat", s.id, firstEdit);
+    const twice = click(s.inbox, "approved-twice", s.id, 5);
+    expect(s.inbox.transfers!.confirm({ ...twice, id: once.id })).toBe(false);
+    expect(s.inbox.transfers!.confirm({ ...twice, id: action.id })).toBe(false);
+    expect(s.inbox.transfers!.confirm({ ...twice, version: once.version })).toBe(false);
+    expect(s.inbox.transfers!.confirm(twice)).toBe(true);
+    expect(s.store.returns!.links!.transfers.decisions(successor)?.history.map(c => c.inputVersion)).toEqual([3, 4, 5]);
+    expect(s.store.listAttemptsByTask(s.id)).toHaveLength(2);
+    await s.emit(fact("next", 8));
+    await s.delivered(s.id);
+    expect(s.inbox.transfers!.lookup(once)).toBe("superseded");
+    expect(s.inbox.transfers!.lookup(twice)).toBe("processed");
+    expect(h.resume).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an unacknowledged offer fenced through reconnect, replay and restart", async () => {
+    let offers = 0;
+    const { h, s, successor } = await selected({ onBeforeReceive(msg) {
+      if (msg.type === "attempt.append_input" && msg.agentObservationResume) { offers++; return false; }
+    } });
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const fresh = click(s.inbox, "again", s.id, 4);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+    await s.emit(fact("latest", 8));
+    await waitUntil(() => offers > 0);
+    const wait = s.store.returns!.links!.transfers.wait(successor)!;
+    expect(wait.offer).toBeTruthy();
+    const before = s.store.getMessage(wait.offer!);
+    expect(before?.deliveryState).toBe("sent");
+    for (const target of [null, "replacement", wait.offer]) {
+      expect(() => s.store.returns!.links!.advance(successor, wait, target)).toThrow("Invalid successor reservation");
+    }
+    const later = { ...request("too-late", "replace again"), kind: "correction" as const,
+      conversationRef: "target", replyTo: s.message.id };
+    expect(await s.receive(later)).not.toMatchObject({ disposition: "accepted_follow_up" });
+    expect(s.inbox.transfers!.inspect(query(s.id, 5))).toBeUndefined();
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    await next.worker.connect();
+    next.router.schedulePendingTasks();
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(next.inbox.transfers!.lookup(fresh)).not.toBe("processed");
+    expect(next.store.returns!.links!.transfers.wait(successor)).toEqual(wait);
+    expect(next.store.getMessage(wait.offer!)).toEqual(before);
+    expect(next.store.getTask(s.id)).toMatchObject({ inputVersion: 5, activeAttemptId: successor });
+    expect(next.store.listMessagesByTask(s.id).filter(row => row.attemptId === successor)).toHaveLength(1);
+    expect(offers).toBe(1);
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it("requires the original epoch and unchanged material when the selected Worker reconnects", async () => {
+    const { h, s, action } = await selected();
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const permit = click(s.inbox, "approve", s.id, 4);
+    const next = await h.boot();
+    expect(s.inbox.transfers!.confirm(permit)).toBe(false);
+    const incompatible = await next.connect("spare", "changed");
+    const control = next.inbox.transfers!;
+    expect(control.inspect(query(s.id, 4))).toBeUndefined();
+    expect(control.confirm(permit)).toBe(false);
+    await incompatible.stop();
+    await next.connect("spare", "v1");
+    h.flags.epoch = "rotated";
+    expect(control.inspect(query(s.id, 4))).toBeUndefined();
+    expect(control.lookup(action)).toBeUndefined();
+    expect(control.confirm(permit)).toBe(false);
+    expect(h.replies).toEqual([]);
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it.each(["material", "authorization"] as const)("rechecks %s at handoff after a valid click", async mode => {
+    const { h, s, successor } = await selected();
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const fresh = click(s.inbox, "approve", s.id, 4);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+    if (mode === "material") h.flags.changedBytes = true;
+    else h.flags.revokeOnParse = true;
+    await s.emit(fact("new", 8));
+    const transfers = s.store.returns!.links!.transfers;
+    await waitUntil(() => {
+      const offer = transfers.wait(successor)?.offer;
+      return !!offer && s.store.getMessage(offer)?.deliveryState === "rejected";
+    });
+    expect(transfers.wait(successor)?.released).toBe(0);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(h.replies).toEqual([]);
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it("never retries a committed release if its final acknowledgement was lost", async () => {
+    let ack: string | undefined, lost = false, offers = 0;
+    const { h, s, successor, action } = await selected({
+      onBeforeSend(msg) {
+        if (msg.type === "message.ack" && msg.targetMessageId.startsWith("observation_resume_")) ack = msg.messageId;
+      },
+      onBeforeReceive(msg) {
+        if (msg.type === "attempt.append_input" && msg.agentObservationResume) offers++;
+        if (msg.type === "message.ack" && msg.targetMessageId === ack) { lost = true; return false; }
+      },
+    });
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const fresh = click(s.inbox, "again", s.id, 4);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+    await s.emit(fact("new", 8));
+    await waitUntil(() => lost);
+    expect(s.store.returns!.links!.transfers.wait(successor)?.released).toBe(1);
+    expect(s.inbox.transfers!.lookup(fresh)).toBe("processed");
+    expect(s.inbox.transfers!.lookup(action)).toBe("superseded");
+    expect(await s.inbox.report({ principal, conversationRef: "target", taskId: s.id })).toBeUndefined();
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    await next.worker.connect();
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(next.inbox.transfers!.inspect(query(s.id, 5))).toBeUndefined();
+    next.router.schedulePendingTasks();
+    expect(next.store.listAttemptsByTask(s.id)).toHaveLength(2);
+    expect(offers).toBe(1);
+    expect(h.resume).not.toHaveBeenCalled();
+    expect(h.replies).toEqual([]);
+  });
+
+  it("does not let a damaged confirmation chain authorize disclosure or a new attempt", async () => {
+    const { h, s, successor } = await selected();
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const fresh = click(s.inbox, "again", s.id, 4);
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+    const db = new Database(h.dbPath);
+    try {
+      db.prepare("UPDATE agent_observation_transfer_confirmations SET previous = ? WHERE successor = ?")
+        .run("0".repeat(64), successor);
+    } finally { db.close(); }
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    expect(next.inbox.transfers!.lookup(fresh)).toBeUndefined();
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+    expect(next.inbox.transfers!.inspect(query(s.id, 4))).toBeUndefined();
+    await next.emit(fact("latest", 8));
+    expect(next.store.getTask(s.id)?.inputVersion).toBe(4);
+    expect(next.store.listMessagesByTask(s.id).some(m => m.attemptId === successor)).toBe(false);
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it("supports withdrawing the same transfer instead of confirming the edit", async () => {
+    const { h, s } = await selected();
+    await correct(s.receive, "edit2", s.id, secondEdit);
+    const fresh = click(s.inbox, "again", s.id, 4);
+    const stop = { id: "stop", replyTo: s.message.id, kind: "withdraw" as const, principal,
+      conversationRef: "target", occurredAt: new Date().toISOString() };
+    expect(await s.receive(stop)).toMatchObject({ disposition: "accepted", withdrawal: "stopped" });
+    expect(s.inbox.transfers!.confirm(fresh)).toBe(false);
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    expect(await next.inbox.lookup(stop)).toMatchObject({ disposition: "duplicate", withdrawal: "stopped" });
+    await next.emit(fact("latest", 8));
+    expect(next.store.getTask(s.id)?.status).toBe("CANCELLED");
+    expect(h.resume).not.toHaveBeenCalled();
+  });
+
+  it("does not restart the continuation if the Worker disappears during execution", async () => {
+    const offers: number[] = [];
+    const { h, s, successor } = await selected({ onBeforeReceive(msg) {
+      if (msg.type === "attempt.append_input" && msg.agentObservationResume) offers.push(msg.inputVersion);
+    } });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    h.resume.mockImplementationOnce(async job => { await gate; return outcome(job); });
+    try {
+      await correct(s.receive, "edit2", s.id, secondEdit);
+      const fresh = click(s.inbox, "again", s.id, 4);
+      expect(s.inbox.transfers!.confirm(fresh)).toBe(true);
+      const latest = fact("latest", 8);
+      await s.emit(latest);
+      await waitUntil(() => h.resume.mock.calls.length === 1);
+      const released = s.store.returns!.links!.transfers.wait(successor)!;
+      expect(released.released).toBe(1);
+      expect(s.inbox.transfers!.lookup(fresh)).toBe("processed");
+      const next = await h.boot();
+      await next.connect("spare", "v1");
+      await next.worker.connect();
+      await next.emit(latest);
+      expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+      expect(next.inbox.transfers!.inspect(query(s.id, 5))).toBeUndefined();
+      next.router.schedulePendingTasks();
+      expect(next.store.returns!.links!.transfers.wait(successor)).toEqual(released);
+      expect(next.store.listAttemptsByTask(s.id)).toHaveLength(2);
+      expect(next.store.listMessagesByTask(s.id).filter(m => m.attemptId === successor &&
+        m.msgType === "attempt.append_input")).toHaveLength(1);
+      expect(offers).toEqual([5]);
+      expect(h.resume).toHaveBeenCalledOnce();
+      expect(h.execute).toHaveBeenCalledOnce();
+      expect(h.verify).not.toHaveBeenCalled();
+      expect(h.replies).toEqual([]);
+    } finally { finish(); }
+  });
+
+  it("binds consent to one of two identical tasks in the same conversation", async () => {
+    const h = fixture(undefined, false, true);
+    const s = await h.boot(), left = original(), right = { ...left, id: "sibling" };
+    const first = await s.submit(left), second = await s.submit(right);
+    expect(first).not.toBe(second);
+    expect(s.inbox.subscribe!(left, link)).toBe(true);
+    expect(s.inbox.subscribe!(right, { ...link, thread: "sibling" })).toBe(true);
+    await s.worker.connect();
+    await s.waiting(left, "observation");
+    await s.waiting(right, "observation");
+    await s.worker.stop();
+    await s.connect("spare", "v1");
+    const control = s.inbox.transfers!;
+    for (const [id, root] of [[first, left], [second, right]] as const) {
+      expect(control.confirm(click(s.inbox, "select-" + root.id, id, 1))).toBe(true);
+      const message = { ...root, kind: "correction" as const, replyTo: root.id, id: "edit-" + root.id,
+        text: secondEdit, occurredAt: new Date().toISOString() };
+      expect(await s.receive(message)).toMatchObject({ disposition: "accepted_follow_up", taskId: id });
+    }
+    const approve = click(s.inbox, "chosen", first, 2);
+    const other = click(s.inbox, "other", second, 2);
+    expect(approve.version).not.toBe(other.version);
+    expect(control.confirm({ ...approve, taskId: second })).toBe(false);
+    expect(control.confirm(approve)).toBe(true);
+    expect(control.confirm({ ...other, id: approve.id })).toBe(false);
+    expect(control.lookup({ ...approve, taskId: second })).toBeUndefined();
+    await s.emit({ ...fact("sibling-build", 8), subscriptionKey: "sibling" });
+    await s.emit(fact("chosen-build", 8));
+    expect(await s.delivered(first)).toMatchObject({ inputVersion: 3, taskId: first });
+    expect(s.inbox.observe(right)).toMatchObject({ waitingFor: "reconfirmation",
+      task: { taskId: second, inputVersion: 3 } });
+    expect(control.confirm(other)).toBe(false);
+    expect(h.resume).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
+  });
+
+  it.each(["transferred", "original"])("separates a menu correction from consent with the sibling on its %s assignment", async sibling => {
+    const h = fixture(undefined, false, true, true), s = await h.boot();
+    const left = original(), right = { ...left, id: "sibling", occurredAt: new Date().toISOString() };
+    const first = await s.submit(left), second = await s.submit(right);
+    expect(s.inbox.subscribe!(left, link)).toBe(true);
+    expect(s.inbox.subscribe!(right, { ...link, thread: "sibling" })).toBe(true);
+    await s.worker.connect();
+    await s.waiting(left, "observation");
+    await s.waiting(right, "observation");
+    await s.worker.stop();
+    await s.connect("spare", "v1");
+    const control = s.inbox.transfers!;
+    for (const id of sibling === "transferred" ? [first, second] : [second]) {
+      expect(control.confirm(click(s.inbox, "select-" + id, id, 1))).toBe(true);
+    }
+    const before = s.store.getTask(first);
+    await s.receive({ ...request("menu-edit", secondEdit), conversationRef: "target" });
+    expect(h.menus).toHaveLength(1);
+    const menu = h.menus[0];
+    expect(menu.amendmentChoices).toHaveLength(2);
+    const action = { kind: "amend" as const, principal, conversationRef: "target", confirmed: true as const,
+      id: "menu-click", inReplyTo: menu.deliveryId, label: menu.amendmentChoices![1],
+      occurredAt: new Date().toISOString() };
+    const receipts = await Promise.all([s.receive(action), s.receive(action), s.receive({ ...action, id: "more" })]);
+    expect(receipts.filter(r => r.disposition === "accepted_follow_up")).toMatchObject([{ taskId: second }]);
+    expect(s.store.getTask(first)).toEqual(before);
+    expect(s.inbox.observe(right)).toMatchObject({ task: { inputVersion: 2 }, waitingFor: "reconfirmation" });
+    const next = await h.boot();
+    await next.connect("spare", "v1");
+    expect((await next.receive(action)).disposition).toBe("duplicate");
+    expect(next.store.getTask(second)?.inputVersion).toBe(2);
+    const publish = (revision: number) => next.emit({ ...fact("sibling-" + revision, revision), subscriptionKey: "sibling" });
+    await publish(8);
+    expect(next.inbox.observe(right)?.waitingFor).toBe("reconfirmation");
+    expect(h.resume).not.toHaveBeenCalled();
+    const fresh = click(next.inbox, "consent", second, 3);
+    expect(next.inbox.transfers!.confirm({ ...fresh, id: action.id })).toBe(false);
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(true);
+    expect(next.inbox.transfers!.confirm(fresh)).toBe(false);
+    await publish(9);
+    expect(await next.delivered(second)).toMatchObject({ inputVersion: 4, conclusion: secondEdit + "/build-9" });
+    expect(next.store.getTask(first)).toEqual(before);
+    expect(h.resume).toHaveBeenCalledOnce();
+    expect(h.replies).toHaveLength(1);
   });
 });

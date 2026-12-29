@@ -107,9 +107,11 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       }
       // The existing external observer fixture also emits progress-catalog.mjs.
       const demos = ["progress-catalog", "progress-host", "progress-worker", "run-progress",
+        "amendment-host", "run-amendment",
         "slots-host", "slots-worker", "run-slots", "reader-data", "reader-provider", "reader-host",
         "reader-worker", "run-reader", "successor-host", "successor-worker", "run-successor",
         "sources-host", "sources-worker", "run-sources", "wait-host", "wait-worker", "run-wait",
+        "reconfirm-host", "reconfirm-worker", "run-reconfirm",
         "selection-host", "selection-worker", "run-selection"].map(name => "examples/" + name + ".mjs");
       fs.mkdirSync(path.join(consumerDir, "examples"));
       for (const name of demos) {
@@ -156,6 +158,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
       expect(rooms).toContain("Revoked room withheld progress and the quoted answer.");
       expect(rooms).toContain("desk > Sky");
       expect(rooms).toContain("Two plans, two file reads, one resume and one verified result.");
+      expect(await demo("amendment")).toContain("A stayed at v1. B reached v2 once.");
 
       // Check the installed declarations from a consumer, including callers that
       // forward the four-argument transport result as Promise<boolean> (#173).
@@ -261,6 +264,11 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         promisify(execFile)("pnpm", ["exec", "tsc", "--noEmit", "--strict", "--skipLibCheck",
           "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", transportCheck],
           { cwd: repoRoot, timeout: 30_000 }),
+      ]);
+      expect((await demo("reconfirm")).trim().split("\n")).toEqual([
+        "v4 needs confirmation. No work released.",
+        "Confirmed once. Waiting for a newer passing build.",
+        "v5 verified and delivered once. v2.4.1 9ab317f",
       ]);
       expect(waits.trim().split("\n")).toEqual([
         "4 subscribed waits, no human questions.",

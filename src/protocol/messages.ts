@@ -299,9 +299,15 @@ export const AttemptAppendInputMessageSchema = z.object({
   content: z.string().min(1),
   substantive: z.boolean(),
   inReplyToRequestId: z.string().optional(),
+  /** The request ID fences the old wait. The content is a replacement objective. */
+  agentQuestionCorrection: z.literal(true).optional(),
   observationRevision: z.number().int().positive().safe().optional(),
   agentObservationResume: z.object({
     packet: TaskPacketSchema, saved: TaskPacketSchema, checkpoint: observationCheckpoint, checkpointId: observationId,
+    transfer: z.object({
+      fromWorkerId: z.string().min(1).max(128), toWorkerId: z.string().min(1).max(128),
+      selectedVersion: z.number().int().positive().safe(), snapshot: z.string().regex(/^[0-9a-f]{64}$/),
+    }).strict().optional(),
   }).strict().optional(),
 });
 
@@ -356,14 +362,20 @@ export const RouterToWorkerMessageSchema = z.discriminatedUnion("type", [
 ]).refine(msg => msg.type !== "attempt.query" || !msg.agentProgress ||
   (!msg.agentWait && msg.executionHandle === msg.attemptId && msg.agentProgress.packet.taskId === msg.taskId &&
    msg.agentProgress.packet.attemptId === msg.attemptId), "Invalid progress query")
+  .refine(msg => msg.type !== "attempt.append_input" || !msg.agentQuestionCorrection ||
+    (msg.substantive && msg.inputVersion > 1 && !!msg.inReplyToRequestId && msg.taskId.startsWith("tsk_ret_") &&
+     msg.observationRevision === undefined && !msg.agentObservationResume), "Invalid question correction")
   .refine(msg => msg.type !== "attempt.append_input" || msg.observationRevision === undefined ||
     (msg.substantive && msg.inputVersion > 1 && msg.inReplyToRequestId === undefined &&
      msg.content.length <= 1024 && !!msg.content.trim() && !msg.content.includes("\0")), "Invalid observation")
   .refine(msg => {
     if (msg.type !== "attempt.append_input" || !msg.agentObservationResume) return true;
-    const { packet, saved } = msg.agentObservationResume;
+    const { packet, saved, transfer } = msg.agentObservationResume;
     return !!msg.observationRevision && saved.inputVersion < msg.inputVersion && packet.inputVersion === msg.inputVersion &&
-      [packet, saved].every(p => p.taskId === msg.taskId && p.attemptId === msg.attemptId);
+      packet.taskId === msg.taskId && packet.attemptId === msg.attemptId && saved.taskId === msg.taskId &&
+      (transfer ? saved.attemptId !== msg.attemptId && transfer.fromWorkerId !== transfer.toWorkerId &&
+        transfer.selectedVersion >= saved.inputVersion && transfer.selectedVersion < msg.inputVersion :
+        saved.attemptId === msg.attemptId);
   }, "Invalid observation resume");
 
 export type WorkerRegisteredMessage = z.infer<

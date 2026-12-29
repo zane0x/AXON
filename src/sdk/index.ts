@@ -33,10 +33,13 @@ export type { AgentConversation, AgentConversationView, AgentConversationProposa
 export type { AgentOriginal, AgentBrief, AgentMemory, AgentMemoryOptions, AgentSummaryInput } from "./agent-memory.js";
 export type { AgentSuccessor } from "./agent-successor.js";
 export type { AgentRequestRef, AgentSubscription, AgentSurface, AgentObservationSource, AgentSourceHostOptions } from "./agent-sources.js";
+export type { AgentTransferInbox, AgentTransferPolicy, AgentTransferRequest } from "./agent-transfers.js";
+export { observationSnapshotId, type AgentObservationSnapshot, type AgentObservationWait } from "./agent-observation-snapshot.js";
 export type { AgentObservation, AgentPrevious, AgentRevision, AgentPlanningInput, AgentPlanner } from "./agent-planning.js";
 export type { AgentAction, AgentMessage, AgentReceipt, AgentReceive, AgentSource, AgentPlan, AgentJob,
   AgentExecution, AgentContinuation, AgentConnection, SuperAgentOptions, SuperAgentCommands, SuperAgent,
   SuperAgentHost, SuperAgentHostOptions } from "./super-agent.js";
+export type { AmendmentAction } from "./agent-turn.js";
 export { defineSuperAgent, defineSuperAgentHost } from "./super-agent.js";
 export { defineSuperAgentWorker, type SuperAgentWorkerOptions } from "./agent-execution.js";
 export { openAgentAllowance, type AgentAllowance, type AgentAllowanceOptions, type AgentRoleCall } from "./agent-allowance.js";

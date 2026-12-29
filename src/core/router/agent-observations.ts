@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { AttemptAcceptMessageSchema, AttemptQueryResponseMessageSchema } from "../../protocol/index.js";
 import { observationsSchema, stateSchema, type AgentState } from "../../sdk/agent-planning.js";
+import { followKey, observationSelection as selection } from "../../sdk/agent-access.js";
 import type { AgentSubscription } from "../../sdk/agent-sources.js";
 import { plain, reservedKey, returnKey, sameEvent, scopedKey, token } from "../../sdk/return-keys.js";
 import type { AgentAdapter, AgentMessage } from "../../sdk/super-agent.js";
@@ -13,7 +14,6 @@ import { observationReceipt, parked } from "./agent-observation-wait.js";
 import { runningAssignment } from "./agent-originals.js";
 import { recordPendingEvent, sameOrigin, storedReturnEvent } from "./return-intake.js";
 
-const selection = z.object({ source: token, thread: token }).strict();
 const projection = z.object({ revision: z.number().int().positive().safe(), value: z.string().min(1).max(1024) }).strict();
 const observed = "super_agent.observation";
 
@@ -40,6 +40,29 @@ export class ObservationLinks {
     if (!grant || port.authorize(Object.freeze({ source, principalId, conversationRef, scope, observer, thread })) !== true) return;
     return returnKey(["axon.observation.link.v1", taskId, observer, thread, openedAt, grant, port.revision,
       source, principalId, conversationRef, JSON.stringify(state.route)]);
+  }
+
+  // Called inside root admission, before any assignment or task-created trigger.
+  // A conflict, unavailable observer or changed grant rolls the whole transaction back.
+  admit(taskId: string, key: unknown) {
+    const returns = this.store.returns!, inbox = returns.inbox;
+    const origin = returns.destination(taskId), task = this.store.getTask(taskId);
+    if (!origin || !task || !inbox || !returns.links) throw Error("Observation storage unavailable");
+    const state = stateSchema.parse(JSON.parse(task.contextJson).agent);
+    const root = inbox.read(origin.source, state.route.localWorkKey);
+    if (root?.state !== "submitting" || root.message.kind !== "request" || root.message.inReplyTo ||
+        root.revision !== origin.revision || root.message.conversationRef !== origin.conversationRef ||
+        root.message.principal.actorId !== origin.principalId || root.policyRevision !== state.route.policyRevision ||
+        !state.route.surface || state.route.ownership !== "router" || state.version !== 1) {
+      throw Error("Missing private follow request");
+    }
+    const requested = selection.parse(root.message.follow);
+    const link = { taskId, observer: requested.source, thread: requested.thread, openedAt: this.now(), active: 1, binding: "" };
+    const binding = this.grant(origin, state, link);
+    if (key !== followKey(requested) || !binding || !returns.links.add({ ...link, binding })) {
+      throw Error("Requested observation unavailable");
+    }
+    inbox.advance(root, { state: "routed", taskId });
   }
 
   subscription(source: string, message: AgentMessage, request: AgentSubscription, drop: boolean): boolean {

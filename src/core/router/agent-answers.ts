@@ -110,6 +110,11 @@ export function answerMailbox(store: Store, host: ReturnHost, channel: Pick<Retu
   }
 
   return {
+    busy(task: TaskRecord) {
+      return !!task.activeAttemptId && !!task.pendingInputRequestJson &&
+        (inbox.answer?.(task.activeAttemptId, task.inputVersion)?.state === "received" ||
+          [...sending].some(([, call]) => call.taskId === task.taskId));
+    },
     beginDelivery(row: PendingReturn) {
       const reservation = { generation: row.generation + 1, startedAt: now() };
       sending.set(row.deliveryId, { taskId: row.taskId, reservation });

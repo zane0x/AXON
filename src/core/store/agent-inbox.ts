@@ -34,6 +34,27 @@ interface InboxInput {
   combined?: string;
   clarificationId?: string;
   answer?: AnswerBinding;
+  /** Immutable candidate commitments. An empty list permanently blocks delegation too. */
+  amendmentPrompt?: readonly string[];
+  /** One confirmed transport action. The message contains the original edit and its original time. */
+  amendmentChoice?: {
+    prompt: string;
+    deliveryId: string;
+    label: string;
+    confirmedAt: string;
+    confirmed: true;
+    slot: number;
+    hash: string;
+    root: string;
+    taskId: string;
+    inputVersion: number;
+    phase: string;
+    status: string;
+    attemptId?: string;
+    question?: { deliveryId: string; requestId: string };
+  };
+  /** Both canonical Router keys are reserved with the confirmed action. */
+  amendmentEvent?: { eventId: string; dedupKey: string };
   successor?: { deliveryId: string; digestId?: string; binding: string; scope: string };
 }
 
@@ -63,6 +84,7 @@ export interface AgentInboxStore {
   transaction<T>(fn: () => T): T;
   references(now: () => number): AgentReferences;
   read(source: string, id: string): InboxEntry | undefined;
+  amendmentEvent?(eventId: string, dedupKey?: string): InboxEntry | undefined;
   answer?(attemptId: string, version: number): InboxEntry | undefined;
   successor?(deliveryId: string): { source: string; id: string; binding: string } | undefined;
   pending(source: string): string[];
@@ -85,6 +107,12 @@ export class SqliteAgentInbox implements AgentInboxStore {
         state TEXT NOT NULL, generation INTEGER NOT NULL, progress_json TEXT NOT NULL,
         PRIMARY KEY (source, local_id)
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS agent_amendment_event ON agent_inbox(
+        json_extract(input_json,'$.amendmentEvent.eventId'))
+        WHERE json_type(input_json,'$.amendmentEvent') = 'object';
+      CREATE UNIQUE INDEX IF NOT EXISTS agent_amendment_dedup ON agent_inbox(
+        json_extract(input_json,'$.amendmentEvent.dedupKey'))
+        WHERE json_type(input_json,'$.amendmentEvent') = 'object';
       CREATE TABLE IF NOT EXISTS agent_successors (
         delivery_id TEXT PRIMARY KEY, source TEXT NOT NULL, local_id TEXT NOT NULL, binding TEXT NOT NULL,
         UNIQUE (source, local_id), FOREIGN KEY (source, local_id) REFERENCES agent_inbox(source, local_id)
@@ -115,6 +143,20 @@ export class SqliteAgentInbox implements AgentInboxStore {
     if (!row) return;
     return { ...JSON.parse(row.input_json), ...JSON.parse(row.progress_json), source, id,
       state: row.state, generation: row.generation };
+  }
+
+  amendmentEvent(eventId: string, dedupKey = eventId) {
+    const rows = this.db.prepare(`SELECT source, local_id AS id FROM agent_inbox
+      WHERE json_type(input_json,'$.amendmentEvent') = 'object' AND (
+        json_extract(input_json,'$.amendmentEvent.eventId') IN (?,?) OR
+        json_extract(input_json,'$.amendmentEvent.dedupKey') IN (?,?))`)
+      .all(eventId, dedupKey, eventId, dedupKey) as { source: string; id: string }[];
+    if (rows.length > 1) throw Error("Conflicting amendment event aliases");
+    const row = rows[0];
+    if (!row) return;
+    const entry = this.read(row.source, row.id);
+    if (!entry?.amendmentChoice || !entry.amendmentEvent) throw Error("Incomplete amendment event");
+    return entry;
   }
 
   successor(deliveryId: string) {

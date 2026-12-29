@@ -52,6 +52,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
   // supplies a proposal, never a mandate. Both assessment and read-only
   // reconciliation run under the gate's deadline and abort signal.
   async function process(entry: InboxEntry): Promise<AgentReceipt> {
+    if (entry.amendmentChoice !== undefined) return denied();
     if (entry.successor && (!entry.assessor || entry.proposal?.decision !== "accept" ||
         entry.successor.scope !== entry.proposal.scope)) return denied();
     if (turns && !entry.proposal) {
@@ -59,6 +60,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if ("disposition" in result) return result;
       entry = result;
     }
+    if (entry.amendmentPrompt !== undefined) return denied();
     const { message, policyRevision } = entry;
     const current = () => {
       const policy = check(message);
@@ -106,7 +108,12 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (!proof?.taskId || proof.stage !== "routed" || (result.taskId && result.taskId !== proof.taskId)) {
         return uncertain("submission_outcome_uncertain");
       }
-      store.advance(entry, { state: "routed", taskId: proof.taskId });
+      if (message.follow) {
+        // The Router commits this receipt with the root and observation link.
+        const saved = store.read(source, message.id);
+        if (saved?.state !== "routed" || saved.taskId !== proof.taskId ||
+            !isDeepStrictEqual(saved.message, message)) return uncertain("inconsistent_routing_evidence");
+      } else store.advance(entry, { state: "routed", taskId: proof.taskId });
       return result.taskId ? { ...result, stage: "routed" } : proof;
     }
     if (entry.state === "assessing") return uncertain("assessment_uncertain");
@@ -122,11 +129,13 @@ export function createDurableInbox(config: DurableInboxConfig) {
       plain(input);
       const message = structuredClone(input);
       Object.freeze(message.principal);
+      if (message.follow) Object.freeze(message.follow);
       Object.freeze(message);
       const policy = check(message);
       if (!policy || message.kind !== "request" || message.principal.actorId !== principalId) return denied();
       const { id } = message;
       let row = store.read(source, id);
+      if (row?.amendmentChoice !== undefined) return denied();
       if (row?.answer) return denied(); // Revisit only on question delivery or Worker confirmation.
       if (ref) {
         const { deliveryId, digestId } = ref;
@@ -202,6 +211,7 @@ export function createDurableInbox(config: DurableInboxConfig) {
   }
 
   return {
+    selectAmendment: turns?.selectAmendment,
     revise(input: Extract<AgentAction, { kind: "revise" }>, lookup: boolean) {
       plain(input);
       const { inReplyTo, item, ...request } = structuredClone(input);

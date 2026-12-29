@@ -35,6 +35,8 @@ export interface AgentConversationTarget extends ReturnIdentity {
 
 export interface AgentConversationReply extends AgentConversationTarget {
   readonly text: string;
+  /** Exact displayed labels for trusted confirmation buttons on an amendment menu only. */
+  readonly amendmentChoices?: readonly string[];
 }
 
 export interface AgentConversation {
@@ -44,6 +46,9 @@ export interface AgentConversation {
   readonly replies: Readonly<Record<string, string>>;
   readonly questions: Readonly<Record<string, string>>;
   propose(view: AgentConversationView, signal: AbortSignal, operationId?: string): AgentConversationProposal | Promise<AgentConversationProposal>;
+  /** Trusted synchronous host intent for direct private requests. Never selects work.
+   * Requires overview. An amendment only asks for clarification. */
+  amendmentIntent?(message: AgentMessage): "ordinary" | "amend";
   /** Optional pure, independent check of general answers against trusted data.
    * Without this check only host-authored reply keys are accepted. */
   checkAnswer?(request: string, answer: string): boolean;
@@ -58,7 +63,7 @@ export interface AgentConversation {
 // Only hashes of work projections enter the scoped journal. Rebuild live
 // facts, including the exact outstanding question, before crossing transport.
 export interface AgentTurn {
-  proposal: Exclude<AgentConversationProposal, { kind: "delegate" }>;
+  proposal: Exclude<AgentConversationProposal, { kind: "delegate" }> | { kind: "amend" };
   sequence: number;
   hashes: readonly string[];
   fingerprint: string;
@@ -73,11 +78,15 @@ function catalog(input: Readonly<Record<string, string>>) {
 }
 
 export function pinConversation(input: AgentConversation, isolated = false): AgentConversation {
+  if (input.amendmentIntent !== undefined && typeof input.amendmentIntent !== "function") {
+    throw Error("Invalid amendment intent callback");
+  }
   return Object.freeze({
     language: z.enum(["en", "zh-CN"]).optional().parse(input.language),
     name: token.parse(input.name), replies: catalog(input.replies), questions: catalog(input.questions),
     propose: input.propose.bind(isolated ? undefined : input),
     checkAnswer: input.checkAnswer?.bind(isolated ? undefined : input),
+    amendmentIntent: input.amendmentIntent?.bind(input),
     reconcile: input.reconcile?.bind(input),
     authorize: input.authorize.bind(input), deliver: input.deliver.bind(input), receipt: input.receipt?.bind(input),
   });

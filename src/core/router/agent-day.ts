@@ -128,7 +128,7 @@ export function privateDay(store: Store, channel: ReturnChannel, agent: AgentAda
         }
       }
     }
-    const facts = dayFacts(store, task, evidence);
+    const facts = dayFacts(store, task, evidence, agent.satisfiesObservation);
     if (!facts) return;
     const title = progressLabel({ title: state.planVersion ? state.route.summary : state.plan.goal });
     return { id, target, detail: { ...facts, title } };
