@@ -24,6 +24,7 @@ export interface DurableInboxConfig {
   now(): string;
   conversation?: AgentConversation;
   day?: AgentPorts["day"];
+  foreground?: AgentPorts["foreground"];
   progress: AgentPorts["progress"];
   describe: AgentPorts["describe"];
   successor?: ReturnType<typeof successorAdmission>;
@@ -207,8 +208,12 @@ export function createDurableInbox(config: DurableInboxConfig) {
       if (row.state === "received" && row.assessor !==
           (policy.assessmentEnabled === false ? undefined : conversation?.name ?? assessor?.name)) return denied();
       active.add(id);
-      try { return await process({ ...row, message }); }
-      finally { active.delete(id); }
+      try {
+        const entry = { ...row, message };
+        // Pending turns restored at startup bypass the live source callback.
+        return await (mode === "recover" && conversation && config.foreground && !message.principal.isBot
+          ? config.foreground(message.conversationRef, () => process(entry)) : process(entry));
+      } finally { active.delete(id); }
     } catch {
       return ref?.digestId ? denied() : { disposition: "unavailable", reason: "intake_unavailable" };
     }

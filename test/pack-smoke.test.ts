@@ -273,6 +273,7 @@ describe("P1 packed tarball production install & CLI smoke test", () => {
         "Two private subscriptions. Progress answered before any result.",
         "v4 needs confirmation. No work released.",
         "Confirmed once. Waiting for a newer passing build.",
+        "Availability changed during progress delivery. The digest waited for the reply.",
         "Two results held while busy. One digest. Only its receipt queried after restart.",
         "One selected item revised once. The other result stayed separate.",
         "v5 verified and delivered once. v2.4.1 9ab317f",

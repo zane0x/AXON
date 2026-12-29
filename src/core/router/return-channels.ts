@@ -201,6 +201,7 @@ export class ReturnHost {
             publish: event => track(this.observations.publish(c.source, event)),
             observerSelected: () => track(this.observations.selected(c.source)),
             store: this.outbox.inbox, now: this.now, active: () => this.active(c), track,
+            foreground: c.agent.attention ? (ref, run) => this.digests!.prioritize(c, ref, run) : undefined,
             binding: (query, allowCompleted) => this.store.transaction(() => {
               const { taskId } = query;
               if (!taskId || !this.active(c) || !this.permitsAgent(taskId)) return;

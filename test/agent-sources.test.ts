@@ -108,6 +108,118 @@ describe("explicit observations across private sources", () => {
     expect(() => defineSuperAgentHost(misplaced)).toThrow(/attention/);
   });
 
+  it("holds the original digest until both overlapping private replies settle without blocking other rooms or sources", async () => {
+    const h = fixture();
+    const sent: AgentDigest[] = [], probes: AgentDigest[] = [];
+    const releases: (() => void)[] = [];
+    let busy = true;
+    const attention: AgentAttention = {
+      windowMs: 0, maxChars: 360, decide: () => busy ? "hold" : "interrupt",
+      deliver(digest) {
+        sent.push(digest);
+        return digest.source === "chat" && digest.conversationRef === "desk" ? "unknown" : "sent";
+      },
+      receipt(digest) { probes.push(digest); return "sent"; },
+    };
+    Object.assign(h.feed.options, { attention });
+    Object.assign(h.chat.options, { attention, overview: true,
+      conversation: { ...h.chat.options.conversation!,
+        propose: ({ text }: { text: string }) => text === "Status?" ? { kind: "overview" } : h.chat.propose(),
+        async deliver(reply: { kind: string }) {
+          expect(reply.kind).toBe("progress");
+          await new Promise<void>(release => { releases.push(release); });
+          return "sent";
+        },
+      },
+    });
+    const s = await h.boot();
+    const [a, b, other, peer] = await Promise.all([
+      h.chat.open(request("a")), h.chat.open(request("b")),
+      h.chat.open({ ...request("c"), conversationRef: "another" }), h.feed.open(request("a")),
+    ]);
+    const state = (id: string) => s.store.returns!.digests!.report(id)?.state;
+    await waitUntil(() => [a, b, other, peer].every(id => state(id) === "ready"));
+    const first = h.chat.receive(request("p1", "Status?"));
+    await waitUntil(() => releases.length === 1);
+    const second = h.chat.receive(request("p2", "Status?"));
+    await waitUntil(() => releases.length === 2);
+    busy = false;
+    await Promise.all([s.router.flushPendingNotifications(), s.router.flushPendingNotifications()]);
+    expect(sent.map(d => d.items[0].taskId).sort()).toEqual([peer, other].sort());
+    expect(state(a)).toBe("ready");
+    expect(state(b)).toBe("ready");
+    releases[1]();
+    expect((await second).stage).toBe("replied");
+    await s.router.flushPendingNotifications();
+    expect(sent).toHaveLength(2);
+    releases[0]();
+    expect((await first).stage).toBe("replied");
+    await s.router.flushPendingNotifications();
+    expect(sent).toHaveLength(3);
+    const digest = sent[2];
+    expect(digest.items.map(i => i.taskId).sort()).toEqual([a, b].sort());
+    await s.router.flushPendingNotifications();
+    expect(probes).toEqual([digest]);
+    expect(sent).toHaveLength(3);
+    expect([state(a), state(b)]).toEqual(["sent", "sent"]);
+  });
+
+  it.each(["reject", "timeout"])("rechecks an in-flight digest grant and waits for real transport settlement (%s)", async failure => {
+    const h = fixture();
+    let proceed!: () => void, release!: () => void;
+    let busy = true, pause = true, entered = false;
+    const sent: AgentDigest[] = [];
+    const attention: AgentAttention = { windowMs: 0, maxChars: 360, decide: () => busy ? "hold" : "interrupt",
+      deliver(digest) { sent.push(digest); return "sent"; } };
+    Object.assign(h.chat.options, { attention,
+      async authorize() {
+        if (pause && !busy) {
+          pause = false;
+          await new Promise<void>(resolve => { proceed = resolve; });
+        }
+        return true;
+      },
+      conversation: { ...h.chat.options.conversation!,
+        propose: ({ text }: { text: string }) => text === "Now?" ? { kind: "reply", key: "now" } : h.chat.propose(),
+        replies: { now: "Checking" },
+        async deliver() {
+          entered = true;
+          await new Promise<void>(resolve => { release = resolve; });
+          throw Error("transport interrupted");
+        },
+      },
+    });
+    const s = await h.boot();
+    const id = await h.chat.open(request("initial"));
+    const state = () => s.store.returns!.digests!.report(id)?.state;
+    await waitUntil(() => state() === "ready");
+    busy = false;
+    const flushing = s.router.flushPendingNotifications();
+    await waitUntil(() => !!proceed);
+    const reply = h.chat.receive(request("status", "Now?"));
+    await waitUntil(() => entered);
+    proceed();
+    await flushing;
+    expect(sent).toHaveLength(0);
+    expect(state()).toBe("ready");
+    if (failure === "timeout") {
+      expect((await reply).stage).not.toBe("replied");
+      await s.router.flushPendingNotifications();
+      expect(sent).toHaveLength(0);
+      expect(state()).toBe("ready");
+    }
+    release();
+    expect((await reply).stage).not.toBe("replied");
+    // A timeout can resolve receive() before the transport's final rejection.
+    await waitUntil(async () => {
+      await s.router.flushPendingNotifications();
+      return sent.length > 0;
+    });
+    await s.router.flushPendingNotifications();
+    expect(sent).toHaveLength(1);
+    expect(state()).toBe("sent");
+  });
+
   it("keeps equal private rooms, IDs, decisions, buttons and receipts on their own sources", async () => {
     const h = fixture();
     const deliveries: AgentDigest[] = [];

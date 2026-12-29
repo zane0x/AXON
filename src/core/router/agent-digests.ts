@@ -4,7 +4,7 @@ import type { AgentAlertOffer } from "../../sdk/agent-alerts.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentAttention, AgentDigest } from "../../sdk/agent-attention.js";
-import type { ReturnReceipt, ReturnTarget } from "../../sdk/return-channel.js";
+import type { ReturnIdentity, ReturnReceipt, ReturnTarget } from "../../sdk/return-channel.js";
 import { probeDue, type AgentDigestStore, type StoredReport } from "../store/agent-digests.js";
 import type { PendingReturn } from "../store/return-channels.js";
 import { returnTarget } from "./agent-reports.js";
@@ -50,11 +50,29 @@ function decision(policy: AgentAttention, target: ReturnTarget) {
   try { return policy.decide(Object.freeze(target)); } catch { return "hold"; }
 }
 
+function roomKey({ source, principalId, revision }: ReturnIdentity, conversationRef: string) {
+  return JSON.stringify([source, principalId, revision, conversationRef]);
+}
+
 export class AgentDigests {
   private readonly busy = new Set<string>();
+  private readonly foreground = new Map<string, number>();
   constructor(private readonly store: AgentDigestStore, private readonly now: () => string,
       private readonly current: (row: PendingReturn) => Verified | undefined,
       private readonly authorize: (target: ReturnTarget) => Promise<boolean>) {}
+
+  // Foreground turns may overlap. Only the last one to settle frees the room.
+  // Never await a turn from a flush, since the adapter can itself flush.
+  async prioritize<T>(owner: ReturnIdentity, ref: string, run: () => T | Promise<T>): Promise<T> {
+    const key = roomKey(owner, ref);
+    this.foreground.set(key, (this.foreground.get(key) ?? 0) + 1);
+    try { return await run(); }
+    finally {
+      const left = this.foreground.get(key)! - 1;
+      if (left) this.foreground.set(key, left);
+      else this.foreground.delete(key);
+    }
+  }
 
   // Rebuild the confirmed envelope from its ordered receipt handles. Only
   // the selected report will be opened and authorized as a predecessor.
@@ -71,28 +89,29 @@ export class AgentDigests {
     const groups = new Map<string, PendingReturn[]>();
     for (const row of rows) {
       if (row.kind !== "result_ready") continue;
-      const key = JSON.stringify([row.source, row.principalId, row.revision, row.conversationRef]);
+      const key = roomKey(row, row.conversationRef);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(row);
     }
     const notices = new Map<string, AlertRow[]>();
     for (const row of alerts?.pending() ?? []) {
-      const { source, principalId, revision, conversationRef } = row.rule.target;
-      const key = JSON.stringify([source, principalId, revision, conversationRef]);
+      const key = roomKey(row.rule.target, row.rule.target.conversationRef);
       if (!groups.has(key)) groups.set(key, []);
       if (!notices.has(key)) notices.set(key, []);
       notices.get(key)!.push(row);
     }
     const work: Promise<void>[] = [];
     for (const [key, members] of groups) {
-      if (this.busy.has(key)) continue;
+      const occupied = () => this.foreground.has(key);
+      if (this.busy.has(key) || occupied()) continue;
       this.busy.add(key);
       // Reserve the conversation before invoking any adapter. A callback
       // can itself flush without waiting on its own in-flight operation.
       work.push(Promise.resolve().then(async () => {
-        if (members.length) await this.process(members, policy, alerts);
+        if (members.length && !occupied()) await this.process(members, policy, alerts);
         for (const notice of notices.get(key) ?? []) {
-          try { await alerts!.send(notice); } catch { /* A reserved effect stays unknown. */ }
+          if (occupied()) break;
+          try { await alerts!.send(notice, occupied); } catch { /* A reserved effect stays unknown. */ }
         }
       })
         .finally(() => this.busy.delete(key)));
@@ -158,6 +177,9 @@ export class AgentDigests {
     if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;
     const digest: AgentDigest = Object.freeze({ source, principalId, revision, conversationRef, deliveryId, items, summary,
       ...(offers?.length && { offers: Object.freeze(offers) }) });
+    // An inbound request can start during transport authorization. Leave the
+    // entire batch untouched until the next flush, including its receipt budget.
+    if (this.foreground.has(roomKey(digest, conversationRef))) return;
     const reserved = this.store.change(members, "unknown", this.now(), digest, drafts);
     const outcome = probe ? await readReceipt(() => policy.receipt!(digest)) : await policy.deliver(digest);
     if (outcome === "sent") this.store.change(reserved, "sent", this.now(), digest);

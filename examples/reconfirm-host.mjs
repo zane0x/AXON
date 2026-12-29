@@ -5,11 +5,15 @@ import { defineSuperAgentHost, selectDigestItem } from "axon/sdk";
 
 const combined = process.env.AXON_EXAMPLE_DIGEST === "1";
 let busy = true, pullOnly = false;
+/** @type {Promise<import("axon/sdk").AgentReceipt> | undefined} */
+let progress;
+/** @type {(() => void) | undefined} */
+let releaseProgress;
 const followUp = "Show just the short passing commit";
 
 // Local IPC simulates a private adapter, its authenticated member and CI feed.
 /** @typedef {Parameters<import("axon/sdk").AgentTransferInbox["confirm"]>[0]} Click */
-/** @typedef {{op:"pair"|"revise"|"lookupRequest"|"available"|"request"|"edit"|"lookupEdit"|"menu"|"amend"|"observe"|"fact"|"inspect"|"confirm"|"lookup"|"report",
+/** @typedef {{op:"pair"|"revise"|"startProgress"|"finishProgress"|"lookupRequest"|"available"|"request"|"edit"|"lookupEdit"|"menu"|"amend"|"observe"|"fact"|"inspect"|"confirm"|"lookup"|"report",
  * original:import("axon/sdk").AgentMessage, second:import("axon/sdk").AgentMessage, id:string, taskId:string, text:string, version:number, occurredAt:string,
  * button:import("axon/sdk").AgentDigestSelection, action:Click, amendment:import("axon/sdk").AmendmentAction, revision:number}} Command */
 const principal = { actorId: "reader", verified: true }, conversationRef = "desk";
@@ -41,6 +45,15 @@ async function handle(receive, inbox, cmd) {
       pullOnly = true;
       return receive({ principal, conversationRef, kind: "revise", id: cmd.id, occurredAt: cmd.occurredAt,
         inReplyTo: cmd.button.inReplyTo, item: cmd.button.item, text: followUp });
+    case "startProgress":
+      progress = receive({ principal, conversationRef, kind: "request", id: cmd.id, occurredAt: now(), text: "Status?" });
+      return true;
+    case "finishProgress":
+      assert.ok(releaseProgress && progress);
+      releaseProgress();
+      const reply = progress;
+      releaseProgress = progress = undefined;
+      return reply;
     case "available":
       busy = false;
       return true;
@@ -126,8 +139,13 @@ function surface(source) {
     readPolicy: target => ({ revision: "p1", sourceEnabled: true, principalAuthorized: member(target), allowedScopes: ["builds"] }),
     conversation: { name: "ci", replies: {}, questions: {}, authorize: member,
       amendmentIntent: source === "chat" ? message => message.id === "edit2" ? "amend" : "ordinary" : undefined,
-      deliver(reply) {
+      /** @returns {Promise<"sent">} */
+      async deliver(reply) {
         if (reply.kind === "progress") {
+          if (progress) {
+            process.send?.({ event: "progressStarted" });
+            await new Promise(resolve => { releaseProgress = () => resolve("ready"); });
+          }
           process.send?.({ event: "progress", value: reply.text });
           return "sent";
         }

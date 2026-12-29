@@ -230,9 +230,12 @@ export function conversationTurns(config: DurableInboxConfig, provider: AgentCon
     // Commit uncertainty first. Never repeat an effect on missing proof.
     const outcome = await runWithTimeout(5000, () => {
       if (!current(held) || render(held, turn.proposal, day, allowed).fingerprint !== turn.fingerprint) return "unknown" as const;
-      return probe ? provider.receipt!(live.target) :
-        provider.deliver(Object.freeze({ ...live.target, text: live.text,
-          ...(live.amendmentChoices && { amendmentChoices: live.amendmentChoices }) }));
+      if (probe) return provider.receipt!(live.target);
+      const deliver = () => provider.deliver(Object.freeze({ ...live.target, text: live.text,
+        ...(live.amendmentChoices && { amendmentChoices: live.amendmentChoices }) }));
+      // The bounded wait can expire before the transport actually settles.
+      // Keep that live send ahead of background results on this Router.
+      return config.foreground && !entry.message.principal.isBot ? config.foreground(ref, deliver) : deliver();
     }, "conversation transport");
     if (outcome === "not_sent") {
       store.advance(held, { state: "decided", turn: { ...reserved, state: "ready", checks: 0 } });

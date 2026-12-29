@@ -73,6 +73,7 @@ const original = { id: "ask", principal, conversationRef, kind: "request",
   text: "Check the release after CI", occurredAt: new Date().toISOString() };
 const second = { ...original, id: "other", text: "Check the second release after CI" };
 /** @typedef {{pair:[string,string], lookupRequest:import("axon/sdk").AgentReceipt, available:boolean,
+ * startProgress:boolean, finishProgress:import("axon/sdk").AgentReceipt,
  * request:string, revise:import("axon/sdk").AgentReceipt, edit:import("axon/sdk").AgentReceipt, lookupEdit:import("axon/sdk").AgentReceipt,
  * menu:import("axon/sdk").AgentReceipt, amend:import("axon/sdk").AgentReceipt,
  * observe:NonNullable<ReturnType<import("axon/sdk").AgentInbox["observe"]>>,
@@ -183,10 +184,15 @@ try {
     for (const id of [taskId, sibling]) {
       while ((await call("report", { taskId: id }))?.state !== "ready") await delay(10, undefined, { signal });
     }
-    await call("menu", { id: "progress-later", text: "Status?" });
-    assert.ok(await wait("progress", 2));
-    assert.equal(all("digest").length, 0);
+    await call("startProgress", { id: "progress-later" });
+    await wait("progressStarted", 1);
     await call("available");
+    // Cross the CLI's 500 ms supervisor tick with the progress reply still in flight.
+    await delay(750, undefined, { signal });
+    assert.equal(all("digest").length, 0, "A digest overtook the pending progress reply");
+    assert.equal((await call("finishProgress")).stage, "replied");
+    assert.ok(await wait("progress", 2));
+    console.log("Availability changed during progress delivery. The digest waited for the reply.");
     const digest = /** @type {{id:string,summary:string,buttons:{taskId:string,inReplyTo:string,item:string}[]}} */
       (await wait("digest", 1));
     assert.ok(digest.summary.includes("v2.4.1 9ab317f") && digest.summary.includes("v2.4.1 7f2ac87"));

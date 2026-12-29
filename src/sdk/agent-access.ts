@@ -27,6 +27,7 @@ export interface PreviousReport {
 }
 
 export interface AgentPorts {
+  foreground?<T>(ref: string, run: () => T | Promise<T>): Promise<T>;
   answers?(
     accepts: (message: AgentMessage, prompt: string) => boolean,
     submit: (message: AgentMessage, root: string, live: () => boolean) => Promise<AgentReceipt>,

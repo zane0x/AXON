@@ -672,7 +672,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
       const inbox = durable && createDurableInbox({
         options: durable.options, source: eventSource, identity, name, principalId, revision, assessor, contract, attention: !!attention,
         store: ports.store!, now: ports.now,
-        conversation, roles, progress: ports.progress, describe: ports.describe, day: ports.day,
+        conversation, roles, progress: ports.progress, describe: ports.describe, day: ports.day, foreground: ports.foreground,
         successor: approve && successorAdmission(ports.previous, authorize, approve),
         check: (message, stage, scope) => ports.active() ? durable.check(message, ports.now(), stage, scope) : undefined,
         inspect: message => ports.inspect(message, deriveSuperAgentScopedKeys({ source: identity,
@@ -800,7 +800,21 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           return inbox ? inbox.lookup(input) : { disposition: "withheld", reason: "no_durable_intake" };
         } catch { return denied; }
       };
-      const receive: AgentReceive = message => routeInput(message, false);
+      const receive = async (message: AgentMessage | AgentAction, link?: AgentMessage["follow"]): Promise<AgentReceipt> => {
+        const run = () => routeInput(message, false, link);
+        if (!conversation || !ports.foreground) return run();
+        // Cover the whole private turn, including any asynchronous choice
+        // before ordinary intake. Lookups and observer events take no slot.
+        try {
+          plain(message);
+          const { principal, conversationRef } = message;
+          if (message.kind !== "observation" && principal.verified === true && !principal.isBot &&
+              principal.actorId === principalId && token.safeParse(conversationRef).success) {
+            return ports.foreground(conversationRef, run);
+          }
+        } catch { return { disposition: "withheld", reason: "invalid_private_action" }; }
+        return run();
+      };
       if (!attention && !durable) return start(receive);
       const follow: NonNullable<AgentInbox["follow"]> = async (original, link) => {
         try {
@@ -810,7 +824,7 @@ function configure(options: Omit<SuperAgentHostOptions, "execution">, continuati
           const selected = Object.freeze(observationSelection.parse(link));
           if (!surface || !inbox || input.kind !== "request" || input.inReplyTo !== undefined ||
               "follow" in input || selected.source === eventSource) throw Error("Invalid follow request");
-          return ports.track(routeInput(input, false, selected));
+          return ports.track(receive(input, selected));
         } catch { return { disposition: "withheld", reason: "invalid_follow_request" }; }
       };
       const subscription = (drop: boolean): NonNullable<AgentInbox["subscribe"]> => (original, link) => {

@@ -456,6 +456,13 @@ authorization. Continue to enforce recipient access at transport time.
 | `hold` | Leave the report readable and reconsider it on later flushes. |
 | `interrupt` | Bundle ready reports for that exact source, principal, revision and conversation. |
 
+In a private conversation, an authenticated human turn takes priority over
+background digests. If the user becomes available during a progress reply,
+the Router waits for every overlapping turn and its live reply transport to
+settle. Other rooms and sources continue independently. A flush rechecks the
+room after asynchronous authorization, immediately before reserving a digest.
+This does not cancel a send that has already crossed the transport boundary.
+
 A flush can send once the oldest eligible result has waited `windowMs`
 (0–60000). The CLI uses the existing supervisor every 500 ms in attention
 mode. Embedders can set `supervisorIntervalMs` or call
