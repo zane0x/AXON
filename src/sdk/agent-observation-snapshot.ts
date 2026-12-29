@@ -11,7 +11,8 @@ export interface AgentObservationSnapshot {
 }
 
 export interface AgentObservationWait {
-  /** Repeatable synchronous check of the latest evidence at resume and before result disclosure. */
+  /** Repeatable synchronous check at resume and before result disclosure.
+   * For a pending digest, false permanently invalidates the item. Throw if the material is temporarily unreadable. */
   satisfies(input: Readonly<{ taskId: string; scope: string; request: string; input: string; inputVersion: number }>,
     fact: Readonly<AgentObservation>): boolean;
 }

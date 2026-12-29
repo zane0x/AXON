@@ -272,14 +272,22 @@ export function transferAck(rows: MessageRecord[], taskId: string, wait: Observa
   return issued && accepted;
 }
 
-export function satisfiesObservation(taskId: string, state: AgentState, check?: AgentObservationWait["satisfies"]) {
+// Only literal false proves that the evidence is stale. An unavailable
+// source cannot authorize a resume or invalidate a previously verified result.
+export function observationVerdict(taskId: string, state: AgentState,
+    check?: AgentObservationWait["satisfies"]): boolean | undefined {
   if (!check) return true;
   const fact = state.observations?.at(-1);
   if (!fact) return false;
   const { request, input, version: inputVersion, route: { scope } } = state;
   try {
-    return check(Object.freeze({ taskId, scope, request, input, inputVersion }), Object.freeze({ ...fact })) === true;
-  } catch { return false; }
+    const answer = check(Object.freeze({ taskId, scope, request, input, inputVersion }), Object.freeze({ ...fact }));
+    return typeof answer === "boolean" ? answer : undefined;
+  } catch { return undefined; }
+}
+
+export function satisfiesObservation(taskId: string, state: AgentState, check?: AgentObservationWait["satisfies"]) {
+  return observationVerdict(taskId, state, check) === true;
 }
 
 export function waitingFor(store: Store, task: TaskRecord, att: AttemptRecord, check?: AgentObservationWait["satisfies"]) {

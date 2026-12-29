@@ -13,12 +13,14 @@ export interface StoredReport {
   updatedAt: string;
 }
 
+type DigestChange = StoredReport["state"] | { outcome: "not_sent"; stale: ReadonlySet<string> };
+
 export interface AgentDigestStore {
   readonly alerts?: SqliteAgentAlerts;
   report(taskId: string): StoredReport | undefined;
   sentMembers(digestId: string): StoredReport[];
   reserveProbe(row: PendingReturn, now: string): boolean;
-  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest, drafts?: AlertDraft[]): StoredReport[];
+  change(members: StoredReport[], state: DigestChange, now: string, digest?: AgentDigest, drafts?: AlertDraft[]): StoredReport[];
 }
 
 // An unknown effect is never retried by age. Only space out read-only
@@ -106,17 +108,20 @@ export class SqliteAgentDigests implements AgentDigestStore {
 
   // Each reservation, receipt probe and settlement advances every generation
   // together. A stale member rolls back the whole group before transport.
-  change(members: StoredReport[], state: StoredReport["state"], now: string, digest?: AgentDigest, drafts?: AlertDraft[]) {
-    const status = state === "sent" ? "sent" : state === "silent" || state === "available" ? "suppressed" : "return_pending";
+  change(members: StoredReport[], change: DigestChange, now: string, digest?: AgentDigest, drafts?: AlertDraft[]) {
     const update = this.db.prepare(`UPDATE return_receipts SET state = ?, generation = generation + 1,
       digest_id = ?, digest_summary = ?, digest_checks = ? WHERE notification_id = ?`);
     const notice = this.db.prepare("UPDATE notifications SET status = ?, updated_at = ? WHERE notification_id = ?");
     return this.db.transaction(() => {
-      if (state === "ready" && members[0]?.digestId) this.alerts.notSent(members[0].digestId);
+      if ((change === "ready" || typeof change === "object") && members[0]?.digestId) this.alerts.notSent(members[0].digestId);
       if (drafts && digest) for (const draft of drafts) this.alerts.offer(draft, digest.deliveryId, now);
       return members.map(member => {
         const { row } = member;
         if (!isDeepStrictEqual(this.report(row.taskId), member)) throw new Error("Stale digest receipt");
+        // A definitive non-delivery releases the original reservation and
+        // retires its stale members in this same generation-checked transaction.
+        const state = typeof change === "string" ? change : change.stale.has(row.deliveryId) ? "silent" : "ready";
+        const status = state === "sent" ? "sent" : state === "silent" || state === "available" ? "suppressed" : "return_pending";
         const checks = member.state === "unknown" && state === "unknown" ? member.checks + 1 :
           state === "sent" ? member.checks : 0;
         update.run(state, digest?.deliveryId ?? null, digest?.summary ?? null, checks, row.deliveryId);

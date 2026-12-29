@@ -4,7 +4,7 @@ import { answerMailbox } from "./agent-answers.js";
 import type { AnswerBinding } from "../store/agent-inbox.js";
 import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
-import { observationReceipt, parked, recordedWait, satisfiesObservation, transferAck, waitingFor, type RecordedTransfer } from "./agent-observation-wait.js";
+import { observationReceipt, observationVerdict, parked, recordedWait, transferAck, waitingFor, type RecordedTransfer } from "./agent-observation-wait.js";
 import { privateTransfers, transferEpoch, type TransferPort } from "./agent-transfers.js";
 import { transferMaterial } from "../store/agent-transfers.js";
 import { ObservationLinks } from "./agent-observations.js";
@@ -45,7 +45,7 @@ type Inspection = Exclude<ReturnRoutingReceipt, { routingStatus: "UNKNOWN" }> | 
 // Freshness controls disclosure, independently of the original admission,
 // actor and artifact checks that are also mandatory for receipt lookups.
 function freshResult(agent: AgentAdapter, taskId: string, state: AgentState) {
-  return !state.observations?.length || satisfiesObservation(taskId, state, agent.satisfiesObservation);
+  return !state.observations?.length || observationVerdict(taskId, state, agent.satisfiesObservation);
 }
 
 function pin(list: readonly ReturnChannel[], channel: ReturnChannel, index: number): Pinned {
@@ -788,9 +788,11 @@ export class ReturnHost {
       const task = this.store.getTask(row.taskId)!;
       const agent = this.channels.get(row.source)?.agent;
       const context = JSON.parse(task.contextJson);
-      if (!agent?.current(context, row.taskId, !!agent.attention, true) ||
-          (purpose === "publish" && !freshResult(agent, row.taskId, context.agent))) return;
-      return verifiedReport(this.store, row, this.followUps, status);
+      if (!agent?.current(context, row.taskId, !!agent.attention, true)) return;
+      const report = verifiedReport(this.store, row, this.followUps, status);
+      if (!report || purpose === "receipt") return report;
+      const fresh = freshResult(agent, row.taskId, context.agent);
+      return fresh === true ? report : fresh;
     } catch { return; }
   }
 

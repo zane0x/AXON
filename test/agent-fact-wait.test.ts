@@ -32,7 +32,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
   const flags = { paused: false, cleaning: false, reader: true, member: true, authorized: true, revokeOnParse: false,
     observer: "reader", policy: "p1", scope: "books", projection: "v1", selected: true,
     offset: 0, heartbeatIntervalMs: 5000, epoch: "epoch1", granted: true, changedBytes: false,
-    stale: new Set<string>(), invalidateDuringGrant: "" };
+    stale: new Set<string>(), unreadable: new Set<string>(), invalidateDuringGrant: "" };
   const onDecision = vi.fn<() => void>();
   const planner = vi.fn((job: AgentPlanningInput) => ({ goal: job.input.trim(), steps: ["Read"] }));
   const verify = vi.fn((job: AgentJob, text: string) => text === outcome(job));
@@ -58,7 +58,10 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
         successor: { approve: () => true },
       }),
       ...(transfer && eventSource === "chat" && {
-        observationWait: { satisfies: ({ taskId }, observation) => !flags.stale.has(taskId) && observation.revision >= 8 },
+        observationWait: { satisfies({ taskId }, observation) {
+          if (flags.unreadable.has(taskId)) throw Error("Material temporarily unavailable");
+          return !flags.stale.has(taskId) && observation.revision >= 8;
+        } },
         transfers: { revision: "p1", grant: () => flags.granted ? { ...manifest, epoch: flags.epoch } : undefined },
       }),
       source: { eventSource, kind: "library", instanceId: eventSource,
@@ -376,6 +379,52 @@ describe("follow and digest on the same private source", () => {
       const button = selectDigestItem(original, original.items.find(i => i.taskId === first)!);
       expect(await next.receive({ ...room, ...button, kind: "revise", text: "quick", id: "stale-selection",
         occurredAt: new Date(Date.now() + h.flags.offset).toISOString() })).not.toHaveProperty("taskId");
+      expect(h.resume).toHaveBeenCalledTimes(2);
+      expect(h.verify).toHaveBeenCalledTimes(2);
+    });
+
+  it.each(["held", "not_sent", "restart"] as const)(
+    "retires only a proven stale result when both materials return without a new observation (%s)", async mode => {
+      const { h, s, first, second } = await verifiedPair();
+      h.attention.busy = false;
+      if (mode !== "held") {
+        h.attention.outcome = "unknown";
+        await s.router.flushPendingNotifications();
+        expect(h.digests[0].items).toHaveLength(2);
+      }
+      h.flags.stale.add(first);
+      h.flags.unreadable.add(second);
+      h.attention.outcome = "sent";
+      h.attention.receipt = "not_sent";
+      await s.router.flushPendingNotifications();
+      if (mode !== "held") expect(h.probes).toEqual([h.digests[0]]);
+      const record = (id: string) => s.store.returns!.digests!.report(id);
+      // Even a crash between the definite negative receipt and the next
+      // ordinary flush cannot revive the result known to be stale.
+      expect(record(first)).toMatchObject({ state: "silent" });
+      expect(record(second)).toMatchObject({ state: "ready" });
+      expect(record(first)?.digestId).toBeUndefined();
+      expect(record(second)?.digestId).toBeUndefined();
+      if (mode !== "restart") await s.router.flushPendingNotifications();
+      expect(h.digests).toHaveLength(mode === "held" ? 0 : 1);
+      h.flags.stale.clear();
+      h.flags.unreadable.clear();
+      const next = mode === "restart" ? await h.boot() : s;
+      if (next !== s) await next.worker.connect();
+      await Promise.all([next.router.flushPendingNotifications(), next.router.flushPendingNotifications()]);
+      const last = h.digests.at(-1)!;
+      expect(h.digests).toHaveLength(mode === "held" ? 1 : 2);
+      if (mode !== "held") expect(last.deliveryId).not.toBe(h.digests[0].deliveryId);
+      expect(last.items).toMatchObject([{ taskId: second }]);
+      expect(last.summary).not.toContain("First/build-8");
+      expect(last.summary).toContain("Second/build-9");
+      expect(await report(next.inbox, first)).toBeUndefined();
+      expect(await report(next.inbox, second)).toMatchObject({ state: "sent", digestId: last.deliveryId });
+      const reopened = await h.boot();
+      await reopened.worker.connect();
+      await reopened.router.flushPendingNotifications();
+      expect(h.digests).toHaveLength(mode === "held" ? 1 : 2);
+      expect(reopened.store.returns!.digests!.report(first)?.state).toBe("silent");
       expect(h.resume).toHaveBeenCalledTimes(2);
       expect(h.verify).toHaveBeenCalledTimes(2);
     });

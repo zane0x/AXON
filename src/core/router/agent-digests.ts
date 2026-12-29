@@ -58,7 +58,7 @@ export class AgentDigests {
   private readonly busy = new Set<string>();
   private readonly foreground = new Map<string, number>();
   constructor(private readonly store: AgentDigestStore, private readonly now: () => string,
-      private readonly current: (row: PendingReturn, purpose: "publish" | "receipt") => Verified | undefined,
+      private readonly current: (row: PendingReturn, purpose: "publish" | "receipt") => Verified | false | undefined,
       private readonly authorize: (target: ReturnTarget) => Promise<boolean>) {}
 
   // Foreground turns may overlap. Only the last one to settle frees the room.
@@ -119,6 +119,14 @@ export class AgentDigests {
     await Promise.allSettled(work);
   }
 
+  // A failed read may recover. Only a definite negative verdict retires a
+  // ready member. Never split or alter an outstanding receipt here.
+  private candidate(member: StoredReport) {
+    const result = this.current(member.row, member.state === "unknown" ? "receipt" : "publish");
+    if (result === false && member.state === "ready") this.store.change([member], "silent", this.now());
+    return result || undefined;
+  }
+
   private async process(rows: PendingReturn[], policy: AgentAttention, alerts?: PrivateAlerts) {
     const ready: StoredReport[] = [];
     const uncertain = new Map<string, StoredReport[]>();
@@ -132,7 +140,7 @@ export class AgentDigests {
         if (!uncertain.has(digestId)) uncertain.set(digestId, []);
         uncertain.get(digestId)!.push(member);
       } else if (member.state === "ready") {
-        const result = this.current(row, "publish");
+        const result = this.candidate(member);
         if (!result) continue;
         const choice = decision(policy, result.target);
         if (choice === "silent" || choice === "available") this.store.change([member], choice, now);
@@ -149,10 +157,9 @@ export class AgentDigests {
     const probe = batch[0].state === "unknown";
     // Only a full, already reserved envelope can be reconciled. A change in
     // the underlying material must never turn a probe into a new delivery.
-    const purpose = probe ? "receipt" : "publish";
-    const grants = await Promise.all(batch.map(async ({ row }) => {
+    const grants = await Promise.all(batch.map(async member => {
       try {
-        const candidate = this.current(row, purpose);
+        const candidate = this.candidate(member);
         if (!candidate || (probe && decision(policy, candidate.target) !== "interrupt")) return;
         return await this.authorize(Object.freeze(candidate.target)) === true ? candidate : undefined;
       } catch { return undefined; }
@@ -161,7 +168,7 @@ export class AgentDigests {
     // A denied member cannot contribute even a title to a new summary.
     const members: StoredReport[] = [], results: Verified[] = [];
     for (const [i, member] of batch.entries()) {
-      const result = grants[i] && this.current(member.row, purpose);
+      const result = grants[i] && this.candidate(member);
       if (!result || !isDeepStrictEqual(result, grants[i]) || decision(policy, result.target) !== "interrupt") continue;
       members.push(member);
       results.push(result);
@@ -174,7 +181,7 @@ export class AgentDigests {
     // identity. A partial or changed group cannot query or settle a receipt.
     const drafts = !probe && alerts ? items.flatMap(item => alerts.draft(item) ?? []) : undefined;
     const offers = probe ? this.store.alerts?.offers(members[0].digestId!) : drafts?.map(d => d.offer);
-    if (drafts && members.some((m, i) => !isDeepStrictEqual(this.current(m.row, "publish"), results[i]) ||
+    if (drafts && members.some((m, i) => !isDeepStrictEqual(this.candidate(m), results[i]) ||
         decision(policy, items[i]) !== "interrupt")) return;
     const deliveryId = digestKey(items, summary, offers);
     if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;
@@ -186,6 +193,12 @@ export class AgentDigests {
     const reserved = this.store.change(members, "unknown", this.now(), digest, drafts);
     const outcome = probe ? await readReceipt(() => policy.receipt!(digest)) : await policy.deliver(digest);
     if (outcome === "sent") this.store.change(reserved, "sent", this.now(), digest);
-    if (outcome === "not_sent") this.store.change(reserved, "ready", this.now());
+    if (outcome === "not_sent") {
+      // Re-evaluate each member now, before returning any of them to the
+      // queue. A reboot before the next tick must preserve a negative verdict.
+      const stale = new Set(reserved.filter(({ row }) => this.current(row, "publish") === false)
+        .map(({ row }) => row.deliveryId));
+      this.store.change(reserved, { outcome, stale }, this.now());
+    }
   }
 }
