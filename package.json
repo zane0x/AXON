@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "test": "pnpm build && node --test test/*.test.mjs",
     "github": "node examples/github-assistant/index.mjs"
   },
   "dependencies": {
