@@ -4,13 +4,13 @@ import { answerMailbox } from "./agent-answers.js";
 import type { AnswerBinding } from "../store/agent-inbox.js";
 import { privateDay, type DayHealth } from "./agent-day.js";
 import type { AgentAlertAction, AgentAlertEvent } from "../../sdk/agent-alerts.js";
-import { observationReceipt, parked, recordedWait, transferAck, waitingFor, type RecordedTransfer } from "./agent-observation-wait.js";
+import { observationReceipt, parked, recordedWait, satisfiesObservation, transferAck, waitingFor, type RecordedTransfer } from "./agent-observation-wait.js";
 import { privateTransfers, transferEpoch, type TransferPort } from "./agent-transfers.js";
 import { transferMaterial } from "../store/agent-transfers.js";
 import { ObservationLinks } from "./agent-observations.js";
 import { createHash } from "node:crypto";
 import type { PreviousReport, ReportRef } from "../../sdk/agent-access.js";
-import { clarifiedWords, digestPreviousSchema, previousSchema, stateSchema } from "../../sdk/agent-planning.js";
+import { clarifiedWords, digestPreviousSchema, previousSchema, stateSchema, type AgentState } from "../../sdk/agent-planning.js";
 import { scanEvidence } from "./agent-scan.js";
 import { readerProgress } from "../../sdk/agent-reader-progress.js";
 import type { ProgressDetail } from "../../sdk/progress-observer.js";
@@ -41,6 +41,12 @@ type Pinned = ReturnChannel & { current(): boolean; commands?: CommandAdapter; a
   answers?: ReturnType<typeof answerMailbox> };
 const unknown = (): ReturnRoutingReceipt => ({ routingStatus: "UNKNOWN" });
 type Inspection = Exclude<ReturnRoutingReceipt, { routingStatus: "UNKNOWN" }> | "pending" | undefined;
+
+// Freshness controls disclosure, independently of the original admission,
+// actor and artifact checks that are also mandatory for receipt lookups.
+function freshResult(agent: AgentAdapter, taskId: string, state: AgentState) {
+  return !state.observations?.length || satisfiesObservation(taskId, state, agent.satisfiesObservation);
+}
 
 function pin(list: readonly ReturnChannel[], channel: ReturnChannel, index: number): Pinned {
   const { source, principalId, revision, start, stop, authorize, deliver, receipt } = channel;
@@ -90,7 +96,7 @@ export class ReturnHost {
       return c && this.active(c) ? c.agent : undefined;
     }, ingest);
     if (this.outbox.digests) {
-      this.digests = new AgentDigests(this.outbox.digests, now, row => this.currentResult(row),
+      this.digests = new AgentDigests(this.outbox.digests, now, (row, purpose) => this.currentResult(row, "pending", purpose),
         async target => this.channels.get(target.source)!.authorize(target));
     }
     try {
@@ -775,12 +781,15 @@ export class ReturnHost {
     };
   }
 
-  private currentResult(row: PendingReturn, status: NotificationStatus = "pending") {
+  private currentResult(row: PendingReturn, status: NotificationStatus = "pending",
+      purpose: "publish" | "receipt" = "publish") {
     try {
       if (!this.configured(row) || !this.permitsAgent(row.taskId)) return;
       const task = this.store.getTask(row.taskId)!;
       const agent = this.channels.get(row.source)?.agent;
-      if (!agent?.current(JSON.parse(task.contextJson), row.taskId, !!agent.attention, true)) return;
+      const context = JSON.parse(task.contextJson);
+      if (!agent?.current(context, row.taskId, !!agent.attention, true) ||
+          (purpose === "publish" && !freshResult(agent, row.taskId, context.agent))) return;
       return verifiedReport(this.store, row, this.followUps, status);
     } catch { return; }
   }
@@ -826,7 +835,8 @@ export class ReturnHost {
     const entry = this.outbox.inbox?.read(c.source, route.localWorkKey);
     // Router ownership requires the live binding, including admission,
     // withdrawal, exact original inputs, membership and policy at this hop.
-    if (entry?.state !== "routed" || entry.taskId !== taskId || !c.agent.current(context, taskId, true, true)) return;
+    if (entry?.state !== "routed" || entry.taskId !== taskId || !c.agent.current(context, taskId, true, true) ||
+        !freshResult(c.agent, taskId, state)) return;
     const report = verifiedReport(this.store, record.row, this.followUps, "sent");
     if (!report || c.agent.attention?.decide(report.target) === "silent") return;
     const history = Array.from({ length: task.inputVersion }, (_, i) => original(this.store, task, i + 1));
@@ -920,8 +930,10 @@ export class ReturnHost {
     const permitted = () => {
       if (!agent) return true;
       const task = this.store.getTask(taskId);
-      return !!task && this.permitsAgent(taskId) && (!this.followUps.enabled(taskId) || this.followUps.verificationBound(task)) &&
-        agent.current(JSON.parse(task.contextJson), taskId, false, kind === "result_ready");
+      if (!task || !this.permitsAgent(taskId) || (this.followUps.enabled(taskId) && !this.followUps.verificationBound(task))) return false;
+      const context = JSON.parse(task.contextJson);
+      return agent.current(context, taskId, false, kind === "result_ready") &&
+        (kind !== "result_ready" || row.state === "unknown" || freshResult(agent, taskId, context.agent));
     };
     if (!permitted()) return;
     const channel = this.channels.get(source)!;

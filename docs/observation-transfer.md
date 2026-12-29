@@ -93,6 +93,10 @@ Always authenticate the clicking human again. Use a unique source action ID and 
 
 The original chat surface can also set `overview: true`, `attention` and optionally `successor.approve`. A progress request uses the conversation's `overview` proposal. Only verified result notices enter the digest. In `attention.decide`, return `"hold"` while busy and `"interrupt"` when ready. Grouping respects the source, principal, revision and room. An unrelated surface can keep its direct delivery or supply its own policy.
 
+For results based on observations, `observationWait.satisfies` also checks whether the latest evidence still applies before disclosure. Make this a repeatable, synchronous check against the current material. If one result goes stale while the owner is busy or during authorization, the other eligible results can still go out together.
+
+An uncertain send keeps the original group intact. Even if material changes, `attention.receipt` checks the exact saved group after current authority, membership and artifact checks. An `"unknown"` receipt never releases a second send. A `"sent"` receipt settles the group. Only `"not_sent"` returns it to the pending queue, where the next flush rebuilds the summary from the still-current items. A stale result cannot be opened or selected for further work.
+
 Use `attention.deliver(digest)` to send the group and `attention.receipt(digest)` to query the exact reserved envelope after an unknown outcome. Keep both handles from [`selectDigestItem(digest, item)`](super-agent.md#revise-one-result-in-a-digest) for each authenticated button. Only a confirmed delivery can start a revision. A selected report retains its own earlier corrections and projected evidence with the `observation` label. Other items and their permissions stay separate.
 
 ## Read progress and receipts

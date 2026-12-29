@@ -21,7 +21,7 @@ const outcome = (job: AgentJob) => job.input + "/" + (job.observations?.at(-1)?.
 
 function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = false, menu = false, digest = false) {
   const digests: AgentDigest[] = [], probes: AgentDigest[] = [];
-  const attention = { busy: true, outcome: "sent" as "sent" | "unknown", receipt: "unknown" as "sent" | "unknown" };
+  const attention = { busy: true, outcome: "sent" as "sent" | "unknown", receipt: "unknown" as "sent" | "unknown" | "not_sent" };
   const menus: import("../src/sdk/index.js").AgentConversationReply[] = [];
   const data = Buffer.from("approved catalog");
   const manifest = { name: "catalog", sha256: createHash("sha256").update(data).digest("hex") };
@@ -31,7 +31,8 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
   onTestFinished(async () => { release(); await close?.(); tmp.cleanup(); });
   const flags = { paused: false, cleaning: false, reader: true, member: true, authorized: true, revokeOnParse: false,
     observer: "reader", policy: "p1", scope: "books", projection: "v1", selected: true,
-    offset: 0, heartbeatIntervalMs: 5000, epoch: "epoch1", granted: true, changedBytes: false };
+    offset: 0, heartbeatIntervalMs: 5000, epoch: "epoch1", granted: true, changedBytes: false,
+    stale: new Set<string>(), invalidateDuringGrant: "" };
   const onDecision = vi.fn<() => void>();
   const planner = vi.fn((job: AgentPlanningInput) => ({ goal: job.input.trim(), steps: ["Read"] }));
   const verify = vi.fn((job: AgentJob, text: string) => text === outcome(job));
@@ -57,7 +58,7 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
         successor: { approve: () => true },
       }),
       ...(transfer && eventSource === "chat" && {
-        observationWait: { satisfies: (_, observation) => observation.revision >= 8 },
+        observationWait: { satisfies: ({ taskId }, observation) => !flags.stale.has(taskId) && observation.revision >= 8 },
         transfers: { revision: "p1", grant: () => flags.granted ? { ...manifest, epoch: flags.epoch } : undefined },
       }),
       source: { eventSource, kind: "library", instanceId: eventSource,
@@ -72,7 +73,11 @@ function fixture(hooks?: WorkerClientTransportHooks, repair = false, transfer = 
         propose: ({ text }) => digest && text === "Status?" ? { kind: "overview" } :
           { kind: "delegate", scope: "books", summary: "Check books" } },
       withdrawal: { classifyReply: () => "answer" },
-      authorize: () => true, deliver(reply) { replies.push(reply); return "sent"; },
+      authorize: () => {
+        if (flags.invalidateDuringGrant) flags.stale.add(flags.invalidateDuringGrant);
+        return true;
+      },
+      deliver(reply) { replies.push(reply); return "sent"; },
     });
     const host = defineSuperAgentHost({ name: "catalog", ownership: "router", memory: {}, verify,
       ...(repair && { followUpRejected({ remaining }: { remaining: number }) {
@@ -288,6 +293,92 @@ describe("follow and digest on the same private source", () => {
     expect(h.resume).toHaveBeenCalledTimes(2);
     expect(h.replies).toHaveLength(0);
   });
+
+  async function verifiedPair(transfer = false) {
+    const h = fixture(undefined, false, true, false, true), s = await h.boot();
+    const a = requestInRoom("one", "First"), b = requestInRoom("two", "Second");
+    const [one, two] = await Promise.all([s.inbox.follow!(a, link), s.inbox.follow!(b, other)]);
+    const first = one.taskId!, second = two.taskId!;
+    await s.worker.connect();
+    await Promise.all([s.waiting(a, "observation"), s.waiting(b, "observation")]);
+    if (transfer) {
+      await s.worker.stop();
+      await s.connect("spare", "v1");
+      for (const taskId of [first, second]) {
+        const q = { ...room, taskId, inputVersion: 1, fromWorkerId: "reader", toWorkerId: "spare" };
+        const version = s.inbox.transfers!.inspect(q)!;
+        expect(s.inbox.transfers!.confirm({ ...q, version, id: "transfer-" + taskId,
+          occurredAt: new Date().toISOString() })).toBe(true);
+      }
+    }
+    await s.emit(fact("one", 8));
+    await s.emit({ ...fact("two", 9), subscriptionKey: other.thread });
+    await waitUntil(async () => (await report(s.inbox, first))?.state === "ready" &&
+      (await report(s.inbox, second))?.state === "ready");
+    return { h, s, first, second };
+  }
+
+  it.each(["held", "authorization", "transferred"])("filters a stale observation per result before sending (%s)", async phase => {
+    const { h, s, first, second } = await verifiedPair(phase === "transferred");
+    if (phase === "authorization") h.flags.invalidateDuringGrant = first;
+    else h.flags.stale.add(first);
+    h.attention.busy = false;
+    await Promise.all([s.router.flushPendingNotifications(), s.router.flushPendingNotifications()]);
+    expect(h.digests).toHaveLength(1);
+    expect(h.digests[0].items).toMatchObject([{ taskId: second }]);
+    expect(h.digests[0].summary).not.toContain("First/build-8");
+    expect(h.digests[0].summary).toContain("Second/build-9");
+    expect(await report(s.inbox, first)).toBeUndefined();
+    expect(await report(s.inbox, second)).toMatchObject({ state: "sent" });
+    await s.router.flushPendingNotifications();
+    expect(h.digests).toHaveLength(1);
+    expect(h.resume).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["unknown", "sent", "not_sent"] as const)(
+    "probes only the original envelope after a stale observation and regroups only on definite absence (%s)", async outcome => {
+      const { h, s, first, second } = await verifiedPair();
+      h.attention.outcome = "unknown";
+      h.attention.busy = false;
+      await s.router.flushPendingNotifications();
+      const [original] = h.digests;
+      expect(original.items).toHaveLength(2);
+      h.flags.stale.add(first);
+      h.flags.member = false;
+      await s.router.flushPendingNotifications();
+      expect(h.probes).toHaveLength(0);
+      h.flags.member = true;
+      const next = await h.boot();
+      await next.worker.connect();
+      await next.router.flushPendingNotifications();
+      expect(h.probes).toEqual([original]);
+      expect(h.digests).toHaveLength(1);
+      expect(await report(next.inbox, second)).toMatchObject({ state: "unknown", digestId: original.deliveryId });
+      h.attention.receipt = outcome;
+      h.attention.outcome = "sent";
+      h.flags.offset += 6000;
+      await Promise.all([next.router.flushPendingNotifications(), next.router.flushPendingNotifications()]);
+      await next.router.flushPendingNotifications();
+      expect(h.probes).toEqual([original, original]);
+      expect(await report(next.inbox, first)).toBeUndefined();
+      if (outcome === "not_sent") {
+        expect(h.digests).toHaveLength(2);
+        const revised = h.digests[1];
+        expect(revised.deliveryId).not.toBe(original.deliveryId);
+        expect(revised.items).toEqual(original.items.filter(item => item.taskId === second));
+        expect(revised.summary).toContain("Second/build-9");
+        expect(revised.summary).not.toContain("First/build-8");
+        expect(await report(next.inbox, second)).toMatchObject({ state: "sent", digestId: revised.deliveryId });
+      } else {
+        expect(h.digests).toEqual([original]);
+        expect(await report(next.inbox, second)).toMatchObject({ state: outcome, digestId: original.deliveryId });
+      }
+      const button = selectDigestItem(original, original.items.find(i => i.taskId === first)!);
+      expect(await next.receive({ ...room, ...button, kind: "revise", text: "quick", id: "stale-selection",
+        occurredAt: new Date(Date.now() + h.flags.offset).toISOString() })).not.toHaveProperty("taskId");
+      expect(h.resume).toHaveBeenCalledTimes(2);
+      expect(h.verify).toHaveBeenCalledTimes(2);
+    });
 
   it("reopens a group with an unknown receipt only to query its exact identity", async () => {
     const h = fixture(undefined, false, true, false, true), s = await h.boot();

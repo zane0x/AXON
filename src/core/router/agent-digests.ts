@@ -58,7 +58,7 @@ export class AgentDigests {
   private readonly busy = new Set<string>();
   private readonly foreground = new Map<string, number>();
   constructor(private readonly store: AgentDigestStore, private readonly now: () => string,
-      private readonly current: (row: PendingReturn) => Verified | undefined,
+      private readonly current: (row: PendingReturn, purpose: "publish" | "receipt") => Verified | undefined,
       private readonly authorize: (target: ReturnTarget) => Promise<boolean>) {}
 
   // Foreground turns may overlap. Only the last one to settle frees the room.
@@ -132,7 +132,7 @@ export class AgentDigests {
         if (!uncertain.has(digestId)) uncertain.set(digestId, []);
         uncertain.get(digestId)!.push(member);
       } else if (member.state === "ready") {
-        const result = this.current(row);
+        const result = this.current(row, "publish");
         if (!result) continue;
         const choice = decision(policy, result.target);
         if (choice === "silent" || choice === "available") this.store.change([member], choice, now);
@@ -147,9 +147,12 @@ export class AgentDigests {
 
   private async send(batch: StoredReport[], policy: AgentAttention, alerts?: PrivateAlerts) {
     const probe = batch[0].state === "unknown";
+    // Only a full, already reserved envelope can be reconciled. A change in
+    // the underlying material must never turn a probe into a new delivery.
+    const purpose = probe ? "receipt" : "publish";
     const grants = await Promise.all(batch.map(async ({ row }) => {
       try {
-        const candidate = this.current(row);
+        const candidate = this.current(row, purpose);
         if (!candidate || (probe && decision(policy, candidate.target) !== "interrupt")) return;
         return await this.authorize(Object.freeze(candidate.target)) === true ? candidate : undefined;
       } catch { return undefined; }
@@ -158,7 +161,7 @@ export class AgentDigests {
     // A denied member cannot contribute even a title to a new summary.
     const members: StoredReport[] = [], results: Verified[] = [];
     for (const [i, member] of batch.entries()) {
-      const result = grants[i] && this.current(member.row);
+      const result = grants[i] && this.current(member.row, purpose);
       if (!result || !isDeepStrictEqual(result, grants[i]) || decision(policy, result.target) !== "interrupt") continue;
       members.push(member);
       results.push(result);
@@ -171,7 +174,7 @@ export class AgentDigests {
     // identity. A partial or changed group cannot query or settle a receipt.
     const drafts = !probe && alerts ? items.flatMap(item => alerts.draft(item) ?? []) : undefined;
     const offers = probe ? this.store.alerts?.offers(members[0].digestId!) : drafts?.map(d => d.offer);
-    if (drafts && members.some((m, i) => !isDeepStrictEqual(this.current(m.row), results[i]) ||
+    if (drafts && members.some((m, i) => !isDeepStrictEqual(this.current(m.row, "publish"), results[i]) ||
         decision(policy, items[i]) !== "interrupt")) return;
     const deliveryId = digestKey(items, summary, offers);
     if (probe && members.some(m => m.digestId !== deliveryId || m.summary !== summary)) return;

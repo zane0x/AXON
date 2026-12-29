@@ -11,7 +11,7 @@ export interface AgentObservationSnapshot {
 }
 
 export interface AgentObservationWait {
-  /** Synchronous domain predicate over the current human words and the newest public observation. */
+  /** Repeatable synchronous check of the latest evidence at resume and before result disclosure. */
   satisfies(input: Readonly<{ taskId: string; scope: string; request: string; input: string; inputVersion: number }>,
     fact: Readonly<AgentObservation>): boolean;
 }
