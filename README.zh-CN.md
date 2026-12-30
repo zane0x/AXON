@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [English](README.md)
 
-Pi 或 Codex CLI 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
+Pi、Codex CLI 或 Claude Code 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
 
 ## 本机启动
 
@@ -46,6 +46,22 @@ harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 可配置 `id`、`binary`（默认 `codex`）、`model`、可信封装程序的前置参数 `args`、`env` 和 `sandbox`。大管家与验收员始终只读。获准写代码时，用 `new CodexRuntime({ sandbox: "workspace-write" })` 调用 `runTurn({ role: "worker", readOnly: false, cwd, prompt })`，将 `cwd` 指向隔离的代码工作区。内置派发器传入的是存储目录，含可信状态时请保持该 Worker 只读。
 
 实测 Codex CLI 0.172.0-alpha.2。AXON 保留沙箱和配置参数，使用 `--ignore-user-config --ignore-rules`，仅为当前进程挂载本轮 AXON MCP。重启后沿用同一 `CODEX_HOME` 以保留登录信息、会话历史与 Worker ID 映射，传回上轮返回的 `sessionId` 即可续聊。
+
+## 在 SDK 中使用 Claude Code
+
+在本机安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。适配器需要支持 `--restricted` 的版本（2.1.248 起），实测版本为 2.1.358。为可写 Worker 准备独立的代码工作区 `checkout`，与 AXON 状态目录分开。
+
+```js
+import { ClaudeRuntime, Harness } from "axon";
+
+const router = new ClaudeRuntime();
+const worker = new ClaudeRuntime({ id: "coder", cwd: checkout, mode: "workspace-write" });
+const harness = new Harness(store, router, tools, notify, worker);
+```
+
+`ClaudeOptions` 支持 `binary` 和 `id`（均默认 `claude`）、`model`、可信封装程序的前置参数 `args`、`env`、`cwd` 和 `mode`。配置的 `cwd` 优先于单轮传入的目录。重启后沿用相同目录和 Claude 配置，传回上轮返回的 `sessionId` 即可续聊。
+
+默认模式为 `read-only`。大管家、验收员和只读 Worker 仅可使用 Read、Glob、Grep 及当轮角色获准的 AXON MCP 工具。仅当 Worker 配置 `workspace-write` 且本轮 `readOnly: false` 时，开放 Edit、Write 和沙箱内的 Bash。请先安装[原生沙箱依赖](https://code.claude.com/docs/en/sandbox-setup)，AXON 禁止在沙箱外重试。写入提案落库后，CLI 立即停止，交由用户在可信通道中决定。
 
 ## 状态与审批
 

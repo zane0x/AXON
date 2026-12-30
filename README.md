@@ -2,7 +2,7 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [中文](README.zh-CN.md)
 
-Pi or Codex CLI owns inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
+Pi, Codex CLI or Claude Code handles inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
 
 ## Run locally
 
@@ -46,6 +46,22 @@ harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 `CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env` and `sandbox`. Managers and verifiers are always read-only. To enable edits, use `new CodexRuntime({ sandbox: "workspace-write" })` with `runTurn({ role: "worker", readOnly: false, cwd, prompt })`. Choose an isolated checkout for `cwd`. The built-in dispatcher passes the store directory, so keep that worker read-only when the store contains trusted state.
 
 Tested with Codex CLI 0.172.0-alpha.2. AXON reserves sandbox and config flags, uses `--ignore-user-config --ignore-rules`, and supplies the AXON MCP server only for the current invocation. Keep the same `CODEX_HOME` across restarts for login, session history and worker ID mappings. Pass the returned `sessionId` to resume.
+
+## Use Claude Code from the SDK
+
+Install and authenticate [Claude Code](https://code.claude.com/docs/en/cli-reference) locally. The adapter requires `--restricted` (v2.1.248+) and was tested with 2.1.358. Use an isolated checkout outside the state directory for the writable worker.
+
+```js
+import { ClaudeRuntime, Harness } from "axon";
+
+const router = new ClaudeRuntime();
+const worker = new ClaudeRuntime({ id: "coder", cwd: checkout, mode: "workspace-write" });
+const harness = new Harness(store, router, tools, notify, worker);
+```
+
+`ClaudeOptions` accepts `binary` and `id` (both default to `claude`), `model`, trusted wrapper prefix `args`, `env`, `cwd` and `mode`. A configured `cwd` takes precedence over the turn directory. Keep the same directory and Claude profile across restarts and pass the returned `sessionId` to resume.
+
+The default mode is `read-only`. Managers, verifiers and read-only workers get Read, Glob, Grep and the current role's AXON MCP tools. Only a `workspace-write` worker with `readOnly: false` gets Edit, Write and sandboxed Bash. Install the [native sandbox dependencies](https://code.claude.com/docs/en/sandbox-setup) first. AXON disables unsandboxed retries. A pending proposal stops the CLI and leaves the decision to the human channel.
 
 ## State and decisions
 

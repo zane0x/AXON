@@ -43,7 +43,7 @@ const assignment = z.strictObject({
 });
 export type Assignment = z.infer<typeof assignment>;
 
-function serverFor(gates: Gates, scope: Scope) {
+function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
   const server = new Server({ name: "axon", version: "0.3.0-rc.1" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
   const allowed = [...gates.tools.values()].filter(t => {
@@ -104,14 +104,21 @@ function serverFor(gates: Gates, scope: Scope) {
       return content(result);
     } catch (error) {
       return { ...content(String(error)), isError: true };
+    } finally {
+      if (scope.pending) pending.abort();
     }
   });
   return server;
 }
 
+// A CLI may buffer tool results until the next inference. Notify it when the proposal is durable.
+const gateSignals = new Map<string, AbortSignal>();
+export function pendingGateSignal(endpoint: string) { return gateSignals.get(endpoint); }
+
 // The opaque endpoint is scoped to one role, thread and turn. Never log it.
 export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: string) => Promise<T>) {
   const path = "/mcp/" + randomBytes(32).toString("hex");
+  const pending = new AbortController();
   const http = createServer(async (req, res) => {
     if (req.url !== path || req.headers.origin) {
       res.writeHead(403).end();
@@ -122,7 +129,7 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: str
       return;
     }
     try {
-      const server = serverFor(gates, scope);
+      const server = serverFor(gates, scope, pending);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined, enableJsonResponse: true,
       });
@@ -136,11 +143,15 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: str
   });
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
+  let endpoint = "";
   try {
     const addr = http.address();
     if (!addr || typeof addr === "string") throw new Error("MCP port unavailable");
-    return await run(`http://127.0.0.1:${addr.port}${path}`);
+    endpoint = `http://127.0.0.1:${addr.port}${path}`;
+    gateSignals.set(endpoint, pending.signal);
+    return await run(endpoint);
   } finally {
+    gateSignals.delete(endpoint);
     http.close();
     http.closeAllConnections();
   }
