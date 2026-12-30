@@ -3,14 +3,18 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Reply, Scope } from "./mcp-server.js";
-import type { Context } from "./gates.js";
+import { interruptible, runTurn, type Reply, type Scope } from "./mcp-server.js";
+import type { Context, Gates } from "./gates.js";
+import type { RuntimeAdapter } from "./types.js";
+import { reportWorkerProgress } from "./worker-progress.js";
 import type { WatchdogOptions } from "./worker-progress.js";
 
 type Artifact = NonNullable<Reply["artifacts"]>[number];
 export type ArtifactContext = Context & { sessionId: string; jobId: string };
 
 export type WorkerOptions = {
+  workspaceRoot?: string;
+  verify?: "strict" | "preflight" | "none";
   watchdog?: WatchdogOptions;
   announceProgress?: boolean;
   requireApproval?: boolean;
@@ -23,7 +27,7 @@ export type WorkerOptions = {
 };
 export type Delivery = { result: Reply; evidence: Scope["evidence"] };
 
-export function reviewPrompt(request: string, { result, evidence }: Delivery, check: object) {
+function reviewPrompt(request: string, { result, evidence }: Delivery, check: object) {
   const sources = evidence.map(({ name, args, result }, index) => {
     const data = typeof result === "string" ? result : JSON.stringify(result);
     return ["Source " + (index + 1) + " · " + name + " " + JSON.stringify(args), data].join("\n");
@@ -88,9 +92,37 @@ export async function preflight(delivery: Delivery, options: WorkerOptions, sign
       } catch { return { ok: false }; }
     }
   }
-  if (!evidence.length) return { ok: false };
+  if (!evidence.length && options.verify !== "preflight") return { ok: false };
   if (!options.check) return { ok: true };
   const exitCode = await check(options.check, delivery, signal);
   signal.throwIfAborted();
   return { ok: exitCode === 0, exitCode };
+}
+
+export async function review(
+  gates: Gates, cwd: string, verifier: RuntimeAdapter | undefined, ctx: Context, jobId: string,
+  options: WorkerOptions, prompt: string, submission: Delivery, signal: AbortSignal,
+) {
+  const { result, evidence } = submission;
+  const output = { worker: result.reply, status: result.status, artifacts: result.artifacts, verification: "skipped" };
+  if (options.verify === "none") {
+    return { state: result.status === "completed" ? "completed" : "unverified", result: output };
+  }
+  reportWorkerProgress(signal, { phase: "checking", failure: null });
+  const test = await interruptible(preflight(submission, options, signal, {
+    ...ctx, sessionId: result.sessionId, jobId,
+  }), signal);
+  signal.throwIfAborted();
+  const check = "exitCode" in test ? { exitCode: test.exitCode } : {};
+  if (!test.ok) return { state: "unverified", result: { ...output, ...check } };
+  if (options.verify === "preflight") return { state: "completed", result: { ...output, ...check } };
+  if (!verifier?.capabilities.sandboxReadOnly) throw new Error("Verifier requires native read-only support");
+  const artifactsOnly = evidence.length === result.artifacts?.length;
+  reportWorkerProgress(signal, { phase: "verifying", milestone: "Preflight passed" });
+  const verdict = await runTurn(gates, cwd, verifier,
+    { ctx, role: "verifier", signal, evidence: [], artifactsOnly }, reviewPrompt(prompt, submission, check));
+  signal.throwIfAborted();
+  if (verdict.status !== "completed" || !verdict.reply.trim()) throw new Error("No independent review");
+  // A review can be negative. Never interpret natural language as an automatic pass.
+  return { state: "reviewed", result: { ...output, evidence, ...check, verification: verdict.reply } };
 }

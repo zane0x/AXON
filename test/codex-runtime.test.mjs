@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CodexRuntime, Harness, Store } from "axon";
 
@@ -31,12 +32,24 @@ if (id && id !== "${thread}") {
   console.error("no rollout found for thread id " + id);
   process.exit(1);
 }
+if (prompt === "check flush" && readFileSync("signals", "utf8") !== "TERM:flushed") process.exit(7);
 if (prompt === "exit") { console.error("provider unreachable"); process.exit(7); }
 if (prompt === "bad") { console.log("{"); process.exit(0); }
 emit({type:"thread.started", thread_id:id ?? "${thread}"});
 emit({type:"turn.started"});
 emit({type:"item.completed",item:{type:"agent_message", text:"progress"}});
 if (prompt === "partial") process.exit(0);
+if (prompt === "flush" || prompt === "stuck") {
+  process.on("SIGTERM", () => {
+    appendFileSync("signals", "TERM");
+    if (prompt === "flush") setTimeout(() => {
+      appendFileSync("signals", ":flushed");
+      process.exit(0);
+    }, 450);
+  });
+  appendFileSync("ready", "1");
+  await new Promise(resolve => setTimeout(resolve, 30000));
+}
 if (prompt === "long") await new Promise(resolve => setTimeout(resolve, 30000));
 const url = args.find(v => v.startsWith("mcp_servers.axon.url="));
 if (prompt === "error") {
@@ -75,8 +88,8 @@ test("Codex defaults to read-only and only opts in an authorized worker in its c
   const result = await writer.runTurn({ ...base, cwd });
   assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
   const log = calls();
-  assert.deepEqual(log.map(({ args }) => args.includes("shell_tool")), [false, true, true, false, false]);
-  for (const { args } of log.slice(1, 3)) assert.equal(args[args.indexOf("--disable") + 1], "shell_tool");
+  assert.deepEqual(log.map(({ args }) => args.includes("shell_tool")), [false, true, true, true, false]);
+  for (const { args } of log.slice(1, 4)) assert.equal(args[args.indexOf("--disable") + 1], "shell_tool");
   assert.deepEqual(log.map(({args}) => args[args.indexOf("--sandbox")+1]),
     ["read-only", "read-only", "read-only", "read-only", "workspace-write"]);
   for (const { args, prompt, flag, token } of log) {
@@ -154,8 +167,60 @@ test("aborting a running Codex process discards progress", { timeout: 5000 }, as
 test("reserved options and session IDs cannot loosen Codex isolation", async () => {
   for (const arg of ["--dangerously-bypass-approvals-and-sandbox", "-sdanger-full-access", "--full-auto",
     "--yolo", "-c", "--config=x", "--sandbox=workspace-write", "--profile", "--add-dir", "-C", "--remote",
-    "--output-last-message", "-o"]) {
+    "--output-last-message", "-o", "--effort", "--service-tier=fast", "--enable=shell_tool"]) {
     await assert.rejects(new CodexRuntime({ args: [arg] }).runTurn(base), /reserved/);
   }
   await assert.rejects(new CodexRuntime().runTurn({ ...base, sessionId: "--last" }), /Invalid Codex session/);
+});
+
+test("Codex scopes extra roots and networking to workspace writes, and tier to new prompts", async t => {
+  const { cwd, options, calls, home } = fixture(t);
+  const config = { ...options, sandbox: "workspace-write", writableRoots: [cwd, home], networkAccess: true,
+    effort: "xhigh", serviceTier: "fast" };
+  const writer = new CodexRuntime(config);
+  const first = await writer.runTurn({ ...base, cwd });
+  await writer.runTurn({ ...base, cwd, sessionId: first.sessionId });
+  const full = new CodexRuntime({ ...config, sandbox: "danger-full-access" });
+  await assert.rejects(full.runTurn(base), /explicit cwd/);
+  await full.runTurn({ ...base, cwd });
+  for (const role of ["manager", "verifier", "worker"]) {
+    await full.runTurn({ ...base, role, cwd, readOnly: role === "worker" });
+  }
+  const log = calls().map(c => c.args);
+  assert.deepEqual(log.map(args => args[args.indexOf("--sandbox") + 1]),
+    ["workspace-write", "workspace-write", "danger-full-access", "read-only", "read-only", "read-only"]);
+  for (const [i, args] of log.entries()) {
+    assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
+    assert.ok(!args.some(a => a.includes("model_reasoning_effort")));
+    if (i === 1) assert.ok(!args.includes("--service-tier") && args.includes("resume"));
+    else assert.equal(args[args.indexOf("--service-tier") + 1], "fast");
+    assert.equal(args.includes("shell_tool"), i >= 3);
+    assert.deepEqual(args.filter((v, k) => args[k-1] === "--add-dir"), i < 2 ? [cwd, home] : []);
+    assert.equal(args.includes("sandbox_workspace_write.network_access=true"), i < 2);
+  }
+  await assert.rejects(new CodexRuntime({ serviceTier: "--config" }).runTurn(base), /tier/);
+});
+
+test("Codex gives the rollout time to flush and kills an unresponsive process group", {
+  skip: process.platform === "win32", timeout: 8000,
+}, async t => {
+  for (const prompt of ["flush", "stuck"]) {
+    const { cwd, options } = fixture(t);
+    const control = new AbortController();
+    const adapter = new CodexRuntime(options);
+    const input = { ...base, cwd, sessionId: thread };
+    const running = adapter.runTurn({ ...input, prompt, signal: control.signal });
+    while (!existsSync(join(cwd, "ready"))) await delay(10, null, { signal: t.signal });
+    control.abort();
+    if (prompt === "flush") {
+      const resumed = await adapter.runTurn({ ...input, prompt: "check flush" });
+      assert.equal(resumed.status, "completed");
+    }
+    assert.equal((await running).status, "aborted");
+    assert.equal(readFileSync(join(cwd, "signals"), "utf8"), prompt === "flush" ? "TERM:flushed" : "TERM");
+  }
+  const { cwd, options } = fixture(t);
+  const timed = await new CodexRuntime({ ...options, timeoutMs: 100 }).runTurn({ ...base, cwd, prompt: "long" });
+  assert.equal(timed.status, "failed");
+  assert.match(timed.reply, /timed out/);
 });

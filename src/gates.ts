@@ -6,7 +6,18 @@ import type { ToolPlugin } from "./types.js";
 export type Proposal = { status: "pending_gate"; gateId: string; summary: string };
 export type Context = Parameters<ToolPlugin["execute"]>[1];
 
+// Parse only an entire human reply. The channel still binds the decision to an owned gate.
+export function parseGateDecision(text: string, pendingCount: number): { approve: boolean; index: number } | undefined {
+  if (!Number.isSafeInteger(pendingCount) || pendingCount < 1) return;
+  const answer = text.trim().replace(/[。.！!？?]+$/u, "").trimEnd();
+  const match = /^(?:(确认|好|好的|行|可以|允许|同意|批准|通过|ok|yes|y|approve)|拒绝|取消|不行|不要|不同意|算了|no|n|reject|cancel)(?:[ \t]+([1-9]\d*))?$/i.exec(answer);
+  if (!match || (pendingCount > 1 && !match[2])) return;
+  const n = Number(match[2] ?? 1);
+  if (n <= pendingCount) return { approve: !!match[1], index: n - 1 };
+}
+
 export class Gates {
+  readonly hasNoticeTool: boolean;
   readonly tools = new Map<string, ToolPlugin>();
   onDecision?: (gate: Gate, state: string, result: unknown) => void;
   private validator = new AjvJsonSchemaValidator();
@@ -17,6 +28,7 @@ export class Gates {
     private notify: (gate: Gate) => unknown,
     private report: (error: unknown) => void = console.error,
   ) {
+    this.hasNoticeTool = plugins.some(tool => tool.name === "notify_user");
     for (const tool of plugins) {
       if (this.tools.has(tool.name) || ["delegate", "request_attention"].includes(tool.name)) {
         throw new Error("Reserved or duplicate tool");

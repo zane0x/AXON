@@ -43,9 +43,9 @@ const harness = new Harness(store, new CodexRuntime(), tools, notify);
 harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 ```
 
-可配置 `id`、`binary`（默认 `codex`）、`model`、可信封装程序的前置参数 `args`、`env` 和 `sandbox`。大管家与验收员始终只读。获准写代码时，用 `new CodexRuntime({ sandbox: "workspace-write" })` 调用 `runTurn({ role: "worker", readOnly: false, cwd, prompt })`，将 `cwd` 指向隔离的代码工作区。内置派发器传入的是存储目录，含可信状态时请保持该 Worker 只读。
+可配置 `id`、`binary`（默认 `codex`）、`model`、`args`、`env`、`effort`、`serviceTier` 和 `timeoutMs`（默认 600000）。实测 Codex CLI 0.180.0 仅在新建会话时接受 `--service-tier`。保留同一个 `CODEX_HOME` 并传回 `sessionId` 即可续聊。AXON 仅为本轮挂载 MCP。
 
-实测 Codex CLI 0.172.0-alpha.2。AXON 保留沙箱和配置参数，使用 `--ignore-user-config --ignore-rules`，仅为当前进程挂载本轮 AXON MCP。重启后沿用同一 `CODEX_HOME` 以保留登录信息、会话历史与 Worker ID 映射，传回上轮返回的 `sessionId` 即可续聊。
+大管家、验收员和只读 Worker 始终禁用本地 shell。仅在 Worker 获准写入并指定 `cwd` 时启用 `sandbox: "workspace-write"`，可选 `writableRoots` 和 `networkAccess`。仅在已有外部隔离时使用 `danger-full-access`。为可写 Worker 配置独立的 `workspaceRoot`，避免在 AXON 状态目录中操作。
 
 ## 在 SDK 中使用 Claude Code
 
@@ -65,7 +65,7 @@ const harness = new Harness(store, router, tools, notify, worker);
 
 ## Worker 进度与工具权限
 
-为工具设置 `roles: ["worker"]`，即可同时限制 MCP 工具发现与调用。省略 `roles` 时沿用原有权限。Codex 大管家和验收员在新会话和续聊时均禁用本地 shell。独立任务省略 `jobId`，仅在明确改口时复用。通过 `worker_status` 按需查进度，默认静音。详见[看门狗与可选阶段播报](docs/m3.md#live-progress-and-watchdogs)。
+为工具设置 `roles: ["worker"]`，即可同时限制 MCP 工具发现与调用。省略 `roles` 时沿用原有权限。Codex 大管家和验收员在新会话和续聊时均禁用本地 shell。独立任务省略 `jobId`，同一任务的跟进、改口和重试复用原编号。支持续聊的 MCP Worker 默认接收实时插话或在本轮结束后合并处理，明确要求立即改向时才传 `interrupt: true`。通过 `worker_status` 按需查进度，默认静音。详见[看门狗与可选阶段播报](docs/m3.md#live-progress-and-watchdogs)。
 
 ## 状态与审批
 
@@ -73,8 +73,9 @@ const harness = new Harness(store, router, tools, notify, worker);
 - 事件按线程和来源去重，用户输入抢占后台推理。L0 静默，L1 合批两秒，L2 最多 450 个 Unicode 码点。崩溃前未确认送达的回复可能再次投递。
 - 审批通过后，偏好追加至 `MEMORY.md`，事项简报写入 `brief.md`。工具 `verbatim` 可检索用户原话，数据库触发器阻止常规修改和删除。
 - 写入先持久化参数，立即返回 `{ status: "pending_gate", gateId, summary }`。只有原用户在原线程确认后才会执行。审批回执唤醒已保存的会话。执行中断的写入标为结果不确定，需人工核对。
-- [M3 接入说明](docs/m3.md) 介绍订阅、运行时注册、改口与重启恢复。只允许 Manager 直派一层。Worker 提交真实读取证据或可核验产物，通过预设命令检查后，由只读 Verifier 独立复核。复核结论可能为不通过。插件在宿主进程内运行，只安装可信插件。
-- 无 MCP 的远端 Worker 不接收本机工作目录。提供 `status` 时，首次受理返回的 `sessionId` 会持久化。用 `worker_status` 查进度，用 `delegate` 携带原 `jobId` 改口，`cancel_worker` 由本人在原线程确认。仅有受理回执不能交卷。[独立进程示例](test/remote.test.mjs) 涵盖个人订阅、重启、改口及远端产物读取。
+- [M3 接入说明](docs/m3.md) 介绍订阅、运行时注册、改口与重启恢复。只允许 Manager 直派一层。默认 `verify: "strict"` 要求 Worker 提交真实读取证据或可核验产物，通过预设命令检查后，由只读 Verifier 独立复核。复核结论可能为不通过。`preflight` 只校验所附产物和已配置的检查，`none` 跳过验收。两者都将 Worker 原文和产物交给前台。插件在宿主进程内运行，只安装可信插件。
+- `notify_user` 可向用户直接发送卡点或问题，每轮最多三次，每条最多 450 字符。前台可见本人在此线程的最近五条通知。宿主可用 `parseGateDecision` 解析简短审批回复，多项待批时须明确序号。
+- 无 MCP 的远端 Worker 默认不接收本机工作目录。提供 `status` 时，首次受理返回的 `sessionId` 会持久化。用 `worker_status` 查进度，用 `delegate` 携带原 `jobId` 改口，`cancel_worker` 由本人在原线程确认。仅有受理回执不能交卷。[独立进程示例](test/remote.test.mjs) 涵盖个人订阅、重启、改口及远端产物读取。
 - 有 `status` 的无 MCP 队列默认开启 `requireApproval`。通过 `JSON.parse(gate.args).prompt` 核对完整正文，包含宿主约束、Manager 整理的事件任务、用户原话和改口。AXON 不自动拼入本地记忆和简报。拒绝改口保留原远端任务。宿主收到可信完成通知后，调用 `await harness.dispatcher.status({ threadId, userId }, jobId)` 触发取件和只读复核。
 - [个人授权](docs/m3.md#personal-permissions) 默认关闭。宿主可通过 `harness.personal.allow` 按已认证的通道、本人、私聊线程和操作授权。只登记个人订阅工具和独立的只读排查运行时。派发、改口、取消分别授权。团队写入、后台事件和 LOOP 审批不继承个人授权。旧适配器已自行审批时请显式配置 `requireApproval: false`，并由宿主负责所有外发审批。
 

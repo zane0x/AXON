@@ -43,9 +43,9 @@ const harness = new Harness(store, new CodexRuntime(), tools, notify);
 harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 ```
 
-`CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env` and `sandbox`. Managers and verifiers are always read-only. To enable edits, use `new CodexRuntime({ sandbox: "workspace-write" })` with `runTurn({ role: "worker", readOnly: false, cwd, prompt })`. Choose an isolated checkout for `cwd`. The built-in dispatcher passes the store directory, so keep that worker read-only when the store contains trusted state.
+`CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env`, `effort`, `serviceTier` and `timeoutMs` (default 600000). Codex CLI 0.180.0 accepts `--service-tier` only for new prompts. AXON mounts MCP for one invocation. Keep the same `CODEX_HOME` and pass the returned `sessionId` to resume.
 
-Tested with Codex CLI 0.172.0-alpha.2. AXON reserves sandbox and config flags, uses `--ignore-user-config --ignore-rules`, and supplies the AXON MCP server only for the current invocation. Keep the same `CODEX_HOME` across restarts for login, session history and worker ID mappings. Pass the returned `sessionId` to resume.
+Managers, verifiers and read-only workers always run with the local shell disabled. A write-enabled worker needs an explicit `cwd`. Set `sandbox: "workspace-write"` to enable edits with optional `writableRoots` and `networkAccess`. Use `danger-full-access` only inside an externally isolated environment. Register writable workers with a dedicated `workspaceRoot` outside the AXON state directory.
 
 ## Use Claude Code from the SDK
 
@@ -73,7 +73,7 @@ Use `roles: ["worker"]` on a tool to restrict both MCP discovery and execution. 
 - Events deduplicate by source and thread. User input preempts background inference. L0 stays silent, L1 batches for two seconds, and L2 is capped at 450 Unicode code points. Unacknowledged replies may be delivered again after a crash.
 - Approved preferences append to `MEMORY.md`. Approved goal summaries replace `brief.md`. The `verbatim` tool searches original user messages protected by database triggers.
 - A write stores its arguments and immediately returns `{ status: "pending_gate", gateId, summary }`. Check the full target and arguments before approving. A decision is bound to the originating user and thread. Approval executes a validated action once. A receipt wakes the stored session. Interrupted writes are marked uncertain for manual reconciliation.
-- The [M3 guide](docs/m3.md) describes subscriptions, worker registration, corrections and crash recovery. The verifier reviews captured evidence after the configured command passes. A review may reject the work. Plugins run in the trusted host process.
+- The [M3 guide](docs/m3.md) describes subscriptions, worker registration, corrections and crash recovery. By default the verifier reviews captured evidence after the configured command passes. A review may reject the work. Plugins run in the trusted host process.
 
 [Plugin contracts](src/types.ts) · [Engineering rules](AGENTS.md) · [v0.2 archive](https://github.com/zane0x/AXON/tree/backup/v0.2-archive)
 

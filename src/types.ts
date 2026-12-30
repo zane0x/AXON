@@ -2,6 +2,7 @@ export interface RuntimeCapabilities {
   mcp: boolean;              // Pi/Codex/CC=true，外部异步 Worker=false
   resume: boolean;           // 是否支持按 sessionId 续接/改口
   sandboxReadOnly: boolean;  // 是否支持原生只读物理隔离
+  steer?: boolean;
 }
 
 export interface RuntimeAdapter {
@@ -25,6 +26,7 @@ export interface RuntimeAdapter {
   }>;
   status?(sessionId: string): Promise<{ state: "running" | "idle" | "completed" | "failed"; summary?: string }>;
   cancel?(sessionId: string): Promise<void>;
+  steer?(sessionId: string, prompt: string): Promise<void>;
 }
 
 export type NoticeLevel = "L0_SILENT" | "L1_DIGEST" | "L2_INTERRUPT";

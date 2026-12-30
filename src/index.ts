@@ -2,6 +2,7 @@ export * from "./types.js";
 export { Store, type Row, type Gate } from "./store.js";
 export { Memory } from "./memory.js";
 export { Harness } from "./harness.js";
+export { parseGateDecision } from "./gates.js";
 export type { PersonalGrant } from "./personal.js";
 export { Dispatcher } from "./dispatcher.js";
 export { reportWorkerProgress, type ProgressUpdate, type WatchdogOptions } from "./worker-progress.js";

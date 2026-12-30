@@ -8,6 +8,7 @@ export type Job = {
   sessionId: string; prompt: string; original: string; policy: string; state: string;
   delivery?: string; receipt?: string; outcome?: string; gateId?: string; outbound?: string;
   investigation?: boolean;
+  workspace?: string | null; mailbox?: string | null;
 };
 
 const name = "dispatch_worker";

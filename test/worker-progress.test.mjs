@@ -42,9 +42,9 @@ function fixture(t, options = {}, tools = [], worker = {}) {
     store.enqueue("user", { ...owner, text, dedupKey }, "L2_INTERRUPT");
     return db.prepare("SELECT * FROM events_dedup WHERE source='user' AND dedupKey=?").get(dedupKey);
   }
-  async function dispatch(task, jobId) {
+  async function dispatch(task, jobId, interrupt) {
     const event = row("original " + task);
-    const receipt = await dispatcher.dispatch(event, { runtimeId: "worker", task, jobId }, "", AbortSignal.timeout(30000));
+    const receipt = await dispatcher.dispatch(event, { runtimeId: "worker", task, jobId, interrupt }, "", AbortSignal.timeout(30000));
     store.finish([event]);
     await tick();
     return receipt.jobId;
@@ -89,7 +89,7 @@ test("MCP updates preserve the assignment and constraints, independent jobs and 
   assert.notEqual(a, b);
   const [original, other] = r.turns;
   assert.equal(original.signal.aborted, false);
-  assert.equal(await r.dispatch("add checks", a), a);
+  assert.equal(await r.dispatch("add checks", a, true), a);
   const revised = r.turns[2];
   assert.ok(original.signal.aborted && !other.signal.aborted);
   assert.equal(revised.sessionId, original.sessionId);
@@ -180,7 +180,7 @@ test("optional notices coalesce per thread and never send stale or worker-contro
   await r.hub.start();
   const id = await r.dispatch("old");
   t.mock.timers.tick(1000);
-  await r.dispatch("replacement", id);
+  await r.dispatch("replacement", id, true);
   reportWorkerProgress(r.turns[1].signal, { phase: "private task detail" });
   await r.dispatch("parallel");
   t.mock.timers.tick(1000);

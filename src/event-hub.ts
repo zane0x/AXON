@@ -32,7 +32,7 @@ export class EventHub {
       if (this.stopped || this.active.has(thread) || announcing.has(thread)) return;
       announcing.add(thread);
       void this.channel.send(thread, text, "L1_DIGEST").catch(this.report).finally(() => announcing.delete(thread));
-    });
+    }, (thread, text) => this.channel.send(thread, text, "L2_INTERRUPT"));
     void this.handle.loops?.recover().catch(this.report);
     for (const trigger of triggers) await trigger.start(event => this.trigger(event, undefined, trigger.id));
     for (const thread of this.store.threads()) this.wake(thread);

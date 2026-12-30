@@ -5,13 +5,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { caps, done, mcp } from "./mcp-client.mjs";
 import { Store, Harness, EventHub, startPanel } from "axon";
 
-const caps = { mcp: true, resume: true, sandboxReadOnly: true };
 const external = { id: "external", capabilities: { mcp: false, resume: true, sandboxReadOnly: false } };
-const done = (reply, sessionId = "session") => ({ reply, sessionId, status: "completed" });
 const message = (text, id = text) => ({
   text, id, threadId: "A", userId: "alice", channelId: "cli", timestamp: Date.now(),
 });
@@ -20,20 +17,6 @@ const evidence = {
   name: "read_fact", description: "Read a fact", access: "read",
   parameters: { type: "object" }, async execute() { return { number: 42 }; },
 };
-
-async function mcp(turn, fn) {
-  const client = new Client({ name: "integration", version: "1" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(turn.mcpEndpoint)));
-  try {
-    const tools = (await client.listTools()).tools.map(t => t.name);
-    return await fn(async (name, args = {}, deny = false) => {
-      const response = await client.callTool({ name, arguments: args });
-      if (deny) return assert.equal(response.isError, true);
-      assert.ok(!response.isError, response.content[0].text);
-      return response.content[0].text;
-    }, tools);
-  } finally { await client.close(); }
-}
 
 function fixture(t) {
   mkdirSync(".axon", { recursive: true });

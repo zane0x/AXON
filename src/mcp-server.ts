@@ -19,6 +19,9 @@ export type Scope = {
   delegate?: (input: Assignment) => Promise<unknown>;
   runtimes?: string[];
   onGate?: (gate: Proposal) => void;
+  onSession?: (sessionId: string) => void;
+  workspace?: boolean;
+  notify?: (text: string) => Promise<void>;
   digest?: boolean;
   readsOnly?: boolean;
   readOnly?: boolean;
@@ -41,13 +44,16 @@ const assignment = z.strictObject({
   task: z.string().min(1).refine(task => !!task.trim()),
   runtimeId: z.string().min(1).optional(),
   jobId: z.string().min(1).optional(),
+  interrupt: z.boolean().optional(),
 });
 export type Assignment = z.infer<typeof assignment>;
+const notice = z.strictObject({ text: z.string().min(1).max(450) });
 const progress = z.strictObject({ phase: z.string().trim().min(1).max(48), milestone: z.string().max(100).optional() });
 
 function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
   const server = new Server({ name: "axon", version: "0.3.0-rc.1" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
+  const notify = role === "worker" && !gates.hasNoticeTool ? scope.notify : undefined;
   const canReport = role === "worker" && observingWorker(signal) && !gates.tools.has("report_progress");
   const allowed = [...gates.tools.values()].filter(t => {
     if (t.roles !== undefined && !t.roles.includes(role)) return false;
@@ -64,10 +70,10 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       annotations: { readOnlyHint: tool.access === "read" },
     }));
     if (role === "manager" && delegate) tools.push({
-      name: "delegate", description: "Omit jobId by default to start independent work in parallel. " +
-        "Never reuse it for an unrelated follow-up. Only target an existing jobId if the user explicitly changes " +
-        "or stops that active goal. A revision immediately interrupts the original worker. For termination use " +
-        "cancel_worker instead. Returns the real jobId. Available runtimeId: " +
+      name: "delegate", description: "Omit jobId for independent work in parallel. Reuse it for same-task " +
+        "follow-ups, revisions or retries. Resumable MCP workers take updates without stopping by default. " +
+        "Only if the user explicitly redirects now, set interrupt=true (immediately interrupts the worker). " +
+        "Use cancel_worker to stop. Available runtimeId: " +
         scope.runtimes?.join(", "),
       inputSchema: z.toJSONSchema(assignment), annotations: { readOnlyHint: false },
     });
@@ -75,6 +81,11 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       name: "request_attention", description: "Deliver this digest's final reply only if the user needs to act.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true },
+    });
+    if (notify) tools.push({
+      name: "notify_user", description: "Send a brief question or blocker directly to the user. " +
+        "No secrets or credential links. Maximum three per turn.",
+      inputSchema: z.toJSONSchema(notice), annotations: { readOnlyHint: false },
     });
     if (canReport) tools.push({
       name: "report_progress", description: "Record a short phase and optional milestone for this job only. " +
@@ -89,6 +100,13 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       signal.throwIfAborted();
       if (scope.pending) throw new Error("Turn has ended for human confirmation");
       const args = params.arguments ?? {};
+      if (notify && params.name === "notify_user") {
+        const parsed = notice.safeParse(args);
+        if (!parsed.success) throw new Error("Expected 1–450 characters of notice text");
+        await notify(parsed.data.text);
+        reportWorkerProgress(signal, { failure: null });
+        return content("Sent");
+      }
       if (canReport && params.name === "report_progress") {
         reportWorkerProgress(signal, progress.parse(args));
         return content("Recorded");
@@ -199,12 +217,13 @@ export async function runTurn(
     signal.throwIfAborted();
     const turn = adapter.runTurn({
       signal, role, readOnly: readOnly || !!scope.investigation, prompt,
-      ...(role === "worker" && !adapter.capabilities.mcp ? {} : { cwd }),
+      ...(role === "worker" && !adapter.capabilities.mcp && !scope.workspace ? {} : { cwd }),
       ...(mcpEndpoint ? { mcpEndpoint } : {}),
       ...(sessionId && (adapter.capabilities.resume || (role === "worker" && adapter.cancel)) ? { sessionId } : {}),
     });
     const result = await interruptible(turn, signal);
     signal.throwIfAborted();
+    if (adapter.capabilities.mcp && adapter.capabilities.resume) scope.onSession?.(result.sessionId);
     if (scope.pending) return { ...result, reply: "", status: "waiting_gate" };
     if (result.status === "failed" || result.status === "aborted") throw new Error(result.reply || result.status);
     if (mcpEndpoint && adapter.id === "pi" && (scope.discoveries ?? 0) < 2) {

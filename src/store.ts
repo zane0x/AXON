@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { NoticeLevel, TriggerEvent } from "./types.js";
 
-export type Source = "user" | "trigger" | "gate" | "worker" | "out";
+export type Source = "user" | "trigger" | "gate" | "worker" | "out" | "notice";
 type Subscription = { threadId: string; userId: string; enabled: number; level: NoticeLevel; instructionSeq?: number };
 type Message = { threadId: string; dedupKey: string; text: string; userId?: string; timestamp?: number; instructionSeq?: number };
 export type Row = Message & { userId: string; level: NoticeLevel; seq: number; source: Source; created: number; receivedVia?: string };
