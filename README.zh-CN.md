@@ -63,6 +63,10 @@ const harness = new Harness(store, router, tools, notify, worker);
 
 默认模式为 `read-only`。大管家、验收员和只读 Worker 仅可使用 Read、Glob、Grep 及当轮角色获准的 AXON MCP 工具。仅当 Worker 配置 `workspace-write` 且本轮 `readOnly: false` 时，开放 Edit、Write 和沙箱内的 Bash。请先安装[原生沙箱依赖](https://code.claude.com/docs/en/sandbox-setup)，AXON 禁止在沙箱外重试。写入提案落库后，CLI 立即停止，交由用户在可信通道中决定。
 
+## Worker 进度与工具权限
+
+为工具设置 `roles: ["worker"]`，即可同时限制 MCP 工具发现与调用。省略 `roles` 时沿用原有权限。Codex 大管家和验收员在新会话和续聊时均禁用本地 shell。独立任务省略 `jobId`，仅在明确改口时复用。通过 `worker_status` 按需查进度，默认静音。详见[看门狗与可选阶段播报](docs/m3.md#live-progress-and-watchdogs)。
+
 ## 状态与审批
 
 - 每个线程目录只允许一个进程持有。持续运行时保持标准输入打开。SQLite、Markdown 和运行时会话可能包含敏感明文，请限制访问并停机后备份。

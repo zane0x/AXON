@@ -23,7 +23,10 @@ function render({ db }: Store) {
     UNION SELECT threadId FROM events_dedup WHERE state='queued'
     UNION SELECT threadId FROM pending_gates WHERE state IN ('pending','running')
     ${hasJobs ? "UNION SELECT threadId " + work : ""}) ORDER BY created DESC`);
-  const jobs = hasJobs ? query("SELECT threadId,runtimeId,id,state " + work + " ORDER BY seq DESC") : [];
+  const progress = hasJobs && db.prepare("SELECT 1 FROM sqlite_master WHERE name='worker_progress'").get();
+  const phase = progress ? `COALESCE((SELECT p.phase FROM worker_progress p
+    WHERE p.job_id=id AND p.seq=worker_jobs.seq AND p.boot_id IS NOT NULL),state)` : "state";
+  const jobs = hasJobs ? query("SELECT threadId,runtimeId,id," + phase + " " + work + " ORDER BY seq DESC") : [];
   const gates = query("SELECT threadId,name,summary,id FROM pending_gates WHERE state='pending' ORDER BY rowid");
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>AXON · 待我拍板</title>

@@ -63,6 +63,10 @@ const harness = new Harness(store, router, tools, notify, worker);
 
 The default mode is `read-only`. Managers, verifiers and read-only workers get Read, Glob, Grep and the current role's AXON MCP tools. Only a `workspace-write` worker with `readOnly: false` gets Edit, Write and sandboxed Bash. Install the [native sandbox dependencies](https://code.claude.com/docs/en/sandbox-setup) first. AXON disables unsandboxed retries. A pending proposal stops the CLI and leaves the decision to the human channel.
 
+## Worker visibility and tool roles
+
+Use `roles: ["worker"]` on a tool to restrict both MCP discovery and execution. Omitting `roles` preserves the existing access rules. Codex managers and verifiers disable the local shell even on resume. For independent tasks omit `jobId`. See [worker progress and watchdogs](docs/m3.md#live-progress-and-watchdogs) for on-demand status, limits and optional stage notices.
+
 ## State and decisions
 
 - One process owns each thread directory. Keep standard input open for continuing operation. SQLite, Markdown and runtime sessions may contain sensitive plaintext. Back up the directory with the CLI stopped.

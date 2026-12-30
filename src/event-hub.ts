@@ -27,7 +27,12 @@ export class EventHub {
     this.triggers = triggers;
     this.store.retry();
     await this.channel.start(message => this.user(message));
-    this.handle.dispatcher?.start(thread => this.wake(thread), this.report);
+    const announcing = new Set<string>();
+    this.handle.dispatcher?.start(thread => this.wake(thread), this.report, (thread, text) => {
+      if (this.stopped || this.active.has(thread) || announcing.has(thread)) return;
+      announcing.add(thread);
+      void this.channel.send(thread, text, "L1_DIGEST").catch(this.report).finally(() => announcing.delete(thread));
+    });
     void this.handle.loops?.recover().catch(this.report);
     for (const trigger of triggers) await trigger.start(event => this.trigger(event, undefined, trigger.id));
     for (const thread of this.store.threads()) this.wake(thread);

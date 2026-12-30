@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pendingGateSignal, type Reply, type Turn } from "./mcp-server.js";
 import type { RuntimeAdapter } from "./types.js";
+import { reportWorkerProgress } from "./worker-progress.js";
 
 export interface ClaudeOptions {
   binary?: string;
@@ -123,13 +124,14 @@ async function invoke({ binary, cwd, env, input, gate }: Launch, args: string[])
   signal.addEventListener("abort", stop, { once: true });
   let started = false, missing = false, waiting = false;
   let error = "", stderr = "";
-  const calls = new Set<string>();
+  const calls = new Map<string, string>();
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-4096); });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on("line", line => {
     if (waiting || error || !line.trim()) return;
     try {
       const event = JSON.parse(line);
+      reportWorkerProgress(input.signal);
       if (typeof event.session_id === "string" && event.session_id.trim()) result.sessionId = event.session_id;
       if (event.type === "system" && event.subtype === "init" && input.mcpEndpoint) {
         const servers: { name: string; status: string }[] | undefined = event.mcp_servers;
@@ -146,11 +148,18 @@ async function invoke({ binary, cwd, env, input, gate }: Launch, args: string[])
         return;
       }
       started = true;
-      // Also handle external MCP endpoints without the host's in-process gate signal.
-      if (gate || !input.mcpEndpoint) return;
       for (const block of event.message?.content ?? []) {
-        if (block.type === "tool_use" && block.name?.startsWith("mcp__axon__")) calls.add(block.id);
-        if (block.type !== "tool_result" || block.is_error || !calls.delete(block.tool_use_id)) continue;
+        if (block.type === "tool_use") calls.set(block.id, block.name);
+        if (block.type !== "tool_result") continue;
+        const tool = calls.get(block.tool_use_id);
+        if (!tool || !calls.delete(block.tool_use_id)) continue;
+        if (!tool.startsWith("mcp__axon__")) {
+          reportWorkerProgress(input.signal, block.is_error ? { failure: tool, milestone: "Tool failed" }
+            : { failure: null, milestone: "Tool completed" });
+          continue;
+        }
+        // In-process gates already notify us at commit.
+        if (gate || block.is_error || !input.mcpEndpoint) continue;
         const text = Array.isArray(block.content) ? block.content[0]?.text : block.content;
         let value = event.tool_use_result?.structuredContent;
         if (!value) {

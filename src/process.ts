@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Turn, Reply } from "./mcp-server.js";
+import { reportWorkerProgress } from "./worker-progress.js";
 
 type PiMessage = {
   role: string;
@@ -43,6 +44,7 @@ export async function invoke(
     if (!line.trim() || result.status === "waiting_gate") return;
     try {
       const event = JSON.parse(line);
+      reportWorkerProgress(input.signal);
       if (event.type === "session") result.sessionId = event.id;
       if (event.type !== "message_end") return;
       const msg: PiMessage = event.message;

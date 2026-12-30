@@ -7,6 +7,7 @@ import { PersonalAccess } from "./personal.js";
 import { runTurn, type Scope } from "./mcp-server.js";
 import type { Store, Gate, Row } from "./store.js";
 import type { RuntimeAdapter, ToolPlugin } from "./types.js";
+import type { WorkerOptions } from "./verification.js";
 
 export class Harness {
   readonly gates: Gates;
@@ -23,12 +24,13 @@ export class Harness {
     notify: (gate: Gate) => unknown,
     worker = runtime,
     verifier = runtime,
+    workerOptions?: WorkerOptions,
   ) {
     if (!runtime.capabilities.sandboxReadOnly) throw new Error("Manager requires native read-only support");
     this.memory = new Memory(store);
     const job = z.strictObject({ jobId: z.string().min(1) });
     this.gates = new Gates(store, [...this.memory.tools(), ...tools, {
-      name: "worker_status", description: "Check the user's job and refresh remote progress once.",
+      name: "worker_status", description: "Get a one-line phase summary for this user's job. Refresh remote status once.",
       access: "read", parameters: z.toJSONSchema(job),
       execute: (args, ctx) => this.dispatcher.status(ctx, String(args.jobId)),
     }, {
@@ -37,7 +39,7 @@ export class Harness {
       summarizeAction: args => "Cancel job " + args.jobId + " at revision " + args.revision,
       execute: (args, ctx) => this.dispatcher.cancel(ctx, String(args.jobId), Number(args.revision)),
     }], notify);
-    this.dispatcher = new Dispatcher(store, this.gates, verifier).register(worker);
+    this.dispatcher = new Dispatcher(store, this.gates, verifier).register(worker, workerOptions);
     this.loops = new LoopRunner(store, this.gates);
     this.handle = Object.assign(this.manage.bind(this), { dispatcher: this.dispatcher, loops: this.loops });
   }
@@ -82,7 +84,8 @@ export class Harness {
       manager.delegate ? [
         "If the user requests delegation, call the delegate tool FIRST. Leave the investigation to that worker.",
         "Include relevant incident context in task, excluding private memory and unrelated conversation.",
-        "Only a successful delegate receipt proves dispatch. Never invent a jobId. Use the real jobId for corrections.",
+        "Only a successful delegate receipt proves dispatch. Omit jobId for independent work, including follow-ups.",
+        "Use worker_status for progress. Reuse a real jobId only for an explicit change, or cancel_worker to stop it.",
       ].join(" ") : "",
       "Running or remote means dispatched only. Report independent findings faithfully. Skipped verification means unverified.",
       source === "trigger" && instruction ? "Authorized subscription instruction\n" + instruction : "",

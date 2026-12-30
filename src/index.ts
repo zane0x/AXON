@@ -4,6 +4,7 @@ export { Memory } from "./memory.js";
 export { Harness } from "./harness.js";
 export type { PersonalGrant } from "./personal.js";
 export { Dispatcher } from "./dispatcher.js";
+export { reportWorkerProgress, type ProgressUpdate, type WatchdogOptions } from "./worker-progress.js";
 export { LoopRunner, type LoopOptions, type LoopRun } from "./loop-runner.js";
 export { WsNodeRuntime, connectWsNode } from "./ws-node-runtime.js";
 export type { ArtifactContext, WorkerOptions } from "./verification.js";

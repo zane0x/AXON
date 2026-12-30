@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { Gates, Proposal, Context } from "./gates.js";
 import type { RuntimeAdapter } from "./types.js";
 import type { PersonalTurn } from "./personal.js";
+import { observingWorker, reportWorkerProgress } from "./worker-progress.js";
 
 export type Turn = Parameters<RuntimeAdapter["runTurn"]>[0];
 export type Reply = Awaited<ReturnType<RuntimeAdapter["runTurn"]>>;
@@ -42,11 +43,14 @@ const assignment = z.strictObject({
   jobId: z.string().min(1).optional(),
 });
 export type Assignment = z.infer<typeof assignment>;
+const progress = z.strictObject({ phase: z.string().trim().min(1).max(48), milestone: z.string().max(100).optional() });
 
 function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
   const server = new Server({ name: "axon", version: "0.3.0-rc.1" }, { capabilities: { tools: {} } });
   const { ctx, signal, role, delegate } = scope;
+  const canReport = role === "worker" && observingWorker(signal) && !gates.tools.has("report_progress");
   const allowed = [...gates.tools.values()].filter(t => {
+    if (t.roles !== undefined && !t.roles.includes(role)) return false;
     if (t.name === "dispatch_worker" || t.name === "loop_checkpoint") return false;
     if (t.name === "worker_status" || t.name === "cancel_worker") return role === "manager" && !!scope.cancelRevision;
     return t.access === "read" || (role !== "verifier" && !scope.readsOnly && t.access === "write");
@@ -60,7 +64,10 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       annotations: { readOnlyHint: tool.access === "read" },
     }));
     if (role === "manager" && delegate) tools.push({
-      name: "delegate", description: "Assign work asynchronously. Returns the real jobId. Set jobId only to revise an assignment. Available runtimeId: " +
+      name: "delegate", description: "Omit jobId by default to start independent work in parallel. " +
+        "Never reuse it for an unrelated follow-up. Only target an existing jobId if the user explicitly changes " +
+        "or stops that active goal. A revision immediately interrupts the original worker. For termination use " +
+        "cancel_worker instead. Returns the real jobId. Available runtimeId: " +
         scope.runtimes?.join(", "),
       inputSchema: z.toJSONSchema(assignment), annotations: { readOnlyHint: false },
     });
@@ -68,6 +75,11 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       name: "request_attention", description: "Deliver this digest's final reply only if the user needs to act.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true },
+    });
+    if (canReport) tools.push({
+      name: "report_progress", description: "Record a short phase and optional milestone for this job only. " +
+        "Omit raw inputs, output, names, paths and credentials. Progress cannot serve as evidence.",
+      inputSchema: z.toJSONSchema(progress), annotations: { readOnlyHint: true },
     });
     return { tools };
   });
@@ -77,6 +89,10 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       signal.throwIfAborted();
       if (scope.pending) throw new Error("Turn has ended for human confirmation");
       const args = params.arguments ?? {};
+      if (canReport && params.name === "report_progress") {
+        reportWorkerProgress(signal, progress.parse(args));
+        return content("Recorded");
+      }
       if (params.name === "delegate" && role === "manager" && delegate) {
         const result = await delegate(assignment.parse(args));
         return scope.pending ? { ...content(scope.pending), structuredContent: scope.pending } : content(result);
@@ -99,10 +115,16 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       }
       if (tool.access !== "read") throw new Error("Access denied");
       gates.validate(tool, args);
+      reportWorkerProgress(signal);
       const result = await tool.execute(args, ctx);
+      signal.throwIfAborted();
+      reportWorkerProgress(signal, { milestone: tool.name + " completed", failure: null });
       if (tool.name !== "verbatim" && result != null && result !== "") scope.evidence.push({ name: tool.name, args, result });
       return content(result);
     } catch (error) {
+      if (!scope.pending) reportWorkerProgress(signal, {
+        milestone: "Tool failed", failure: params.name + ":" + (error instanceof Error ? error.name : "error"),
+      });
       return { ...content(String(error)), isError: true };
     } finally {
       if (scope.pending) pending.abort();

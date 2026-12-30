@@ -75,6 +75,8 @@ test("Codex defaults to read-only and only opts in an authorized worker in its c
   const result = await writer.runTurn({ ...base, cwd });
   assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
   const log = calls();
+  assert.deepEqual(log.map(({ args }) => args.includes("shell_tool")), [false, true, true, false, false]);
+  for (const { args } of log.slice(1, 3)) assert.equal(args[args.indexOf("--disable") + 1], "shell_tool");
   assert.deepEqual(log.map(({args}) => args[args.indexOf("--sandbox")+1]),
     ["read-only", "read-only", "read-only", "read-only", "workspace-write"]);
   for (const { args, prompt, flag, token } of log) {
@@ -98,7 +100,7 @@ test("Codex mounts one live AXON endpoint, stops at a pending write and resumes 
   assert.deepEqual(first, { status: "waiting_gate", sessionId: thread, reply: "" });
   assert.equal(store.pending("A")[0].userId, "alice");
   assert.equal(harness.memory.read("A", "MEMORY.md"), "");
-  const result = await new CodexRuntime(options).runTurn({ ...base, cwd, readOnly: true, sessionId: first.sessionId });
+  const result = await new CodexRuntime(options).runTurn({ ...base, role: "manager", cwd, readOnly: true, sessionId: first.sessionId });
   assert.equal(result.sessionId, first.sessionId);
   assert.equal(result.status, "completed");
   const [{ args }, { args: resumed }] = calls();
@@ -106,6 +108,7 @@ test("Codex mounts one live AXON endpoint, stops at a pending write and resumes 
   assert.ok(args.includes('mcp_servers.axon.default_tools_approval_mode="approve"'));
   assert.ok(!resumed.some(v => v.includes("mcp_servers.axon")));
   assert.ok(resumed.includes("--sandbox") && resumed.indexOf("--sandbox") < resumed.indexOf("resume"));
+  assert.ok(resumed.indexOf("shell_tool") > resumed.indexOf("exec") && resumed.indexOf("shell_tool") < resumed.indexOf("resume"));
   assert.equal(resumed[resumed.indexOf("--sandbox")+1], "read-only");
   assert.deepEqual(resumed.slice(-3), ["resume", thread, "-"]);
   assert.equal(readFileSync(join(home, "config.toml"), "utf8"), "# unchanged");

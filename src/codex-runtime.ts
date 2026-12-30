@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Reply, Turn } from "./mcp-server.js";
 import type { RuntimeAdapter } from "./types.js";
+import { reportWorkerProgress } from "./worker-progress.js";
 
 export interface CodexOptions {
   id?: string;
@@ -26,6 +27,9 @@ function command(input: Turn, options: CodexOptions) {
   args.push("exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
     "--sandbox", writable ? "workspace-write" : "read-only", "-c", 'approval_policy="never"',
     "-c", "features.multi_agent=false", "-c", "mcp_servers={}");
+  if (input.role !== "worker") args.push("--disable", "shell_tool", "-c", 'web_search="disabled"',
+    "-c", "features.view_image=false", "-c", "features.goals=false", "-c", "features.image_generation=false",
+    "-c", "features.browser_use=false", "-c", "features.apps=false");
   if (options.model) args.push("--model", options.model);
   if (input.systemPrompt) args.push("-c", "developer_instructions=" + JSON.stringify(input.systemPrompt));
   if (input.mcpEndpoint) {
@@ -96,6 +100,7 @@ async function invoke(
     try {
       received = true;
       const event = JSON.parse(line);
+      reportWorkerProgress(input.signal);
       if (event.type === "thread.started" && typeof event.thread_id === "string" && event.thread_id.trim()) {
         result.sessionId = event.thread_id;
         if (bind) {
@@ -111,6 +116,11 @@ async function invoke(
       if (event.type === "turn.completed") completed = true;
       if (event.type !== "item.completed") return;
       const item = event.item;
+      if (item.type === "command_execution") {
+        const failed = item.status === "failed" || item.exit_code !== 0;
+        reportWorkerProgress(input.signal, failed ? { failure: "command", milestone: "Command failed" }
+          : { failure: null, milestone: "Command completed" });
+      }
       if (item.type === "agent_message" && typeof item.text === "string") result.reply = item.text;
       const gate = item.result?.structured_content ?? item.result?.structuredContent;
       if (item.type === "mcp_tool_call" && item.server === "axon" && gate?.status === "pending_gate" && gate.gateId) {

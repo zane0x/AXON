@@ -41,6 +41,7 @@ export interface ChannelPlugin {
 export type ToolAccess = "read" | "write" | "forbidden";
 export interface ToolPlugin {
   name: string; description: string; access: ToolAccess;
+  roles?: Array<"manager" | "worker" | "verifier">;
   parameters: Record<string, unknown>;
   summarizeAction?: (args: Record<string, unknown>) => string;
   execute(args: Record<string, unknown>, ctx: { userId: string; threadId: string; goalId?: string }): Promise<unknown>;

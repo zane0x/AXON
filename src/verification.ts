@@ -5,11 +5,14 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Reply, Scope } from "./mcp-server.js";
 import type { Context } from "./gates.js";
+import type { WatchdogOptions } from "./worker-progress.js";
 
 type Artifact = NonNullable<Reply["artifacts"]>[number];
 export type ArtifactContext = Context & { sessionId: string; jobId: string };
 
 export type WorkerOptions = {
+  watchdog?: WatchdogOptions;
+  announceProgress?: boolean;
   requireApproval?: boolean;
   constraints?: string;
   replaySafe?: boolean;
