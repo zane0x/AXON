@@ -71,7 +71,7 @@ test("Pi isolates tools by role, restores a session with no MCP, and passes wrap
     assert.ok(argv.includes("--no-builtin-tools"));
     assert.ok(argv.includes("--no-extensions"));
     assert.equal(argv[argv.indexOf("--extension") + 1], "builtin:mcp");
-    assert.equal(argv[argv.indexOf("--tools") + 1], role === "verifier" ?
+    assert.equal(argv[argv.indexOf("--tools") + 1], role !== "manager" ?
       "mcp__axon__verbatim" : "mcp__axon__remember,mcp__axon__update_brief,mcp__axon__verbatim");
     assert.ok(!readdirSync(dir).some(name => name.startsWith("pi-")));
   }

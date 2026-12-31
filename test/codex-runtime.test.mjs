@@ -89,7 +89,14 @@ test("Codex defaults to read-only and only opts in an authorized worker in its c
   assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
   const log = calls();
   assert.deepEqual(log.map(({ args }) => args.includes("shell_tool")), [false, true, true, true, false]);
-  for (const { args } of log.slice(1, 4)) assert.equal(args[args.indexOf("--disable") + 1], "shell_tool");
+  for (const { args } of log.slice(1, 4)) {
+    assert.deepEqual(args.filter((_, i) => args[i-1] === "--disable"),
+      ["shell_tool", "sleep_tool", "defer_async_user_messaging", "multi_agent_v2"]);
+    assert.ok(args.includes("--no-subagents"));
+    assert.equal(args[args.indexOf("--web-search") + 1], "disabled");
+    assert.ok(!args.some(arg => arg.includes("code_mode_host") || arg.startsWith("web_search=")));
+  }
+  assert.ok(!log.at(-1).args.includes("--no-subagents"));
   assert.deepEqual(log.map(({args}) => args[args.indexOf("--sandbox")+1]),
     ["read-only", "read-only", "read-only", "read-only", "workspace-write"]);
   for (const { args, prompt, flag, token } of log) {
@@ -123,6 +130,8 @@ test("Codex mounts one live AXON endpoint, stops at a pending write and resumes 
   assert.ok(resumed.includes("--sandbox") && resumed.indexOf("--sandbox") < resumed.indexOf("resume"));
   assert.ok(resumed.indexOf("shell_tool") > resumed.indexOf("exec") && resumed.indexOf("shell_tool") < resumed.indexOf("resume"));
   assert.equal(resumed[resumed.indexOf("--sandbox")+1], "read-only");
+  assert.ok(!resumed.includes("--no-subagents")); // Fresh local prompts only in 0.180.
+  assert.ok(resumed.includes("multi_agent_v2") && resumed.includes("sleep_tool") && resumed.includes("defer_async_user_messaging"));
   assert.deepEqual(resumed.slice(-3), ["resume", thread, "-"]);
   assert.equal(readFileSync(join(home, "config.toml"), "utf8"), "# unchanged");
 });
@@ -162,6 +171,17 @@ test("aborting a running Codex process discards progress", { timeout: 5000 }, as
   const result = await new CodexRuntime(options).runTurn({ ...base, cwd, prompt: "long", signal });
   assert.equal(result.status, "aborted");
   assert.equal(result.reply, "");
+});
+
+test("manager timeout is independent of worker timeout", { timeout: 6000 }, async t => {
+  const { cwd, options } = fixture(t);
+  const adapter = new CodexRuntime({ ...options, managerTimeoutMs: 80, timeoutMs: 5000 });
+  const manager = await adapter.runTurn({ ...base, role: "manager", cwd, prompt: "long" });
+  assert.equal(manager.status, "failed");
+  assert.match(manager.reply, /timed out/);
+  assert.equal((await adapter.runTurn({ ...base, cwd })).status, "completed");
+  const shortWorker = new CodexRuntime({ ...options, timeoutMs: 1 });
+  assert.equal((await shortWorker.runTurn({ ...base, cwd, role: "manager" })).status, "completed");
 });
 
 test("reserved options and session IDs cannot loosen Codex isolation", async () => {

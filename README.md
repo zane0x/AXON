@@ -43,7 +43,7 @@ const harness = new Harness(store, new CodexRuntime(), tools, notify);
 harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 ```
 
-`CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env`, `effort`, `serviceTier` and `timeoutMs` (default 600000). Codex CLI 0.180.0 accepts `--service-tier` only for new prompts. AXON mounts MCP for one invocation. Keep the same `CODEX_HOME` and pass the returned `sessionId` to resume.
+`CodexRuntime` accepts `id`, `binary` (default `codex`), `model`, trusted wrapper prefix `args`, `env`, `effort`, `serviceTier`, `managerTimeoutMs` (default 120000) and `timeoutMs` (default 600000 for workers and verifiers). Codex CLI 0.180.0 accepts `--service-tier` and `--no-subagents` only for new prompts. AXON mounts MCP for one invocation. Keep the same `CODEX_HOME` and pass the returned `sessionId` to resume.
 
 Managers, verifiers and read-only workers always run with the local shell disabled. A write-enabled worker needs an explicit `cwd`. Set `sandbox: "workspace-write"` to enable edits with optional `writableRoots` and `networkAccess`. Use `danger-full-access` only inside an externally isolated environment. Register writable workers with a dedicated `workspaceRoot` outside the AXON state directory.
 
@@ -65,7 +65,7 @@ The default mode is `read-only`. Managers, verifiers and read-only workers get R
 
 ## Worker visibility and tool roles
 
-Use `roles: ["worker"]` on a tool to restrict both MCP discovery and execution. Omitting `roles` preserves the existing access rules. Codex managers and verifiers disable the local shell even on resume. For independent tasks omit `jobId`. See [worker progress and watchdogs](docs/m3.md#live-progress-and-watchdogs) for on-demand status, limits and optional stage notices.
+Use `roles: ["worker"]` on a tool to restrict both MCP discovery and execution. Omitting `roles` preserves the existing access rules. Codex managers and verifiers disable the local shell even on resume. Only the manager can call `remember` and `update_brief`. For independent tasks omit `jobId`. A user-rooted delivery can prompt another dispatch within the [shared limit](docs/m3.md#worker-lifecycle) of three assignments by default. See [worker progress and watchdogs](docs/m3.md#live-progress-and-watchdogs) for on-demand status, limits and optional stage notices.
 
 ## State and decisions
 

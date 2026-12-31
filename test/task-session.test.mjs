@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
 import { Dispatcher, EventHub, Harness, Store, parseGateDecision } from "axon";
 import { Gates } from "../dist/gates.js";
-import { caps, done, mcp } from "./mcp-client.mjs";
+import { caps, done, mcp, noteTool } from "./mcp-client.mjs";
 
 const owner = { threadId: "thread", userId: "owner" };
 const signal = () => AbortSignal.timeout(10000);
@@ -175,9 +175,10 @@ test("native steer consumes follow-ups once and an explicit interruption preserv
 });
 
 test("editing an unclaimed local gate withdraws it atomically and resumes in place", async t => {
-  const f = fixture(t);
+  const notes = [];
+  const f = fixture(t, {}, {}, [noteTool(notes)]);
   const { jobId } = await f.send("save");
-  await mcp(f.turns[0], call => call("remember", { markdown: "old" }));
+  await mcp(f.turns[0], call => call("save_note", { markdown: "old" }));
   f.turns[0].resolve(done("", "native"));
   await tick();
   const [gate] = f.store.pending(owner.threadId);
@@ -194,14 +195,14 @@ test("editing an unclaimed local gate withdraws it atomically and resumes in pla
   assert.equal(f.turns[1].cwd, f.turns[0].cwd);
   assert.equal(f.turns[1].sessionId, "native");
   assert.match(f.turns[1].prompt, /original edit/);
-  await mcp(f.turns[1], call => call("remember", { markdown: "new" }));
+  await mcp(f.turns[1], call => call("save_note", { markdown: "new" }));
   f.turns[1].resolve(done("", "native"));
   await tick();
   await f.harness.gates.decide(owner.threadId, f.job().gateId, true, owner.userId);
   f.dispatcher.receipt(f.events("gate")[0]);
   await tick();
   assert.equal(f.turns[2].cwd, f.turns[0].cwd);
-  assert.equal(f.harness.memory.read(owner.threadId, "MEMORY.md"), "new\n");
+  assert.deepEqual(notes, ["new"]);
 });
 
 test("preflight checks without MCP evidence, none skips checks and both deliver the actual reply", async t => {

@@ -2,11 +2,21 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { interruptible } from "./mcp-server.js";
 import type { Job } from "./dispatch-gate.js";
-import type { Store } from "./store.js";
+import type { Row, Store } from "./store.js";
 import type { RuntimeAdapter } from "./types.js";
 import type { Delivery, WorkerOptions } from "./verification.js";
 
-type Update = Pick<Job, "seq" | "task" | "original"> & { steered?: boolean };
+export type HandoffOptions = { maxAutonomousHops?: number };
+
+export function resultSummary(job: Job) {
+  if (!job.outcome || !["completed", "reviewed", "failed", "unverified"].includes(job.state)) return {};
+  const { worker, verification, reason } = JSON.parse(job.outcome);
+  const verdict = verification === "skipped" ? undefined : verification;
+  const summary = [reason, verdict, worker].find(value => typeof value === "string" && value.trim());
+  return { resultSummary: Array.from(String(summary ?? job.state).slice(0, 800)).slice(0, 400).join("") };
+}
+
+type Update = Pick<Job, "seq" | "task" | "original"> & { steered?: boolean; autonomous?: boolean };
 
 export function mailbox(job?: Job): Update[] {
   return job?.mailbox ? JSON.parse(job.mailbox) : [];
@@ -19,6 +29,7 @@ export function assignment(prior: Job | undefined, updates: Update[]) {
   let original = base?.original ?? "";
   for (const update of updates) {
     if (task !== update.task) task = task ? task + "\nAssignment update\n" + update.task : update.task;
+    if (update.autonomous && original.startsWith(update.original)) continue;
     original = original ? original + "\nVerbatim correction\n" + update.original : update.original;
   }
   return { task, original, seq: updates.at(-1)!.seq };
@@ -57,7 +68,11 @@ export function workspace(id: string, prior: Job | undefined, options: WorkerOpt
 export class TaskSessions {
   private get db() { return this.store.db; }
 
-  constructor(private store: Store) {
+  private readonly limit: number;
+
+  constructor(private store: Store, { maxAutonomousHops = 3 }: HandoffOptions) {
+    if (!Number.isSafeInteger(maxAutonomousHops) || maxAutonomousHops < 0) throw new Error("Invalid maxAutonomousHops");
+    this.limit = maxAutonomousHops;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS worker_jobs(
         id TEXT PRIMARY KEY, threadId TEXT NOT NULL REFERENCES goals, userId TEXT NOT NULL,
@@ -65,15 +80,69 @@ export class TaskSessions {
         task TEXT NOT NULL, original TEXT NOT NULL, prompt TEXT NOT NULL, policy TEXT NOT NULL,
         state TEXT NOT NULL, delivery TEXT, outcome TEXT, gateId TEXT, receipt TEXT);
       CREATE INDEX IF NOT EXISTS work ON worker_jobs(threadId,userId,state);`);
-    for (const column of ["workspace", "mailbox"]) {
-      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_jobs') WHERE name=?").get(column)) {
-        this.db.exec(`ALTER TABLE worker_jobs ADD COLUMN ${column} TEXT`);
+    const columns = { workspace: "TEXT", mailbox: "TEXT", rootSeq: "INTEGER", hops: "INTEGER NOT NULL DEFAULT 1" };
+    this.db.transaction(() => {
+      for (const [name, type] of Object.entries(columns)) {
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_jobs') WHERE name=?").get(name)) {
+          this.db.exec(`ALTER TABLE worker_jobs ADD COLUMN ${name} ${type}`);
+        }
       }
-    }
+      this.db.exec("UPDATE worker_jobs SET rootSeq=seq WHERE rootSeq IS NULL;" +
+        "CREATE INDEX IF NOT EXISTS job_chain ON worker_jobs(rootSeq)");
+    })();
+  }
+
+  // Only an actual, current delivery can inherit an immutable user event. Never trust its body.
+  handoff(row: Row) {
+    if (row.source !== "worker") return;
+    const [id] = row.dedupKey.split("/");
+    const root = this.db.prepare(`SELECT j.rootSeq, u.text AS verbatim,
+      (SELECT sum(hops) FROM worker_jobs WHERE rootSeq=j.rootSeq) AS hops
+      FROM worker_jobs j JOIN events_dedup u ON u.seq=j.rootSeq AND u.source='user'
+        AND u.threadId=j.threadId AND u.userId=j.userId
+      JOIN events_dedup e ON e.dedupKey=j.id || '/' || j.seq AND e.source='worker'
+        AND e.threadId=j.threadId AND e.userId=j.userId
+      WHERE j.id=? AND j.threadId=? AND j.userId=? AND j.outcome IS NOT NULL
+        AND e.seq=? AND e.dedupKey=? AND e.state='queued'`)
+      .get(id, row.threadId, row.userId, row.seq, row.dedupKey) as
+        { rootSeq: number; verbatim: string; hops: number } | undefined;
+    if (root) return { ...root, limited: root.hops >= this.limit };
+  }
+
+  // Recheck for every call, including parallel delegates on the same manager endpoint.
+  authority(row: Row, prior?: Job) {
+    const chain = this.handoff(row);
+    const verbatim = chain?.verbatim ?? this.store.instruction(row);
+    if (!verbatim) throw new Error("Delegation requires a user instruction");
+    if (chain?.limited) throw new Error("Autonomous handoff limit reached. Summarize findings and gaps.");
+    if (prior && row.source !== "user" && (!chain || chain.rootSeq !== prior.rootSeq ||
+        ["waiting_gate", "rejected"].includes(prior.state))) throw new Error("Cannot revise this assignment");
+    const rootSeq = chain?.rootSeq ?? (prior?.state === "rejected" ? undefined : prior?.rootSeq) ?? row.seq;
+    const hops = prior?.rootSeq === rootSeq ? prior.hops + 1 : 1;
+    return { verbatim, rootSeq, hops };
   }
 
   find(id: string) {
     return this.db.prepare("SELECT * FROM worker_jobs WHERE id=?").get(id) as Job | undefined;
+  }
+
+  current(row: Row, reply = false) {
+    const [id] = row.dedupKey.split("/");
+    const job = this.find(id);
+    // A manager can acknowledge its own in-place retry after the delivery revision has changed.
+    return !!job && job.threadId === row.threadId && job.userId === row.userId &&
+      (row.dedupKey === id + "/" + job.seq || (reply && job.seq === row.seq));
+  }
+
+  proactive(row: Row) {
+    const [, seq] = row.dedupKey.split("/");
+    return !!this.db.prepare("SELECT 1 FROM events_dedup WHERE seq=? AND source='trigger'").get(seq);
+  }
+
+  currentReply(row: Row) {
+    const source = this.db.prepare("SELECT * FROM events_dedup WHERE seq=? AND threadId=? AND source='worker'")
+      .get(row.dedupKey, row.threadId) as Row | undefined;
+    return !source || this.current(source, true);
   }
 
   dispatched(seq: number) {
@@ -92,8 +161,8 @@ export class TaskSessions {
           WHERE gateId=? AND outbound IS NULL AND state='waiting_gate'`).run(prior.gateId);
       }
       this.db.prepare(`INSERT OR REPLACE INTO worker_jobs
-        (id,threadId,userId,seq,task,original,prompt,runtimeId,sessionId,policy,state,workspace)
-        VALUES (@id,@threadId,@userId,@seq,@task,@original,@prompt,@runtimeId,@sessionId,@policy,@state,@workspace)`).run(job);
+        (id,threadId,userId,seq,task,original,prompt,runtimeId,sessionId,policy,state,workspace,rootSeq,hops)
+        VALUES (@id,@threadId,@userId,@seq,@task,@original,@prompt,@runtimeId,@sessionId,@policy,@state,@workspace,@rootSeq,@hops)`).run(job);
     })();
   }
 
@@ -105,8 +174,8 @@ export class TaskSessions {
 
   async queue(job: Job, pending: Update[], update: Update, adapter: RuntimeAdapter, signal: AbortSignal) {
     const receipt = { jobId: job.id, runtimeId: job.runtimeId, status: "running", queued: true };
-    const set = this.db.prepare("UPDATE worker_jobs SET mailbox=? WHERE id=? AND seq=? AND state='running'");
-    if (!set.run(JSON.stringify([...pending, update]), job.id, job.seq).changes) throw new Error("Stale worker");
+    const set = this.db.prepare("UPDATE worker_jobs SET mailbox=?,hops=hops+? WHERE id=? AND seq=? AND state='running'");
+    if (!set.run(JSON.stringify([...pending, update]), 1, job.id, job.seq).changes) throw new Error("Stale worker");
     // Save before steering. A failed or unsupported live injection falls back to the durable queue.
     if (adapter.steer && adapter.capabilities.steer !== false && pending.every(item => item.steered)) {
       try {
@@ -119,7 +188,7 @@ export class TaskSessions {
         const sent = items.find(item => item.seq === update.seq);
         if (sent && latest.state === "running") {
           sent.steered = true;
-          set.run(JSON.stringify(items), job.id, job.seq);
+          set.run(JSON.stringify(items), 0, job.id, job.seq);
           return { ...receipt, queued: false };
         }
       }

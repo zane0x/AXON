@@ -6,6 +6,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Store, Harness, EventHub, reportWorkerProgress } from "axon";
+import { noteTool } from "./mcp-client.mjs";
 import { withMcp } from "../dist/mcp-server.js";
 
 const owner = { threadId: "t", userId: "u" };
@@ -240,10 +241,10 @@ test("remote refreshes use a live one-line summary, identical replies cannot def
 });
 
 test("human approval time does not consume the worker watchdog budget", async t => {
-  const r = fixture(t, { watchdog: { idleMs: 10000, totalMs: 30000 } });
+  const r = fixture(t, { watchdog: { idleMs: 10000, totalMs: 30000 } }, [noteTool()]);
   const id = await r.dispatch("remember");
   await connect(r.turns[0].mcpEndpoint, async call => {
-    const result = await call("remember", { markdown: "English" });
+    const result = await call("save_note", { markdown: "English" });
     assert.equal(result.structuredContent.status, "pending_gate");
   });
   r.turns[0].resolve(done("waiting"));

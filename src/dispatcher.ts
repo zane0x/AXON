@@ -5,10 +5,12 @@ import { interruptible, runTurn, type Assignment, type Scope } from "./mcp-serve
 import type { Store, Row } from "./store.js";
 import type { RuntimeAdapter } from "./types.js";
 import type { PersonalTurn } from "./personal.js";
-import { TaskSessions, assignment, mailbox, remotePrompt, workerPrompt, workspace } from "./task-session.js";
+import {
+  TaskSessions, assignment, mailbox, remotePrompt, resultSummary, workerPrompt, workspace, type HandoffOptions,
+} from "./task-session.js";
 import { notifier, type Notify } from "./worker-notices.js";
 import { review, type Delivery, type WorkerOptions } from "./verification.js";
-import { WorkerMonitor, detachWorker, reportWorkerProgress } from "./worker-progress.js";
+import { WorkerMonitor, detachWorker, oneLine, reportWorkerProgress } from "./worker-progress.js";
 
 type Worker = { adapter: RuntimeAdapter; options: WorkerOptions; policy: string };
 type Active = { abort: AbortController; task: Promise<unknown>; steering?: Promise<unknown> };
@@ -28,8 +30,8 @@ export class Dispatcher {
   private report: (error: unknown) => void = console.error;
   private get db() { return this.store.db; }
 
-  constructor(private store: Store, private gates: Gates, private verifier?: RuntimeAdapter) {
-    this.sessions = new TaskSessions(store);
+  constructor(private store: Store, private gates: Gates, private verifier?: RuntimeAdapter, options: HandoffOptions = {}) {
+    this.sessions = new TaskSessions(store, options);
     this.outbound = new DispatchGate(store, gates);
     this.monitor = new WorkerMonitor(store);
   }
@@ -55,6 +57,8 @@ export class Dispatcher {
 
   get runtimes() { return [...this.workers.keys()]; }
   get busy() { return this.active.size > 0; }
+
+  handoff(row: Row) { return this.sessions.handoff(row); }
 
   dispatched(seq: number) {
     return this.sessions.dispatched(seq);
@@ -167,10 +171,10 @@ export class Dispatcher {
     }
   }
 
-  async status(ctx: Context, id: string) {
+  async status(ctx: Context, id: string, refresh = true) {
     const job = this.owned(ctx, id);
-    if (job.state === "approved") this.activate(job);
-    if (job.state === "remote") {
+    if (refresh && job.state === "approved") this.activate(job);
+    if (refresh && job.state === "remote") {
       // A completion callback can arrive while the admission status check is still in flight.
       const active = this.active.get(id);
       if (active) await active.task;
@@ -183,22 +187,22 @@ export class Dispatcher {
       return { jobId: id, runtimeId: current.runtimeId, state: current.state, phase: current.state,
         summary: [current.state, reason, remoteMayBeRunning && "check remote task"].filter(Boolean).join(" · ") };
     }
-    return { jobId: id, runtimeId: current.runtimeId, state: current.state, ...this.monitor.summary(current) };
+    return { jobId: id, runtimeId: current.runtimeId, state: current.state,
+      ...this.monitor.summary(current), ...resultSummary(current) };
   }
 
   async dispatch(row: Row, input: Assignment, context: string, signal: AbortSignal, replay = false, personal?: PersonalTurn) {
     signal.throwIfAborted();
     const { threadId, userId, seq } = row;
-    const verbatim = this.store.instruction(row);
-    if (!verbatim) throw new Error("Delegation requires a user instruction");
     const { jobId } = input;
     const prior = jobId ? this.sessions.find(jobId) : undefined;
-    if (jobId && (row.source !== "user" || !prior || prior.threadId !== threadId || prior.userId !== userId ||
+    if (jobId && (!prior || prior.threadId !== threadId || prior.userId !== userId ||
         prior.seq > seq)) throw new Error("Cannot revise this assignment");
+    const { verbatim, rootSeq, hops } = this.sessions.authority(row, prior);
     const runtimeId = input.runtimeId ?? prior?.runtimeId ?? this.runtimes[0];
     const worker = this.workers.get(runtimeId);
     if (!worker || (prior && prior.runtimeId !== runtimeId)) throw new Error("Unknown or mismatched worker");
-    const update = { seq, task: input.task, original: verbatim };
+    const update = { seq, task: input.task, original: verbatim, ...(row.source === "worker" && { autonomous: true }) };
     const pending = mailbox(prior);
     // A replayed manager turn reuses the same assignment, even after a process restart.
     const id = jobId ?? createHash("sha256").update(JSON.stringify([threadId, userId, seq, runtimeId, input.task]))
@@ -234,7 +238,7 @@ export class Dispatcher {
     ].join("\n") : remotePrompt(task, original, worker.options);
     const assignId = !remote && (worker.adapter.capabilities.resume || worker.adapter.cancel);
     const sessionId = prior && worker.adapter.capabilities.resume ? prior.sessionId : assignId ? randomUUID() : "";
-    const job: Job = { id, threadId, userId, seq, task, original, prompt, runtimeId, sessionId,
+    const job: Job = { id, threadId, userId, seq, rootSeq, hops, task, original, prompt, runtimeId, sessionId,
       policy: worker.policy, state: "running", workspace: workspace(id, prior, worker.options) };
     const previous = this.active.get(id);
     // Keep a cancel-only worker's old ID durable until cancellation has actually settled.
@@ -297,7 +301,8 @@ export class Dispatcher {
         return;
       }
       if (current.state === "running" && current.mailbox && this.continueQueued(job)) return;
-      this.finish(job, "failed", { status: "failed", verification: "skipped" }, background);
+      const reason = oneLine(error instanceof Error ? error.message : String(error), 400);
+      this.finish(job, "failed", { status: "failed", verification: "skipped", reason }, background);
       this.report(error);
       return { status: "failed", verification: "skipped" };
     }).finally(() => {
@@ -320,7 +325,8 @@ export class Dispatcher {
       AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
     signal.throwIfAborted();
     if (progress.state === "failed") {
-      return this.finish(job, "failed", { verification: "skipped" }, true);
+      return this.finish(job, "failed", { verification: "skipped",
+        reason: oneLine(progress.summary || "Remote worker failed", 400) }, true);
     }
     this.monitor.remote(job, progress.state, progress.summary);
     if (progress.state !== "completed") return;
@@ -458,19 +464,7 @@ export class Dispatcher {
     return result;
   }
 
-  current(row: Row) {
-    const [id, seq] = row.dedupKey.split("/");
-    return this.sessions.find(id)?.seq === Number(seq);
-  }
-
-  proactive(row: Row) {
-    const [, seq] = row.dedupKey.split("/");
-    return !!this.db.prepare("SELECT 1 FROM events_dedup WHERE seq=? AND source='trigger'").get(seq);
-  }
-
-  currentReply(row: Row) {
-    const source = this.db.prepare("SELECT * FROM events_dedup WHERE seq=? AND threadId=? AND source='worker'")
-      .get(row.dedupKey, row.threadId) as Row | undefined;
-    return !source || this.current(source);
-  }
+  current(row: Row) { return this.sessions.current(row); }
+  proactive(row: Row) { return this.sessions.proactive(row); }
+  currentReply(row: Row) { return this.sessions.currentReply(row); }
 }

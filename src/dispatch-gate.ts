@@ -7,6 +7,7 @@ export type Job = {
   id: string; seq: number; threadId: string; userId: string; runtimeId: string; task: string;
   sessionId: string; prompt: string; original: string; policy: string; state: string;
   delivery?: string; receipt?: string; outcome?: string; gateId?: string; outbound?: string;
+  rootSeq: number; hops: number;
   investigation?: boolean;
   workspace?: string | null; mailbox?: string | null;
 };

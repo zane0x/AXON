@@ -17,6 +17,9 @@ export type Scope = {
   role: Turn["role"];
   signal: AbortSignal;
   delegate?: (input: Assignment) => Promise<unknown>;
+  asyncJobs?: Set<string>;
+  statusCalls?: Map<string, number>;
+  snapshot?: (id: string) => Promise<unknown>;
   runtimes?: string[];
   onGate?: (gate: Proposal) => void;
   onSession?: (sessionId: string) => void;
@@ -49,6 +52,8 @@ const assignment = z.strictObject({
 export type Assignment = z.infer<typeof assignment>;
 const notice = z.strictObject({ text: z.string().min(1).max(450) });
 const progress = z.strictObject({ phase: z.string().trim().min(1).max(48), milestone: z.string().max(100).optional() });
+
+const advice = "End this turn now and reply briefly. AXON will automatically wake you with the result. Do not sleep or poll.";
 
 function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
   const server = new Server({ name: "axon", version: "0.3.0-rc.1" }, { capabilities: { tools: {} } });
@@ -113,6 +118,10 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       }
       if (params.name === "delegate" && role === "manager" && delegate) {
         const result = await delegate(assignment.parse(args));
+        if (result && typeof result === "object" && "status" in result && result.status === "running" &&
+            "jobId" in result && typeof result.jobId === "string") {
+          (scope.asyncJobs ??= new Set()).add(result.jobId);
+        }
         return scope.pending ? { ...content(scope.pending), structuredContent: scope.pending } : content(result);
       }
       if (params.name === "request_attention" && role === "manager" && scope.digest !== undefined) {
@@ -134,6 +143,19 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
       if (tool.access !== "read") throw new Error("Access denied");
       gates.validate(tool, args);
       reportWorkerProgress(signal);
+      if (tool.name === "worker_status") {
+        // Scope spans every HTTP request on this turn. Count before awaiting concurrent calls.
+        const id = String(args.jobId);
+        const calls = scope.statusCalls ??= new Map();
+        const count = (calls.get(id) ?? 0) + 1;
+        calls.set(id, count);
+        if (count > 2) throw new Error("Per-turn worker_status limit reached. Do not poll. End this turn now.");
+        if (scope.asyncJobs?.has(id)) {
+          const status = await (scope.snapshot?.(id) ?? tool.execute(args, ctx));
+          signal.throwIfAborted();
+          return content({ ...status as object, async: true, advice });
+        }
+      }
       const result = await tool.execute(args, ctx);
       signal.throwIfAborted();
       reportWorkerProgress(signal, { milestone: tool.name + " completed", failure: null });

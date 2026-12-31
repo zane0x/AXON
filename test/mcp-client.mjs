@@ -18,3 +18,10 @@ export async function mcp(turn, fn) {
     }, tools);
   } finally { await client.close(); }
 }
+
+// Exercise worker approval and recovery without granting access to manager memory.
+export function noteTool(notes = []) {
+  return { name: "save_note", description: "Save a note", roles: ["worker"], access: "write",
+    parameters: { type: "object", properties: { markdown: { type: "string" } }, required: ["markdown"] },
+    async execute({ markdown }) { notes.push(markdown); return { saved: true }; } };
+}

@@ -111,7 +111,7 @@ async function fixture(t, collect = true, mode = "direct") {
           try {
             const tools = (await client.listTools()).tools.map(x => x.name);
             assert.ok(!tools.includes("dispatch_worker"));
-            if (!tools.includes("delegate")) return done("receipt");
+            if (turn.prompt.includes("Worker delivery") || !tools.includes("delegate")) return done("receipt");
             const jobId = rig.job()?.id;
             const cancel = turn.prompt.endsWith("cancel");
             const check = turn.prompt.endsWith("status");

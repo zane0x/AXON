@@ -57,7 +57,10 @@ test("real MCP transport isolates manager, worker, verifier and passes original 
         assert.ok(!tools.includes("approve"));
         assert.equal((await call("drop")).isError, true);
         assert.equal(tools.includes("delegate"), turn.role === "manager");
-        assert.equal(tools.includes("remember"), turn.role !== "verifier");
+        for (const name of ["remember", "update_brief"]) {
+          assert.equal(tools.includes(name), turn.role === "manager");
+          if (turn.role !== "manager") assert.ok((await call(name, { markdown: "denied" })).isError);
+        }
         if (turn.role === "manager") {
           const res = await call("delegate", { task: "count" });
           assert.ok(!res.isError, JSON.stringify(res));

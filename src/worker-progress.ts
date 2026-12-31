@@ -19,7 +19,7 @@ export function reportWorkerProgress(signal: AbortSignal | undefined, update: Pr
   if (signal && !signal.aborted) observers.get(signal)?.(update);
 }
 
-function oneLine(value: string, limit = 100) {
+export function oneLine(value: string, limit = 100) {
   return [...value.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim()
     .replace(/(?:https?:\/\/|\/mcp\/)\S+|(?:bearer|token|password|secret|api[_-]?key)[ :=]+\S+|[\w-]{32,}/gi, "[redacted]")]
     .slice(0, limit).join("");

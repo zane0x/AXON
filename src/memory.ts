@@ -24,7 +24,7 @@ export class Memory {
 
   tools(): ToolPlugin[] {
     const note = (name: string, file: "MEMORY.md" | "brief.md", description: string): ToolPlugin => ({
-      name, description, access: "write",
+      name, description, access: "write", roles: ["manager"],
       parameters: z.toJSONSchema(z.strictObject({ markdown: z.string().min(1).max(4000) })),
       execute: async ({ markdown }, { threadId }) => {
         const folder = this.folder(threadId);

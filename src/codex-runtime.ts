@@ -20,11 +20,12 @@ export interface CodexOptions {
   writableRoots?: string[];
   networkAccess?: boolean;
   timeoutMs?: number;
+  managerTimeoutMs?: number;
 }
 
 function command(input: Turn, options: CodexOptions) {
   const args = [...options.args ?? []];
-  const reserved = /^(?:exec|resume|--|-[acosCp].*|--(?:sandbox|full-auto|yolo|dangerously-[\w-]+|approve-for-me|ask-for-approval|config|profile|enable|disable|remote|cloud|env|subagents|web-search|effort|service-tier|add-dir|cd|worktree|trust|output-schema|output-last-message|ephemeral)(?:=.*)?)$/;
+  const reserved = /^(?:exec|resume|--|-[acosCp].*|--(?:sandbox|full-auto|yolo|dangerously-[\w-]+|approve-for-me|ask-for-approval|config|profile|enable|disable|remote|cloud|env|subagents|no-subagents|web-search|effort|service-tier|add-dir|cd|worktree|trust|output-schema|output-last-message|ephemeral)(?:=.*)?)$/;
   if (args.some(arg => reserved.test(arg))) throw new Error("Codex sandbox and configuration flags are reserved for AXON");
   const locked = input.role !== "worker" || input.readOnly !== false;
   const sandbox = locked ? "read-only" : options.sandbox ?? "read-only";
@@ -33,7 +34,8 @@ function command(input: Turn, options: CodexOptions) {
   args.push("exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
     "--sandbox", sandbox, "-c", 'approval_policy="never"',
     "-c", "features.multi_agent=false", "-c", "mcp_servers={}");
-  if (locked) args.push("--disable", "shell_tool", "-c", 'web_search="disabled"',
+  if (locked) args.push("--disable", "shell_tool", "--web-search", "disabled",
+    "--disable", "sleep_tool", "--disable", "defer_async_user_messaging", "--disable", "multi_agent_v2",
     "-c", "features.view_image=false", "-c", "features.goals=false", "-c", "features.image_generation=false",
     "-c", "features.browser_use=false", "-c", "features.apps=false");
   if (sandbox === "workspace-write") {
@@ -78,7 +80,8 @@ export class CodexRuntime implements RuntimeAdapter {
     for (const key of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "AXON_PI_ENV"]) {
       delete env[key];
     }
-    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 600_000);
+    const timeout = AbortSignal.timeout(input.role === "manager"
+      ? this.options.managerTimeoutMs ?? 120_000 : this.options.timeoutMs ?? 600_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const launch = { args, cwd, env, signal, binary: this.options.binary ?? "codex",
       tier: this.options.serviceTier, flushing: this.flushing };
@@ -110,10 +113,13 @@ async function invoke(
   const result: Reply = { sessionId: "", status: "failed", reply: "" };
   if (signal.aborted) return { ...result, status: "aborted", sessionId: session ?? "" };
   if (session !== undefined && (!session.trim() || session.startsWith("-"))) throw new Error("Invalid Codex session ID");
-  // Codex 0.180 accepts a service tier only for a new local prompt, never exec resume.
+  // Codex 0.180 accepts --service-tier and --no-subagents only for fresh prompts.
   const argv = [...args];
   if (session) argv.push("resume", session);
-  else if (tier) argv.push("--service-tier", tier);
+  else {
+    if (input.role !== "worker" || input.readOnly !== false) argv.push("--no-subagents");
+    if (tier) argv.push("--service-tier", tier);
+  }
   argv.push("-");
   const detached = process.platform !== "win32";
   const child = spawn(binary, argv, { cwd, env, detached, stdio: "pipe" });

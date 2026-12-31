@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { caps, done, mcp } from "./mcp-client.mjs";
+import { caps, done, mcp, noteTool } from "./mcp-client.mjs";
 import { Store, Harness, EventHub, startPanel } from "axon";
 
 const external = { id: "external", capabilities: { mcp: false, resume: true, sandboxReadOnly: false } };
@@ -27,10 +27,10 @@ function fixture(t) {
     async send(thread, text, level) { output.push({ thread, text, level }); return {}; },
   };
   const store = new Store(dir);
-  const rig = { dir, store, channel, output, errors };
+  const rig = { dir, store, channel, output, errors, notes: [] };
   rig.start = async (runTurn, worker, options, triggers) => {
     if (!rig.store.db.open) rig.store = new Store(dir);
-    rig.harness = new Harness(rig.store, { id: "builtin", capabilities: caps, runTurn }, [evidence], () => {});
+    rig.harness = new Harness(rig.store, { id: "builtin", capabilities: caps, runTurn }, [evidence, noteTool(rig.notes)], () => {});
     if (worker) rig.harness.dispatcher.register(worker, options);
     rig.hub = new EventHub(rig.store, channel, "builtin", rig.harness.handle, error => errors.push(error));
     await rig.hub.start(triggers);
@@ -96,7 +96,7 @@ test("async direct worker returns a receipt before completion, cannot redelegate
   const original = "  保留  原文\nDon't post. 😀  ";
   await rig.start(turn => mcp(turn, async (call, names) => {
     roles.push(turn.role);
-    if (turn.role === "manager" && names.includes("delegate")) {
+    if (turn.role === "manager" && !turn.prompt.includes("Worker delivery")) {
       const result = JSON.parse(await call("delegate", { task: "inspect" }));
       assert.equal(result.status, "running");
       assert.ok(result.jobId);
@@ -106,7 +106,7 @@ test("async direct worker returns a receipt before completion, cannot redelegate
       const [{ id, runtimeId }] = rig.jobs();
       assert.ok(turn.prompt.includes(JSON.stringify({ jobId: id, runtimeId })));
     }
-    await call("delegate", { task: "forbidden" }, true);
+    if (turn.role !== "manager") await call("delegate", { task: "forbidden" }, true);
     if (turn.role === "worker") {
       assert.ok(turn.prompt.endsWith(original));
       await call("read_fact");
@@ -315,7 +315,7 @@ test("worker writes remain pending across restart, receipt resumes exactly once 
   const rig = fixture(t);
   const sessions = [];
   const run = turn => mcp(turn, async (call, names) => {
-    if (names.includes("delegate")) {
+    if (names.includes("delegate") && !turn.prompt.includes("Worker delivery")) {
       await call("delegate", { task: "save preference and check" });
       return done("dispatched");
     }
@@ -323,7 +323,7 @@ test("worker writes remain pending across restart, receipt resumes exactly once 
     if (turn.role === "verifier") return done("review");
     sessions.push(turn.sessionId);
     if (!turn.prompt.includes("Action already executed")) {
-      const receipt = JSON.parse(await call("remember", { markdown: "short answers" }));
+      const receipt = JSON.parse(await call("save_note", { markdown: "short answers" }));
       assert.equal(receipt.status, "pending_gate");
       return done("", turn.sessionId);
     }
@@ -341,7 +341,7 @@ test("worker writes remain pending across restart, receipt resumes exactly once 
   rig.hub.wake("A");
   await rig.hub.drain();
   assert.equal(rig.jobs()[0].state, "reviewed");
-  assert.equal(rig.harness.memory.read("A", "MEMORY.md"), "short answers\n");
+  assert.deepEqual(rig.notes, ["short answers"]);
   assert.equal(sessions.length, 2);
   assert.equal(sessions[0], sessions[1]);
 });

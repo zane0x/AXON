@@ -43,7 +43,7 @@ const harness = new Harness(store, new CodexRuntime(), tools, notify);
 harness.dispatcher.register(new CodexRuntime({ id: "reviewer" }));
 ```
 
-可配置 `id`、`binary`（默认 `codex`）、`model`、`args`、`env`、`effort`、`serviceTier` 和 `timeoutMs`（默认 600000）。实测 Codex CLI 0.180.0 仅在新建会话时接受 `--service-tier`。保留同一个 `CODEX_HOME` 并传回 `sessionId` 即可续聊。AXON 仅为本轮挂载 MCP。
+可配置 `id`、`binary`（默认 `codex`）、`model`、`args`、`env`、`effort`、`serviceTier`、`managerTimeoutMs`（大管家默认 120000 毫秒）和 `timeoutMs`（Worker 与验收员默认 600000 毫秒）。实测 Codex CLI 0.180.0 仅在新建会话时接受 `--service-tier` 和 `--no-subagents`。保留同一个 `CODEX_HOME` 并传回 `sessionId` 即可续聊。AXON 仅为本轮挂载 MCP。
 
 大管家、验收员和只读 Worker 始终禁用本地 shell。仅在 Worker 获准写入并指定 `cwd` 时启用 `sandbox: "workspace-write"`，可选 `writableRoots` 和 `networkAccess`。仅在已有外部隔离时使用 `danger-full-access`。为可写 Worker 配置独立的 `workspaceRoot`，避免在 AXON 状态目录中操作。
 
@@ -65,7 +65,9 @@ const harness = new Harness(store, router, tools, notify, worker);
 
 ## Worker 进度与工具权限
 
-为工具设置 `roles: ["worker"]`，即可同时限制 MCP 工具发现与调用。省略 `roles` 时沿用原有权限。Codex 大管家和验收员在新会话和续聊时均禁用本地 shell。独立任务省略 `jobId`，同一任务的跟进、改口和重试复用原编号。支持续聊的 MCP Worker 默认接收实时插话或在本轮结束后合并处理，明确要求立即改向时才传 `interrupt: true`。通过 `worker_status` 按需查进度，默认静音。详见[看门狗与可选阶段播报](docs/m3.md#live-progress-and-watchdogs)。
+为工具设置 `roles: ["worker"]`，即可同时限制 MCP 工具发现与调用。省略 `roles` 时沿用原有权限。Codex 大管家和验收员在新会话和续聊时均禁用本地 shell。独立任务省略 `jobId`，同一任务的跟进、改口和重试复用原编号。支持续聊的 MCP Worker 默认接收实时插话或在本轮结束后合并处理，明确要求立即改向时才传 `interrupt: true`。`worker_status` 每轮每个任务最多查询两次，终态摘要最多 400 字符。详见[看门狗与可选阶段播报](docs/m3.md#live-progress-and-watchdogs)。
+
+只有大管家能调用 `remember` 和 `update_brief`。用户发起的任务交卷后，大管家可以换路或重试。`Harness` 第八个参数可传 `{ maxAutonomousHops: 3 }`，同一条原始指令默认共计三次派发，包含首次派发、并行分派和原地续跑。达到上限后停止自动派发，向用户汇总事实和缺口。
 
 ## 状态与审批
 
