@@ -4,6 +4,7 @@ import { z } from "zod";
 import { AgyRuntime, type AgyOptions } from "./agy-runtime.js";
 import { ClaudeRuntime } from "./claude-runtime.js";
 import { CodexRuntime } from "./codex-runtime.js";
+import { effortSchema } from "./effort.js";
 import { workerRequirements } from "./mcp-server.js";
 import { PiRuntime } from "./pi-runtime.js";
 import type { RuntimeAdapter } from "./types.js";
@@ -13,12 +14,15 @@ const text = z.string().trim().min(1);
 const ms = z.number().int().positive().max(2_147_483_647).optional();
 const launch = { binary: text.optional(), args: z.array(z.string()).optional() };
 const model = { ...launch, model: text.optional() };
+const tunable = {
+  ...model, effort: effortSchema.optional(),
+  profiles: z.partialRecord(effortSchema, z.strictObject({ model: text.optional(), effort: effortSchema.optional() })).optional(),
+};
 const named = { id: text.regex(/^[\w.-]+$/).optional() };
 const pi = z.strictObject({ runtime: z.literal("pi"), ...model });
 const claude = z.strictObject({ runtime: z.literal("claude"), ...model, ...named });
 const codex = z.strictObject({
-  runtime: z.literal("codex"), ...model, ...named, timeoutMs: ms, managerTimeoutMs: ms,
-  effort: z.enum(["low", "medium", "high", "xhigh"]).optional(), serviceTier: text.optional(),
+  runtime: z.literal("codex"), ...tunable, ...named, timeoutMs: ms, managerTimeoutMs: ms, serviceTier: text.optional(),
 });
 const reader = z.discriminatedUnion("runtime", [pi, claude, codex]);
 const mode = z.enum(["read-only", "workspace-write"]).optional();
@@ -29,7 +33,8 @@ const job = {
 };
 const worker = z.discriminatedUnion("runtime", [
   pi.extend(job), claude.extend({ ...job, mode }), codex.extend({ ...job, mode }),
-  z.strictObject({ runtime: z.literal("agy"), ...launch, ...named, ...job,
+  z.strictObject({ runtime: z.literal("agy"), ...tunable, ...named, ...job,
+    sandbox: z.enum(["ask", "workspace-write", "danger-full-access"]).optional(),
     mode: z.literal("workspace-write"), timeoutMs: ms }),
 ]);
 const config = z.strictObject({ manager: reader, verifier: reader.optional(), workers: z.array(worker).min(1) });
@@ -70,8 +75,10 @@ export function runtimeRoles(input: RuntimeConfig, home: string, onPermission: A
       }
       options.workspaceRoot = root;
     }
-    workerRequirements.set(instance, { ...workerRequirements.get(instance), workspace: writable,
-      configuration: { runtime: spec.runtime, binary: spec.binary, args: spec.args, mode: "mode" in spec ? spec.mode : undefined } });
+    const requirements = workerRequirements.get(instance);
+    workerRequirements.set(instance, { ...requirements, workspace: writable,
+      configuration: { runtime: spec.runtime, binary: spec.binary, args: spec.args,
+        mode: "mode" in spec ? spec.mode : undefined, ...requirements?.configuration } });
     return { adapter: instance, options };
   });
   return { runtime, verifier: verifier ? adapter(verifier, onPermission) : runtime, jobs };

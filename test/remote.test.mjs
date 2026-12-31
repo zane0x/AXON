@@ -117,7 +117,7 @@ async function fixture(t, collect = true, mode = "direct") {
             const check = turn.prompt.endsWith("status");
             const result = await client.callTool({
               name: cancel ? "cancel_worker" : check ? "worker_status" : "delegate",
-              arguments: cancel || check ? { jobId } : { runtimeId: "async", jobId, task: rig.task ?? "investigate" },
+              arguments: cancel || check ? { jobId } : { runtimeId: "async", jobId, task: rig.task ?? "investigate", effort: rig.effort },
             });
             if (result.isError) return done("denied");
             if (mode === "native" && !check && !cancel) {
@@ -259,12 +259,14 @@ test("outbound approval sends only the exact preview, stages edits and collects 
   const rig = await fixture(t, true, "native");
   const memory = rig.harness.memory.tools().find(tool => tool.name === "remember");
   await memory.execute({ markdown: "LOCAL ONLY" }, owner);
+  rig.effort = "low";
   await rig.send(original);
   const first = rig.shown[0];
   const preview = JSON.parse(first.args);
   assert.equal(first.name, "dispatch_worker");
   assert.equal(first.userId, owner.userId);
   assert.equal(preview.prompt, body(original));
+  assert.equal(preview.effort, "low");
   assert.equal(first.id, rig.job().gateId);
   assert.equal(preview.jobId, rig.job().id);
   assert.equal(rig.job().state, "waiting_gate");
@@ -279,13 +281,16 @@ test("outbound approval sends only the exact preview, stages edits and collects 
   await rig.start();
   assert.equal(rig.job().sessionId, "upstream-07");
   await assert.rejects(rig.decide(first.id, true), /already/);
+  rig.effort = "high";
   await rig.send("DO NOT SEND THIS EDIT");
   const veto = rig.shown.at(-1);
+  assert.equal(JSON.parse(veto.args).effort, "high");
   assert.equal(rig.job().state, "waiting_gate");
   await rig.decide(veto.id, false);
   assert.equal(rig.job().sessionId, "upstream-07");
   assert.equal(rig.job().state, "remote");
   const before = await rig.api("calls");
+  rig.effort = undefined;
   rig.task = "Check affected API #68";
   await rig.send(correction);
   const edit = rig.shown.at(-1);
@@ -294,12 +299,14 @@ test("outbound approval sends only the exact preview, stages edits and collects 
     "investigate\nAssignment update\nCheck affected API #68"));
   assert.ok(!revised.prompt.includes("DO NOT SEND") && !revised.prompt.includes("LOCAL ONLY"));
   assert.equal(revised.sessionId, "upstream-07");
+  assert.equal(revised.effort, "low");
   assert.deepEqual(await rig.api("calls"), before);
   await rig.decide(edit.id, true);
   assert.equal(rig.job().sessionId, "revised-09");
   const calls = await rig.api("calls");
   const sent = calls.filter(([action]) => action === "/start").map(([, turn]) => turn);
   assert.deepEqual(sent.map(turn => turn.prompt), [preview.prompt, revised.prompt]);
+  assert.deepEqual(sent.map(turn => turn.effort), ["low", "low"]);
   assert.ok(calls.filter(([action]) => action === "/status").every(([, body]) =>
     ["upstream-07", "revised-09"].includes(body.id)));
   await rig.api("finish", { id: "revised-09" });

@@ -14,6 +14,19 @@ const chunk = (text, session = sessionId, sessionUpdate = "agent_message_chunk")
   send({ method: "session/update", params: { sessionId: session,
     update: { sessionUpdate, content: { type: "text", text } } } });
 let url, fresh, turn;
+const selected = { model: "flash", thought_level: "tiny" };
+const modes = { currentModeId: "ask", availableModes: [{ id: "ask", name: "Ask" }] };
+if (mode !== "no-auto") modes.availableModes.push({ id: "auto", name: "Auto" });
+function configOptions() {
+  const select = (id, name, options) => ({ id, name, type: "select", currentValue: selected[id], options });
+  const levels = [{ value: "tiny", name: "Low" }];
+  if (selected.model === "pro") levels.push({ value: "deep", name: "High" }, { value: "xhigh", name: "Extra" });
+  if (mode === "grouped") levels.push({ value: "extended", name: "Extra High" });
+  return [
+    select("model", "Model", [{ value: "flash", name: "Gemini Flash" }, { value: "pro", name: "Gemini Pro" }]),
+    select("thought_level", "Thinking level", mode === "grouped" ? [{ group: "main", options: levels }] : levels),
+  ];
+}
 function finish() {
   if (mode !== "empty") {
     chunk("自然语言");
@@ -39,8 +52,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     else if (method === "session/resume" && mode === "broken-resume") fail(id, "Resume failed");
     else {
       if (method === "session/load") chunk("old reply");
-      ok(id, fresh ? { sessionId } : {});
+      ok(id, { sessionId: fresh ? sessionId : undefined, configOptions: configOptions(), modes });
     }
+  } else if (method === "session/set_config_option") {
+    const option = configOptions().find(o => o.id === params.configId);
+    if (!option?.options.flatMap(o => o.options ?? o).some(o => o.value === params.value)) fail(id, "Invalid config value");
+    else {
+      if (mode !== "unchanged") selected[option.id] = params.value;
+      ok(id, { configOptions: configOptions() });
+    }
+  } else if (method === "session/set_mode") {
+    if (modes.availableModes.some(m => m.id === params.modeId)) ok(id, {});
+    else fail(id, "Unavailable mode");
   } else if (method === "session/prompt") {
     turn = id;
     chunk("private reasoning", sessionId, "agent_thought_chunk");

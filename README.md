@@ -31,11 +31,38 @@ node dist/cli.js --config docs/coding-agents.json
 2. After both reviews, enter `/exit`, run the same command again and ask “Resume the existing agy job. Read result.md, append a second line with the word revised and verify the original line is intact.”
 3. Inspect `.axon-work/<runtime>/<jobId>/result.md`. Each job keeps its own directory and session. The host snapshots `reviewFile` for strict review. A missing, empty, linked or oversized file (over 64 KiB) leaves the job unverified. A review may be negative.
 
-Use a trusted JSON file. Set `manager.runtime` and optional `verifier.runtime` to `pi`, `codex` or `claude`. The verifier defaults to the manager runtime in an independent read-only turn. List one or more `workers`. The first is the default. Select others by unique `id` (defaults to the runtime name, fixed for Pi). Wrappers can set `binary` and prefix `args`. Codex, Claude and Pi accept `model`. Keep credentials in local CLI profiles. Writable workers need `mode: "workspace-write"` and a dedicated `workspaceRoot` outside `AXON_HOME`. Paths resolve from the launch directory. Keep the configuration and directories stable for follow-ups.
+Use a trusted JSON file. Set `manager.runtime` and optional `verifier.runtime` to `pi`, `codex` or `claude`. The verifier defaults to the manager runtime in an independent read-only turn. List one or more `workers`. The first is the default. Select others by unique `id` (defaults to the runtime name, fixed for Pi). Wrappers can set `binary` and prefix `args`. Each built-in runtime accepts `model`. Keep credentials in local CLI profiles. Writable workers need `mode: "workspace-write"` and a dedicated `workspaceRoot` outside `AXON_HOME`. Paths resolve from the launch directory. Keep the configuration and directories stable for follow-ups.
 
 `AgyRuntime` is a writable worker only. It starts `agy acp --stdio` (ACP v1, CLI 1.6.7), attaches the current HTTP MCP server and uses advertised resume or load support. A failed resume stops the job. Native shell, edits, skills, hooks and configured tools follow your local AGY policy. A working directory alone provides no OS sandbox. Review each native request before typing `/allow-once <id>` or `/deny <id>`. Closing stdin denies outstanding requests. AXON MCP writes still use `/approve` and `/reject` separately.
 
 SDK hosts can call `cli(thread, tools, undefined, { config, workers: [{ adapter }] })` with a parsed `RuntimeConfig` and additional custom adapters, or register them directly with `harness.dispatcher.register(adapter, options)`. For `new AgyRuntime({ binary, args, env, timeoutMs, onPermission })`, register a `workspaceRoot`. The trusted async callback receives the command details in `toolCall`, `cwd`, `options` and an abort `signal`. Return the selected `allow_once` option ID after human approval. Omitting the callback denies requests.
+
+### Change model and effort on the same job
+
+Codex and AGY accept `effort` and `profiles` in the CLI configuration and SDK. For example, merge these fields into a worker and substitute model IDs available to your account.
+
+```json
+{
+  "model": "standard-model",
+  "effort": "medium",
+  "profiles": {
+    "low": { "model": "fast-model" },
+    "high": { "model": "reasoning-model", "effort": "xhigh" }
+  }
+}
+```
+
+The manager can request `low`, `medium`, `high` or `xhigh` with `delegate`. A new task without a request uses the runtime default. Reusing a job ID retains its last requested level, workspace and resumable session. In this example, moving from `low` to `high` selects `reasoning-model` at `xhigh`. Omitted profile fields use the runtime model and the requested effort. AGY selects the model first and matches the thinking level against that model's ACP choices. An unsupported selection fails before prompting.
+
+AGY's required `mode: "workspace-write"` identifies a writable worker. Its separate `sandbox` setting controls native approvals.
+
+| AGY sandbox | Behavior |
+| --- | --- |
+| `ask` (default) | Keep local AGY rules and require explicit approval for requests sent to AXON. |
+| `workspace-write` | Require AGY's terminal sandbox and Auto mode on every session. Remaining requests need approval or are denied. |
+| `danger-full-access` | Skip native permission prompts. Use only in an externally isolated container. |
+
+Set `sandbox` in trusted host configuration. The manager cannot change it. A policy change requires a new job. AXON MCP write gates still apply in every mode.
 
 ## Configure Pi
 

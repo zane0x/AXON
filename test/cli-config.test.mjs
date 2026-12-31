@@ -104,6 +104,7 @@ test("public CLI refuses invalid role assignments and missing workspace isolatio
   for (const overrides of [
     { manager: { runtime: "agy" } }, { verifier: { runtime: "agy" } },
     { workers: [{ ...agy, mode: "read-only" }] }, { workers: [{ ...agy, workspaceRoot: undefined }] },
+    { workers: [{ ...agy, sandbox: "auto" }] }, { workers: [{ ...coder, profiles: { low: { effort: "max" } } }] },
     { workers: [{ ...agy, workspaceRoot: join(root, "state", "default") }] },
     { workers: [{ ...coder, workspaceRoot: undefined, reviewFile: undefined }] },
     { workers: [{ ...coder, reviewFile: "../escape" }] },
@@ -113,6 +114,26 @@ test("public CLI refuses invalid role assignments and missing workspace isolatio
     assert.notEqual(result.status, 0, JSON.stringify(overrides));
     assert.doesNotMatch(result.stderr, /unavailable-pi/);
   }
+});
+
+test("configured AGY resumes with the same sandbox and refuses policy changes", t => {
+  const { run, agy, config } = fixture(t);
+  const profiles = { high: { model: "pro", effort: "xhigh" } };
+  const manager = { ...config.manager, effort: "high", profiles };
+  const worker = { ...agy, model: "flash", effort: "high", profiles, sandbox: "workspace-write" };
+  for (let i = 0; i < 2; i++) {
+    const result = run("agy\n", { manager, workers: [worker] });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const file = join(agy.workspaceRoot, readdirSync(agy.workspaceRoot)[0], "calls");
+  const log = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(log.filter(c => c.method === "session/set_config_option").map(c => c.params.value),
+    ["pro", "xhigh", "pro", "xhigh"]);
+  assert.equal(log.filter(c => c.method === "session/set_mode" && c.params.modeId === "auto").length, 2);
+  const changed = run("agy\n", { manager, workers: [{ ...worker, sandbox: "danger-full-access" }] });
+  assert.notEqual(changed.status, 0);
+  assert.match(changed.stderr, /Worker configuration changed/);
+  assert.equal(readFileSync(file, "utf8").trim().split("\n").length, log.length);
 });
 
 test("an unavailable configured worker fails without running a substitute", t => {

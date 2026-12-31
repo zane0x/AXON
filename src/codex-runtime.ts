@@ -5,14 +5,16 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Reply, Turn } from "./mcp-server.js";
-import type { RuntimeAdapter } from "./types.js";
+import { resolveProfile } from "./effort.js";
+import type { Effort, EffortProfiles, RuntimeAdapter } from "./types.js";
 import { reportWorkerProgress } from "./worker-progress.js";
 
 export interface CodexOptions {
   id?: string;
   binary?: string;
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh";
+  effort?: Effort;
+  profiles?: EffortProfiles;
   serviceTier?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -48,14 +50,12 @@ function command(input: Turn, options: CodexOptions) {
     }
     if (options.networkAccess === true) args.push("-c", "sandbox_workspace_write.network_access=true");
   }
-  if (options.effort !== undefined) {
-    if (!["low", "medium", "high", "xhigh"].includes(options.effort)) throw new Error("Invalid Codex effort");
-    args.push("--effort", options.effort);
-  }
+  const { effort, model } = resolveProfile(input, options);
+  if (effort) args.push("--effort", effort);
   if (options.serviceTier !== undefined && !/^[a-z0-9_][a-z0-9_.-]*$/i.test(options.serviceTier)) {
     throw new Error("Invalid Codex service tier");
   }
-  if (options.model) args.push("--model", options.model);
+  if (model) args.push("--model", model);
   if (input.systemPrompt) args.push("-c", "developer_instructions=" + JSON.stringify(input.systemPrompt));
   if (input.mcpEndpoint) {
     if (!/^https?:$/.test(new URL(input.mcpEndpoint).protocol)) throw new Error("Expected an HTTP MCP endpoint");

@@ -36,7 +36,10 @@ test("Agy requires a writable worker and explicit cwd before spawning", async t 
     await assert.rejects(agy.runTurn({ ...input, ...override }));
   }
   assert.deepEqual(calls(), []);
-  for (const flag of ["--dangerously-skip-permissions", "--dangerously-skip-permissions=true", "--add-dir"]) {
+  await assert.rejects(runtime("normal", { sandbox: "danger-full-access" }).runTurn({ ...input, readOnly: true }));
+  assert.throws(() => runtime("normal", { sandbox: "always" }), /sandbox/);
+  for (const flag of ["--dangerously-skip-permissions", "--dangerously-skip-permissions=true",
+    "--sandbox", "--sandbox=false", "--add-dir"]) {
     await assert.rejects(runtime("normal", { args: [flag] }).runTurn(input), /reserved/);
   }
 });
@@ -66,6 +69,67 @@ test("Agy sends ACP v1 prompts verbatim and uses only the current HTTP MCP endpo
     assert.deepEqual(turn.params.prompt.at(-1), { type: "text", text: input.prompt });
   }
   assert.equal(requests[2].params.prompt[0].text, systemPrompt);
+});
+
+test("Agy selects a model before resolving effort against its updated choices on new and resumed sessions", async t => {
+  const { runtime, input, calls } = fixture(t);
+  const byName = { model: "gEMINI pRO", effort: "high" };
+  const byProfile = { model: "flash", effort: "low", profiles: { high: { model: "pro", effort: "xhigh" } } };
+  for (const [options, extra, method, level] of [
+    [byName, {}, "session/new", "deep"],
+    [byProfile, { sessionId, effort: "high" }, "session/resume", "xhigh"],
+    [{ ...byProfile, effort: "high" }, { sessionId }, "session/load", "xhigh"],
+  ]) {
+    const start = calls().length;
+    const agy = runtime(method === "session/load" ? "load" : "normal", options);
+    assert.deepEqual(await agy.runTurn({ ...input, ...extra }), completed);
+    const [launch, ...requests] = calls().slice(start);
+    assert.deepEqual(launch.args, ["acp", "--stdio"]);
+    assert.deepEqual(requests.map(r => r.method),
+      ["initialize", method, "session/set_config_option", "session/set_config_option", "session/prompt"]);
+    assert.deepEqual(requests.slice(2, 4).map(r => r.params), [
+      { sessionId, configId: "model", value: "pro" },
+      { sessionId, configId: "thought_level", value: level },
+    ]);
+  }
+});
+
+test("Agy reports unsupported model, effort or auto mode before sending the prompt", async t => {
+  const { runtime, input, calls } = fixture(t);
+  for (const [options, error] of [
+    [{ model: "unavailable" }, /model/i],
+    [{ model: "pro", effort: "medium" }, /effort|thought_level/i],
+    [{ sandbox: "workspace-write" }, /auto/i],
+  ]) {
+    const result = await runtime("no-auto", options).runTurn(input);
+    assert.equal(result.status, "failed");
+    assert.match(result.reply, error);
+  }
+  const ignored = await runtime("unchanged", { model: "pro" }).runTurn(input);
+  assert.equal(ignored.status, "failed");
+  assert.match(ignored.reply, /model/);
+  assert.ok(!calls().some(c => c.method === "session/prompt"));
+  assert.deepEqual(await runtime("grouped", { effort: "xhigh" }).runTurn(input), completed);
+  assert.equal(calls().at(-2).params.value, "extended");
+});
+
+test("Agy isolates sandbox flags and never grants a permission request based on sandbox selection", async t => {
+  const { runtime, input, calls } = fixture(t);
+  for (const [sandbox, flags] of [
+    ["ask", []], ["workspace-write", ["--sandbox"]], ["danger-full-access", ["--dangerously-skip-permissions"]],
+  ]) {
+    assert.deepEqual(await runtime("normal", { sandbox }).runTurn(input), completed);
+    const start = calls().length;
+    const result = await runtime("permission", { sandbox }).runTurn(input);
+    assert.equal(result.status, "failed", sandbox);
+    const [launch, ...requests] = calls().slice(start);
+    assert.deepEqual(launch.args.filter(arg => !["acp", "--stdio"].includes(arg)), flags);
+    const auto = sandbox === "workspace-write";
+    assert.deepEqual(requests.filter(r => r.method).map(r => r.method),
+      ["initialize", "session/new", ...(auto ? ["session/set_mode"] : []), "session/prompt"]);
+    if (auto) assert.deepEqual(requests[2].params, { sessionId, modeId: "auto" });
+    assert.deepEqual(requests.find(r => r.id === "ask")?.result.outcome, { outcome: "cancelled" });
+  }
 });
 
 test("Agy fails closed on incompatible capabilities or an unknown session without starting over", async t => {

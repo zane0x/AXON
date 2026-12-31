@@ -5,6 +5,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { effortSchema } from "./effort.js";
 import type { Gates, Proposal, Context } from "./gates.js";
 import type { RuntimeAdapter } from "./types.js";
 import type { PersonalTurn } from "./personal.js";
@@ -15,6 +16,7 @@ export type Reply = Awaited<ReturnType<RuntimeAdapter["runTurn"]>>;
 export type Scope = {
   ctx: Context;
   role: Turn["role"];
+  effort?: Turn["effort"];
   signal: AbortSignal;
   delegate?: (input: Assignment) => Promise<unknown>;
   asyncJobs?: Set<string>;
@@ -47,6 +49,7 @@ const assignment = z.strictObject({
   task: z.string().min(1).refine(task => !!task.trim()),
   runtimeId: z.string().min(1).optional(),
   jobId: z.string().min(1).optional(),
+  effort: effortSchema.optional(),
   interrupt: z.boolean().optional(),
 });
 export type Assignment = z.infer<typeof assignment>;
@@ -247,6 +250,7 @@ export async function runTurn(
     signal.throwIfAborted();
     const turn = adapter.runTurn({
       signal, role, readOnly: readOnly || !!scope.investigation, prompt,
+      ...(scope.effort && { effort: scope.effort }),
       ...(role === "worker" && !adapter.capabilities.mcp && !scope.workspace ? {} : { cwd }),
       ...(mcpEndpoint ? { mcpEndpoint } : {}),
       ...(sessionId && (adapter.capabilities.resume || (role === "worker" && adapter.cancel)) ? { sessionId } : {}),

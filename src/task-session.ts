@@ -16,7 +16,9 @@ export function resultSummary(job: Job) {
   return { resultSummary: Array.from(String(summary ?? job.state).slice(0, 800)).slice(0, 400).join("") };
 }
 
-type Update = Pick<Job, "seq" | "task" | "original"> & { steered?: boolean; autonomous?: boolean };
+type Update = Pick<Job, "seq" | "task" | "original"> & {
+  effort?: Job["effort"]; steered?: boolean; autonomous?: boolean;
+};
 
 export function mailbox(job?: Job): Update[] {
   return job?.mailbox ? JSON.parse(job.mailbox) : [];
@@ -27,12 +29,14 @@ export function assignment(prior: Job | undefined, updates: Update[]) {
   const base = prior?.state === "rejected" ? undefined : prior;
   let task = base?.task ?? "";
   let original = base?.original ?? "";
+  let effort = base?.effort ?? null;
   for (const update of updates) {
+    effort = update.effort ?? effort;
     if (task !== update.task) task = task ? task + "\nAssignment update\n" + update.task : update.task;
     if (update.autonomous && original.startsWith(update.original)) continue;
     original = original ? original + "\nVerbatim correction\n" + update.original : update.original;
   }
-  return { task, original, seq: updates.at(-1)!.seq };
+  return { task, original, effort, seq: updates.at(-1)!.seq };
 }
 
 function followup(update: Update) {
@@ -90,7 +94,7 @@ export class TaskSessions {
         task TEXT NOT NULL, original TEXT NOT NULL, prompt TEXT NOT NULL, policy TEXT NOT NULL,
         state TEXT NOT NULL, delivery TEXT, outcome TEXT, gateId TEXT, receipt TEXT);
       CREATE INDEX IF NOT EXISTS work ON worker_jobs(threadId,userId,state);`);
-    const columns = { workspace: "TEXT", mailbox: "TEXT", rootSeq: "INTEGER", hops: "INTEGER NOT NULL DEFAULT 1" };
+    const columns = { workspace: "TEXT", mailbox: "TEXT", rootSeq: "INTEGER", hops: "INTEGER NOT NULL DEFAULT 1", effort: "TEXT" };
     this.db.transaction(() => {
       for (const [name, type] of Object.entries(columns)) {
         if (!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_jobs') WHERE name=?").get(name)) {
@@ -171,8 +175,8 @@ export class TaskSessions {
           WHERE gateId=? AND outbound IS NULL AND state='waiting_gate'`).run(prior.gateId);
       }
       this.db.prepare(`INSERT OR REPLACE INTO worker_jobs
-        (id,threadId,userId,seq,task,original,prompt,runtimeId,sessionId,policy,state,workspace,rootSeq,hops)
-        VALUES (@id,@threadId,@userId,@seq,@task,@original,@prompt,@runtimeId,@sessionId,@policy,@state,@workspace,@rootSeq,@hops)`).run(job);
+        (id,threadId,userId,seq,task,original,prompt,runtimeId,sessionId,policy,state,workspace,rootSeq,hops,effort)
+        VALUES (@id,@threadId,@userId,@seq,@task,@original,@prompt,@runtimeId,@sessionId,@policy,@state,@workspace,@rootSeq,@hops,@effort)`).run(job);
     })();
   }
 
@@ -187,7 +191,9 @@ export class TaskSessions {
     const set = this.db.prepare("UPDATE worker_jobs SET mailbox=?,hops=hops+? WHERE id=? AND seq=? AND state='running'");
     if (!set.run(JSON.stringify([...pending, update]), 1, job.id, job.seq).changes) throw new Error("Stale worker");
     // Save before steering. A failed or unsupported live injection falls back to the durable queue.
-    if (adapter.steer && adapter.capabilities.steer !== false && pending.every(item => item.steered)) {
+    // steer sends text only. A tier change needs the next runTurn on the same session.
+    const sameEffort = update.effort == null || update.effort === job.effort;
+    if (sameEffort && adapter.steer && adapter.capabilities.steer !== false && pending.every(item => item.steered)) {
       try {
         await interruptible(adapter.steer(job.sessionId, followup(update)), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
       } catch { return receipt; }
@@ -218,7 +224,7 @@ export class TaskSessions {
         prompt: [current.prompt, ...items.map(followup)].join("\n"),
         state: delivered ? "verifying" : "running", delivery: delivered ? JSON.stringify(delivery) : undefined };
       this.db.prepare(`UPDATE worker_jobs SET seq=@seq,task=@task,original=@original,prompt=@prompt,
-        state=@state,delivery=@delivery,mailbox=NULL WHERE id=@id`).run(next);
+        state=@state,delivery=@delivery,effort=@effort,mailbox=NULL WHERE id=@id`).run(next);
       return next;
     })();
   }

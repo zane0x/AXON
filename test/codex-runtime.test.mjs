@@ -199,6 +199,31 @@ test("reserved options and session IDs cannot loosen Codex isolation", async () 
   await assert.rejects(new CodexRuntime().runTurn({ ...base, sessionId: "--last" }), /Invalid Codex session/);
 });
 
+test("Codex resolves each worker turn's requested profile before forming fresh or resume arguments", async t => {
+  const { cwd, options, calls } = fixture(t);
+  const profiles = { low: { model: "lite" }, medium: { effort: "low" }, high: { model: "pro", effort: "xhigh" } };
+  const runtime = new CodexRuntime({ ...options, effort: "medium", profiles });
+  for (const [sessionId, requested, model, effort] of [
+    [undefined, undefined, "local", "low"],
+    [thread, "high", "pro", "xhigh"],
+    [thread, "low", "lite", "low"],
+    [thread, "xhigh", "local", "xhigh"],
+    [thread, undefined, "local", "low"],
+  ]) {
+    const result = await runtime.runTurn({ ...base, cwd, sessionId, effort: requested });
+    assert.equal(result.status, "completed");
+    const { args } = calls().at(-1);
+    for (const [flag, value] of [["--model", model], ["--effort", effort]]) {
+      assert.deepEqual(args.filter((_, i) => args[i - 1] === flag), [value]);
+      if (sessionId) assert.ok(args.indexOf(flag) < args.indexOf("resume"));
+    }
+    if (sessionId) assert.deepEqual(args.slice(-3), ["resume", thread, "-"]);
+  }
+  const unset = new CodexRuntime({ ...options, profiles });
+  assert.equal((await unset.runTurn({ ...base, cwd })).status, "completed");
+  assert.ok(!calls().at(-1).args.includes("--effort"));
+});
+
 test("Codex scopes extra roots and networking to workspace writes, and tier to new prompts", async t => {
   const { cwd, options, calls, home } = fixture(t);
   const config = { ...options, sandbox: "workspace-write", writableRoots: [cwd, home], networkAccess: true,

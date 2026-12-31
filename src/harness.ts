@@ -94,6 +94,8 @@ export class Harness {
           "Delegate requested work first with relevant context only.",
         "Omit jobId for independent work or a different runtime.",
         "Reuse jobId for follow-ups and retries, including failed, timed-out or finished tasks.",
+        "Choose delegate effort by complexity (low for quick checks, medium for routine debugging or edits, " +
+          "high or xhigh for difficult root causes or refactors) and adjust up or down on follow-ups.",
         chain ? "Stay within this task. Cancellation requires human confirmation." :
           "Resume edits during approval directly. Set interrupt: true only for an explicit immediate redirection.",
         "After background dispatch, reply briefly and end this turn immediately. Never sleep, poll, or use",

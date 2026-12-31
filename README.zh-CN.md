@@ -31,11 +31,38 @@ node dist/cli.js --config docs/coding-agents.json
 2. 等两份复核结果返回后输入 `/exit`。用同一命令重新启动，输入「续接刚才的 agy 任务，先读 result.md，第二行追加 revised，确认首行保留。」
 3. 查看 `.axon-work/<runtime>/<jobId>/result.md`。每个任务保留独立目录和会话。默认严格复核会读取指定的 `reviewFile` 作为证据。缺失、空白、链接或超过 64 KiB 的文件会使任务停在未验证状态。复核意见也可能是否定的。
 
-只加载可信的 JSON 文件。`manager.runtime` 和可选的 `verifier.runtime` 支持 `pi`、`codex`、`claude`。省略验收员时，大管家使用的运行时会另开只读轮复核。`workers` 至少列一个，首项为默认执行者，其他可按唯一 `id` 派发。默认 ID 为运行时名称，Pi 固定为 `pi`。可用 `binary` 和前置 `args` 指定封装程序。Codex、Claude 和 Pi 支持 `model`。凭据留在本机 CLI 登录配置中。可写 Worker 须显式配置 `mode: "workspace-write"` 和独立于 `AXON_HOME` 的 `workspaceRoot`。相对路径从启动目录解析，续跑请沿用同一配置和目录。
+只加载可信的 JSON 文件。`manager.runtime` 和可选的 `verifier.runtime` 支持 `pi`、`codex`、`claude`。省略验收员时，大管家使用的运行时会另开只读轮复核。`workers` 至少列一个，首项为默认执行者，其他可按唯一 `id` 派发。默认 ID 为运行时名称，Pi 固定为 `pi`。可用 `binary` 和前置 `args` 指定封装程序。各内置运行时均支持 `model`。凭据留在本机 CLI 登录配置中。可写 Worker 须显式配置 `mode: "workspace-write"` 和独立于 `AXON_HOME` 的 `workspaceRoot`。相对路径从启动目录解析，续跑请沿用同一配置和目录。
 
 `AgyRuntime` 仅支持可写 Worker。每轮启动 `agy acp --stdio`（ACP v1，CLI 1.6.7），挂载本轮 HTTP MCP，并按声明的能力选择 resume 或 load。续接失败会停止并报错。原生 Shell、编辑、Skills、钩子和已有工具沿用本机 AGY 策略，工作目录本身不提供系统级沙盒。核对原生请求后用 `/allow-once <id>` 单次允许或 `/deny <id>` 拒绝。关闭输入会拒绝待决请求。AXON MCP 写操作仍单独使用 `/approve` 和 `/reject`。
 
 SDK 宿主可把解析好的 `RuntimeConfig` 和自定义适配器一起传给 `cli(thread, tools, undefined, { config, workers: [{ adapter }] })`，也可继续用 `harness.dispatcher.register(adapter, options)`。注册 `new AgyRuntime({ binary, args, env, timeoutMs, onPermission })` 时需指定 `workspaceRoot`。可信异步回调会收到 `toolCall`、`cwd`、`options` 和取消信号 `signal`，经人确认后才返回所选 `allow_once` 的选项 ID。默认拒绝未经确认的请求。
+
+### 同一任务切换模型与强度
+
+Codex 和 AGY 的 CLI 配置与 SDK 均支持 `effort` 和 `profiles`。可将以下字段合并到 Worker 配置中，模型 ID 请替换为账号可用的值。
+
+```json
+{
+  "model": "standard-model",
+  "effort": "medium",
+  "profiles": {
+    "low": { "model": "fast-model" },
+    "high": { "model": "reasoning-model", "effort": "xhigh" }
+  }
+}
+```
+
+大管家调用 `delegate` 时可以选择 `low`、`medium`、`high` 或 `xhigh`。首次派发不指定时使用运行时默认值。同一任务续跑时沿用上次请求的档位、工作目录和可恢复的会话。上例中从 `low` 升到 `high` 会切换至 `reasoning-model` 的 `xhigh` 强度。映射中省略模型或强度时，分别沿用运行时模型或请求的档位。AGY 先选模型，再根据该模型的 ACP 选项匹配思考档位。不支持的选项会在提交提示词前报错。
+
+AGY 的 `mode: "workspace-write"` 表示该 Worker 可写。单独的 `sandbox` 字段决定原生工具审批方式。
+
+| AGY sandbox | 行为 |
+| --- | --- |
+| `ask`（默认） | 沿用 AGY 本机规则，转交 AXON 的请求需要明确批准。 |
+| `workspace-write` | 每次建会话或续跑都要求 AGY 终端沙盒和 Auto 模式。仍需审批的操作未获批准即拒绝。 |
+| `danger-full-access` | 跳过原生权限提示，仅限已做外层隔离的容器。 |
+
+`sandbox` 仅由可信宿主配置，大管家无法修改。切换权限策略需新建任务。三种模式均保留 AXON MCP 写入审批。
 
 ## 配置 Pi
 

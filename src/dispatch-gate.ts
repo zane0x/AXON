@@ -1,13 +1,14 @@
 import { z } from "zod";
+import { effortSchema } from "./effort.js";
 import type { Context, Gates, Proposal } from "./gates.js";
 import type { Gate, Store } from "./store.js";
-import type { ToolPlugin } from "./types.js";
+import type { Effort, ToolPlugin } from "./types.js";
 
 export type Job = {
   id: string; seq: number; threadId: string; userId: string; runtimeId: string; task: string;
   sessionId: string; prompt: string; original: string; policy: string; state: string;
   delivery?: string; receipt?: string; outcome?: string; gateId?: string; outbound?: string;
-  rootSeq: number; hops: number;
+  rootSeq: number; hops: number; effort: Effort | null;
   investigation?: boolean;
   workspace?: string | null; mailbox?: string | null;
 };
@@ -16,6 +17,7 @@ const name = "dispatch_worker";
 const schema = z.strictObject({
   jobId: z.string(), revision: z.number().int(), runtimeId: z.string(),
   prompt: z.string(), sessionId: z.string().optional(), cancelSessionId: z.string().optional(),
+  effort: effortSchema.optional(),
 });
 const receipt = z.object({ status: z.literal("completed"), sessionId: z.string().min(1),
   reply: z.string() }).passthrough();
@@ -32,6 +34,7 @@ function payload(job: Job, cancelSessionId?: string) {
   return {
     jobId: job.id, revision: job.seq, runtimeId: job.runtimeId,
     prompt: job.prompt, sessionId: job.sessionId || undefined, cancelSessionId,
+    effort: job.effort ?? undefined,
   };
 }
 
@@ -100,7 +103,8 @@ export class DispatchGate {
       // A rejected edit leaves the previously approved remote task addressable.
       this.db.prepare(`UPDATE worker_jobs SET seq=@seq,sessionId=@sessionId,task=@task,original=@original,
         prompt=@prompt,policy=@policy,state=@state,delivery=@delivery,outcome=@outcome,
-        receipt=@receipt,gateId=NULL,outbound=NULL WHERE id=@id`).run(link.prior);
+        receipt=@receipt,effort=@effort,gateId=NULL,outbound=NULL WHERE id=@id`)
+        .run({ ...link.prior, effort: link.prior.effort ?? null });
       return;
     }
     this.db.prepare("UPDATE worker_jobs SET state=?,gateId=NULL,outbound=NULL WHERE id=?")

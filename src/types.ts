@@ -1,3 +1,6 @@
+export type Effort = "low" | "medium" | "high" | "xhigh";
+export type EffortProfiles = Partial<Record<Effort, { model?: string; effort?: Effort }>>;
+
 export interface RuntimeCapabilities {
   mcp: boolean;              // Pi/Codex/CC=true，外部异步 Worker=false
   resume: boolean;           // 是否支持按 sessionId 续接/改口
@@ -12,6 +15,7 @@ export interface RuntimeAdapter {
     sessionId?: string;
     role: "manager" | "worker" | "verifier";
     readOnly: boolean;
+    effort?: Effort;
     systemPrompt?: string;
     prompt: string;
     cwd?: string;

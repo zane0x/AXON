@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { resolveProfile } from "./effort.js";
 import { bindSession, interruptible, pendingGateSignal, workerRequirements, type Reply, type Turn } from "./mcp-server.js";
-import type { RuntimeAdapter } from "./types.js";
+import type { Effort, EffortProfiles, RuntimeAdapter } from "./types.js";
 import { reportWorkerProgress } from "./worker-progress.js";
 
 const permission = z.object({
@@ -15,6 +16,10 @@ export type AgyPermission = z.infer<typeof permission> & { cwd: string; signal: 
 export interface AgyOptions {
   id?: string;
   binary?: string;
+  model?: string;
+  effort?: Effort;
+  profiles?: EffortProfiles;
+  sandbox?: "ask" | "workspace-write" | "danger-full-access";
   args?: string[];
   env?: Record<string, string>;
   timeoutMs?: number;
@@ -50,14 +55,45 @@ function progress(input: Turn, data: unknown) {
 
 type Active = { abort: AbortController; signal: AbortSignal; closed: Promise<void> };
 
+type Choice = { value: string; name?: string };
+type Selector = { id: string; currentValue?: string; options?: Array<Choice | { options: Choice[] }> };
+type Settings = {
+  configOptions?: Selector[];
+  modes?: { availableModes?: { id: string }[]; currentModeId?: string };
+  currentModeId?: string;
+};
+
+function selectValue(id: string, target: string, selector?: Selector) {
+  // A server that omits the catalog still has to accept the explicit ACP value.
+  if (!selector?.options) return target;
+  const choices = selector.options.flatMap(o => "options" in o ? o.options : [o]);
+  const exact = choices.find(o => o.value === target);
+  if (exact) return exact.value;
+  const normalize = (text = "") => {
+    const value = text.trim().toLowerCase();
+    return id === "thought_level" && /^(extra|extra[ _-]?high|x[ _-]high)$/.test(value) ? "xhigh" : value;
+  };
+  for (const field of ["value", "name"] as const) {
+    const matches = choices.filter(o => normalize(o[field]) === normalize(target));
+    if (matches.length === 1) return matches[0].value;
+    if (matches.length > 1) throw new Error("Ambiguous AGY " + id + ": " + target);
+  }
+  throw new Error("Unsupported AGY " + id + ": " + target);
+}
+
 export class AgyRuntime implements RuntimeAdapter {
   readonly id: string;
   readonly capabilities = { mcp: true, resume: true, sandboxReadOnly: false };
   private active = new Map<string, Active>();
+  private readonly sandbox: NonNullable<AgyOptions["sandbox"]>;
 
   constructor(private options: AgyOptions = {}) {
     this.id = options.id ?? "agy";
-    workerRequirements.set(this, { assignsSessionId: true, workspace: true });
+    this.sandbox = options.sandbox ?? "ask";
+    if (!["ask", "workspace-write", "danger-full-access"].includes(this.sandbox)) throw new Error("Invalid AGY sandbox");
+    // Omit the original ask policy from the hash so existing sessions remain usable.
+    workerRequirements.set(this, { assignsSessionId: true, workspace: true,
+      configuration: this.sandbox === "ask" ? undefined : { sandbox: this.sandbox } });
   }
 
   async cancel(sessionId: string) {
@@ -71,10 +107,14 @@ export class AgyRuntime implements RuntimeAdapter {
       throw new Error("AGY requires a writable worker with a dedicated cwd");
     }
     const { args = [], binary = "agy", timeoutMs = 600_000, onPermission } = this.options;
-    const reserved = /^(?:acp|--|-{1,2}(?:dangerously-skip-permissions|yolo|add-dir|worker|stdio|login|include-default-customizations))(?:=|$)/i;
-    if (args.some(a => reserved.test(a))) {
+    const reserved = /^(?:acp|--|-{1,2}(?:sandbox|dangerously-skip-permissions|yolo|add-dir|worker|stdio|login|include-default-customizations))(?:=|$)/i;
+    if (args.some(a => reserved.test(a.replaceAll("_", "-")))) {
       throw new Error("AGY transport and permission flags are reserved");
     }
+    const { model, effort } = resolveProfile(input, this.options);
+    const argv = [...args, "acp", "--stdio"];
+    if (this.sandbox === "workspace-write") argv.push("--sandbox");
+    if (this.sandbox === "danger-full-access") argv.push("--dangerously-skip-permissions");
     const cwd = resolve(input.cwd);
     const env: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
     for (const key of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "AXON_PI_ENV"]) {
@@ -101,7 +141,7 @@ export class AgyRuntime implements RuntimeAdapter {
     const signal = AbortSignal.any([abort.signal, timeout, input.signal, gate].filter(s => s !== undefined));
     if (signal.aborted) return { sessionId, status: gate?.aborted ? "waiting_gate" : "aborted", reply: "" };
 
-    const child = spawn(binary, [...args, "acp", "--stdio"], {
+    const child = spawn(binary, argv, {
       cwd, env, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "ignore"],
     });
     let exit = "AGY exited before returning a result";
@@ -116,6 +156,12 @@ export class AgyRuntime implements RuntimeAdapter {
     if (sessionId) this.active.set(sessionId, active);
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
     let sequence = 0, reply = "", prompting = false;
+    let selectors: Selector[] = [], modes: Settings["modes"], modeUpdate: string | undefined;
+    function observe(settings: Settings) {
+      if (settings.configOptions) selectors = settings.configOptions;
+      if (settings.modes) modes = settings.modes;
+      modeUpdate = settings.currentModeId ?? settings.modes?.currentModeId ?? modeUpdate;
+    }
     function send(packet: object) {
       if (child.stdin.writable) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n");
     }
@@ -158,14 +204,19 @@ export class AgyRuntime implements RuntimeAdapter {
           if (msg.id !== undefined) {
             if (msg.method === "session/request_permission") await authorize(msg.id, msg.params);
             else send({ id: msg.id, error: { code: -32601, message: "Method not supported" } });
-          } else if (prompting && msg.method === "session/update" && msg.params?.sessionId === sessionId) {
-            reply += progress(input, msg.params.update);
+          } else if (msg.method === "session/update" && msg.params?.sessionId === sessionId) {
+            if (prompting) reply += progress(input, msg.params.update);
+            else if (msg.params.update) observe(msg.params.update);
           }
           continue;
         }
         if (msg.id !== id) throw new Error("Unexpected ACP response ID");
-        if (msg.error) throw new Error(method + ": " + (msg.error.message ?? "AGY request failed"));
+        if (msg.error) {
+          const target = "configId" in params ? " " + params.configId : "modeId" in params ? " " + params.modeId : "";
+          throw new Error(method + target + ": " + (msg.error.message ?? "AGY request failed"));
+        }
         if (!msg.result || typeof msg.result !== "object") throw new Error("Missing ACP response");
+        if (!prompting) observe(msg.result);
         return msg.result;
       }
     }
@@ -193,6 +244,31 @@ export class AgyRuntime implements RuntimeAdapter {
         this.active.set(id, active);
         signal.throwIfAborted();
         if (url) bindSession(url, id);
+      }
+      // Select the model first. Each ACP response can replace the available thinking levels.
+      const selected = new Map<string, { value: string; before?: Selector }>();
+      const selector = (id: string) => selectors.find(o => o.id.toLowerCase() === id);
+      for (const [id, target] of [["model", model], ["thought_level", effort]] as const) {
+        if (!target) continue;
+        const option = selector(id);
+        const value = selectValue(id, target, option);
+        selected.set(id, { value, before: option });
+        await call("session/set_config_option", { sessionId, configId: option?.id ?? id, value });
+      }
+      if (this.sandbox === "workspace-write") {
+        if (modes?.availableModes && !modes.availableModes.some(m => m.id === "auto")) {
+          throw new Error("AGY auto mode unavailable for this session");
+        }
+        modeUpdate = undefined;
+        await call("session/set_mode", { sessionId, modeId: "auto" });
+        if (modeUpdate !== undefined && modeUpdate !== "auto") throw new Error("AGY did not select auto mode");
+      }
+      for (const [id, { value, before }] of selected) {
+        const current = selector(id);
+        // Only a fresh catalog can contradict a successful acknowledgement.
+        if (current !== before && (!current || (current.currentValue !== undefined && current.currentValue !== value))) {
+          throw new Error("AGY did not select " + id + ": " + value);
+        }
       }
       prompting = true;
       const prompt = (input.systemPrompt ? [input.systemPrompt, input.prompt] : [input.prompt]).map(text => ({ type: "text", text }));

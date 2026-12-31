@@ -62,7 +62,8 @@ function fixture(t, options = {}, adapter = {}, tools = []) {
 test("migration, failure, timeout, restart and completed follow-ups retain the same session and workspace", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const f = fixture(t, { watchdog: { idleMs: 500 } });
-  f.store.db.exec("ALTER TABLE worker_jobs DROP COLUMN workspace; ALTER TABLE worker_jobs DROP COLUMN mailbox");
+  f.store.db.exec("ALTER TABLE worker_jobs DROP COLUMN workspace; ALTER TABLE worker_jobs DROP COLUMN mailbox;" +
+    "ALTER TABLE worker_jobs DROP COLUMN effort");
   await f.close();
   f.open();
   f.dispatcher.start(() => {}, e => f.errors.push(e));
@@ -148,6 +149,57 @@ test("manager MCP defaults to queuing, exposes explicit interruption and never o
   await tick();
   assert.equal(f.turns[0].signal.aborted, true);
   assert.match(f.turns[1].prompt, /add checks[\s\S]*redirect/);
+});
+
+test("delegate changes effort on the same job without steering a different profile into a live turn", async t => {
+  const steers = [];
+  const f = fixture(t, {}, { capabilities: { ...caps, steer: true }, async steer(...args) { steers.push(args); } });
+  let jobId;
+  async function delegate(task, effort) {
+    const row = f.row(task);
+    let receipt;
+    f.harness.runtime.runTurn = turn => mcp(turn, async call => {
+      if (!jobId) await call("delegate", { task, effort: "unknown" }, true);
+      receipt = JSON.parse(await call("delegate", { task, runtimeId: "builder", jobId, effort }));
+      jobId ??= receipt.jobId;
+      assert.equal(receipt.jobId, jobId);
+      return done("sent");
+    });
+    await f.harness.handle([row], signal());
+    f.store.finish([row]);
+    await tick();
+    return receipt;
+  }
+  async function finish() {
+    f.turns.at(-1).resolve(done("done", "native"));
+    await tick();
+  }
+  await delegate("start");
+  assert.equal(f.turns[0].effort, undefined);
+  await finish();
+  await delegate("draft", "low");
+  assert.equal((await delegate("audit", "high")).queued, true);
+  assert.equal((await delegate("include examples")).queued, true);
+  assert.equal(f.turns.length, 2);
+  assert.equal(f.turns[1].signal.aborted, false);
+  assert.deepEqual(steers, []);
+  await finish();
+  assert.match(f.turns[2].prompt, /audit[\s\S]*include examples/);
+  await finish();
+  await f.close();
+  f.open();
+  await delegate("continue");
+  await finish();
+  await delegate("polish", "low");
+  assert.equal((await delegate("small edit", "low")).queued, false);
+  assert.equal(steers.length, 1);
+  await finish();
+  assert.deepEqual(f.turns.map(turn => turn.effort), [undefined, "low", "high", "high", "low"]);
+  for (const turn of f.turns.slice(1)) {
+    assert.equal(turn.sessionId, "native");
+    assert.equal(turn.cwd, f.turns[0].cwd);
+  }
+  assert.equal(f.job().id, jobId);
 });
 
 test("native steer consumes follow-ups once and an explicit interruption preserves queued edits", async t => {

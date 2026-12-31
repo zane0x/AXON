@@ -68,7 +68,7 @@ export class Dispatcher {
   }
 
   list(thread: string, user: string) {
-    return this.db.prepare(`SELECT id AS jobId,runtimeId,task,state FROM worker_jobs
+    return this.db.prepare(`SELECT id AS jobId,runtimeId,task,state,effort FROM worker_jobs
       WHERE threadId=? AND userId=? ORDER BY seq DESC LIMIT 20`).all(thread, user);
   }
 
@@ -207,7 +207,8 @@ export class Dispatcher {
     if (!worker || (prior && prior.runtimeId !== runtimeId)) throw new Error("Unknown or mismatched worker");
     const requirements = workerRequirements.get(worker.adapter);
     if (prior && requirements && prior.policy !== worker.policy) throw new Error("Worker configuration changed");
-    const update = { seq, task: input.task, original: verbatim, ...(row.source === "worker" && { autonomous: true }) };
+    const update = { seq, task: input.task, original: verbatim, effort: input.effort,
+      ...(row.source === "worker" && { autonomous: true }) };
     const pending = mailbox(prior);
     // A replayed manager turn reuses the same assignment, even after a process restart.
     const id = jobId ?? createHash("sha256").update(JSON.stringify([threadId, userId, seq, runtimeId, input.task]))
@@ -237,13 +238,13 @@ export class Dispatcher {
       if (active && worker.adapter.steer) active.steering = receipt;
       return receipt;
     }
-    const { task, original } = assignment(prior, [...pending, update]);
+    const { task, original, effort } = assignment(prior, [...pending, update]);
     const prompt = worker.adapter.capabilities.mcp ? [
       context, worker.options.constraints ?? "", "Assignment", task, "Verbatim user instruction", original,
     ].join("\n") : remotePrompt(task, original, worker.options);
     const assignId = !remote && !requirements?.assignsSessionId && (worker.adapter.capabilities.resume || worker.adapter.cancel);
     const sessionId = prior && worker.adapter.capabilities.resume ? prior.sessionId : assignId ? randomUUID() : "";
-    const job: Job = { id, threadId, userId, seq, rootSeq, hops, task, original, prompt, runtimeId, sessionId,
+    const job: Job = { id, threadId, userId, seq, rootSeq, hops, task, original, prompt, runtimeId, sessionId, effort,
       policy: worker.policy, state: "running", workspace: workspace(id, prior, worker.options) };
     const previous = this.active.get(id);
     // Keep a cancel-only worker's old ID durable until cancellation has actually settled.
@@ -412,7 +413,7 @@ export class Dispatcher {
     } else {
       if (workerRequirements.get(worker.adapter)?.workspace) checkWorkspace(job, worker.options, this.store.dir);
       const scope: Scope = { ctx, role: "worker", signal, evidence: [], investigation: job.investigation,
-        workspace: !!job.workspace, notify: notifier(this.store, job, this.notify),
+        workspace: !!job.workspace, effort: job.effort ?? undefined, notify: notifier(this.store, job, this.notify),
         onSession: session => this.sessions.bind(job, session), onGate: gate => this.waitForGate(job, gate) };
       const request = [
         "You are the assigned worker. The manager already dispatched this job. Perform only the assignment.",
