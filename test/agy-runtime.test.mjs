@@ -161,11 +161,34 @@ test("Agy requires explicit one-time permission even if the agent reports succes
     [cancelled, cancelled, cancelled, { outcome: "selected", optionId: "once" }]);
 });
 
+test("Agy keeps completed new and resumed turns when AXON must reap the ACP process", { timeout: 8000 }, async t => {
+  const { runtime, input, calls } = fixture(t);
+  const agy = runtime("linger", { sandbox: "workspace-write" });
+  const first = await agy.runTurn(input);
+  assert.deepEqual(first, { ...completed, reply: "first" });
+  const second = await agy.runTurn({ ...input, sessionId: first.sessionId });
+  assert.deepEqual(second, { ...completed, reply: "first+second" });
+  const peers = calls().filter(c => c.lingering);
+  assert.equal(peers.length, 2);
+  for (const peer of peers) assert.throws(() => process.kill(peer.lingering, 0), { code: "ESRCH" });
+});
+
+test("Agy honors cancellation while waiting for the ACP process to close", { timeout: 6000 }, async t => {
+  const { runtime, input, calls } = fixture(t);
+  const agy = runtime("linger");
+  const turn = agy.runTurn(input);
+  while (!calls().some(c => c.lingering)) await delay(10, null, { signal: t.signal });
+  await agy.cancel(sessionId);
+  assert.deepEqual(await turn, { sessionId, status: "aborted", reply: "" });
+});
+
 test("Agy rejects incomplete turns, malformed streams and provider errors without leaking secrets", async t => {
   const { runtime, input } = fixture(t);
-  for (const mode of ["empty", "bad-stop", "broken", "error", "exit", "late-error"]) {
+  for (const mode of ["empty", "bad-stop", "broken", "error", "exit", "late-error", "truncated", "self-kill"]) {
     const result = await runtime(mode).runTurn({ ...input, mcpEndpoint });
     assert.equal(result.status, "failed", mode);
+    if (mode === "late-error" || mode === "self-kill") assert.match(result.reply, /abnormally/);
+    if (mode === "truncated") assert.match(result.reply, /before returning a result/);
     assert.doesNotMatch(result.reply, /private-endpoint|fake-key|private reasoning|unrelated/);
   }
   const timed = await runtime("hold", { timeoutMs: 300 }).runTurn(input);

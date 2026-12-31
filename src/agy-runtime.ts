@@ -221,6 +221,7 @@ export class AgyRuntime implements RuntimeAdapter {
       }
     }
 
+    let forced = false, failure: string | undefined;
     try {
       const hello = init.safeParse(await call("initialize", {
         protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "axon", version: "0.3" },
@@ -278,25 +279,29 @@ export class AgyRuntime implements RuntimeAdapter {
       if (stopReason === "cancelled") return { sessionId, status: "aborted", reply: "" };
       if (stopReason !== "end_turn" || !reply.trim()) throw new Error("Incomplete AGY turn: " + stopReason);
     } catch (error) {
-      if (gate?.aborted) return { sessionId, status: "waiting_gate", reply: "" };
-      if (abort.signal.aborted || input.signal?.aborted) return { sessionId, status: "aborted", reply: "" };
       const message = error instanceof SyntaxError ? "Malformed ACP message" : error instanceof Error ? error.message : "AGY failed";
-      return { sessionId, status: "failed", reply: timeout.aborted ? "AGY timed out" : redact(message) };
+      failure = timeout.aborted ? "AGY timed out" : redact(message);
     } finally {
       signal.removeEventListener("abort", cancel);
       child.stdin.end();
       const force = setTimeout(() => {
         if (!child.pid) return;
         try {
-          if (process.platform === "win32") child.kill("SIGKILL");
-          else process.kill(-child.pid, "SIGKILL");
+          // Descendants may hold the pipes open after the ACP process has already exited.
+          const running = child.exitCode === null && child.signalCode === null;
+          const sent = process.platform === "win32" ? child.kill("SIGKILL") : process.kill(-child.pid, "SIGKILL");
+          forced = running && sent;
         } catch { /* Already exited. */ }
       }, 800).unref();
       await closed;
       clearTimeout(force);
       if (this.active.get(sessionId) === active) this.active.delete(sessionId);
     }
-    if (child.exitCode !== 0) return { sessionId, status: "failed", reply: "AGY exited abnormally" };
+    if (gate?.aborted) return { sessionId, status: "waiting_gate", reply: "" };
+    if (abort.signal.aborted || input.signal?.aborted) return { sessionId, status: "aborted", reply: "" };
+    if (failure !== undefined) return { sessionId, status: "failed", reply: failure };
+    const reaped = forced && child.exitCode === null && child.signalCode === "SIGKILL";
+    if (child.exitCode !== 0 && !reaped) return { sessionId, status: "failed", reply: "AGY exited abnormally" };
     return { sessionId, status: "completed", reply: redact(reply) };
   }
 }

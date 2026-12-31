@@ -1,5 +1,5 @@
 // Offline ACP peer. Only the gate scenario connects to AXON's local MCP server.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const env = process.env;
@@ -28,7 +28,10 @@ function configOptions() {
   ];
 }
 function finish() {
-  if (mode !== "empty") {
+  if (mode === "linger") {
+    appendFileSync("marker.txt", fresh ? "first" : "+second");
+    chunk(readFileSync("marker.txt", "utf8"));
+  } else if (mode !== "empty") {
     chunk("自然语言");
     chunk("回复");
   }
@@ -69,6 +72,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     chunk("private reasoning", sessionId, "agent_thought_chunk");
     chunk("unrelated", "other-session");
     if (mode === "hold") { chunk("partial response"); continue; }
+    if (mode === "truncated") { chunk("partial response"); process.stdin.destroy(); break; }
     if (mode === "gate" && fresh) {
       const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -96,4 +100,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "session/cancel") {
     ok(turn, { stopReason: "cancelled" });
   } else if (id !== undefined) fail(id, "Unsupported method");
+}
+
+// Only after the client has read end_turn and closed stdin.
+if (mode === "self-kill") process.kill(process.pid, "SIGKILL");
+if (mode === "linger") {
+  record({ lingering: process.pid });
+  setInterval(() => {}, 10_000);
 }
