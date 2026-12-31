@@ -1,0 +1,18 @@
+{
+  "manager": { "runtime": "codex" },
+  "verifier": { "runtime": "codex" },
+  "workers": [
+    {
+      "runtime": "codex",
+      "mode": "workspace-write",
+      "workspaceRoot": "./.axon-work/codex",
+      "reviewFile": "result.md"
+    },
+    {
+      "runtime": "agy",
+      "mode": "workspace-write",
+      "workspaceRoot": "./.axon-work/agy",
+      "reviewFile": "result.md"
+    }
+  ]
+}

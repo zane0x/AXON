@@ -15,5 +15,7 @@ export { startPanel } from "./panel.js";
 export { CliChannel } from "./cli-channel.js";
 export { PiRuntime, type PiOptions } from "./pi-runtime.js";
 export { CodexRuntime, type CodexOptions } from "./codex-runtime.js";
+export { AgyRuntime, type AgyOptions, type AgyPermission } from "./agy-runtime.js";
 export { ClaudeRuntime, type ClaudeOptions } from "./claude-runtime.js";
 export { cli, settings } from "./cli.js";
+export type { RuntimeConfig } from "./runtime-config.js";

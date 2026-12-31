@@ -3,6 +3,7 @@
 node_modules/
 dist/
 .axon/
+.axon-work/
 *.db
 *.db-wal
 *.db-shm

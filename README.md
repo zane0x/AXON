@@ -2,11 +2,11 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [中文](README.zh-CN.md)
 
-Pi, Codex CLI or Claude Code handles inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and a human checkpoint for writes. A worker may run remotely without MCP.
+Pi, Codex CLI, Claude Code and Antigravity CLI handle inference, natural-language replies, tool selection and conversation history. AXON adds subscription routing, Markdown memory, direct assignment to registered workers, independent review and human approval for MCP writes. A worker may run remotely without MCP.
 
 ## Run locally
 
-Use Node.js 22.18+ on 22.x or 24.2+, pnpm 10 or 11 and a Pi CLI with native HTTP MCP, explicit tool selection and session IDs. Tested with Pi 1.12.0.
+Use Node.js 22.18+ on 22.x or 24.2+ and pnpm 10 or 11. The default command uses Pi with HTTP MCP, explicit tool selection and session IDs (tested with Pi 1.12.0). For Codex and Antigravity, use the configuration below after building.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -17,6 +17,25 @@ node dist/cli.js
 [Try the GitHub assistant](examples/github-assistant/README.md) with a local Pi model and a read-only GitHub token. Set `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` to monitor changes and inspect work at http://127.0.0.1:4317/. Reject comment proposals during testing. Approving one with a write-capable token posts it to GitHub. Type `/pending` to inspect approvals, `/approve <id>` or `/reject <id>` to decide, and `/exit` to drain and stop. Only feed trusted human input to the CLI.
 
 For [M4 loops and reverse WebSocket workers](docs/m4.md), try `npm run github:loop` or `npm run github:ws` after building. Both commands analyze a public GitHub update with Pi, run a fixed local check, then exit at a persistent human checkpoint. The second starts the read-only node in a separate process. Follow the printed command to accept or reject the local result. Neither command can post a comment.
+
+## Run coding agents from the CLI
+
+Install Codex CLI and [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) locally. Sign in with `codex login` and an interactive `agy` session (or `agy acp --login` for a personal Google account). The [example](docs/coding-agents.json) uses Codex for the manager and independent verifier. Pi is optional.
+
+```sh
+npm run build
+node dist/cli.js --config docs/coding-agents.json
+```
+
+1. Enter “Delegate to codex and agy separately. Each should use its native tools to write its runtime name to result.md, read it back and report the contents.”
+2. After both reviews, enter `/exit`, run the same command again and ask “Resume the existing agy job. Read result.md, append a second line with the word revised and verify the original line is intact.”
+3. Inspect `.axon-work/<runtime>/<jobId>/result.md`. Each job keeps its own directory and session. The host snapshots `reviewFile` for strict review. A missing, empty, linked or oversized file (over 64 KiB) leaves the job unverified. A review may be negative.
+
+Use a trusted JSON file. Set `manager.runtime` and optional `verifier.runtime` to `pi`, `codex` or `claude`. The verifier defaults to the manager runtime in an independent read-only turn. List one or more `workers`. The first is the default. Select others by unique `id` (defaults to the runtime name, fixed for Pi). Wrappers can set `binary` and prefix `args`. Codex, Claude and Pi accept `model`. Keep credentials in local CLI profiles. Writable workers need `mode: "workspace-write"` and a dedicated `workspaceRoot` outside `AXON_HOME`. Paths resolve from the launch directory. Keep the configuration and directories stable for follow-ups.
+
+`AgyRuntime` is a writable worker only. It starts `agy acp --stdio` (ACP v1, CLI 1.6.7), attaches the current HTTP MCP server and uses advertised resume or load support. A failed resume stops the job. Native shell, edits, skills, hooks and configured tools follow your local AGY policy. A working directory alone provides no OS sandbox. Review each native request before typing `/allow-once <id>` or `/deny <id>`. Closing stdin denies outstanding requests. AXON MCP writes still use `/approve` and `/reject` separately.
+
+SDK hosts can call `cli(thread, tools, undefined, { config, workers: [{ adapter }] })` with a parsed `RuntimeConfig` and additional custom adapters, or register them directly with `harness.dispatcher.register(adapter, options)`. For `new AgyRuntime({ binary, args, env, timeoutMs, onPermission })`, register a `workspaceRoot`. The trusted async callback receives the command details in `toolCall`, `cwd`, `options` and an abort `signal`. Return the selected `allow_once` option ID after human approval. Omitting the callback denies requests.
 
 ## Configure Pi
 
@@ -34,7 +53,7 @@ Use a trusted wrapper that forwards Pi flags, stdin and JSONL stdout. AXON reser
 
 ## Use Codex CLI from the SDK
 
-Install and authenticate [Codex CLI](https://developers.openai.com/codex/noninteractive/) locally. The built-in CLI still uses Pi. In a host with a store, tools and a notification handler, use Codex as the manager or register it as a worker.
+Install and authenticate [Codex CLI](https://developers.openai.com/codex/noninteractive/) locally. In a host with a store, tools and a notification handler, use Codex as the manager or register it as a worker.
 
 ```js
 import { CodexRuntime, Harness } from "axon";

@@ -2,11 +2,11 @@
 
 Multi-Runtime 24h Super Work Harness · MIT · [English](README.md)
 
-Pi、Codex CLI 或 Claude Code 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和人工写入审批。外部 Worker 可以不接入 MCP。
+Pi、Codex CLI、Claude Code 和 Antigravity CLI 负责推理、多轮对话和工具调用。AXON 按订阅主动盯办，保存窗口外记忆，支持单层异步委派、独立复核和 MCP 写入审批。外部 Worker 可以不接入 MCP。
 
 ## 本机启动
 
-安装 Node.js 22.18+（22.x）或 24.2+、pnpm 10 或 11，以及支持 HTTP MCP、原生工具白名单与会话恢复的 Pi CLI。实测 Pi 1.12.0。
+安装 Node.js 22.18+（22.x）或 24.2+，搭配 pnpm 10 或 11。默认启动命令需要支持 HTTP MCP、原生工具白名单和会话恢复的 Pi CLI（实测 Pi 1.12.0）。使用 Codex 和 Antigravity 时，构建后按下一节的配置启动即可。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -17,6 +17,25 @@ node dist/cli.js
 [GitHub 助手本机验收](examples/github-assistant/README.md) 可通过 `AXON_POLL_SECONDS=120 AXON_PANEL_PORT=4317` 启动只读轮询和本机面板。验收时请拒绝评论申请，使用有写权限的令牌批准后会实际发布评论。输入 `/pending` 查看待批操作，核对目标与完整参数，再用 `/approve <id>` 或 `/reject <id>` 决定。`/exit` 等当前工作完成后退出。只向 CLI 输入可信的人类指令。
 
 [M4 接入契约](docs/m4.md) 覆盖受控 IM、写前授权、隔离工作区取件、白名单脚本和独立只读节点。构建后用 `npm run github:loop` 运行声明式阶段链，用 `npm run github:ws` 在独立进程中执行反向 WS 环回。两条命令均仅读取公开 GitHub 数据，终端会打印人工验收命令。
+
+## 用配置组合编程助手
+
+在本机安装 Codex CLI 和 [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/)。运行 `codex login` 和交互式 `agy` 完成登录，个人 Google 账号也可使用 `agy acp --login`。[示例配置](docs/coding-agents.json) 用 Codex 担任大管家和独立验收员，无需安装 Pi。
+
+```sh
+npm run build
+node dist/cli.js --config docs/coding-agents.json
+```
+
+1. 输入「分别派给 codex 和 agy。各自在自己的工作目录用原生工具把自己的运行时名称写入 result.md，读回并汇报内容。」
+2. 等两份复核结果返回后输入 `/exit`。用同一命令重新启动，输入「续接刚才的 agy 任务，先读 result.md，第二行追加 revised，确认首行保留。」
+3. 查看 `.axon-work/<runtime>/<jobId>/result.md`。每个任务保留独立目录和会话。默认严格复核会读取指定的 `reviewFile` 作为证据。缺失、空白、链接或超过 64 KiB 的文件会使任务停在未验证状态。复核意见也可能是否定的。
+
+只加载可信的 JSON 文件。`manager.runtime` 和可选的 `verifier.runtime` 支持 `pi`、`codex`、`claude`。省略验收员时，大管家使用的运行时会另开只读轮复核。`workers` 至少列一个，首项为默认执行者，其他可按唯一 `id` 派发。默认 ID 为运行时名称，Pi 固定为 `pi`。可用 `binary` 和前置 `args` 指定封装程序。Codex、Claude 和 Pi 支持 `model`。凭据留在本机 CLI 登录配置中。可写 Worker 须显式配置 `mode: "workspace-write"` 和独立于 `AXON_HOME` 的 `workspaceRoot`。相对路径从启动目录解析，续跑请沿用同一配置和目录。
+
+`AgyRuntime` 仅支持可写 Worker。每轮启动 `agy acp --stdio`（ACP v1，CLI 1.6.7），挂载本轮 HTTP MCP，并按声明的能力选择 resume 或 load。续接失败会停止并报错。原生 Shell、编辑、Skills、钩子和已有工具沿用本机 AGY 策略，工作目录本身不提供系统级沙盒。核对原生请求后用 `/allow-once <id>` 单次允许或 `/deny <id>` 拒绝。关闭输入会拒绝待决请求。AXON MCP 写操作仍单独使用 `/approve` 和 `/reject`。
+
+SDK 宿主可把解析好的 `RuntimeConfig` 和自定义适配器一起传给 `cli(thread, tools, undefined, { config, workers: [{ adapter }] })`，也可继续用 `harness.dispatcher.register(adapter, options)`。注册 `new AgyRuntime({ binary, args, env, timeoutMs, onPermission })` 时需指定 `workspaceRoot`。可信异步回调会收到 `toolCall`、`cwd`、`options` 和取消信号 `signal`，经人确认后才返回所选 `allow_once` 的选项 ID。默认拒绝未经确认的请求。
 
 ## 配置 Pi
 
@@ -34,7 +53,7 @@ node dist/cli.js
 
 ## 在 SDK 中使用 Codex CLI
 
-在本机安装并登录 [Codex CLI](https://developers.openai.com/codex/noninteractive/)。内置命令行仍使用 Pi。宿主已有存储、工具和通知回调时，可以让 Codex 担任大管家，也可以单独注册为 Worker。
+在本机安装并登录 [Codex CLI](https://developers.openai.com/codex/noninteractive/)。宿主已有存储、工具和通知回调时，可以让 Codex 担任大管家，也可以单独注册为 Worker。
 
 ```js
 import { CodexRuntime, Harness } from "axon";

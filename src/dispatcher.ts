@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DispatchGate, type Job } from "./dispatch-gate.js";
 import type { Context, Gates, Proposal } from "./gates.js";
-import { interruptible, runTurn, type Assignment, type Scope } from "./mcp-server.js";
+import { interruptible, runTurn, workerRequirements, type Assignment, type Scope } from "./mcp-server.js";
 import type { Store, Row } from "./store.js";
 import type { RuntimeAdapter } from "./types.js";
 import type { PersonalTurn } from "./personal.js";
 import {
-  TaskSessions, assignment, mailbox, remotePrompt, resultSummary, workerPrompt, workspace, type HandoffOptions,
+  TaskSessions, assignment, checkWorkspace, mailbox, remotePrompt, resultSummary, workerPrompt, workspace, type HandoffOptions,
 } from "./task-session.js";
 import { notifier, type Notify } from "./worker-notices.js";
 import { review, type Delivery, type WorkerOptions } from "./verification.js";
@@ -38,6 +38,8 @@ export class Dispatcher {
 
   register(adapter: RuntimeAdapter, options: WorkerOptions = {}) {
     if (!adapter.id.trim() || this.workers.has(adapter.id)) throw new Error("Missing or duplicate worker id");
+    const requirements = workerRequirements.get(adapter);
+    if (requirements?.workspace && !options.workspaceRoot?.trim()) throw new Error("Worker requires workspaceRoot");
     if (!["none", "preflight"].includes(options.verify ?? "strict") && !this.verifier?.capabilities.sandboxReadOnly) {
       throw new Error("Verifier requires native read-only support");
     }
@@ -49,7 +51,8 @@ export class Dispatcher {
     const { collect, readArtifact, ...config } = options;
     if (!adapter.capabilities.mcp && adapter.status) config.requireApproval ??= true;
     const { watchdog, announceProgress, ...authorization } = options;
-    const policy = createHash("sha256").update(JSON.stringify([adapter.capabilities, authorization],
+    const identity = requirements?.configuration;
+    const policy = createHash("sha256").update(JSON.stringify([adapter.capabilities, authorization, ...(identity ? [identity] : [])],
       (_, value) => typeof value === "function" ? "host callback" : value)).digest("hex");
     this.workers.set(adapter.id, { adapter, options: { ...structuredClone(config), collect, readArtifact }, policy });
     return this;
@@ -202,6 +205,8 @@ export class Dispatcher {
     const runtimeId = input.runtimeId ?? prior?.runtimeId ?? this.runtimes[0];
     const worker = this.workers.get(runtimeId);
     if (!worker || (prior && prior.runtimeId !== runtimeId)) throw new Error("Unknown or mismatched worker");
+    const requirements = workerRequirements.get(worker.adapter);
+    if (prior && requirements && prior.policy !== worker.policy) throw new Error("Worker configuration changed");
     const update = { seq, task: input.task, original: verbatim, ...(row.source === "worker" && { autonomous: true }) };
     const pending = mailbox(prior);
     // A replayed manager turn reuses the same assignment, even after a process restart.
@@ -236,7 +241,7 @@ export class Dispatcher {
     const prompt = worker.adapter.capabilities.mcp ? [
       context, worker.options.constraints ?? "", "Assignment", task, "Verbatim user instruction", original,
     ].join("\n") : remotePrompt(task, original, worker.options);
-    const assignId = !remote && (worker.adapter.capabilities.resume || worker.adapter.cancel);
+    const assignId = !remote && !requirements?.assignsSessionId && (worker.adapter.capabilities.resume || worker.adapter.cancel);
     const sessionId = prior && worker.adapter.capabilities.resume ? prior.sessionId : assignId ? randomUUID() : "";
     const job: Job = { id, threadId, userId, seq, rootSeq, hops, task, original, prompt, runtimeId, sessionId,
       policy: worker.policy, state: "running", workspace: workspace(id, prior, worker.options) };
@@ -405,6 +410,7 @@ export class Dispatcher {
         delivery = { result, evidence: [] };
       }
     } else {
+      if (workerRequirements.get(worker.adapter)?.workspace) checkWorkspace(job, worker.options, this.store.dir);
       const scope: Scope = { ctx, role: "worker", signal, evidence: [], investigation: job.investigation,
         workspace: !!job.workspace, notify: notifier(this.store, job, this.notify),
         onSession: session => this.sessions.bind(job, session), onGate: gate => this.waitForGate(job, gate) };

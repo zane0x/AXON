@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { interruptible, runTurn, type Reply, type Scope } from "./mcp-server.js";
 import type { Context, Gates } from "./gates.js";
 import type { RuntimeAdapter } from "./types.js";
@@ -14,6 +14,7 @@ export type ArtifactContext = Context & { sessionId: string; jobId: string };
 
 export type WorkerOptions = {
   workspaceRoot?: string;
+  reviewFile?: string;
   verify?: "strict" | "preflight" | "none";
   watchdog?: WatchdogOptions;
   announceProgress?: boolean;
@@ -78,6 +79,17 @@ export async function preflight(delivery: Delivery, options: WorkerOptions, sign
   const { result, evidence } = delivery;
   const artifacts = result.artifacts ?? [];
   if (result.status !== "completed" || (!result.reply.trim() && !artifacts.length)) return { ok: false };
+  // Native CLIs can edit files without sending an MCP tool result. The host chooses what to inspect.
+  if (options.reviewFile) {
+    if (!options.workspaceRoot || basename(options.reviewFile) !== options.reviewFile) return { ok: false };
+    try {
+      const parent = await realpath(options.workspaceRoot);
+      const root = resolve(parent, ctx.jobId);
+      if (dirname(root) !== parent || await realpath(root) !== root) return { ok: false };
+      const data = await snapshot(root, pathToFileURL(join(root, options.reviewFile)).href);
+      evidence.push({ name: "workspace", args: { file: options.reviewFile }, result: data });
+    } catch { return { ok: false }; }
+  }
   if (artifacts.length) {
     if (artifacts.length > 8) return { ok: false };
     for (const artifact of artifacts) {

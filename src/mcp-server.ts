@@ -174,8 +174,15 @@ function serverFor(gates: Gates, scope: Scope, pending: AbortController) {
 }
 
 // A CLI may buffer tool results until the next inference. Notify it when the proposal is durable.
-const gateSignals = new Map<string, AbortSignal>();
-export function pendingGateSignal(endpoint: string) { return gateSignals.get(endpoint); }
+const turns = new Map<string, { gate: AbortSignal; onSession?: Scope["onSession"] }>();
+export function pendingGateSignal(endpoint: string) { return turns.get(endpoint)?.gate; }
+
+// Private launch constraints for built-ins. Third-party adapters keep the existing contract.
+export const workerRequirements = new WeakMap<RuntimeAdapter, {
+  workspace?: boolean; assignsSessionId?: boolean; configuration?: object;
+}>();
+// Server-assigned IDs must be durable before the first tool call can suspend the turn.
+export function bindSession(endpoint: string, id: string) { turns.get(endpoint)?.onSession?.(id); }
 
 // The opaque endpoint is scoped to one role, thread and turn. Never log it.
 export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: string) => Promise<T>) {
@@ -210,10 +217,10 @@ export async function withMcp<T>(gates: Gates, scope: Scope, run: (endpoint: str
     const addr = http.address();
     if (!addr || typeof addr === "string") throw new Error("MCP port unavailable");
     endpoint = `http://127.0.0.1:${addr.port}${path}`;
-    gateSignals.set(endpoint, pending.signal);
+    turns.set(endpoint, { gate: pending.signal, onSession: scope.onSession });
     return await run(endpoint);
   } finally {
-    gateSignals.delete(endpoint);
+    turns.delete(endpoint);
     http.close();
     http.closeAllConnections();
   }
@@ -235,6 +242,7 @@ export async function runTurn(
   const { role, signal } = scope;
   const readOnly = role !== "worker" || scope.readOnly === true;
   if (readOnly && !adapter.capabilities.sandboxReadOnly) throw new Error("Native read-only support required");
+  if (workerRequirements.get(adapter)?.workspace && !scope.workspace) throw new Error("Missing worker workspace");
   const invoke = async (mcpEndpoint?: string): Promise<Reply> => {
     signal.throwIfAborted();
     const turn = adapter.runTurn({

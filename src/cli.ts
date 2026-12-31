@@ -1,10 +1,13 @@
 #!/usr/bin/env node
+import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { z } from "zod";
 import { CliChannel } from "./cli-channel.js";
 import { EventHub } from "./event-hub.js";
 import { Harness } from "./harness.js";
 import { PiRuntime, type PiOptions } from "./pi-runtime.js";
+import { runtimeRoles, type RuntimeConfig } from "./runtime-config.js";
 import { Store } from "./store.js";
 import { startPanel } from "./panel.js";
 import type { RuntimeAdapter, ToolPlugin, TriggerPlugin } from "./types.js";
@@ -19,13 +22,13 @@ export function settings(): PiOptions {
   };
 }
 
-export async function cli(thread = "default", tools: ToolPlugin[] = [], options = settings(), plugins: {
+export async function cli(thread = "default", tools: ToolPlugin[] = [], options?: PiOptions, plugins: {
+  config?: RuntimeConfig;
   triggers?: TriggerPlugin[];
   workers?: { adapter: RuntimeAdapter; options?: WorkerOptions }[];
 } = {}) {
-  const dir = resolve(process.env.AXON_HOME ?? ".axon", encodeURIComponent(thread));
-  const runtime = new PiRuntime(options);
-  const store = new Store(dir);
+  const home = resolve(process.env.AXON_HOME ?? ".axon");
+  const dir = resolve(home, encodeURIComponent(thread));
   const control = new AbortController();
   const report = (error: unknown) => {
     console.error("[AXON]", String(error));
@@ -35,8 +38,15 @@ export async function cli(thread = "default", tools: ToolPlugin[] = [], options 
     await harness.gates.decide(thread, id, approve);
     hub.wake(thread);
   }, () => store.pending(thread).filter(g => g.userId === "local"), report);
-  const harness = new Harness(store, runtime, tools, gate => channel.show(gate));
-  for (const { adapter, options } of plugins.workers ?? []) harness.dispatcher.register(adapter, options);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const configured = plugins.config === undefined ? undefined
+    : runtimeRoles(plugins.config, home, request => channel.authorize(request));
+  const runtime = configured?.runtime ?? new PiRuntime(options ?? settings());
+  const [first, ...more] = configured?.jobs ?? [];
+  const store = new Store(dir);
+  const harness = new Harness(store, runtime, tools, gate => channel.show(gate),
+    first?.adapter, configured?.verifier, first?.options);
+  for (const { adapter, options } of [...more, ...(plugins.workers ?? [])]) harness.dispatcher.register(adapter, options);
   const hub = new EventHub(store, channel, runtime.id, harness.handle, report);
   const interrupt = () => { control.abort(); void channel.stop(); };
   process.once("SIGINT", interrupt);
@@ -49,7 +59,7 @@ export async function cli(thread = "default", tools: ToolPlugin[] = [], options 
       console.error("AXON · " + panel.url);
     }
     for (const plugin of plugins.triggers ?? []) store.subscribe(thread, plugin.id, true);
-    console.error(`AXON · pi · ${thread} · /pending /exit`);
+    console.error(`AXON · ${runtime.id} · ${thread} · /pending /exit`);
     await hub.start(plugins.triggers);
     await channel.finished;
     await hub.stopTriggers();
@@ -63,4 +73,9 @@ export async function cli(thread = "default", tools: ToolPlugin[] = [], options 
   }
 }
 
-if (import.meta.main) await cli();
+if (import.meta.main) {
+  const { values } = parseArgs({ options: { config: { type: "string" }, help: { type: "boolean", short: "h" } } });
+  if (values.help) console.log("Usage: axon [--config FILE]\nDefaults to Pi. See docs/coding-agents.json for a multi-runtime setup.");
+  else if (values.config === undefined) await cli();
+  else await cli("default", [], undefined, { config: JSON.parse(readFileSync(values.config, "utf8")) });
+}

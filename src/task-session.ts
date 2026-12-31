@@ -1,5 +1,5 @@
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { interruptible } from "./mcp-server.js";
 import type { Job } from "./dispatch-gate.js";
 import type { Row, Store } from "./store.js";
@@ -63,6 +63,16 @@ export function workspace(id: string, prior: Job | undefined, options: WorkerOpt
   mkdirSync(options.workspaceRoot, { recursive: true, mode: 0o700 });
   mkdirSync(path, { mode: 0o700 });
   return path;
+}
+
+// Revalidate the saved directory on every launch, including approval and restart.
+export function checkWorkspace(job: Job, options: WorkerOptions, stateDir: string) {
+  const state = realpathSync(stateDir);
+  const path = resolve(realpathSync(options.workspaceRoot!), job.id);
+  if (!job.workspace || realpathSync(job.workspace) !== path || !statSync(path).isDirectory() ||
+      path === state || path.startsWith(state + sep) || state.startsWith(path + sep)) {
+    throw new Error("Missing or unsafe worker workspace");
+  }
 }
 
 export class TaskSessions {
