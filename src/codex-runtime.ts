@@ -27,9 +27,12 @@ function command(input: Turn, options: CodexOptions) {
   const args = [...options.args ?? []];
   const reserved = /^(?:exec|resume|--|-[acosCp].*|--(?:sandbox|full-auto|yolo|dangerously-[\w-]+|approve-for-me|ask-for-approval|config|profile|enable|disable|remote|cloud|env|subagents|no-subagents|web-search|effort|service-tier|add-dir|cd|worktree|trust|output-schema|output-last-message|ephemeral)(?:=.*)?)$/;
   if (args.some(arg => reserved.test(arg))) throw new Error("Codex sandbox and configuration flags are reserved for AXON");
-  const locked = input.role !== "worker" || input.readOnly !== false;
-  const sandbox = locked ? "read-only" : options.sandbox ?? "read-only";
-  if (sandbox !== "read-only" && !input.cwd?.trim()) throw new Error("Codex " + sandbox + " requires an explicit cwd");
+  // A writable turn still needs an explicit write-enabled runtime.
+  const mode = options.sandbox;
+  const sandbox = input.role === "worker" && input.readOnly === false &&
+    (mode === "workspace-write" || mode === "danger-full-access") ? mode : "read-only";
+  const locked = sandbox === "read-only";
+  if (!locked && !input.cwd?.trim()) throw new Error("Codex " + sandbox + " requires an explicit cwd");
   // Sandbox belongs to exec, even when the subcommand is resume.
   args.push("exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
     "--sandbox", sandbox, "-c", 'approval_policy="never"',
@@ -60,7 +63,7 @@ function command(input: Turn, options: CodexOptions) {
     args.push("-c", "mcp_servers.axon.url=" + JSON.stringify(input.mcpEndpoint),
       "-c", "mcp_servers.axon.required=true", "-c", 'mcp_servers.axon.default_tools_approval_mode="approve"');
   }
-  return args;
+  return { args, locked };
 }
 
 export class CodexRuntime implements RuntimeAdapter {
@@ -74,7 +77,7 @@ export class CodexRuntime implements RuntimeAdapter {
   }
 
   async runTurn(input: Turn): Promise<Reply> {
-    const args = command(input, this.options);
+    const flags = command(input, this.options);
     const cwd = resolve(input.cwd ?? process.cwd());
     const env: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
     for (const key of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "AXON_PI_ENV"]) {
@@ -83,7 +86,7 @@ export class CodexRuntime implements RuntimeAdapter {
     const timeout = AbortSignal.timeout(input.role === "manager"
       ? this.options.managerTimeoutMs ?? 120_000 : this.options.timeoutMs ?? 600_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
-    const launch = { args, cwd, env, signal, binary: this.options.binary ?? "codex",
+    const launch = { ...flags, cwd, env, signal, binary: this.options.binary ?? "codex",
       tier: this.options.serviceTier, flushing: this.flushing };
     // Dispatcher and LoopRunner preassign UUIDv4 worker IDs. Codex assigns its own thread IDs.
     const id = input.sessionId;
@@ -103,12 +106,12 @@ export class CodexRuntime implements RuntimeAdapter {
 }
 
 type Launch = {
-  binary: string; tier?: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv;
+  binary: string; tier?: string; args: string[]; locked: boolean; cwd: string; env: NodeJS.ProcessEnv;
   signal: AbortSignal; flushing: Map<string, Promise<void>>;
 };
 
 async function invoke(
-  { binary, args, cwd, env, signal, tier, flushing }: Launch, input: Turn, session?: string, bind?: string,
+  { binary, args, locked, cwd, env, signal, tier, flushing }: Launch, input: Turn, session?: string, bind?: string,
 ): Promise<Reply & { missing?: boolean }> {
   const result: Reply = { sessionId: "", status: "failed", reply: "" };
   if (signal.aborted) return { ...result, status: "aborted", sessionId: session ?? "" };
@@ -117,7 +120,7 @@ async function invoke(
   const argv = [...args];
   if (session) argv.push("resume", session);
   else {
-    if (input.role !== "worker" || input.readOnly !== false) argv.push("--no-subagents");
+    if (locked) argv.push("--no-subagents");
     if (tier) argv.push("--service-tier", tier);
   }
   argv.push("-");

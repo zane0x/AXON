@@ -74,32 +74,38 @@ emit({type:"turn.completed"});
   return { cwd, options, calls, home };
 }
 
-test("Codex defaults to read-only and only opts in an authorized worker in its cwd", async t => {
+test("Codex restricts native tools by effective sandbox on fresh and resumed turns", async t => {
   const { cwd, options, calls } = fixture(t);
   const router = new CodexRuntime(options);
   assert.equal(router.id, "codex");
   assert.deepEqual(router.capabilities, { mcp: true, resume: true, sandboxReadOnly: true });
   const writer = new CodexRuntime({ ...options, id: "coder", sandbox: "workspace-write" });
   assert.equal(writer.id, "coder");
-  await router.runTurn({ ...base, cwd });
-  for (const role of ["manager", "verifier", "worker"]) {
-    await writer.runTurn({ ...base, cwd, role, readOnly: role === "worker" });
+  const reader = new CodexRuntime({ ...options, sandbox: "read-only" });
+  const full = new CodexRuntime({ ...options, sandbox: "danger-full-access" });
+  for (const [runtime, input, sandbox] of [
+    [router, {}, "read-only"], [reader, {}, "read-only"],
+    [writer, { role: "manager" }, "read-only"], [writer, { role: "verifier" }, "read-only"],
+    [writer, { readOnly: true }, "read-only"], [full, { readOnly: true }, "read-only"],
+    [writer, {}, "workspace-write"], [full, {}, "danger-full-access"],
+  ]) {
+    const locked = sandbox === "read-only";
+    for (const sessionId of [undefined, thread]) {
+      const result = await runtime.runTurn({ ...base, cwd, ...input, sessionId });
+      assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
+      const { args } = calls().at(-1);
+      const values = flag => args.filter((_, i) => args[i-1] === flag);
+      assert.deepEqual(values("--sandbox"), [sandbox]);
+      if (sessionId) assert.deepEqual(args.slice(-3), ["resume", thread, "-"]);
+      else assert.ok(!args.includes("resume"));
+      assert.deepEqual(values("--disable"), locked ?
+        ["shell_tool", "sleep_tool", "defer_async_user_messaging", "multi_agent_v2"] : []);
+      assert.deepEqual(values("--web-search"), locked ? ["disabled"] : []);
+      assert.equal(args.includes("--no-subagents"), locked && !sessionId);
+      assert.ok(!args.some(arg => arg.includes("code_mode_host") || arg.startsWith("web_search=")));
+    }
   }
-  const result = await writer.runTurn({ ...base, cwd });
-  assert.deepEqual(result, { status: "completed", sessionId: thread, reply: "最后一条自然语言回复" });
-  const log = calls();
-  assert.deepEqual(log.map(({ args }) => args.includes("shell_tool")), [false, true, true, true, false]);
-  for (const { args } of log.slice(1, 4)) {
-    assert.deepEqual(args.filter((_, i) => args[i-1] === "--disable"),
-      ["shell_tool", "sleep_tool", "defer_async_user_messaging", "multi_agent_v2"]);
-    assert.ok(args.includes("--no-subagents"));
-    assert.equal(args[args.indexOf("--web-search") + 1], "disabled");
-    assert.ok(!args.some(arg => arg.includes("code_mode_host") || arg.startsWith("web_search=")));
-  }
-  assert.ok(!log.at(-1).args.includes("--no-subagents"));
-  assert.deepEqual(log.map(({args}) => args[args.indexOf("--sandbox")+1]),
-    ["read-only", "read-only", "read-only", "read-only", "workspace-write"]);
-  for (const { args, prompt, flag, token } of log) {
+  for (const { args, prompt, flag, token } of calls()) {
     assert.equal(prompt, base.prompt);
     assert.equal(token, false);
     assert.equal(flag, "ok");
